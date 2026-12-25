@@ -181,17 +181,25 @@ import SwiftUI
     }
     e.unmarkText()
     e.didChangeText()
+    for i in 0...1 {
+      index.notices = [.init(chatID: chats[i].id, title: "示例会话", result: .init(status: "completed"))]
+      try await Task.sleep(for: .milliseconds(100))
+      try snap("notice-\(i)")
+      try await click(720 + (i == 0 ? 36 : 63), 69)
+      guard index.notices.isEmpty, model.chat === chats[0] else { print("dismiss failed", i); exit(12) }
+    }
+    print("PASS notice dismissal")
     let expandedWidth = feed(host)!.bounds.width
     for collapsed in [true, false] {
-      try await click(100, 16)
-      try await Task.sleep(for: .milliseconds(160))
+      try await click(collapsed ? 248 : 108, collapsed ? 68 : 26)
+      try await Task.sleep(for: .milliseconds(250))
       draw()
       guard let active = feed(host), active.chat === chats[0],
         !active.visibleIDs.isEmpty, (active.bounds.width > expandedWidth) == collapsed
       else { print("sidebar toggle failed", collapsed); exit(11) }
       try snap(collapsed ? "collapsed" : "expanded")
     }
-    print("PASS sidebar toggle at fixed position")
+    print("PASS sidebar header collapse and glass expansion")
     for i in 0..<100 {
       let k = (i + 1) % 3
       try await click(85, 174 + CGFloat(k * 33))
@@ -204,26 +212,59 @@ import SwiftUI
       }
     }
     print("PASS 100 clicks")
-    try await click(231,16)
-    guard model.chat === chats[0] else {print("back failed");exit(12)}
-    try await click(267,16)
-    guard model.chat === chats[1] else {print("forward failed");exit(13)}
-    try await click(251,68)
+    for x in [231, 267] {
+      try await click(CGFloat(x), 16)
+      precondition(model.chat === chats[1])
+    }
+    for (x, name) in [(1002, "activity"), (1090, "files"), (1090, "closed")] {
+      try await click(CGFloat(x), 26)
+      try await Task.sleep(for: .milliseconds(450))
+      try snap(name)
+      precondition(model.chat === chats[1])
+    }
+    try await click(340, 18)
+    precondition(model.chat === chats[1] && feed(host)?.chat === chats[1])
+    try snap("title-stays")
+    print("PASS title preserves selection")
+    for (key, code, target) in [("[", 33, chats[0]), ("]", 30, chats[1])] {
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+        context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false,
+        keyCode: UInt16(code))!
+      let handled = w.performKeyEquivalent(with: event)
+      try await Task.sleep(for: .milliseconds(100))
+      draw()
+      guard model.chat === target && feed(host)?.chat === target else {
+        print("shortcut failed", key, handled, model.chat?.sessionID ?? "nil")
+        exit(18)
+      }
+    }
+    print("PASS keyboard navigation")
+    try await click(218,68)
     try snap("search")
     guard let field=w.firstResponder as? NSTextView,field.isFieldEditor else {print("search focus failed");exit(14)}
     field.insertText("开发笔记",replacementRange:NSRange(location:0,length:0))
     try await Task.sleep(for:.milliseconds(90))
     guard index.query=="开发笔记" else {exit(15)}
     try snap("filtered")
-    try await click(253,68)
+    try await click(218,68)
     guard index.query.isEmpty else {exit(16)}
     print("PASS navigation and search")
-    for width in [980, 1300, 895, 1150] {
+    for width in [980, 1300, 760, 895, 1150] {
       w.setContentSize(NSSize(width: width, height: 720))
       try await Task.sleep(for: .milliseconds(90))
       draw()
+      if width == 760 { try snap("compact") }
       guard feed(host)?.chat === chats[1], feed(host)?.visibleIDs.isEmpty == false else { exit(8) }
     }
+    try await click(70, 106)
+    for _ in 0..<100 where model.chat?.ready != true { try await Task.sleep(for: .milliseconds(40)) }
+    try snap("new-home")
+    guard let blank = model.chat, blank.sessionID.isEmpty, blank.cwd == NSHomeDirectory(),
+      blank.ready, blank.error.isEmpty, blank.lines.isEmpty, w.attachedSheet == nil else { exit(17) }
+    model.focus(chats[1])
+    model.dismiss(blank)
+    try await Task.sleep(for: .milliseconds(120))
     try await click(90, 207)
     try await click(90, 207, 2)
     try await Task.sleep(for: .milliseconds(330))

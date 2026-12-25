@@ -179,11 +179,29 @@ struct ActivityDigest {
   }
 }
 
-// Only a completed imageView gets this resolver. Markdown and project
+// Only completed image tools get this resolver. Markdown and project
 // navigation continue to use ProjectReader with the workspace root alone.
 struct ViewedImageSource: Hashable, Sendable {
   let itemID: String
   let path: String
+
+  static func generated(_ line: Line, thread: String) -> Self? {
+    guard line.label == "imageGeneration", line.activity?.state == .done,
+      let slash = line.id.firstIndex(of: "/") else { return nil }
+    let item = String(line.id[line.id.index(after: slash)...])
+    let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+    guard [thread, item].allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(allowed.contains) })
+    else { return nil }
+    let home = ProcessInfo.processInfo.environment["CODEX_HOME"]
+      ?? NSHomeDirectory() + "/.codex"
+    let root = URL(fileURLWithPath: home).appendingPathComponent("generated_images")
+      .appendingPathComponent(thread)
+    let saved = line.activity?.paths.first
+    let name = saved.map { ($0 as NSString).lastPathComponent } ?? item + ".png"
+    let path = root.appendingPathComponent(name).path
+    guard saved == nil || saved == path else { return nil }
+    return Self(itemID: line.id, path: path)
+  }
 
   enum Failure: String, Error {
     case outside = "超出预览范围"
@@ -218,6 +236,11 @@ struct ViewedImageSource: Hashable, Sendable {
       let temp = ProjectReader.local(name, root: temporary)
     {
       file = temp
+    } else if name.hasPrefix("/tmp/") || name.hasPrefix("/private/tmp/"),
+      let local = ProjectReader.local(name, root: URL(fileURLWithPath: "/private/tmp")),
+      local.path == URL(fileURLWithPath: name).standardizedFileURL.path
+    {
+      file = local
     } else {
       throw Failure.outside
     }
@@ -257,9 +280,11 @@ struct ViewedImageSource: Hashable, Sendable {
   }
 }
 
-private struct ViewedImage: View {
+struct ViewedImage: View {
   let source: ViewedImageSource
   let project: String
+  var outputWidth: CGFloat? = nil
+  var embedded: Attachment? = nil
   @State private var image: NSImage?
   @State private var failure: ViewedImageSource.Failure?
   @State private var attempt = 0
@@ -287,7 +312,7 @@ private struct ViewedImage: View {
         } else {
           ProgressView().controlSize(.small)
         }
-      }.frame(width: 94, height: 78).clipShape(RoundedRectangle(cornerRadius: 10))
+      }.frame(width: outputWidth ?? 94, height: outputWidth.map { $0 * 0.625 } ?? 78).clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.10)))
         .contentShape(Rectangle())
     }.buttonStyle(.plain).disabled(image == nil && failure == nil)
@@ -296,7 +321,14 @@ private struct ViewedImage: View {
       .task(id: attempt) {
         guard image == nil else { return }
         do {
-          let result = try await source.load(project: project)
+          let result: NSImage
+          if let embedded {
+            guard let decoded = await ThumbnailStore.decode(embedded.data, key: source.key(project), pixels: 1440)
+            else { throw ViewedImageSource.Failure.invalid }
+            result = decoded
+          } else {
+            result = try await source.load(project: project)
+          }
           guard !Task.isCancelled else { return }
           failure = nil
           image = result
@@ -305,15 +337,45 @@ private struct ViewedImage: View {
         }
       }
       .sheet(isPresented: $preview) {
-        VStack {
-          HStack {
-            Text(verbatim: name).fontWeight(.medium).lineLimit(1)
-            Spacer()
-            Button("关闭") { preview = false }.keyboardShortcut(.cancelAction)
-          }
-          if let image { Image(nsImage: image).resizable().scaledToFit() }
-        }.padding(16).frame(width: 720, height: 480)
+        ImagePreview(image: image, title: name)
       }
+  }
+}
+
+struct ImagePreview: View {
+  let image: NSImage?
+  let title: String
+  @Environment(\.dismiss) private var dismiss
+  @State private var zoom = 1.0
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 12) {
+        Image(systemName: "photo").foregroundStyle(.secondary)
+        Text(verbatim: title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+        Spacer()
+        Button { zoom /= 1.5 } label: { Image(systemName: "minus.magnifyingglass") }
+          .disabled(zoom <= 1).help("缩小")
+        Button("适应窗口") { zoom = 1 }.disabled(zoom == 1)
+        Button { zoom *= 1.5 } label: { Image(systemName: "plus.magnifyingglass") }
+          .disabled(zoom >= 5).help("放大")
+        Divider().frame(height: 16)
+        Button { dismiss() } label: {
+          Image(systemName: "xmark.circle.fill").font(.system(size: 18))
+        }.keyboardShortcut(.cancelAction).help("关闭预览")
+      }.buttonStyle(.plain).padding(.horizontal, 18).frame(height: 46)
+      if let image {
+        GeometryReader { g in
+          let scale = min(g.size.width / max(image.size.width, 1), g.size.height / max(image.size.height, 1))
+          ScrollView([.vertical, .horizontal]) {
+            Image(nsImage: image).resizable().scaledToFit()
+              .frame(width: image.size.width * scale * zoom, height: image.size.height * scale * zoom)
+              .frame(minWidth: g.size.width, minHeight: g.size.height)
+              .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
+          }.defaultScrollAnchor(.center)
+        }.background(.black.opacity(0.045)).clipShape(RoundedRectangle(cornerRadius: 12))
+          .padding([.horizontal, .bottom], 12)
+      } else { Text("无法显示图片").frame(maxWidth: .infinity, maxHeight: .infinity) }
+    }.frame(width: 720, height: 480).background(Color(nsColor: .windowBackgroundColor))
   }
 }
 
@@ -332,6 +394,7 @@ struct ActivityStatus: View {
 }
 
 @MainActor final class RowMemory {
+  var steering = false
   var expanded = Set<String>()
   var collapsed = Set<String>()
   var details = Set<String>()

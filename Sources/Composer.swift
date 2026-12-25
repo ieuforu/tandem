@@ -69,9 +69,23 @@ final class MessageView: NSTextView {
     chat.photos = pending
     return true
   }
+  private var outsideClick: Any?
+  func releaseFocus(at point: NSPoint) {
+    guard let window, window.firstResponder === self,
+      let scroll = enclosingScrollView, !scroll.bounds.contains(scroll.convert(point, from: nil))
+    else { return }
+    if hasMarkedText() { unmarkText(); didChangeText() }
+    window.makeFirstResponder(nil)
+  }
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    if let outsideClick { NSEvent.removeMonitor(outsideClick); self.outsideClick = nil }
     if window != nil {
+      outsideClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
+        [weak self] event in
+        if let self, event.window === self.window { self.releaseFocus(at: event.locationInWindow) }
+        return event
+      }
       DispatchQueue.main.async { [weak self] in if let self, !self.isHiddenOrHasHiddenAncestor { self.window?.makeFirstResponder(self) } }
     }
   }

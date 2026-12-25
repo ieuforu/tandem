@@ -46,8 +46,9 @@ import UniformTypeIdentifiers
     m.tabs = [c]
     m.selected = .codex
     UserDefaults.standard.set(-1, forKey: "Tandem.recents.visibility")
+    let index = RecentStore()
     let host = NSHostingView(
-      rootView: Desk(model: m).environment(\.colorScheme, dark ? .dark : .light))
+      rootView: Desk(model: m, index: index).environment(\.colorScheme, dark ? .dark : .light))
     let w = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1002, height: 820),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -76,6 +77,17 @@ import UniformTypeIdentifiers
       exit(1)
     }
     try await checkUpdate("a/t/a/0")
+    let focusField = editor(host)!
+    w.makeFirstResponder(focusField)
+    focusField.releaseFocus(at: focusField.convert(NSPoint(x: 4, y: 5), to: nil))
+    precondition(w.firstResponder === focusField)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      app.sendEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: 100, y: 350),
+        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+    }
+    precondition(w.firstResponder !== focusField)
+    print("PASS composer focus inside and outside")
     func snap(_ name: String) throws {
       let v = host.superview ?? host
       v.layoutSubtreeIfNeeded()
@@ -86,6 +98,7 @@ import UniformTypeIdentifiers
       print(name, feed.y, feed.maximum, feed.visibleIDs.sorted())
     }
     func click(_ view: NSView, x: CGFloat, y: CGFloat) {
+      let w = view.window!
       let pt = view.convert(NSPoint(x: x, y: view.isFlipped ? y : view.bounds.height - y), to: nil)
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
         w.sendEvent(
@@ -216,6 +229,13 @@ import UniformTypeIdentifiers
     panel.cacheDisplay(in: panel.bounds, to: rep)
     try rep.representation(using: .png, properties: [:])!.write(
       to: root.appendingPathComponent("preview.png"))
+    click(panel, x: 647, y: 23)
+    try await Task.sleep(for: .milliseconds(200))
+    let zoomed = panel.bitmapImageRepForCachingDisplay(in: panel.bounds)!
+    panel.cacheDisplay(in: panel.bounds, to: zoomed)
+    try zoomed.representation(using: .png, properties: [:])!.write(
+      to: root.appendingPathComponent("zoom.png"))
+    precondition(zoomed.representation(using: .png, properties: [:]) != rep.representation(using: .png, properties: [:]))
     sheet.sendEvent(
       NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: [],
@@ -237,6 +257,11 @@ import UniformTypeIdentifiers
     print("PASS missing file retry and path reuse")
     c.lines = previous
     try await checkUpdate("a/t/a/0")
+    func editor(_ v: NSView) -> MessageView? {
+      if let e = v as? MessageView { return e }
+      for child in v.subviews { if let e = editor(child) { return e } }
+      return nil
+    }
     let marker = #"::browser-complete{title="Checked the live transcript"}"#
     precondition(Line(kind: .user, text: marker).browserCompletionTitle == nil)
     precondition(Line(kind: .tool, text: marker).browserCompletionTitle == nil)
@@ -363,6 +388,34 @@ import UniformTypeIdentifiers
     try await Task.sleep(for: .milliseconds(350))
     precondition(!feed.visibleIDs.contains("phase") && ReplyState.current(c) == .done)
     try snap("finished")
+    precondition(index.notices.first?.chatID == c.id)
+    let background = Chat(.codex, nil, root.path)
+    background.title = "后台测试"
+    background.running = true
+    background.activeTurn = "other"
+    m.tabs.append(background)
+    index.observe(m.tabs)
+    background.event("turn/completed", ["threadId": "", "turn": ["id": "other", "status": "completed"]], nil)
+    precondition(index.notices.map(\.chatID) == [c.id, background.id] && m.chat === c)
+    let notice = index.notices[1]
+    precondition(CompletionAlerts.request(notice, foreground: true) == nil)
+    let alert = CompletionAlerts.request(notice, foreground: false)!
+    precondition(alert.content.userInfo["chat"] as? String == background.id.uuidString)
+    precondition(!alert.content.body.contains(background.title) && alert.trigger == nil)
+    let stopped = RecentStore.Notice(chatID: c.id, title: c.title, result: TurnResult(status: "interrupted"))
+    precondition(CompletionAlerts.request(stopped, foreground: false) == nil)
+    index.notices.removeFirst()
+    try await Task.sleep(for: .milliseconds(150))
+    try snap("background")
+    background.opened = true
+    background.ready = true
+    index.openNotice(background.id)
+    precondition(m.chat === background && index.notices.isEmpty)
+    index.openNotice(c.id)
+    precondition(m.chat === c)
+    print("PASS macOS alert content, suppression, session routing")
+    m.tabs.removeLast()
+    print("PASS active and background completion notices")
     let endY = feed.maximum
     try await Task.sleep(for: .milliseconds(1900))
     precondition(feed.maximum == endY && !feed.visibleIDs.contains("phase"))
@@ -385,6 +438,49 @@ import UniformTypeIdentifiers
     try snap("narrow")
     print(
       "PASS live activity, gallery collapse, completion, failures, row expansion and raw output")
+    let shared = URL(fileURLWithPath: "/tmp/tandem-" + UUID().uuidString + ".png")
+    try png.write(to: shared, options: .withoutOverwriting)
+    defer { try? fs.removeItem(at: shared) }
+    let sharedSource = ViewedImageSource(itemID: "t/shared", path: shared.path)
+    let sharedPreview = try await sharedSource.load(project: root.path)
+    precondition(sharedPreview.size.width == 128)
+    let output = root.appendingPathComponent("fixture/generated_images/demo")
+    try fs.createDirectory(at: output, withIntermediateDirectories: true)
+    let file = output.appendingPathComponent("exec-test.png")
+    let data = try ProcessInfo.processInfo.environment["TEST_PREVIEW"].map {
+      try Data(contentsOf: URL(fileURLWithPath: $0))
+    } ?? png
+    try data.write(to: file)
+    let event: JSON = ["id": "exec-test", "type": "imageGeneration", "status": "completed",
+      "savedPath": file.path]
+    let generated = Chat.line(event, turn: "gen")!
+    let fallback = Chat.line(["id": "exec-test", "type": "imageGeneration", "status": "completed",
+      "result": png.base64EncodedString()], turn: "gen")!
+    precondition(fallback.photos.first?.data == png)
+    precondition(ViewedImageSource.generated(generated, thread: "other") == nil)
+    let image = ViewedImageSource.generated(generated, thread: "demo")!
+    precondition(ViewedImageSource.generated(fallback, thread: "demo") == image)
+    c.lines = [generated, Line(id: "gen/reply", kind: .agent, text: "这是生成的预览图。")]
+    try await checkUpdate("generated/gen/exec-test")
+    try await Task.sleep(for: .milliseconds(500))
+    try snap("generated")
+    precondition(ThumbnailStore.lookup(image.key(output.path)) != nil)
+    let outputRow = feed.documentView!.subviews.max { $0.frame.minY < $1.frame.minY }!
+    click(outputRow, x: 120, y: 72)
+    try await Task.sleep(for: .milliseconds(500))
+    precondition(w.attachedSheet != nil)
+    print("PASS shared temporary image, generated output after reply, embedded fallback and preview")
+    let race = Chat(.codex, Session(id: "test", title: "test", cwd: root.path), root.path)
+    race.running = true
+    race.ready = true
+    race.activeTurn = "old"
+    race.draft = "保留补充"
+    race.supplement()
+    race.activeTurn = "new"
+    race.draft = "保留新输入"
+    try await Task.sleep(for: .milliseconds(70))
+    precondition(race.draft == "保留补充\n保留新输入" && race.running && !race.error.isEmpty)
+    print("PASS stale steering preserves drafts")
     w.orderOut(nil)
   }
 }

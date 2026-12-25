@@ -69,7 +69,49 @@ import SwiftUI
       await s.apply(archive, row: row, model: model)
       precondition(s.failure != nil && model.tabs.count == 1)
       tab.running = false
-      await s.apply(archive, row: row, model: model)
+      if engine == .codex {
+        let index = RecentStore()
+        index.start(model, network: false)
+        s.recent = index
+        model.focus(tab)
+        for _ in 0..<100 where !tab.ready { try await Task.sleep(for: .milliseconds(30)) }
+        precondition(tab.ready)
+        let invalid = Session(id: "invalid", title: "bad", cwd: "/tmp")
+        index.rows.append(RecentEntry(invalid))
+        index.toggle(invalid.id)
+        await s.apply(.init(engine: engine, operation: .archive, row: invalid), row: invalid, model: model)
+        precondition(s.failure != nil && model.chat === tab && index.archivingID == nil)
+        precondition(index.pins.contains(invalid.id) && index.rows.last?.id == invalid.id)
+        print("PASS rejected archive rollback")
+        index.toggle(id)
+        s.present(.archive, engine, row)
+        let confirm = NSHostingView(rootView: SessionSheet(item: archive, sessions: s, model: model))
+        let dialog = NSWindow(contentRect: NSRect(origin: .zero, size: confirm.fittingSize),
+          styleMask: .borderless, backing: .buffered, defer: false)
+        dialog.contentView = confirm
+        dialog.alphaValue = 0
+        dialog.orderFront(nil)
+        try await Task.sleep(for: .milliseconds(200))
+        confirm.layoutSubtreeIfNeeded()
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+          dialog.sendEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: 343, y: 35),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: dialog.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+        for _ in 0..<100 where index.archivingID == nil { try await Task.sleep(for: .milliseconds(1)) }
+        precondition(index.archivingID == id && model.chat === tab && s.selection == nil)
+        for _ in 0..<200 where s.working { try await Task.sleep(for: .milliseconds(30)) }
+        dialog.orderOut(nil)
+        guard let blank = model.chat, blank !== tab, blank.sessionID.isEmpty,
+          blank.cwd == NSHomeDirectory(), blank.lines.isEmpty, model.tabs.count == 1,
+          !index.pins.contains(id), !index.rows.contains(where: { $0.id == id }),
+          index.archivingID == nil else { print(s.failure ?? "archive failed"); exit(21) }
+        print("PASS archive transition")
+        model.dismiss(blank)
+        index.stop()
+      } else {
+        await s.apply(archive, row: row, model: model)
+      }
       print(engine, "archive", s.failure ?? "ok")
       guard model.tabs.isEmpty else { exit(2) }
       let restored = Sessions(defaults: defaults)
@@ -143,6 +185,27 @@ import SwiftUI
     try await waitFor("initial thread/list") {
       recent.rows.contains { $0.id == id } && !recent.loading
     }
+    let manager = Sessions(defaults: defaults)
+    manager.recent = recent
+    let old = Chat(.codex, row, row.cwd)
+    model.register(old)
+    model.chat = old
+    let pending = Task {
+      await manager.apply(.init(engine: .codex, operation: .archive, row: row), row: row, model: model)
+    }
+    for _ in 0..<100 where recent.archivingID == nil { try await Task.sleep(for: .milliseconds(1)) }
+    precondition(recent.archivingID == id && model.chat === old)
+    model.newHomeChat()
+    let switched = model.chat
+    switched?.draft = "切换后保留"
+    await pending.value
+    precondition(manager.failure == nil && model.chat === switched && model.tabs.count == 1)
+    precondition(switched?.draft == "切换后保留")
+    switched?.draft = ""
+    model.dismiss(switched!)
+    print("PASS navigation during archive")
+    await manager.apply(.init(engine: .codex, operation: .library), row: row, model: model)
+    precondition(manager.failure == nil)
     let peer = RPC()
     try await peer.connect(.codex, cwd: "/tmp")
     let changed = Date()

@@ -555,7 +555,21 @@ struct HistoryPage: Sendable {
     case "reasoning", "hookPrompt": return nil
     default: break
     }
-    let activity = ToolActivity.codex(item, started: started)
+    var activity = ToolActivity.codex(item, started: started)
+    if type == "imageGeneration", activity.state == .done {
+      let path = item.str("savedPath")
+      var photos = [Attachment]()
+      if !path.isEmpty {
+        activity.paths = [path]
+      } else {
+        let result = item.str("result")
+        if !result.isEmpty, result.utf8.count < 42_666_666,
+          let data = Data(base64Encoded: result) {
+          photos = [Attachment(data: data)]
+        }
+      }
+      return Line(id: id, kind: .tool, text: "", label: type, photos: photos, activity: activity)
+    }
     var label = type
     var text = ""
     switch type {

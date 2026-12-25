@@ -229,34 +229,41 @@ struct UsageStrip: View {
   private var windows: [WindowLimit] {
     [300, 10080].compactMap { minutes in meter.limits.first { $0.minutes == minutes } }
   }
-  private func short(_ count: Int) -> String {
-    count.formatted(
-      .number.locale(Locale(identifier: "en_US")).notation(.compactName).precision(
-        .fractionLength(0...1)))
+  private func segments(_ fraction: Double, warning: Bool) -> some View {
+    Canvas { context, size in
+      let filled = min(1, max(0, fraction)) * 5
+      for i in 0..<5 {
+        let rect = CGRect(x: CGFloat(i) * 8, y: 0, width: 6, height: size.height)
+        let bar = Path(roundedRect: rect, cornerRadius: 1.5)
+        context.fill(bar, with: .color(.secondary.opacity(0.2)))
+        let part = min(1, max(0, filled - Double(i)))
+        if part > 0 {
+          var layer = context
+          layer.clip(to: Path(CGRect(x: rect.minX, y: 0, width: rect.width * part, height: rect.height)))
+          layer.fill(bar, with: .color(warning ? .orange : .secondary))
+        }
+      }
+    }.frame(width: 38, height: 7).accessibilityHidden(true)
+  }
+  private var quotaHelp: String {
+    windows.isEmpty ? "查看额度与本机用量" : windows.map { limit in
+      let reset = limit.reset.map { " · " + $0.formatted(date: .abbreviated, time: .shortened) + " 重置" } ?? ""
+      return "\(limit.label)已用 \(limit.used)%，剩余 \(100 - limit.used)%" + reset
+    }.joined(separator: "\n")
   }
   @ViewBuilder private func limits(compact: Bool) -> some View {
-    HStack(spacing: 7) {
-      if !compact {
-        Image(systemName: "terminal.fill").font(.caption)
-        Text("Codex").fontWeight(.medium)
-        if !windows.isEmpty { Divider().frame(height: 10) }
-      }
+    HStack(spacing: 6) {
       if windows.isEmpty {
         Label("周用量", systemImage: "chart.bar")
       } else {
-        Text("剩余")
         ForEach(windows) { limit in
           let remaining = max(0, min(100, 100 - limit.used))
-          Text(limit.minutes == 300 ? "5h" : "7d")
-          if !compact {
-            Capsule().fill(.secondary.opacity(0.18)).frame(width: 28, height: 4)
-              .overlay(alignment: .leading) {
-                Capsule().fill(.secondary).frame(width: 28 * CGFloat(remaining) / 100)
-              }
+          HStack(spacing: 6) {
+            Text(limit.minutes == 300 ? "5h 剩余" : "7d 剩余")
+            if !compact { segments(Double(remaining) / 100, warning: remaining < 10) }
+            Text("\(remaining)%").fontWeight(.medium)
+              .foregroundStyle(remaining < 10 ? Color.orange : Color.secondary)
           }
-          Text("\(remaining)%").fontWeight(.semibold)
-            .foregroundStyle(remaining < 10 ? Color.orange : Color.secondary)
-            .help("\(limit.label)已用 \(limit.used)%，剩余 \(remaining)%")
         }
       }
       Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
@@ -264,17 +271,14 @@ struct UsageStrip: View {
   }
   var body: some View {
     HStack(spacing: 6) {
-      if let n = chat.contextUsed, let max = chat.contextMax, max > 0 {
-        ZStack {
-          Circle().stroke(.secondary.opacity(0.22), lineWidth: 1.7)
-          Circle().trim(from: 0, to: min(1, CGFloat(n) / CGFloat(max))).stroke(
-            n > max * 8 / 10 ? Color.orange : Color.secondary,
-            style: StrokeStyle(lineWidth: 1.7, lineCap: .round)
-          ).rotationEffect(.degrees(-90))
-        }.frame(width: 10, height: 10)
-        Text("上下文 \(Int(Double(n)*100/Double(max)))%").fontWeight(.medium).fixedSize()
-        Text("·  \(short(n)) / \(short(max))").opacity(0.84)
-          .help("\(n.formatted()) / \(max.formatted()) tokens")
+      if let n = chat.contextUsed, let capacity = chat.contextMax, capacity > 0 {
+        let fraction = Double(n) / Double(capacity)
+        HStack(spacing: 6) {
+          Text("上下文")
+          segments(fraction, warning: fraction > 0.8)
+          Text("\(Int(fraction * 100))%").fontWeight(.medium)
+            .foregroundStyle(fraction > 0.8 ? Color.orange : Color.secondary)
+        }.fixedSize().help("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens")
       } else {
         Text("上下文 —").help("等待引擎返回用量")
       }
@@ -288,7 +292,7 @@ struct UsageStrip: View {
             limits(compact: true)
             Image(systemName: "chart.bar")
           }
-        }.buttonStyle(.plain).help("查看额度与本机用量").popover(isPresented: $show, arrowEdge: .top) {
+        }.buttonStyle(.plain).help(quotaHelp).popover(isPresented: $show, arrowEdge: .top) {
           WeekPanel(meter: meter)
         }
       } else {

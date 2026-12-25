@@ -1,10 +1,27 @@
 import Combine
 import CryptoKit
 import SwiftUI
+@preconcurrency import UserNotifications
 
 #if LIVE
   @testable import TandemCore
 #endif
+
+extension Model {
+  func newHomeChat() {
+    let home = NSHomeDirectory()
+    if let blank = tabs.first(where: {
+      $0.codex && $0.cwd == home && $0.sessionID.isEmpty && !$0.running
+        && $0.lines.isEmpty && $0.draft.isEmpty && $0.photos.isEmpty && $0.ready
+    }) {
+      focus(blank)
+      return
+    }
+    let blank = Chat(.codex, nil, home)
+    register(blank)
+    focus(blank)
+  }
+}
 
 @MainActor final class Sessions: ObservableObject {
   weak var recent: RecentStore?
@@ -15,6 +32,7 @@ import SwiftUI
     let operation: Operation
     var row: Session?
   }
+  @Published var archiveError: String?
   @Published var selection: Selection?
   @Published var working = false
   @Published var failure: String?
@@ -87,6 +105,9 @@ import SwiftUI
     let e = item.engine
     let id = row.id
     let tab = model.tabs.first { $0.engine == e && $0.sessionID == id }
+    let current = tab != nil && model.chat === tab
+    let archive = e == .codex && item.operation == .archive
+    defer { if archive { recent?.archivingID = nil } }
     let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
     do {
       guard !id.isEmpty else { throw Issue("请先发送第一条消息。") }
@@ -110,7 +131,10 @@ import SwiftUI
         }
         switch item.operation {
         case .rename: _ = try await request("thread/name/set", ["threadId": id, "name": title])
-        case .archive: _ = try await request("thread/archive", ["threadId": id])
+        case .archive:
+          recent?.archivingID = id
+          selection = nil
+          _ = try await request("thread/archive", ["threadId": id])
         case .library: _ = try await request("thread/unarchive", ["threadId": id])
         }
       } else {
@@ -126,7 +150,7 @@ import SwiftUI
           defaults.set(hidden, forKey: archiveKey)
         }
       }
-      while model.busy.contains(e) { try? await Task.sleep(for: .milliseconds(40)) }
+      while !archive && model.busy.contains(e) { try? await Task.sleep(for: .milliseconds(40)) }
       var rows = model.snapshots[e]?.sessions
       switch item.operation {
       case .rename:
@@ -135,7 +159,12 @@ import SwiftUI
         if tab != nil { model.save() }
       case .archive:
         rows?.removeAll { $0.id == id }
-        if let tab { model.dismiss(tab) }
+        if let tab, model.tabs.contains(where: { $0 === tab }),
+          !tab.running, tab.draft.isEmpty, tab.photos.isEmpty
+        {
+          if archive && current && model.chat === tab { model.newHomeChat() }
+          model.dismiss(tab)
+        }
       case .library:
         archived.removeAll { $0.id == id }
         rows?.removeAll { $0.id == id }
@@ -148,7 +177,10 @@ import SwiftUI
         recent?.didChange(item.operation, row: changed)
       }
       if item.operation != .library { selection = nil }
-    } catch { failure = error.localizedDescription }
+    } catch {
+      failure = error.localizedDescription
+      if archive && selection == nil { archiveError = failure }
+    }
   }
 }
 
@@ -257,7 +289,109 @@ struct RecentCache: Codable, Equatable {
   var pins: [String]
 }
 
+// Attach only to the installed app, never command-line tests or isolated previews.
+@MainActor final class CompletionAlerts: NSObject, UNUserNotificationCenterDelegate {
+  weak var owner: RecentStore?
+  private var center: UNUserNotificationCenter? {
+    guard Bundle.main.bundleIdentifier == "local.tandem.viewer",
+      !CommandLine.arguments.contains("--check") else { return nil }
+    return .current()
+  }
+
+  func attach(_ store: RecentStore) {
+    owner = store
+    center?.delegate = self
+    refresh()
+  }
+
+  func refresh() {
+    guard let center else { return }
+    Task {
+      let settings = await center.notificationSettings()
+      owner?.alertsAllowed = settings.authorizationStatus == .authorized && settings.alertSetting == .enabled
+    }
+  }
+
+  func configure() {
+    guard let center else { return }
+    Task {
+      if await center.notificationSettings().authorizationStatus == .notDetermined {
+        do { _ = try await center.requestAuthorization(options: [.alert, .sound]) }
+        catch { owner?.notificationError = error.localizedDescription }
+        refresh()
+      } else if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+        NSWorkspace.shared.open(url)
+      }
+    }
+  }
+
+  static func request(_ note: RecentStore.Notice, foreground: Bool) -> UNNotificationRequest? {
+    guard !foreground, ["completed", "failed"].contains(note.result.status) else { return nil }
+    let content = UNMutableNotificationContent()
+    content.title = note.result.status == "completed" ? "回复完成" : "任务执行失败"
+    content.body = "点击返回对应会话"
+    content.sound = .default
+    content.userInfo = ["chat": note.chatID.uuidString]
+    return UNNotificationRequest(identifier: note.id.uuidString, content: content, trigger: nil)
+  }
+
+  func post(_ note: RecentStore.Notice) {
+    guard let center, let request = Self.request(note, foreground: NSApp.isActive && NSApp.keyWindow != nil)
+    else { return }
+    Task {
+      let settings = await center.notificationSettings()
+      guard settings.authorizationStatus == .authorized else { return }
+      do { try await center.add(request) }
+      catch { owner?.notificationError = error.localizedDescription }
+    }
+  }
+
+  nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse) async {
+    guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+      let raw = response.notification.request.content.userInfo["chat"] as? String,
+      let id = UUID(uuidString: raw) else { return }
+    await open(id)
+  }
+
+  func open(_ id: UUID) {
+    NSApp.activate(ignoringOtherApps: true)
+    if let window = NSApp.windows.first(where: { $0.title == "Tandem" && $0.canBecomeMain }) {
+      if window.isMiniaturized { window.deminiaturize(nil) }
+      window.makeKeyAndOrderFront(nil)
+    }
+    owner?.openNotice(id)
+  }
+}
+
 @MainActor final class RecentStore: ObservableObject {
+  // Hide pending archives only in the sidebar. The confirmed index and pins
+  // stay intact until the RPC succeeds, including across cache writes.
+  @Published fileprivate(set) var archivingID: String? {
+    didSet {
+      guard oldValue != archivingID else { return }
+      revision += 1
+      if archivingID == nil { schedule() }
+    }
+  }
+  struct Notice: Identifiable {
+    let id = UUID()
+    let chatID: UUID
+    let title: String
+    let result: TurnResult
+  }
+  @Published var notices = [Notice]()
+  let completionAlerts = CompletionAlerts()
+  @Published var alertsAllowed = false
+  @Published var notificationError: String?
+
+  func openNotice(_ id: UUID) {
+    guard let model, let c = model.tabs.first(where: { $0.id == id }) else { return }
+    notices.removeAll { $0.chatID == id }
+    if model.chat !== c {
+      choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+    }
+  }
   @Published var rows = [RecentEntry]()
   @Published var pins = [String]()
   @Published var cursor = ""
@@ -364,8 +498,12 @@ struct RecentCache: Codable, Equatable {
       rows = (model.snapshots[.codex]?.sessions ?? []).map { RecentEntry($0) }
       return
     }
+    completionAlerts.attach(self)
     NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-      .sink { [weak self] _ in self?.check(active: true) }.store(in: &lifecycle)
+      .sink { [weak self] _ in
+        self?.completionAlerts.refresh()
+        self?.check(active: true)
+      }.store(in: &lifecycle)
     NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
       .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.restart() }.store(
         in: &lifecycle)
@@ -552,7 +690,7 @@ struct RecentCache: Codable, Equatable {
     ]
   }
   func refresh(more: Bool = false) {
-    guard live else { return }
+    guard live, archivingID == nil else { return }
     if loading {
       if !more { pending = true }
       return
@@ -665,6 +803,8 @@ struct RecentCache: Codable, Equatable {
     case .archive:
       rows.removeAll { $0.id == row.id }
       pins.removeAll { $0 == row.id }
+      unread.remove(row.id)
+      stale.remove(row.id)
     case .rename:
       if let i = rows.firstIndex(where: { $0.id == row.id }) { rows[i].title = row.title }
     case .library:
@@ -677,11 +817,22 @@ struct RecentCache: Codable, Equatable {
   }
   func observe(_ tabs: [Chat]) {
     let ids = Set(tabs.map(\.id))
+    notices.removeAll { !ids.contains($0.chatID) }
     opened.removeAll { !ids.contains($0) }
     suspended.formIntersection(ids)
     watches = watches.filter { ids.contains($0.key) }
     for c in tabs where watches[c.id] == nil {
       var bag = Set<AnyCancellable>()
+      c.$running.removeDuplicates().dropFirst().sink { [weak self, weak c] running in
+        guard let self, let c else { return }
+        self.notices.removeAll { $0.chatID == c.id }
+        let result = TurnResult(status: c.lastStatus)
+        if !running && result.terminal {
+          let note = Notice(chatID: c.id, title: c.title, result: result)
+          self.notices.append(note)
+          if self.live { self.completionAlerts.post(note) }
+        }
+      }.store(in: &bag)
       c.$sessionID.combineLatest(c.$title, c.$running).dropFirst().sink {
         [weak self, weak c] sid, name, running in
         guard let self, let c else { return }

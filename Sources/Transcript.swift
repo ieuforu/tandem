@@ -434,17 +434,7 @@ private struct SentPhotos: View {
       ScrollView(.horizontal) { thumbnails }.frame(height: 56).defaultScrollAnchor(.trailing)
     }
     .sheet(item: $selected) { photo in
-      VStack {
-        HStack {
-          Spacer()
-          Button("关闭") { selected = nil }.keyboardShortcut(.cancelAction)
-        }
-        if let image = NSImage(data: photo.data) {
-          Image(nsImage: image).resizable().scaledToFit()
-        } else {
-          Text("无法显示图片")
-        }
-      }.padding(16).frame(width: 710, height: 476)
+      ImagePreview(image: NSImage(data: photo.data), title: "图片预览")
     }
   }
 }
@@ -695,12 +685,41 @@ struct OutgoingBubble: View {
       }
   }
 }
+extension Chat {
+  var canSupplement: Bool {
+    codex && running && !stopping && !ended && ready && !Timeline.memory(id).steering && !activeTurn.isEmpty
+      && !sessionID.isEmpty && photos.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  func supplement() {
+    let memory = Timeline.memory(id)
+    guard canSupplement, !memory.steering else { return }
+    let turn = activeTurn, thread = sessionID, source = rpc, text = draft
+    memory.steering = true
+    draft = ""
+    Task {
+      defer { memory.steering = false; objectWillChange.send() }
+      do {
+        guard running, !stopping, turn == activeTurn, thread == sessionID, rpc === source
+        else { throw Issue("本轮已结束") }
+        let response = try await source.call("turn/steer", [
+          "threadId": thread, "expectedTurnId": turn, "input": payload(text, []),
+        ], timeout: 15)
+        guard response.str("turnId") == turn else { throw Issue("回合不匹配") }
+      } catch {
+        guard !ended else { return }
+        draft = [text, draft].filter { !$0.isEmpty }.joined(separator: "\n")
+        self.error = "未能确认补充消息，已保留草稿。 " + error.localizedDescription
+      }
+    }
+  }
+}
+
 struct Conversation: View {
   @State private var inspector: InspectorTab?
   @State private var available: CGFloat = 0
   private var inspectorWidth: CGFloat { min(490, max(340, available * 0.37)) }
   @ObservedObject var chat: Chat
-  let back: () -> Void
   let collapsed: Bool
   let meter: Meter
   private func addImage() {
@@ -723,6 +742,11 @@ struct Conversation: View {
   @State private var outgoing: Outgoing?
   @State private var arrivingIndex: Int?
   private func sendMessage() {
+    if chat.running {
+      if chat.canSupplement { chat.supplement() }
+      else if chat.codex && !chat.photos.isEmpty { chat.error = "本轮只支持补充文字，请先移除图片。" }
+      return
+    }
     guard chat.canSend else { return }
     let preview = Outgoing(
       index: chat.lines.lazy.filter { $0.kind == .user }.count,
@@ -771,21 +795,18 @@ struct Conversation: View {
   }
   @State private var footerHeight: CGFloat = 86
   @State private var branch = ""
-  @State private var showCompletion = false
   private var header: some View {
     HStack(spacing: 9) {
-      Button(action: back) {
-        VStack(alignment: .leading, spacing: 2) {
-          Text(chat.title).font(.system(size: 14, weight: .bold)).lineLimit(1)
-          HStack(spacing: 5) {
-            Image(systemName: branch.isEmpty ? "folder" : "arrow.triangle.branch")
-              .font(.system(size: 10))
-            Text(branch.isEmpty ? URL(fileURLWithPath: chat.cwd).lastPathComponent : branch)
-              .font(.system(size: 11, design: .monospaced))
-          }.foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-        }.contentShape(Rectangle())
-      }.buttonStyle(.plain).help("\(chat.title)\n\(chat.cwd)\n返回会话列表  ⌘[")
-        .keyboardShortcut("[", modifiers: .command)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(chat.title).font(.system(size: 14, weight: .bold)).lineLimit(1)
+        HStack(spacing: 5) {
+          Image(systemName: branch.isEmpty ? "folder" : "arrow.triangle.branch")
+            .font(.system(size: 10))
+          Text(branch.isEmpty ? URL(fileURLWithPath: chat.cwd).lastPathComponent : branch)
+            .font(.system(size: 11, design: .monospaced))
+        }.foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+      }.contentShape(Rectangle())
+        .help("\(chat.title)\n\(chat.cwd)")
         .task(id: chat.running) {
           guard !chat.running || branch.isEmpty else { return }
           let root = URL(fileURLWithPath: chat.cwd, isDirectory: true)
@@ -817,19 +838,8 @@ struct Conversation: View {
         ProgressView().controlSize(.small)
       }
       if !follow && phase != .idle && phase != .done && available > 820 { ReplyBadge(state: phase) }
-      if showCompletion && phase == .done {
-        ReplyBadge(state: .done)
-          .transition(.opacity)
-          .task {
-            do { try await Task.sleep(for: .milliseconds(1800)) } catch { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showCompletion = false }
-          }
-      }
       InspectorButtons(selection: $inspector)
-        .onChange(of: phase) { (old: ReplyState, new: ReplyState) in
-          showCompletion = new == .done && [ReplyState.working, .approval, .stopping].contains(old)
-        }
-    }.frame(height: 52).padding(.leading, collapsed ? 126 : 16).padding(.trailing, 16)
+    }.frame(height: 52).padding(.leading, collapsed ? 140 : 16).padding(.trailing, 16)
   }
   private var composer: some View {
     VStack(spacing: 8) {
@@ -901,7 +911,7 @@ struct Conversation: View {
             Composer(chat: chat, draft: chat.draft, send: sendMessage)
               .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
                 if chat.draft.isEmpty {
-                  Text("输入任务…").font(.system(size: 14)).lineLimit(1).foregroundStyle(
+                  Text(chat.running && chat.codex ? "补充当前任务…" : "输入任务…").font(.system(size: 14)).lineLimit(1).foregroundStyle(
                     Color(nsColor: .placeholderTextColor)
                   )
                   .padding(.leading, 5).allowsHitTesting(
@@ -914,6 +924,13 @@ struct Conversation: View {
             if narrow { Spacer(minLength: 0) }
             ModelControl(chat: chat)
             if chat.running {
+              if chat.codex && !chat.draft.isEmpty {
+                Button(action: sendMessage) {
+                  Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
+                }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                  .keyboardShortcut(.return, modifiers: .command).disabled(!chat.canSupplement)
+                  .help("补充到当前任务，不中断生成")
+              }
               Button {
                 chat.stop()
               } label: {
@@ -988,7 +1005,7 @@ struct Conversation: View {
               .init(color: Color(nsColor: .textBackgroundColor).opacity(0.96), location: 1),
             ], startPoint: .top, endPoint: .bottom
           )
-          .padding(.top, -16).allowsHitTesting(false)
+          .padding(.top, -16).softWindowEdges().allowsHitTesting(false)
         }
     }
   }
@@ -1006,9 +1023,8 @@ struct Conversation: View {
       }
       .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: inspector)
       .overlay(alignment: .top) {
-        Rectangle().fill(.regularMaterial).overlay(
-          Color(nsColor: .textBackgroundColor).opacity(0.88)
-        ).frame(height: 60)
+        Rectangle().fill(Color(nsColor: .textBackgroundColor)).frame(height: 60)
+          .softWindowEdges()
           .mask(
             LinearGradient(
               stops: [
@@ -1152,16 +1168,24 @@ struct JumpToBottom: View {
 }
 
 extension View {
+  fileprivate func softWindowEdges() -> some View {
+    mask {
+      HStack(spacing: 0) {
+        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+          .frame(width: 32)
+        Color.black
+        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+          .frame(width: 32)
+      }
+    }
+  }
+
   fileprivate func composerGlass() -> some View {
-    self.background(
-      Color(nsColor: .textBackgroundColor).opacity(0.86),
-      in: RoundedRectangle(cornerRadius: 23, style: .continuous)
-    )
-    .surface(23)
-    .overlay(
-      RoundedRectangle(cornerRadius: 23, style: .continuous).strokeBorder(.primary.opacity(0.09))
-        .allowsHitTesting(false)
-    )
-    .shadow(color: .black.opacity(0.05), radius: 9, y: 3)
+    self.background {
+      RoundedRectangle(cornerRadius: 23, style: .continuous)
+        .fill(Color(nsColor: .textBackgroundColor).opacity(0.64))
+        .surface(23)
+        .shadow(color: .black.opacity(0.075), radius: 12, y: 4)
+    }
   }
 }

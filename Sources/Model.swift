@@ -17,32 +17,6 @@ import SwiftUI
     "Library/Application Support/Tandem/workspace.plist")
   var pendingSave: Task<Void, Never>?
   var watchers = [UUID: AnyCancellable]()
-  func show(_ row: Session? = nil) {
-    if let row, let c = tabs.first(where: { $0.engine == selected && $0.sessionID == row.id }) {
-      focus(c)
-      return
-    }
-    var dir = row?.cwd ?? ""
-    if dir.isEmpty {
-      let panel = NSOpenPanel()
-      panel.canChooseFiles = false
-      panel.canChooseDirectories = true
-      panel.allowsMultipleSelection = false
-      panel.prompt = "选择工作目录"
-      guard panel.runModal() == .OK, let path = panel.url?.path else { return }
-      dir = path
-    }
-    var isDir: ObjCBool = false
-    guard dir.hasPrefix("/"), FileManager.default.fileExists(atPath: dir, isDirectory: &isDir),
-      isDir.boolValue
-    else {
-      errors[selected] = "会话的工作目录不存在，无法在此目录运行。"
-      return
-    }
-    let next = Chat(selected, row, dir)
-    register(next)
-    focus(next)
-  }
   func leave() {
     chat = nil
     query = ""

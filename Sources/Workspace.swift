@@ -11,8 +11,8 @@ enum InspectorTab: String, CaseIterable {
   case diff = "Diff"
   var icon: String {
     switch self {
-    case .activity: "square.3.layers.3d"
-    case .files: "folder"
+    case .activity: "waveform.path.ecg"
+    case .files: "doc.text"
     case .diff: "plus.forwardslash.minus"
     }
   }
@@ -20,30 +20,45 @@ enum InspectorTab: String, CaseIterable {
 
 struct InspectorButtons: View {
   @Binding var selection: InspectorTab?
+  @State private var hover: InspectorTab?
   var body: some View {
-    buttons
-      .contextMenu { Button("查看 Git 差异") { selection = .diff } }
+    HStack(spacing: 2) {
+      button(.activity)
+      Divider().frame(height: 16).opacity(selection == nil ? 0.8 : 0)
+      button(.files)
+    }
+    .fixedSize().padding(3)
+    .background {
+      Capsule()
+        .fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
+        .surface(18)
+        .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
+    }
+    .contextMenu { Button("查看 Git 差异") { selection = .diff } }
   }
-  private var buttons: some View {
-    HStack(spacing: 1) {
-      ForEach([InspectorTab.activity, .files], id: \.self) { tab in
 
-        let selected = selection == tab || (tab == .files && selection == .diff)
-        Button {
-          selection = selected ? nil : tab
-        } label: {
-          HStack(spacing: 5) {
-            Image(systemName: tab.icon).symbolRenderingMode(.monochrome).foregroundStyle(
-              selected ? Color.accentColor : Color(nsColor: .labelColor))
-          }.font(.system(size: 13, weight: .medium)).padding(.horizontal, 8).frame(
-            height: 30
-          )
-          .background(Color.accentColor.opacity(selected ? 0.14 : 0), in: Capsule())
-          .foregroundStyle(selected ? Color.accentColor : Color(nsColor: .labelColor))
-          .contentShape(Capsule())
-        }.buttonStyle(.plain).help(tab.rawValue).accessibilityLabel(tab.rawValue)
+  private func button(_ tab: InspectorTab) -> some View {
+    let selected = selection == tab || (tab == .files && selection == .diff)
+    return Button {
+      selection = selected ? nil : tab
+    } label: {
+      HStack(spacing: 7) {
+        Image(systemName: tab.icon).symbolRenderingMode(.monochrome)
+        Text(verbatim: tab.rawValue)
       }
-    }.fixedSize()
+      .font(.system(size: 13, weight: .medium))
+      .padding(.horizontal, 11).frame(height: 30)
+      .foregroundStyle(selected ? Color.accentColor : Color(nsColor: .labelColor))
+      .background(selected ? Color.accentColor.opacity(0.13)
+        : Color.primary.opacity(hover == tab ? 0.06 : 0), in: Capsule())
+      .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .onHover { inside in
+      if inside { hover = tab } else if hover == tab { hover = nil }
+    }
+    .accessibilityLabel(tab.rawValue)
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }
 
@@ -243,14 +258,7 @@ struct Picture: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }.buttonStyle(.plain).help("放大 · " + alt).accessibilityLabel(alt.isEmpty ? "查看图片" : alt)
           .sheet(isPresented: $enlarged) {
-            VStack {
-              HStack {
-                Text(alt.isEmpty ? url.lastPathComponent : alt).lineLimit(1)
-                Spacer()
-                Button("关闭") { enlarged = false }.keyboardShortcut(.cancelAction)
-              }
-              Image(nsImage: image).resizable().scaledToFit()
-            }.padding().frame(width: 720, height: 510)
+            ImagePreview(image: image, title: alt.isEmpty ? url.lastPathComponent : alt)
           }
       } else if failure {
         Label("无法显示图片 · " + (alt.isEmpty ? url.lastPathComponent : alt), systemImage: "photo")
@@ -612,8 +620,12 @@ struct InspectorPane: View {
       }
       Spacer(minLength: 0)
     }.padding(15).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
-      .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.primary.opacity(0.10)))
+      .background {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+          .fill(Color(nsColor: .textBackgroundColor).opacity(0.94))
+          .surface(20)
+          .shadow(color: .black.opacity(0.11), radius: 14, y: 5)
+      }
       .onChange(of: chat.running) { _, running in if !running { revision += 1 } }
   }
 }

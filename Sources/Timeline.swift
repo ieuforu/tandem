@@ -100,6 +100,7 @@ private struct TimelineRow {
     case earlier(Bool, String)
     case group(RunGroup, Int?, Bool)
     case reply(Line, Line?, String, Bool, Bool)
+    case generated(ViewedImageSource, Attachment?)
     case browserCompletion(String)
     case badge(ReplyState)
   }
@@ -117,6 +118,7 @@ private struct TimelineRow {
     switch (content, other.content) {
     case (.earlier(let a, let b), .earlier(let c, let d)): return a == c && b == d
     case (.browserCompletion(let a), .browserCompletion(let b)): return a == b
+    case (.generated(let a, let b), .generated(let c, let d)): return a == c && b?.id == d?.id
     case (.badge(let a), .badge(let b)): return a == b
     case (.reply(let a, let q, let b, let c, let d), .reply(let x, let r, let y, let z, let w)):
       return b == y && c == z && d == w && (!c || (a.text == x.text && q?.id == r?.id))
@@ -168,6 +170,9 @@ private struct RowContent: View {
           MessageTools(
             row: line, question: question, chat: chat, finalBlock: final,
             sideCopy: row.copyMargin > 0))
+    case .generated(let source, let embedded):
+      ViewedImage(source: source, project: (source.path as NSString).deletingLastPathComponent,
+        outputWidth: min(width, 480), embedded: embedded).id(source)
     case .browserCompletion(let title):
       HStack(spacing: 7) {
         Image(systemName: "macwindow").accessibilityHidden(true)
@@ -371,8 +376,29 @@ private final class PageCanvas: NSView {
     var liveTool = false
     let groups = RunGroup.group(chat.lines, pending: state.pending)
     let lastUser = groups.lastIndex { $0.userIndex != nil } ?? -1
+    // Keep generated assets outside collapsible tool details, after the
+    // response in their own turn. Never associate by file date or title.
+    var outputs = [TimelineRow]()
+    func flushOutputs() {
+      next.append(contentsOf: outputs)
+      outputs.removeAll(keepingCapacity: true)
+    }
     for (index, original) in groups.enumerated() {
       var group = original
+      let first = group.rows[0]
+      if !outputs.isEmpty && (first.kind == .user || first.activityTurn != groups[index - 1].rows[0].activityTurn) {
+        flushOutputs()
+      }
+      if chat.codex && first.kind == .tool {
+        group.rows.removeAll { item in
+          guard let source = ViewedImageSource.generated(item, thread: chat.sessionID),
+            seen.insert("generated/" + item.id).inserted else { return false }
+          outputs.append(TimelineRow(id: "generated/" + item.id,
+            content: .generated(source, item.photos.first), estimate: 300))
+          return true
+        }
+        if group.rows.isEmpty { continue }
+      }
       let line = group.rows[0]
       // Malformed/replayed events can repeat IDs. Never let two rows compete
       // for one host in the layout convergence loop.
@@ -413,6 +439,7 @@ private final class PageCanvas: NSView {
             estimate: line.kind == .tool ? 20 : 60))
       }
     }
+    flushOutputs()
     if state.phase != .idle && state.phase != .done && !liveTool {
       next.append(TimelineRow(id: "phase", content: .badge(state.phase), estimate: 20))
     }
@@ -875,7 +902,7 @@ struct ConversationShelf: NSViewRepresentable {
       let page: Page
       let make = {
         Conversation(
-          chat: chat, back: state.model.leave, collapsed: state.collapsed, meter: state.model.meter)
+          chat: chat, collapsed: state.collapsed, meter: state.model.meter)
       }
       if let i = pages.firstIndex(where: { $0.rootView.chat === chat }) {
         page = pages.remove(at: i)
