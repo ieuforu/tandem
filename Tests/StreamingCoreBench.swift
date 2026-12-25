@@ -1,0 +1,45 @@
+import Foundation
+
+// Same seed and 1,600 deltas as MotionTest. Exclude ingestion, layout and display.
+@main struct StreamingCoreBench {
+  static func main() {
+    let seed = "正在回复。"
+    let chunks = (0..<1600).map { "继续\($0)🙂 " }
+    for batch in [8, 1600] {
+      var prefix = seed
+      let inputs = stride(from: 0, to: chunks.count, by: batch).map { i in
+        prefix += chunks[i..<(i + batch)].joined()
+        return prefix
+      }
+      measure("motion batch=\(batch)", seed, inputs, repeats: batch == 8 ? 10 : 200)
+    }
+    for (name, seed) in [
+      ("short", String(repeating: "正文🙂", count: 30)),
+      ("long line", String(repeating: "正文🙂", count: 13000)),
+      ("long tail", "a\n\nb\n\nc\n\n" + String(repeating: "正文🙂", count: 13000)),
+      ("open fence", "```swift\n" + String(repeating: "let a = 1\n", count: 13000)),
+      ("paragraphs", String(repeating: "正文🙂\n\n", count: 11000))
+    ] {
+      let inputs = (1...80).map { seed + String(repeating: "x", count: $0) }
+      measure(name, seed, inputs, repeats: 5)
+    }
+  }
+
+  static func measure(_ name: String, _ seed: String, _ inputs: [String], repeats: Int) {
+    var times = [Double]()
+    for iteration in 0...repeats {
+      var slices = ReplySlices()
+      _ = slices.render(seed)
+      for input in inputs {
+        let start = DispatchTime.now().uptimeNanoseconds
+        slices.appendVerified(input)
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        if iteration > 0 { times.append(Double(elapsed) / 1e3) }
+      }
+      precondition(slices.pieces.joined().utf8.elementsEqual(inputs.last!.utf8))
+    }
+    times.sort()
+    let stats = [50, 95, 99].map { String(format: "%.3f", times[($0 * times.count - 1) / 100]) }
+    print(name, "n=\(times.count) append p50/p95/p99 µs", stats.joined(separator: " / "))
+  }
+}

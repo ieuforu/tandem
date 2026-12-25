@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+source Dev/rust.sh
+flags=(-swift-version 6 -O -whole-module-optimization)
+swiftc "${flags[@]}" ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
+  Sources/{Streaming,TimelinePolicy,CodexWire}.swift Tests/StreamingCoreTest.swift \
+  ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/test"
+"$d/test"
+if [[ ${1:-} == --bench ]]; then
+  swiftc "${flags[@]}" Sources/Streaming.swift Tests/StreamingCoreBench.swift -o "$d/bench"
+  "$d/bench"
+fi

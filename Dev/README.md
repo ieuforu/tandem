@@ -190,6 +190,38 @@ Apple Silicon，Swift 6.4，基于 `31e2fb9` 的本地改动。管道测试在�
 
 上面的整组回放结束后，补上了不足 1 KiB 的末尾增量预排。隔离窗口中先发一段长文本，再追加最后 100 个字符。停顿 260 ms 后点击回底。交接时已排版长度从 13,182 个 UTF-16 单元变为完整的 13,295 个。两版显示的 22,905 字节均与原文匹配，继续输出、末尾表情位置、中文组字和旧行释放通过。每版仅一次功能检查，没有重跑全量性能对照。亮屏显示及连续触控板体验仍待验证。
 
+### Cloud 增量分片与回底前的布局
+
+基线 `5b3e269`。先追加 481 个 `a` 和 `\n\nb\n\nc\n\nx`，再追加 `\n\ny\n\nz\n\nw`。原版分批得到的分片字节数为 489、10，一次载入为 489、9、1。原因是第一片冻结后剩余部分不足 480 字节，下一批跳过了扫描。现在两条路径均为 489、9、1。长段落保留已搜索的 UTF-8 位置，只在行结束后解析一次。若末尾是换行符，等下一个字符到达才确定边界，兼容分批到达的 CRLF。
+
+在 Debian 13 x86_64、Swift 6.2.3、`-O -whole-module-optimization` 下，使用同一份 `Tests/StreamingCoreBench.swift` 分别编译两版 `Sources/Streaming.swift`。按旧新、新旧、旧新顺序运行，去掉各组预热轮，取三轮 P95 的中位数。输入快照预先生成，只计 `ReplySlices.appendVerified`，单位微秒。亚微秒样本受计时开销影响。
+
+| 场景 | 每轮样本 | 旧 P95 (µs) | 新 P95 (µs) |
+| --- | ---: | ---: | ---: |
+| 1,600 条增量，每批 8 条 | 2,000 | 415.321 | 0.431 |
+| 一次追平 1,600 条，共 22,905 字节 | 200 | 542.168 | 72.246 |
+| 短正文 | 400 | 13.080 | 2.524 |
+| 130,000 字节单段 | 400 | 2300.906 | 0.100 |
+| 已有冻结分片，再追加到 130,000 字节长段 | 400 | 4908.905 | 4.787 |
+| 未闭合代码围栏 | 400 | 2.744 | 0.151 |
+| 多段历史 | 400 | 4.236 | 0.270 |
+
+第一、二行沿用 `MotionTest` 的种子和增量。未计入模型写入、TextKit、绘制、事务提交或屏幕呈现。整条回复只有一片时可共享输入字符串，有冻结分片时仍需构造末片。运行 `bash Tests/streaming-core.sh --bench` 复测，`TANDEM_RUST=0` 可单独检查纯 Swift 路径，设为 1 则同时验证 Rust 批次和回退边界。
+
+参考 [Lody 的延迟更新](https://github.com/LodyAI/lody-ios/blob/5340327cec04ae1c144cd78753a2783702da115b/packages/LodyKit/Sources/LodyKit/Chat/LodyChatView+Scroll.swift#L342-L386) 和 [Telegram 的可见范围计算](https://github.com/TelegramMessenger/Telegram-iOS/blob/4334a025cfdfcbf10ed5d98d5f07914797e7c19f/submodules/Display/Source/ListView.swift#L4798-L4853)，检查了尾块进入恢复区但尚未贴底的路径。在 Linux 单独运行 `submit`、`invalidate` 和 `StreamViewport`，模拟一次需要布局的滚动，固定尾块距离为 40 pt。原版先布局旧行，再追平、再布局。新版先追平，只请求一次布局。81 pt 处仍延迟，测量改变距离时保留布局后的复查。这个改动针对滚轮返回，点击按钮和直接贴底的首帧仍需单独测量。
+
+**Mac 待验收**。在两版相同的亮屏环境中运行下列命令，保持窗口可见。检查 `stream.sh` 的 40 pt 用例、正文和阅读位置。对照 `motion.sh` 中回底同步耗时、事务提交耗时、随后 200 ms 的主队列等待和末尾表情位置。显示回调只能反映调度，还需用 Instruments 和真实触控板确认帧率、惯性和反向滚动。
+
+```bash
+bash Dev/check.sh
+for suite in stream wire markdown fence scroll recents frame-clock tool-stream performance; do
+  bash "Tests/$suite.sh" || break
+done
+TANDEM_LIVE_MOTION=1 bash Tests/motion.sh
+TANDEM_LIVE_MOTION=1 bash Tests/motion.sh --burst --split --flush
+TANDEM_LIVE_MOTION=1 bash Tests/motion.sh --burst --jump --split --flush
+```
+
 ## 版本记录
 
 0.13.0 通过单独的只读 app-server 连接维护 Codex 最近会话索引。缓存位置为 ~/Library/Application Support/Tandem/Recent，按用户和工作区的组合哈希隔离。登录文件的元数据用于快速定位上次验证过的缓存。登录标识不可用时只用服务器结果。索引含标题、路径、时间和置顶 ID。已有的 workspace.plist 仍是设备级的本地草稿。搜索只覆盖已载入的页。

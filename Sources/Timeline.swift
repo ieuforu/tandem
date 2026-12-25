@@ -269,6 +269,7 @@ private final class PageCanvas: NSView {
   #if STREAM_TEST
     private(set) var layoutPasses = 0
     private(set) var mergesDuringCommit = 0
+    var tailTop: CGFloat? { tail.map { offsets[$0.index] } }
   #endif
   private var preparing: Task<Void, Never>?
   // Contiguous, measured rows around the viewport. A scroll within this
@@ -474,10 +475,10 @@ private final class PageCanvas: NSView {
       pendingWork = []
       guard !isHiddenOrHasHiddenAncestor else { return }
       if batch.contains(.scroll) { applyScroll() }
-      // A native wheel/scrollbar return can reach the bottom without a
-      // SwiftUI jump. Project the deferred text before measuring the tail,
-      // otherwise we mount an obsolete viewport and immediately replace it.
-      let returning = batch.contains(.scroll) && pinned && deferredThrough != nil
+      // The tail can enter the recovery range before we reach the bottom.
+      // Project before mounting stale rows. Recheck after layout below,
+      // since measuring estimated heights can also bring the tail closer.
+      let returning = batch.contains(.scroll) && deferredThrough != nil && !shouldDeferTail
       if batch.contains(.content) || returning, let state = latestState { project(state) }
       if batch.contains(.measurement) { applyMeasurements() }
       if batch.contains(.viewport) { invalidate(anchor: reading) }

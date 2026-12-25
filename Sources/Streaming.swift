@@ -21,9 +21,10 @@ struct TextAppendRange: Sendable {
 // fences intact. A live reply reparses its final slice as it grows.
 struct ReplySlices: Sendable {
   private var consumed = 0
-  // Scan only complete lines and resume at a stable UTF-8 line boundary.
-  // Keep the unfinished line mutable, even inside a very long code fence.
-  private var scanned = 0
+  // Byte offsets survive appends, including those extending a grapheme.
+  // A line is parsed only once, after its terminator becomes stable.
+  private var lineStart = 0
+  private var searched = 0
   private var fenced = false
   private var lines = 0
   private var last = ""
@@ -31,11 +32,7 @@ struct ReplySlices: Sendable {
   mutating func render(_ text: String) -> [String] {
     if last.utf8.elementsEqual(text.utf8) && !pieces.isEmpty { return pieces }
     if !text.utf8.starts(with: last.utf8) {
-      pieces = []
-      consumed = 0
-      scanned = 0
-      fenced = false
-      lines = 0
+      self = Self()
     }
     appendVerified(text)
     return pieces
@@ -45,39 +42,54 @@ struct ReplySlices: Sendable {
   // in place, including when one batch closes several paragraphs.
   mutating func appendVerified(_ text: String) {
     if !pieces.isEmpty { pieces.removeLast() }
-    let start = text.utf8.index(text.utf8.startIndex, offsetBy: consumed)
-    // A short reply can still contain a table, fenced code and prose.
-    if text.utf8.count - consumed > 480 || text[start...].contains("```")
-      || text[start...].contains("|")
+    let bytes = text.utf8
+    // Once enabled, keep scanning even when the mutable slice is short.
+    // Otherwise streaming and loading the same history can split differently.
+    if searched > 0 || bytes.count > 480 || bytes.contains(UInt8(ascii: "|"))
+      || (bytes.contains(UInt8(ascii: "`")) && bytes.firstRange(of: "```".utf8) != nil)
     {
-      var begin = start
-      let scanStart = text.utf8.index(text.utf8.startIndex, offsetBy: scanned)
-      for line in text[scanStart...].split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-        guard line.endIndex < text.endIndex else { break }
-        let end = text.index(after: line.endIndex)
-        // A boundary is only committed once a following character exists.
-        guard end < text.endIndex else { break }
-        scanned += text[line.startIndex..<end].utf8.count
+      var begin = bytes.index(bytes.startIndex, offsetBy: consumed)
+      var cursor = bytes.index(bytes.startIndex, offsetBy: searched)
+      searched = bytes.count
+      // UTF-8 lead bytes for LF...CR, NEL, line and paragraph separators.
+      // Only decode non-ASCII candidates that might actually be a break.
+      while let newline = bytes[cursor...].firstIndex(where: {
+        (10...13).contains($0) || $0 == 0xC2 || $0 == 0xE2
+      }) {
+        if bytes[newline] >= 0x80 && !Character(text.unicodeScalars[newline]).isNewline {
+          cursor = text.unicodeScalars.index(after: newline)
+          continue
+        }
+        // Advance as a Character so CRLF is one break. Revisit a terminal
+        // newline on the next append: a lone CR might still gain its LF.
+        let end = text.index(after: newline)
+        guard end < text.endIndex else {
+          searched = bytes.distance(from: bytes.startIndex, to: newline)
+          break
+        }
+        let line = text[bytes.index(bytes.startIndex, offsetBy: lineStart)..<newline]
+        lineStart = bytes.distance(from: bytes.startIndex, to: end)
+        cursor = end
         let before = fenced
         if line.contains("```") && line.components(separatedBy: "```").count % 2 == 0 {
           fenced.toggle()
         }
         lines += 1
         // Give a table and a following code sample separate layout turns.
-        // Only inspect the first character after a blank line. Later characters
-        // may not have arrived yet when streaming one token at a time.
-        let nextBlock = line.isEmpty && lines >= 2 && (text[end] == "|" || text[end] == "`")
+        // A later combining mark can change a Character, but not its first byte.
+        let nextBlock = line.isEmpty && lines >= 2
+          && (bytes[end] == UInt8(ascii: "|") || bytes[end] == UInt8(ascii: "`"))
         let paragraph = (before || line.isEmpty) && lines >= 6
-        if !fenced && (nextBlock || paragraph || (before && scanned - consumed > 480)) {
+        if !fenced && (nextBlock || paragraph || (before && lineStart - consumed > 480)) {
           let part = String(text[begin..<end])
           pieces.append(part)
-          consumed = scanned
+          consumed = lineStart
           begin = end
           lines = 0
         }
       }
     }
     last = text
-    pieces.append(String(text[text.utf8.index(text.utf8.startIndex, offsetBy: consumed)...]))
+    pieces.append(consumed == 0 ? text : String(text[bytes.index(bytes.startIndex, offsetBy: consumed)...]))
   }
 }

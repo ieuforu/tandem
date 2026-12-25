@@ -51,6 +51,7 @@
 | `bash Tests/prepend.sh` | 分页前插与全量构建对照，检查阅读位置、重复消息和服务端修正 |
 | `bash Tests/edge-bench.sh` | 长历史里的并行命令输出，以及未闭合长代码块的切片耗时 |
 | `bash Tests/activity.sh` | 进度行高度、图片预览与重试、多图粘贴、工具展开与收起，可加 `--dark` |
+| `bash Tests/streaming-core.sh --bench` | Linux 和 Mac 均可运行。检查流式与历史分片、恢复阈值和可选 Rust 解码，测量增量分片耗时 |
 | `bash Tests/stream.sh` | 3,001 条消息下的增量刷新、阅读锚点、Markdown 分片、历史插入和服务端修正 |
 | `bash Tests/frame-clock.sh` | 区分屏幕回调、模拟和超时提交，检查纯文字通知范围和切换窗口 |
 | `bash Tests/tool-stream.sh` | 并行命令输出的局部通知、全量分组对照、跨轮和生成图片 |

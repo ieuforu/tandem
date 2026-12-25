@@ -188,6 +188,31 @@ import SwiftUI
     update()
     precondition(f.deferredThrough == nil && f.renderedText(for: "t/next") == "corrected")
     print("PASS nested transactions and correction during freeze")
+    // Visit the same reading position twice, with and without a pending
+    // append. Keep the tail 40 pt below the viewport on both returns.
+    do {
+      let height = f.contentView.bounds.height
+      func scroll(_ y: CGFloat) {
+        f.contentView.scroll(to: NSPoint(x: 0, y: y))
+        f.reflectScrolledClipView(f.contentView)
+      }
+      scroll(f.tailTop! - height - 40)
+      // Newly measured history may have shifted the tail.
+      scroll(f.tailTop! - height - 40)
+      guard let mark = f.reading else { preconditionFailure("already following") }
+      scroll(f.y - 6 * height) // Evict the destination from the prepared range.
+      append(" resumed", id: "next")
+      update()
+      precondition(f.deferredThrough == chat.revision && f.renderedText(for: "t/next") == "corrected")
+      let passes = f.layoutPasses
+      let patches = f.incrementalUpdates
+      scroll(f.tailTop! - height - 40)
+      precondition(f.layoutPasses == passes + 1, "laid out a stale viewport before catch-up")
+      precondition(f.incrementalUpdates == patches + 1 && f.deferredThrough == nil)
+      precondition(f.stamp == chat.revision && f.renderedText(for: "t/next") == "corrected resumed")
+      precondition(f.reading?.id == mark.id && abs((f.reading?.offset ?? .infinity) - mark.offset) < 1)
+      print("PASS single layout on unpinned return into the tail recovery range")
+    }
     // The shelf can hide this feed between a jump request and its SwiftUI
     // update. A jump has no transcript revision of its own.
     let revision = chat.revision
