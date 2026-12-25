@@ -13,6 +13,17 @@ swiftc -O -whole-module-optimization -swift-version 6 -D SCROLL_TEST \
 if [[ "${TANDEM_LIVE_MOTION:-0}" == 1 ]]; then
   echo "Live display-link sampling requested. Keep the test windows visible on an awake screen."
 fi
+if [[ ${1:-} == --returns ]]; then
+  # Compile once. Vary the queue probe phase across independent processes.
+  for phase in 2 5 8; do
+    export TANDEM_PROBE_PHASE_MS="$phase"
+    echo "Return via scroll, probe phase $phase ms"
+    "$d/test" "$d" --burst --split --flush
+    echo "Return via button, probe phase $phase ms"
+    "$d/test" "$d" --burst --jump --split --flush
+  done
+  exit 0
+fi
 if (( $# )); then
   exec "$d/test" "$d" "$@"
 fi

@@ -46,14 +46,14 @@ jobs:
           bash Tests/wire.sh
       - name: Check streaming, deferred updates and reading position
         run: bash Tests/stream.sh
-      - name: Replay jump to latest with isolated follow-up probes
+      - name: Replay scroll and jump to latest with isolated follow-up probes
         shell: bash
         run: |
-          bash Tests/motion.sh --burst --jump --split --flush | tee "$RUNNER_TEMP/return.log"
+          bash Tests/motion.sh --returns | tee "$RUNNER_TEMP/return.log"
           {
             echo '### Jump to latest (runner timings, not display FPS)'
             echo '```'
-            grep -E '^(tail visible|return |follow-up |released after jump|PASS )' "$RUNNER_TEMP/return.log"
+            grep -E '^(Return via|tail visible|return |follow-up |released after jump|PASS )' "$RUNNER_TEMP/return.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Check Markdown, long paragraphs and scroll anchors

@@ -7,6 +7,16 @@ import SwiftUI
   @testable import TandemCore
 #endif
 
+// Xcode 26 imports the older AppKit case names.
+#if compiler(<6.4)
+  private extension NSTextTable.LayoutAlgorithm {
+    static var fixed: Self { .fixedLayoutAlgorithm }
+  }
+  private extension NSTextBlock.ValueType {
+    static var absolute: Self { .absoluteValueType }
+  }
+#endif
+
 // The accessory belongs to the scroll container. A selected code line can
 // sit in its own horizontal scroll view, so a row overlay would be clipped.
 private struct CommentPill: View {
