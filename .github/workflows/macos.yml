@@ -56,8 +56,9 @@ jobs:
             grep -E '^(Return via|tail visible|return |follow-up |released after jump|PASS )' "$RUNNER_TEMP/return.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Check Markdown, long paragraphs and scroll anchors
-        run: |
-          bash Tests/markdown.sh
-          bash Tests/fence.sh
-          bash Tests/scroll.sh
+      - name: Check Markdown and prepared text handoff
+        run: bash Tests/markdown.sh
+      - name: Stream code fences and long paragraphs
+        run: bash Tests/fence.sh
+      - name: Verify scroll anchors including deep history
+        run: bash Tests/scroll.sh

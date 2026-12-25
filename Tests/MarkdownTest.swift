@@ -2,6 +2,7 @@ import SwiftUI
 
 @main struct MarkdownTest {
   @MainActor static func main() async throws {
+    checkParagraphs()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -63,6 +64,26 @@ import SwiftUI
     try await preparedParagraph(in: window)
     try await tables(in: window, output: dir)
     print("PASS background prefetch, cancellation, cache reuse and Markdown layout")
+  }
+
+  static func checkParagraphs() {
+    let paragraph = "正在回复。" + (0..<1600).map { "继续\($0)🙂 " }.joined()
+    for input in [paragraph, String(repeating: "正文🙂", count: 13_000), " 1234567890. text", "e\u{301}"] {
+      for wrapped in [input, "\r\n" + input + "\u{2028}"] {
+        let parts = ReplyMarkdown.parse(wrapped)
+        guard parts.count == 1, case .line(let line) = parts[0] else { preconditionFailure() }
+        precondition(line.utf8.elementsEqual(input.utf8))
+      }
+      precondition(ImageReference.parse(input) == nil)
+    }
+    guard case .list(let ordered)? = ReplyMarkdown.parse(" 123456789. text").first,
+      case .list(let task)? = ReplyMarkdown.parse("- [x] 任务").first else { preconditionFailure() }
+    precondition(ordered.marker == "123456789." && ordered.text == "text" && task.task == true)
+    for whitespace in ["", " ", "\t", "\u{3000}"] {
+      let ref = ImageReference.parse(whitespace + "![图](<a b.png>)  ")
+      precondition(ref?.alt == "图" && ref?.path == "a b.png")
+    }
+    print("PASS long paragraph, list marker limit, boundary newlines and image references")
   }
 
   @MainActor static func preparedParagraph(in window: NSWindow) async throws {
@@ -132,8 +153,19 @@ import SwiftUI
     paused.prepare(sample + "剩余")
     let suffix = sample + "剩余几个字🙂"
     try await wait(paused, suffix)
-    let ready = paused.take(ReplyTypography.plain(suffix), coordinator: .init())
-    precondition(ready?.string == suffix)
+    let exact = ReplyTypography.plain(suffix)
+    let coordinator = SelectableRun.Coordinator()
+    let ready = paused.take(exact, coordinator: coordinator)
+    precondition(ready?.string == suffix && coordinator.source === exact)
+    let styled = ParagraphBuffer(item: "styled", width: width)
+    try await wait(styled, sample)
+    let changed = NSMutableAttributedString(attributedString: ReplyTypography.plain(sample))
+    changed.addAttribute(.foregroundColor, value: NSColor.red, range: NSRange(location: 0, length: 1))
+    precondition(styled.take(changed, coordinator: .init()) == nil)
+    let rewritten = ParagraphBuffer(item: "rewritten", width: width)
+    try await wait(rewritten, sample)
+    let replacement = "更" + sample.dropFirst()
+    precondition(rewritten.take(ReplyTypography.plain(replacement), coordinator: .init()) == nil)
     let resumed = ParagraphBuffer(item: "resumed", width: width)
     try await wait(resumed, sample)
     resumed.prepare(suffix)

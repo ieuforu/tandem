@@ -169,6 +169,9 @@ enum ProjectReader {
 struct ImageReference {
   let alt: String, path: String
   static func parse(_ line: String) -> Self? {
+    // Avoid bridging a whole paragraph to NSString just to reject a non-image.
+    guard let first = line.unicodeScalars.first,
+      first == "!" || CharacterSet.whitespacesAndNewlines.contains(first) else { return nil }
     let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
     guard s.hasPrefix("!["), s.last == ")", let middle = s.range(of: "](") else { return nil }
     let path = String(s[middle.upperBound...].dropLast()).trimmingCharacters(

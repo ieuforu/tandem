@@ -58,10 +58,13 @@
 | `bash Tests/markdown.sh` | 后台预排与同步排版的逐行对照、取消、正文和表格选区与复制、稀疏数据及第 500 行的实际绘制 |
 | `bash Tests/fence.sh` | 原生窗口中连续追加长中文段落和代码，检查表情、分批闭合、选区、中文组字、横滚和阅读位置 |
 | `bash Tests/scroll.sh` | 首滚分段计时、长对话、反向快速滚动、阅读位置与横向溢出 |
+| `bash Tests/motion.sh --returns` | 编译一次，滚动回底和点击按钮各运行三轮。分别记录同步返回、Core Animation 提交和返回后 200 ms 的主队列等待 |
 | `bash Tests/motion.sh` | 对比空闲、单条、每批 8 条增量时的主队列等待和滚动耗时。检查反向滚动、连续上翻、正文复用、中文组字、点击回底后的末尾字形、继续输出和视图释放。亮屏时可加 `TANDEM_LIVE_MOTION=1` 采样显示回调 |
 | `bash Tests/recents.sh` | 50 条索引、连续点击、阅读锚点、输入法与页面淘汰 |
 | `bash Tests/performance.sh` | 隔离的真实 Codex 进程、合成历史、断线恢复、后台切换与滚动 |
 | `bash Tests/sessions.sh` | 临时会话的改名、归档和恢复 |
 | `bash Tests/usage.sh` | 模拟额度推送、文件变化、重复打开弹窗 |
+
+[macOS 自动回归](.github/workflows/macos.yml) 在推送到 `main`、`codex/**` 或向 `main` 提交 PR 时运行。使用 macOS 26 Runner 构建并验证签名，检查 Swift 和 Rust 路径、流式更新、回底、Markdown、长段落和滚动。回底时序在 Actions 摘要中，详细日志包含选区、组字和滚动锚点检查。虚拟机不测真实帧率和触控板惯性。
 
 以上检查无需向模型发消息。其他测试中，`Tests/Smoke.swift` 会发起真实请求，请单独评估后运行。

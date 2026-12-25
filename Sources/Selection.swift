@@ -262,7 +262,8 @@ private struct CommentPill: View {
 
 private extension NSAttributedString {
   func hasSamePrefix(_ previous: NSAttributedString) -> Bool {
-    length >= previous.length
+    if length == previous.length { return previous.isEqual(to: self) }
+    return length > previous.length
       && previous.isEqual(to: attributedSubstring(from: NSRange(location: 0, length: previous.length)))
   }
   func apply(to storage: NSTextStorage, appendingTo previous: NSAttributedString?) {
@@ -383,7 +384,9 @@ private extension NSAttributedString {
     guard let doc = document, value.hasSamePrefix(doc.source) else { return nil }
     let view = SelectionView(frame: .zero, textContainer: doc.container)
     view.preparedStorage = doc.storage
-    coordinator.source = doc.source
+    // A complete match already checked the text and styles. Let updateNSView
+    // skip a second comparison by identity. A partial hit still needs its suffix.
+    coordinator.source = value.length == doc.source.length ? value : doc.source
     return view
   }
 }

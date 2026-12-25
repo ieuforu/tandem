@@ -31,7 +31,8 @@ enum ReplyMarkdown {
     init?(_ raw: String) {
       let leading = raw.prefix { $0 == " " || $0 == "\t" }
       let line = raw.dropFirst(leading.count)
-      guard let split = line.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
+      // The longest accepted marker has ten characters including punctuation.
+      guard let split = line.prefix(11).firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
       let tag = line[..<split]
       var value = line[split...].drop(while: { $0 == " " || $0 == "\t" })
       if ["*", "+", "-"].contains(String(tag)) {
@@ -97,8 +98,17 @@ enum ReplyMarkdown {
     }.joined(separator: "\n")
   }
   static func parse(_ text: String) -> [Part] {
-    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
-      .components(separatedBy: "\n")
+    let lines: [String]
+    // Returning to a live paragraph can deliver thousands of tokens at once.
+    // Reuse the source if normalizing CRLF, trimming and splitting are all no-ops.
+    if let first = text.unicodeScalars.first, let last = text.unicodeScalars.last,
+      !CharacterSet.newlines.contains(first), !CharacterSet.newlines.contains(last),
+      text.utf8.withContiguousStorageIfAvailable({ !$0.contains(10) }) == true {
+      lines = [text]
+    } else {
+      lines = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
+        .components(separatedBy: "\n")
+    }
     var parts = [Part]()
     var i = 0
     while i < lines.count {
