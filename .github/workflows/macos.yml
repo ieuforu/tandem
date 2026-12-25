@@ -1,0 +1,63 @@
+name: macOS regression
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      TANDEM_RUST: '1'
+      TANDEM_LIVE_MOTION: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check Xcode and Rust
+        run: |
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swiftc --version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          echo "macOS SDK $sdk"
+          test "${sdk%%.*}" -ge 26
+          cargo --version
+      - name: Check Swift sources and build app
+        run: |
+          bash Dev/check.sh
+          bash build.sh build
+          codesign --verify --strict build/Tandem.app
+      - name: Check both streaming paths and wire ordering
+        run: |
+          TANDEM_RUST=0 bash Tests/streaming-core.sh
+          bash Tests/streaming-core.sh --bench
+          bash Tests/wire.sh
+      - name: Check streaming, deferred updates and reading position
+        run: bash Tests/stream.sh
+      - name: Replay jump to latest with isolated follow-up probes
+        shell: bash
+        run: |
+          bash Tests/motion.sh --burst --jump --split --flush | tee "$RUNNER_TEMP/return.log"
+          {
+            echo '### Jump to latest (runner timings, not display FPS)'
+            echo '```'
+            grep -E '^(tail visible|return |follow-up |released after jump|PASS )' "$RUNNER_TEMP/return.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check Markdown, long paragraphs and scroll anchors
+        run: |
+          bash Tests/markdown.sh
+          bash Tests/fence.sh
+          bash Tests/scroll.sh
