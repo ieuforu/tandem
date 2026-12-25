@@ -1,0 +1,140 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+#if LIVE
+  @testable import TandemCore
+#endif
+final class MessageView: NSTextView {
+  weak var chat: Chat?
+  var send: (() -> Void)?
+  override func didChangeText() {
+    super.didChangeText()
+    if chat?.draft != string { chat?.draft = string }
+  }
+  override func keyDown(with event: NSEvent) {
+    if [36, 76].contains(event.keyCode), !hasMarkedText() {
+      if event.modifierFlags.contains(.shift) {
+        insertNewline(nil)
+      } else if !event.isARepeat {
+        send?()
+      }
+      return
+    }
+    super.keyDown(with: event)
+  }
+  private var fileOptions: [NSPasteboard.ReadingOptionKey: Any] {
+    [.urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier]]
+  }
+  override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+    let board = NSPasteboard.general
+    if item.action == #selector(paste(_:)),
+      board.canReadObject(forClasses: [NSImage.self], options: [:])
+        || board.canReadObject(forClasses: [NSURL.self], options: fileOptions)
+    {
+      return true
+    }
+    return super.validateUserInterfaceItem(item)
+  }
+  override func paste(_ sender: Any?) {
+    if !attach(.general) { super.paste(sender) }
+  }
+  func attach(_ board: NSPasteboard) -> Bool {
+    guard let chat else { return false }
+    let images: [NSImage]
+    if board.types?.contains(.fileURL) == true {
+      // Finder can put a generic document icon in the TIFF representation.
+      // Load the selected image files, never the icon that accompanies them.
+      guard let urls = board.readObjects(forClasses: [NSURL.self], options: fileOptions) as? [URL],
+        !urls.isEmpty else { return false }
+      images = urls.compactMap { NSImage(contentsOf: $0) }
+      guard images.count == urls.count else {
+        chat.error = "无法读取复制的图片文件"
+        return true
+      }
+    } else {
+      guard let pasted = board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage],
+        !pasted.isEmpty else { return false }
+      images = pasted
+    }
+    var pending = chat.photos
+    for image in images {
+      guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
+        let png = bitmap.representation(using: .png, properties: [:])
+      else {
+        chat.error = "无法读取剪贴板图片"
+        return true
+      }
+      pending.append(Attachment(data: png))
+    }
+    chat.photos = pending
+    return true
+  }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil {
+      DispatchQueue.main.async { [weak self] in if let self, !self.isHiddenOrHasHiddenAncestor { self.window?.makeFirstResponder(self) } }
+    }
+  }
+}
+struct Composer: NSViewRepresentable {
+  let chat: Chat
+  let draft: String
+  let send: () -> Void
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize?
+  {
+    guard let width = proposal.width, width > 12, width.isFinite else { return nil }
+    let text = draft + (draft.hasSuffix("\n") ? " " : "")
+    let bounds = (text as NSString).boundingRect(
+      with: NSSize(width: width - 10, height: CGFloat.greatestFiniteMagnitude),
+      options: [.usesLineFragmentOrigin, .usesFontLeading],
+      attributes: [.font: NSFont.systemFont(ofSize: 15)])
+    return CGSize(width: width, height: min(118, max(22, ceil(bounds.height) + 3)))
+  }
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = HoverEditorScroll()
+    scroll.drawsBackground = false
+    scroll.scrollerStyle = .overlay
+    scroll.autohidesScrollers = true
+    let view = MessageView(frame: scroll.contentView.bounds)
+    view.isRichText = false
+    view.allowsUndo = true
+    view.drawsBackground = false
+    view.font = .systemFont(ofSize: 15)
+    view.textColor = .labelColor
+    view.isAutomaticQuoteSubstitutionEnabled = false
+    view.isAutomaticDashSubstitutionEnabled = false
+    view.isVerticallyResizable = true
+    view.autoresizingMask = [.width]
+    view.textContainer?.widthTracksTextView = true
+    scroll.documentView = view
+    return scroll
+  }
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    guard let view = scroll.documentView as? MessageView else { return }
+    view.chat = chat
+    view.send = send
+    if view.string != draft && !view.hasMarkedText() { view.string = draft }
+  }
+}
+
+final class HoverEditorScroll: NSScrollView {
+  private var tracking: NSTrackingArea?
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let area = NSTrackingArea(
+      rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited],
+      owner: self, userInfo: nil)
+    addTrackingArea(area)
+    tracking = area
+  }
+  override func mouseEntered(with event: NSEvent) {
+    super.mouseEntered(with: event)
+    hasVerticalScroller = true
+    flashScrollers()
+  }
+  override func mouseExited(with event: NSEvent) {
+    super.mouseExited(with: event)
+    hasVerticalScroller = false
+  }
+}

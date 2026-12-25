@@ -1,0 +1,362 @@
+import AppKit
+import Combine
+import CoreServices
+
+// The seven-day chart includes all local clients and archived sessions.
+// Keep only usage deltas and byte offsets. Never persist message content.
+actor WeekIndex {
+  struct Sample: Sendable {
+    var date: Date, key: String, input: Int, output: Int, cached: Int
+  }
+  struct Log: Sendable {
+    var inode: UInt64 = 0
+    var offset: Int64 = 0
+    var size: Int64 = 0
+    var modified: Date?
+    var previous = (0, 0, 0)
+    var samples: [Sample] = []
+  }
+  private var logs = [URL: Log]()
+  private(set) var bytesRead = 0
+  private let precise: ISO8601DateFormatter = {
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return parser
+  }()
+  private let standard = ISO8601DateFormatter()
+  private var since: Date?
+  private func scan(_ url: URL, modified: Date?, size: Int64, start: Date) -> Log? {
+    guard let file = fopen(url.path, "r") else { return nil }
+    defer { fclose(file) }
+    var statInfo = stat()
+    guard fstat(fileno(file), &statInfo) == 0 else { return nil }
+    var log = logs[url] ?? Log()
+    if log.inode != statInfo.st_ino || size < log.size
+      || (size == log.size && modified != log.modified)
+    {
+      log = Log(inode: statInfo.st_ino)
+    }
+    guard fseeko(file, log.offset, SEEK_SET) == 0 else { return nil }
+    var buf: UnsafeMutablePointer<CChar>?
+    var cap = 0
+    defer { free(buf) }
+    while log.offset < size {
+      let count = getline(&buf, &cap, file)
+      guard count > 0, let ptr = buf else { break }
+      bytesRead += count
+      // Leave any partial record for the next append.
+      guard ptr[count - 1] == 10 && log.offset + Int64(count) <= size else { break }
+      log.offset += Int64(count)
+      guard strnstr(ptr, "\"token_count\"", min(count, 200)) != nil else { continue }
+      let bytes = Data(bytesNoCopy: ptr, count: count, deallocator: .none)
+      guard let j = try? JSONSerialization.jsonObject(with: bytes) as? JSON,
+        j.obj("payload").str("type") == "token_count"
+      else { continue }
+      let info = j.obj("payload").obj("info")
+      let ts = j.str("timestamp")
+      let t = info.obj("total_token_usage")
+      guard let a = t["input_tokens"] as? Int, let b = t["output_tokens"] as? Int, a >= 0, b >= 0
+      else { continue }
+      let c = max(0, t["cached_input_tokens"] as? Int ?? 0)
+      let old = log.previous
+      log.previous = (a, b, c)
+      guard let date = precise.date(from: ts) ?? standard.date(from: ts), date >= start else {
+        continue
+      }
+      let last = info.obj("last_token_usage")
+      let x = max(0, min(a - old.0, last["input_tokens"] as? Int ?? a))
+      let y = max(0, min(b - old.1, last["output_tokens"] as? Int ?? b))
+      guard x > 0 || y > 0 else { continue }
+      let cached = max(0, min(x, c - old.2, last["cached_input_tokens"] as? Int ?? c))
+      log.samples.append(
+        Sample(date: date, key: "\(ts)/\(a)/\(b)/\(c)", input: x, output: y, cached: cached))
+    }
+    guard ferror(file) == 0 else { return nil }
+    log.modified = modified
+    log.size = size
+    return log
+  }
+
+  func read(root: URL, now: Date = Date()) -> Week {
+    let cal = Calendar.current
+    let start = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now))!
+    if let since, start < since { logs.removeAll() }
+    since = start
+    var week = Week()
+    for i in 0..<7 { week.days[cal.date(byAdding: .day, value: i, to: start)!] = 0 }
+    var live = Set<URL>()
+    let keys: Set<URLResourceKey> = [
+      .contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey,
+    ]
+    for name in ["sessions", "archived_sessions"] {
+      let dir = root.appendingPathComponent(name)
+      guard FileManager.default.fileExists(atPath: dir.path) else { continue }
+      guard
+        let it = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: Array(keys))
+      else {
+        week.skipped += 1
+        continue
+      }
+      for case let url as URL in it where url.pathExtension == "jsonl" {
+        guard let attr = try? url.resourceValues(forKeys: keys), attr.isRegularFile == true,
+          attr.isSymbolicLink != true,
+          (attr.contentModificationDate ?? now) >= start, let size = attr.fileSize
+        else { continue }
+        live.insert(url)
+        let m = attr.contentModificationDate
+        if let known = logs[url], known.modified == m && known.size == Int64(size) { continue }
+        if let log = scan(url, modified: m, size: Int64(size), start: start) {
+          logs[url] = log
+        } else {
+          week.skipped += 1
+        }
+      }
+    }
+    logs = logs.filter { live.contains($0.key) }
+    var seen = Set<String>()
+    for (url, log) in logs {
+      for s in log.samples where s.date >= start && s.date <= now && seen.insert(s.key).inserted {
+        week.input += s.input
+        week.output += s.output
+        week.cached += s.cached
+        week.days[cal.startOfDay(for: s.date), default: 0] += s.input + s.output
+        week.sessions.insert(url.lastPathComponent)
+      }
+    }
+    return week
+  }
+}
+
+// FSEvents also sees writes from the official CLI, including moves into archive.
+private final class LogWatch {
+  private var stream: FSEventStreamRef?
+  private final class Handler: Sendable {
+    let changed: @MainActor @Sendable () -> Void
+    init(_ fn: @escaping @MainActor @Sendable () -> Void) { changed = fn }
+  }
+  init(root: URL, changed: @escaping @MainActor @Sendable () -> Void) {
+    let handler = Handler(changed)
+    var ctx = FSEventStreamContext(
+      version: 0, info: Unmanaged.passUnretained(handler).toOpaque(),
+      retain: {
+        guard let ptr = $0 else { return nil }
+        _ = Unmanaged<Handler>.fromOpaque(ptr).retain()
+        return ptr
+      }, release: { if let ptr = $0 { Unmanaged<Handler>.fromOpaque(ptr).release() } },
+      copyDescription: nil)
+    let paths = ["sessions", "archived_sessions"].map { root.appendingPathComponent($0).path }
+    stream = withExtendedLifetime(handler) {
+      FSEventStreamCreate(
+        nil,
+        { _, info, _, _, _, _ in
+          guard let info else { return }
+          let handler = Unmanaged<Handler>.fromOpaque(info).takeUnretainedValue()
+          MainActor.assumeIsolated { handler.changed() }
+        }, &ctx, paths as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1.5,
+        FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents))
+    }
+    if let stream {
+      FSEventStreamSetDispatchQueue(stream, .main)
+      if !FSEventStreamStart(stream) {
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        self.stream = nil
+      }
+    }
+  }
+  deinit {
+    if let stream {
+      FSEventStreamStop(stream)
+      FSEventStreamInvalidate(stream)
+      FSEventStreamRelease(stream)
+    }
+  }
+}
+
+@MainActor final class Meter: ObservableObject {
+  @Published var limits = [WindowLimit]()
+  @Published var week: Week?
+  @Published var loading = false
+  @Published var updated: Date?
+  @Published var localUpdated: Date?
+  @Published var unavailable = false
+  private let root: URL
+  private let readSnapshot: @MainActor () async throws -> JSON
+  private let index = WeekIndex()
+  private var bucket = "codex"
+  private var readingLocal = false
+  private var dirty = false
+  private var lastRead: Date?
+  private var lastWeekly: Date?
+  private var revision = 0
+  private var changedWindows = Set<Int>()
+  private var durations = [String: Int]()
+  private var account = 0
+  private var needsRead = false
+  private var watch: LogWatch?
+  private var changes = Set<AnyCancellable>()
+  private var pending: Task<Void, Never>?
+  private var timer: Task<Void, Never>?
+  init(root: URL? = nil, snapshot: (@MainActor () async throws -> JSON)? = nil) {
+    self.root =
+      root ?? ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
+      ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+    readSnapshot =
+      snapshot ?? {
+        let rpc = RPC()
+        defer { rpc.close() }
+        try await rpc.connect(.codex, cwd: NSHomeDirectory())
+        return try await rpc.call("account/rateLimits/read", [:], timeout: 12)
+      }
+  }
+
+  func start() {
+    guard timer == nil else { return }
+    watch = LogWatch(root: root) { [weak self] in self?.logChanged() }
+    NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+      .merge(
+        with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+      )
+      .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.reconcile() }.store(
+        in: &changes)
+    timer = Task { [weak self] in
+      while !Task.isCancelled {
+        do { try await Task.sleep(for: .seconds(60)) } catch { return }
+        guard let self else { return }
+        self.reconcile()
+      }
+    }
+    Task { await refresh() }
+  }
+  func reconcile(now: Date = Date()) {
+    if now.timeIntervalSince(localUpdated ?? .distantPast) > 900
+      || !Calendar.current.isDateInToday(localUpdated ?? .distantPast)
+    {
+      logChanged()
+    }
+    let age = now.timeIntervalSince(lastWeekly ?? updated ?? .distantPast)
+    let expired = limits.contains { ($0.reset ?? .distantFuture) <= now }
+    if age >= 900 || unavailable || expired, now.timeIntervalSince(lastRead ?? .distantPast) >= 120
+    {
+      Task { await readAccount() }
+    }
+  }
+  func receive(_ method: String, _ p: JSON) {
+    switch method {
+    case "account/rateLimits/updated":
+      let data = p.obj("rateLimits")
+      guard data.str("limitId").isEmpty || data.str("limitId") == bucket else { return }
+      let windows = WindowLimit.read(data, durations: durations)
+      guard !windows.isEmpty else { return }
+      for slot in ["primary", "secondary"] {
+        if let n = data.obj(slot)["windowDurationMins"] as? Int { durations[slot] = n }
+      }
+      if loading { changedWindows.formUnion(windows.map(\.minutes)) }
+      revision &+= 1
+      merge(windows)
+      if windows.contains(where: { $0.minutes == 10080 }) { lastWeekly = Date() }
+      updated = Date()
+      unavailable = false
+    case "account/updated":
+      guard p.str("reason") != "workspaceRoutingReady" else { return }
+      account &+= 1
+      limits = []
+      bucket = "codex"
+      durations.removeAll()
+      updated = nil
+      lastWeekly = nil
+      if loading { needsRead = true } else { Task { await readAccount() } }
+    case "thread/tokenUsage/updated", "turn/completed": logChanged()
+    default: break
+    }
+  }
+  private func merge(_ incoming: [WindowLimit]) {
+    var combined = limits
+    for var value in incoming {
+      if let i = combined.firstIndex(where: { $0.minutes == value.minutes }) {
+        if value.reset == nil { value.reset = combined[i].reset }
+        combined[i] = value
+      } else {
+        combined.append(value)
+      }
+    }
+    limits = combined.sorted { $0.minutes < $1.minutes }
+  }
+  private func readAccount() async {
+    guard !loading else { return }
+    loading = true
+    defer {
+      loading = false
+      if needsRead {
+        needsRead = false
+        Task { await readAccount() }
+      }
+    }
+    lastRead = Date()
+    changedWindows.removeAll()
+    let stamp = revision
+    let owner = account
+    do {
+      let reply = try await readSnapshot()
+      guard account == owner else { return }
+      let data = reply.obj("rateLimitsByLimitId")["codex"] as? JSON ?? reply.obj("rateLimits")
+      guard !data.isEmpty else { throw Issue("额度暂不可用") }
+      bucket = data.str("limitId").isEmpty ? "codex" : data.str("limitId")
+      if revision == stamp { durations.removeAll() }
+      for slot in ["primary", "secondary"] {
+        if let n = data.obj(slot)["windowDurationMins"] as? Int, !changedWindows.contains(n) {
+          durations[slot] = n
+        }
+      }
+      let windows = WindowLimit.read(data)
+      if revision == stamp {
+        limits = windows
+      } else {
+        // A push arrived while this snapshot was in flight.
+        let newer = limits.filter { changedWindows.contains($0.minutes) }
+        limits = windows
+        merge(newer)
+      }
+      updated = Date()
+      lastWeekly = updated
+      unavailable = false
+    } catch {
+      if revision == stamp && account == owner { unavailable = true }
+    }
+  }
+  private func logChanged() {
+    if readingLocal {
+      dirty = true
+      return
+    }
+    guard pending == nil else { return }
+    pending = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+      self?.pending = nil
+      await self?.readLocal()
+    }
+  }
+  private func readLocal() async {
+    guard !readingLocal else { return }
+    pending?.cancel()
+    pending = nil
+    readingLocal = true
+    let result = await index.read(root: root)
+    week = result
+    localUpdated = Date()
+    readingLocal = false
+    if dirty {
+      dirty = false
+      logChanged()
+    }
+  }
+  func refresh() async {
+    async let local: Void = readLocal()
+    await readAccount()
+    await local
+  }
+  deinit {
+    timer?.cancel()
+    pending?.cancel()
+  }
+}

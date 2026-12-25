@@ -1,0 +1,9 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+flags=(-DLIVE)
+if [[ ! -f "$1/activity" ]]; then flags+=(-DLEGACY_ACTIVITY Sources/Activity.swift); fi
+if [[ ! -f "$1/runtime" ]]; then flags+=(-DLEGACY_RUNTIME); fi
+if [[ ! -f "$1/usage" ]]; then flags+=(-DLEGACY_USAGE); fi
+if [[ ! -f "$1/paged" ]]; then flags+=(-DLEGACY_CORE); fi
+swiftc -swift-version 6 "${flags[@]}" -emit-library -module-name "UI$2" -I "$1" -L "$1" -lTandemCore Sources/{Desk,Sessions,Transcript,Composer,Panels,Workspace,Selection,ActivityRows,Timeline}.swift Dev/Factory.swift -o "$1/UI$2.dylib"

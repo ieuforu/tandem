@@ -1,0 +1,480 @@
+import SwiftUI
+
+#if LIVE
+  @testable import TandemCore
+#endif
+extension View {
+  @ViewBuilder func surface(_ radius: CGFloat) -> some View {
+    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+    if #available(macOS 26, *) {
+      self.glassEffect(.regular, in: shape)
+    } else {
+      self.background(.thinMaterial, in: shape)
+    }
+  }
+}
+private struct SessionIndicator: View {
+  @ObservedObject var chat: Chat
+  let unread: Bool
+  var body: some View {
+    Group {
+      if !chat.requests.isEmpty {
+        Image(systemName: "hand.raised.fill").foregroundStyle(.orange).help("等待审批")
+      } else if chat.running {
+        ProgressView().controlSize(.mini).help(chat.stopping ? "正在停止" : "运行中")
+      } else if let label = chat.link.label {
+        Image(systemName: chat.link == .offline ? "bolt.slash" : "arrow.triangle.2.circlepath")
+          .help(label)
+      } else if chat.lastStatus == "failed" || !chat.error.isEmpty {
+        Image(systemName: "exclamationmark.circle").foregroundStyle(.red).help("执行失败或连接错误")
+      } else if unread {
+        Circle().fill(Color.accentColor).frame(width: 7, height: 7).help("未读")
+      } else if !chat.draft.isEmpty || !chat.photos.isEmpty {
+        Image(systemName: "pencil").help("有草稿")
+      }
+    }.font(.system(size: 12)).foregroundStyle(.secondary)
+  }
+}
+private struct RowHitArea: NSViewRepresentable {
+  var buttons: Bool
+  var tap: (Int) -> Void
+  final class Hit: NSView {
+    var buttons = false
+    var tap: ((Int) -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+      tap?(event.clickCount)
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+      if let event = NSApp.currentEvent,
+        event.type == .rightMouseDown || event.type == .rightMouseUp
+          || event.modifierFlags.contains(.control)
+      {
+        return nil
+      }
+      if buttons && (26..<70).contains(frame.maxX - point.x) { return nil }
+      return super.hitTest(point)
+    }
+  }
+  func makeNSView(context: Context) -> Hit { Hit() }
+  func updateNSView(_ v: Hit, context: Context) {
+    v.tap = tap
+    v.buttons = buttons
+  }
+}
+private struct RecentRow: View, Equatable {
+  let item: RecentEntry
+  let chat: Chat?
+  let selected: Bool
+  let pinned: Bool
+  let unread: Bool
+  let store: RecentStore
+  let sessions: Sessions
+  let model: Model
+  @State private var hover = false
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.item == rhs.item && lhs.chat === rhs.chat && lhs.selected == rhs.selected
+      && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread
+  }
+  var engine: Engine { chat?.engine ?? .codex }
+  var canManage: Bool { !item.id.isEmpty }
+  func action(_ op: Sessions.Operation) {
+    guard canManage else { return }
+    sessions.present(op, engine, item.session)
+  }
+  func select() {
+    if let editor = NSApp.keyWindow?.firstResponder as? MessageView, editor.hasMarkedText() {
+      editor.unmarkText()
+      editor.didChangeText()
+    }
+    store.choose(item, tab: chat)
+  }
+  var body: some View {
+    HStack(spacing: 2) {
+      Text(verbatim: item.title).font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      HStack(spacing: 0) {
+        if hover && canManage {
+          if engine == .codex {
+            Button {
+              store.toggle(item.id)
+            } label: {
+              Image(systemName: pinned ? "pin.slash" : "pin").frame(width: 22, height: 27)
+                .contentShape(Rectangle())
+            }.help(pinned ? "取消置顶" : "置顶")
+          }
+          Button {
+            action(.archive)
+          } label: {
+            Image(systemName: "archivebox").frame(width: 22, height: 27).contentShape(Rectangle())
+          }.help("归档")
+        }
+      }.buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 12)).frame(width: 44)
+      Group {
+        if item.status == "waitingOnApproval" {
+          Image(systemName: "hand.raised.fill").foregroundStyle(.orange).help("等待审批")
+        } else if let chat {
+          SessionIndicator(chat: chat, unread: unread)
+        } else if item.status == "active" {
+          ProgressView().controlSize(.mini).help("运行中")
+        } else if item.status == "systemError" {
+          Image(systemName: "exclamationmark.circle").foregroundStyle(.red)
+        } else if unread {
+          Circle().fill(Color.accentColor).frame(width: 7, height: 7).help("未读")
+        }
+      }.frame(width: 15)
+    }.padding(.horizontal, 9).frame(height: 32)
+      .background(
+        Color.primary.opacity(selected ? 0.065 : (hover ? 0.035 : 0)),
+        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+      )
+      .contentShape(Rectangle())
+      .overlay {
+        RowHitArea(buttons: hover && canManage) { n in
+          if n == 2 && canManage { action(.rename) } else { select() }
+        }
+      }
+      .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+      .accessibilityAction { select() }
+      .onHover { inside in
+        hover = inside
+        if engine == .codex && canManage { store.hover(inside ? item : nil) }
+      }
+      .help(item.title + "\n" + item.cwd)
+      .contextMenu {
+        if engine == .codex && canManage {
+          Button(pinned ? "取消置顶" : "置顶", systemImage: "pin") { store.toggle(item.id) }
+        }
+        SessionActions(sessions: sessions, engine: engine, row: item.session)
+        if canManage {
+          Button("复制会话 ID", systemImage: "doc.on.doc") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(item.id, forType: .string)
+          }
+        }
+        if let chat {
+          Button("关闭会话", systemImage: "xmark") { model.dismiss(chat) }.disabled(chat.running)
+        }
+        Divider()
+        Button("已归档…", systemImage: "archivebox") { sessions.present(.library, engine) }
+      }
+  }
+}
+private struct Recents: View {
+  let model: Model
+  let sessions: Sessions
+  @ObservedObject var store: RecentStore
+  let selected: UUID?
+  let tabs: [Chat]
+  let alerts: [UUID: String]
+  @Binding var focus: Int
+  let newChat: () -> Void
+  @FocusState var searching: Bool
+  @State private var showSearch = false
+  @State private var filter = "全部"
+  func beginSearch() {
+    focus = 0
+    showSearch = true
+    searching = true
+  }
+  func closeSearch() {
+    store.query = ""
+    searching = false
+    showSearch = false
+  }
+  func matches(_ title: String, _ cwd: String) -> Bool {
+    store.query.isEmpty || title.localizedCaseInsensitiveContains(store.query)
+      || cwd.localizedCaseInsensitiveContains(store.query)
+  }
+  @ViewBuilder func label(_ name: String) -> some View {
+    Text(name).font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
+      .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.top, 13)
+      .padding(.bottom, 4)
+  }
+  func row(_ entry: RecentEntry, _ c: Chat?) -> some View {
+    RecentRow(
+      item: entry, chat: c, selected: selected != nil && c?.id == selected,
+      pinned: store.pins.contains(entry.id),
+      unread: store.unread.contains(entry.id) || c.map { alerts[$0.id] != nil } == true,
+      store: store, sessions: sessions, model: model
+    ).equatable()
+  }
+  var body: some View {
+    let index = Dictionary(store.rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let opened = Dictionary(
+      tabs.filter { $0.codex && !$0.sessionID.isEmpty }.map { ($0.sessionID, $0) },
+      uniquingKeysWith: { a, _ in a })
+    func included(_ entry: RecentEntry) -> Bool {
+      let c = opened[entry.id]
+      switch filter {
+      case "运行中":
+        return c?.running == true || ["active", "waitingOnApproval"].contains(entry.status)
+      case "未读": return store.unread.contains(entry.id) || c.map { alerts[$0.id] != nil } == true
+      default: return true
+      }
+    }
+    let pinned = store.pins.compactMap { index[$0] }.filter {
+      included($0) && matches($0.title, $0.cwd)
+    }
+    let recents = store.rows.filter {
+      included($0) && !store.pins.contains($0.id) && matches($0.title, $0.cwd)
+    }
+    let local = tabs.filter { c in
+      (!c.codex || c.sessionID.isEmpty
+        || (index[c.sessionID] == nil
+          && (c.running || c.id == selected || !c.draft.isEmpty || !c.photos.isEmpty
+            || alerts[c.id] != nil)))
+        && (filter == "全部" || (filter == "运行中" ? c.running : alerts[c.id] != nil))
+        && matches(c.title, c.cwd)
+    }
+    return VStack(spacing: 5) {
+      HStack(spacing: 4) {
+        if showSearch {
+          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+          TextField("搜索会话", text: $store.query).textFieldStyle(.plain)
+            .focused($searching).onAppear { searching = true }
+            .onExitCommand { closeSearch() }
+            .onSubmit {
+              if let c = local.first {
+                store.choose(
+                  RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+              } else if let r = (pinned + recents).first {
+                store.choose(r)
+              }
+              closeSearch()
+            }
+          Button(action: closeSearch) {
+            Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28)
+          }.help("关闭搜索")
+        } else {
+          Text(filter == "全部" ? "Tandem" : "Tandem · " + filter).font(
+            .system(size: 18, weight: .semibold))
+          Spacer()
+          Menu {
+            Picker("筛选会话", selection: $filter) {
+              ForEach(["全部", "运行中", "未读"], id: \.self) { Text($0).tag($0) }
+            }.pickerStyle(.inline)
+          } label: {
+            Image(systemName: "line.3.horizontal.decrease").frame(width: 30, height: 28)
+          }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("筛选会话")
+          Button(action: beginSearch) {
+            Image(systemName: "magnifyingglass").frame(width: 30, height: 28).contentShape(
+              Rectangle())
+          }.help("搜索会话  ⌘K")
+        }
+      }.buttonStyle(.plain).font(.system(size: 14)).padding(.horizontal, 9).frame(height: 32)
+      Button(action: newChat) {
+        HStack(spacing: 10) {
+          Image(systemName: "square.and.pencil").frame(width: 17)
+          Text("新对话")
+          Spacer()
+
+        }
+        .padding(.horizontal, 9).frame(height: 32).contentShape(Rectangle())
+      }.buttonStyle(.plain).help("新对话  ⌘N").font(.system(size: 15, weight: .regular))
+      ScrollView {
+        LazyVStack(spacing: 1) {
+          if !local.isEmpty {
+            label("工作中")
+            ForEach(local) { c in
+              row(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), c)
+            }
+          }
+          if !pinned.isEmpty {
+            label("置顶")
+            ForEach(pinned) { r in row(r, opened[r.id]) }
+          }
+          label("最近活跃")
+          ForEach(recents) { r in row(r, opened[r.id]) }
+          if !store.cursor.isEmpty {
+            Button("加载更多") { store.refresh(more: true) }.buttonStyle(.plain).disabled(store.loading)
+              .padding(8)
+          }
+          if recents.isEmpty && pinned.isEmpty && local.isEmpty {
+            if store.loading {
+              ProgressView().controlSize(.small).padding()
+            } else {
+              Text(store.query.isEmpty && filter == "全部" ? "暂无会话" : "没有匹配的会话").foregroundStyle(
+                .secondary
+              ).padding()
+            }
+          }
+        }
+      }.scrollIndicators(.hidden)
+      if let failure = store.failure ?? model.errors[.codex] {
+        Button {
+          model.errors[.codex] = nil
+          store.restart()
+        } label: {
+          Label(failure, systemImage: "arrow.clockwise").lineLimit(2)
+        }
+        .buttonStyle(.plain).font(.caption).foregroundStyle(.orange)
+      }
+      if model.saveError { Text("草稿保存失败").foregroundStyle(.red) }
+      HStack(spacing: 4) {
+        WeekButton(meter: model.meter)
+        Button {
+          sessions.present(.library, .codex)
+        } label: {
+          Image(systemName: "archivebox").frame(width: 26, height: 26)
+        }
+        .buttonStyle(.plain).help("已归档")
+      }.padding(.trailing, 6)
+    }.padding(.leading, 7).padding(.trailing, 15).padding(.top, 52).padding(.bottom, 12)
+      .onChange(of: focus) { _, _ in if focus > 0 { beginSearch() } }
+      .onAppear { if focus > 0 || !store.query.isEmpty { beginSearch() } }
+  }
+}
+struct Desk: View {
+  @ObservedObject var model: Model
+  @StateObject private var sessions = Sessions()
+  @StateObject private var store: RecentStore
+  init(model: Model, index: RecentStore? = nil) {
+    self.model = model
+    _store = StateObject(wrappedValue: index ?? RecentStore())
+  }
+  @AppStorage("Tandem.recents.width") private var width = 290.0
+  @AppStorage("Tandem.recents.visibility") private var visibility = 0
+  @State private var base: Double?
+  @State private var search = 0
+  @State private var previous = [UUID]()
+  @State private var next = [UUID]()
+  @State private var navigating: UUID?
+  func navigate(_ forward: Bool) {
+    guard let id = forward ? next.last : previous.last,
+      let c = model.tabs.first(where: { $0.id == id })
+    else { return }
+    navigating = id
+    if forward {
+      next.removeLast()
+      if let current = model.chat { previous.append(current.id) }
+    } else {
+      previous.removeLast()
+      if let current = model.chat { next.append(current.id) }
+    }
+    store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+  }
+  func newChat() {
+    model.selected = .codex
+    model.show()
+  }
+  var body: some View {
+    GeometryReader { geo in
+      let hidden = visibility == 0 ? geo.size.width < 940 : visibility < 0
+      let side = min(width, max(216, geo.size.width - 540))
+      HStack(spacing: 0) {
+        if !hidden {
+          Recents(
+            model: model, sessions: sessions, store: store, selected: model.chat?.id,
+            tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat
+          )
+          .frame(width: side)
+          .foregroundStyle(Color.primary.opacity(0.78))
+          .overlay(alignment: .topTrailing) {
+            HStack(spacing: 6) {
+              ForEach([false, true], id: \.self) { forward in
+                Button {
+                  navigate(forward)
+                } label: {
+                  Image(systemName: forward ? "chevron.right" : "chevron.left")
+                    .frame(width: 30, height: 30).contentShape(Rectangle())
+                }.disabled(forward ? next.isEmpty : previous.isEmpty)
+                  .help(forward ? "前进" : "后退")
+              }
+            }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.trailing, 8).padding(.top, 1)
+          }
+          .overlay(alignment: .trailing) {
+            Color.clear.frame(width: 8).contentShape(Rectangle())
+              .onHover { inside in
+                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+              }
+              .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global).onChanged { v in
+                  if base == nil { base = width }
+                  width = min(340, max(216, (base ?? width) + v.translation.width))
+                }.onEnded { _ in base = nil })
+          }
+          .zIndex(1)
+        }
+        Group {
+          if let chat = model.chat {
+            ConversationShelf(model: model, selected: chat, collapsed: hidden)
+          } else {
+            VStack(spacing: 16) {
+              Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 28))
+                .foregroundStyle(.secondary)
+              Text("继续最近的对话").font(.title2.weight(.medium))
+              HStack {
+                Button("搜索会话  ⌘K") {
+                  visibility = 1
+                  search += 1
+                }
+                Button("新对话  ⌘N") { newChat() }.buttonStyle(.borderedProminent)
+              }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+          }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(
+          UnevenRoundedRectangle(
+            topLeadingRadius: hidden ? 0 : 12, bottomLeadingRadius: hidden ? 0 : 12)
+        )
+        .overlay {
+          if !hidden {
+            UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12)
+              .strokeBorder(.primary.opacity(0.09), lineWidth: 0.5)
+              .padding(.trailing, -2).padding(.vertical, -0.5).allowsHitTesting(false)
+          }
+        }
+      }.background(Color.primary.opacity(hidden ? 0 : 0.027)).overlay(alignment: .topLeading) {
+        Button {
+          visibility = hidden ? 1 : -1
+        } label: {
+          Image(systemName: "sidebar.left").font(.system(size: 13, weight: .regular))
+            .foregroundStyle(.secondary).frame(width: 30, height: 28).contentShape(Rectangle())
+        }.buttonStyle(.plain).keyboardShortcut("s", modifiers: [.command, .control]).help(
+          hidden ? "展开侧栏" : "收起侧栏"
+        )
+        .padding(.leading, 85).padding(.top, 2)
+        .background {
+          HStack {
+            Button("新对话") { newChat() }.keyboardShortcut("n")
+            Button("搜索会话") {
+              visibility = 1
+              search += 1
+            }.keyboardShortcut("k")
+            Button("刷新") { store.refresh() }.keyboardShortcut("r")
+          }.frame(width: 0, height: 0).opacity(0).allowsHitTesting(false).accessibilityHidden(true)
+        }
+      }
+    }.frame(minWidth: 760, minHeight: 480).background(Color(nsColor: .textBackgroundColor))
+      .ignoresSafeArea()
+      .environment(\.locale, Locale(identifier: "zh_CN"))
+      .onAppear {
+        sessions.recent = store
+        store.start(
+          model,
+          network: model.storage.lastPathComponent == "workspace.plist"
+            && !CommandLine.arguments.contains("--check"))
+      }
+      .onDisappear { store.stop() }
+      .onChange(of: model.chat?.id) { old, current in
+        defer { navigating = nil }
+        guard let current, current != navigating else { return }
+        if let old, model.tabs.contains(where: { $0.id == old }) {
+          previous.append(old)
+          previous = Array(previous.suffix(50))
+        }
+        next.removeAll()
+      }
+      .onChange(of: model.tabs.map(\.id)) { _, ids in
+        previous.removeAll { !ids.contains($0) }
+        next.removeAll { !ids.contains($0) }
+        Timeline.trim(Set(ids))
+        store.observe(model.tabs)
+      }
+      .sheet(item: $sessions.selection) { item in
+        SessionSheet(item: item, sessions: sessions, model: model)
+      }
+  }
+}

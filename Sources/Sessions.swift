@@ -1,0 +1,790 @@
+import Combine
+import CryptoKit
+import SwiftUI
+
+#if LIVE
+  @testable import TandemCore
+#endif
+
+@MainActor final class Sessions: ObservableObject {
+  weak var recent: RecentStore?
+  enum Operation { case rename, archive, library }
+  struct Selection: Identifiable {
+    let id = UUID()
+    let engine: Engine
+    let operation: Operation
+    var row: Session?
+  }
+  @Published var selection: Selection?
+  @Published var working = false
+  @Published var failure: String?
+  @Published var archived = [Session]()
+  @Published var cursor = ""
+  private let defaults: UserDefaults
+  private let namesKey = "Tandem.agy.names", archiveKey = "Tandem.agy.archive"
+  private var names: [String: String]
+  private var hidden: [String: [String: String]]
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    names = defaults.dictionary(forKey: namesKey) as? [String: String] ?? [:]
+    hidden = defaults.dictionary(forKey: archiveKey) as? [String: [String: String]] ?? [:]
+  }
+
+  func visible(_ rows: [Session], _ engine: Engine) -> [Session] {
+    guard engine == .agy else { return rows }
+    return rows.compactMap { row in
+      guard hidden[row.id] == nil else { return nil }
+      var result = row
+      result.title = names[row.id] ?? row.title
+      return result
+    }
+  }
+
+  func present(_ op: Operation, _ engine: Engine, _ row: Session? = nil) {
+    guard !working else { return }
+    failure = nil
+    archived = []
+    cursor = ""
+    selection = Selection(engine: engine, operation: op, row: row)
+  }
+
+  private func request(_ method: String, _ params: JSON) async throws -> JSON {
+    let rpc = RPC()
+    defer { rpc.close() }
+    try await rpc.connect(.codex, cwd: NSHomeDirectory())
+    return try await rpc.call(method, params)
+  }
+
+  func load(_ engine: Engine) async {
+    guard !working else { return }
+    working = true
+    defer { working = false }
+    failure = nil
+    if engine == .agy {
+      archived = hidden.map { id, item in
+        Session(id: id, title: names[id] ?? item["title"] ?? id, cwd: item["cwd"] ?? "")
+      }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+      return
+    }
+    do {
+      var params: JSON = [
+        "archived": true, "limit": 50, "currentAccountOnly": true, "sortKey": "updated_at",
+      ]
+      if !cursor.isEmpty { params["cursor"] = cursor }
+      let reply = try await request("thread/list", params)
+      let page = try Bridge.parse(.codex, reply: reply)
+      let ids = Set(archived.map(\.id))
+      archived += page.filter { !ids.contains($0.id) }
+      cursor = reply.str("nextCursor")
+    } catch { failure = error.localizedDescription }
+  }
+
+  func apply(_ item: Selection, row: Session, name: String = "", model: Model) async {
+    guard !working else { return }
+    working = true
+    defer { working = false }
+    failure = nil
+    let e = item.engine
+    let id = row.id
+    let tab = model.tabs.first { $0.engine == e && $0.sessionID == id }
+    let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    do {
+      guard !id.isEmpty else { throw Issue("请先发送第一条消息。") }
+      if e == .codex && item.operation == .archive
+        && recent?.rows.contains(where: {
+          $0.id == id && ["active", "waitingOnApproval"].contains($0.status)
+        }) == true
+      {
+        throw Issue("请等待任务结束后再归档。")
+      }
+      if item.operation == .archive, let tab {
+        guard !tab.running else { throw Issue("请等待任务结束后再归档。") }
+        guard tab.draft.isEmpty && tab.photos.isEmpty else { throw Issue("请先处理该会话的草稿和图片。") }
+      }
+      if item.operation == .rename && (title.isEmpty || title.count > 120) {
+        throw Issue("标题需为 1 至 120 个字符。")
+      }
+      if e == .codex {
+        if item.operation != .library && recent?.canManage(id) == false {
+          throw Issue("正在核对当前账号，请同步后再试。")
+        }
+        switch item.operation {
+        case .rename: _ = try await request("thread/name/set", ["threadId": id, "name": title])
+        case .archive: _ = try await request("thread/archive", ["threadId": id])
+        case .library: _ = try await request("thread/unarchive", ["threadId": id])
+        }
+      } else {
+        switch item.operation {
+        case .rename:
+          names[id] = title
+          defaults.set(names, forKey: namesKey)
+        case .archive:
+          hidden[id] = ["title": row.title, "cwd": row.cwd]
+          defaults.set(hidden, forKey: archiveKey)
+        case .library:
+          hidden[id] = nil
+          defaults.set(hidden, forKey: archiveKey)
+        }
+      }
+      while model.busy.contains(e) { try? await Task.sleep(for: .milliseconds(40)) }
+      var rows = model.snapshots[e]?.sessions
+      switch item.operation {
+      case .rename:
+        tab?.title = title
+        if let i = rows?.firstIndex(where: { $0.id == id }) { rows?[i].title = title }
+        if tab != nil { model.save() }
+      case .archive:
+        rows?.removeAll { $0.id == id }
+        if let tab { model.dismiss(tab) }
+      case .library:
+        archived.removeAll { $0.id == id }
+        rows?.removeAll { $0.id == id }
+        rows?.insert(row, at: 0)
+      }
+      model.snapshots[e]?.sessions = rows
+      if e == .codex {
+        var changed = row
+        if item.operation == .rename { changed.title = title }
+        recent?.didChange(item.operation, row: changed)
+      }
+      if item.operation != .library { selection = nil }
+    } catch { failure = error.localizedDescription }
+  }
+}
+
+struct SessionActions: View {
+  @ObservedObject var sessions: Sessions
+  let engine: Engine
+  let row: Session
+  var body: some View {
+    Button("重命名…", systemImage: "pencil") { sessions.present(.rename, engine, row) }
+      .disabled(row.id.isEmpty)
+    Button("归档…", systemImage: "archivebox") { sessions.present(.archive, engine, row) }
+      .disabled(row.id.isEmpty)
+  }
+}
+
+struct SessionSheet: View {
+  let item: Sessions.Selection
+  @ObservedObject var sessions: Sessions
+  @ObservedObject var model: Model
+  @State private var name = ""
+  @FocusState private var editing: Bool
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Text(
+        item.operation == .library
+          ? "已归档 · " + item.engine.rawValue : item.operation == .rename ? "重命名会话" : "归档会话？"
+      ).font(.title3.bold())
+      if item.engine == .agy {
+        Label("仅在这台 Mac 的 Tandem 中生效", systemImage: "desktopcomputer")
+          .font(.callout).foregroundStyle(.secondary)
+      }
+      if item.operation == .library {
+        List {
+          ForEach(sessions.archived) { row in
+            HStack {
+              VStack(alignment: .leading) {
+                Text(row.title).lineLimit(1)
+                Text(row.cwd).lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(
+                  .secondary)
+              }
+              Spacer()
+              Button("恢复") { Task { await sessions.apply(item, row: row, model: model) } }
+                .buttonStyle(.bordered)
+            }.padding(.vertical, 5)
+          }
+          if !sessions.cursor.isEmpty {
+            Button("加载更多") { Task { await sessions.load(item.engine) } }
+          }
+        }.overlay {
+          if sessions.archived.isEmpty && !sessions.working && sessions.failure == nil
+            && sessions.cursor.isEmpty
+          {
+            ContentUnavailableView("暂无已归档会话", systemImage: "archivebox")
+          }
+        }.frame(height: 300).task { await sessions.load(item.engine) }
+      } else if let row = item.row {
+        if item.operation == .rename {
+          TextField("会话标题", text: $name).focused($editing).textFieldStyle(.roundedBorder)
+            .onAppear {
+              name = row.title
+              editing = true
+            }
+        } else {
+          Text("「" + row.title + "」将从最近会话移出，可在“已归档”中恢复。")
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      if let error = sessions.failure { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+      HStack {
+        if sessions.working { ProgressView().controlSize(.small) }
+        Spacer()
+        Button(item.operation == .library ? "完成" : "取消") { sessions.selection = nil }
+          .keyboardShortcut(.cancelAction)
+        if let row = item.row {
+          Button(item.operation == .rename ? "保存" : "归档") {
+            Task { await sessions.apply(item, row: row, name: name, model: model) }
+          }.keyboardShortcut(.defaultAction)
+            .disabled(
+              item.operation == .rename
+                && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+    }.padding(24).frame(width: item.operation == .library ? 550 : 400)
+      .disabled(sessions.working).interactiveDismissDisabled(sessions.working)
+  }
+}
+
+// Index entries contain metadata only. Never serialize chat bodies or previews.
+struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
+  let id: String
+  var title: String
+  var cwd: String
+  var updated: Date?
+  var status = ""
+  init(_ row: Session, status: String = "") {
+    id = row.id
+    title = row.title.components(separatedBy: .newlines).first ?? row.title
+    cwd = row.cwd
+    updated = row.updated
+    self.status = status
+  }
+  var session: Session { Session(id: id, title: title, cwd: cwd, updated: updated) }
+}
+struct RecentCache: Codable, Equatable {
+  var rows: [RecentEntry]
+  var pins: [String]
+}
+
+@MainActor final class RecentStore: ObservableObject {
+  @Published var rows = [RecentEntry]()
+  @Published var pins = [String]()
+  @Published var cursor = ""
+  @Published var loading = false
+  @Published var failure: String?
+  @Published var unread = Set<String>()
+  @Published var query = ""
+  private weak var model: Model?
+  private var rpc: RPC?
+  private var lastSync = Date.distantPast
+  private var epoch = 0
+  private var revision = 0
+  private var pending = false
+  private var watches = [UUID: Set<AnyCancellable>]()
+  private var lifecycle = Set<AnyCancellable>()
+  private var connectTask: Task<Void, Never>?
+  private var hoverTask: Task<Void, Never>?
+  private var hovered: String?
+  private var preview: (id: String, date: Date?, page: HistoryPage)?
+  private var fetching = false
+  private var opened = [UUID]()
+  private var suspended = Set<UUID>()
+  private var scheduled: Task<Void, Never>?
+  private var stamp = ""
+  private var identified = false
+  private var scope = ""
+  private var validated = Set<String>()
+  private var marker: URL?
+  private var lastAuth = Date.distantPast
+  private var stale = Set<String>()
+  func canManage(_ id: String) -> Bool { !live || validated.contains(id) }
+  private func loginMarker(_ folder: URL) -> URL? {
+    guard !stamp.isEmpty else { return nil }
+    let digest = SHA256.hash(data: Data(stamp.utf8)).map { String(format: "%02x", $0) }.joined()
+    return folder.appendingPathComponent("login-" + digest)
+  }
+  private var lastCache: RecentCache?
+  private var disk: URL? { didSet { if disk != oldValue { lastCache = nil } } }
+  private var live = false
+  private var paged = false
+  private var sessionIndexStamp = ""
+  private var root: URL {
+    ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
+      ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+  }
+  private func signature(_ name: String) -> String {
+    let path = root.appendingPathComponent(name).path
+    guard let a = try? FileManager.default.attributesOfItem(atPath: path),
+      let d = a[.modificationDate] as? Date, let inode = a[.systemFileNumber] as? NSNumber
+    else { return "" }
+    return "\(path):\(inode):\(d.timeIntervalSince1970):\(a[.size] ?? 0)"
+  }
+  static func identity(_ response: JSON) -> String {
+    let user = response.str("userId")
+    let workspace = response.obj("workspaceRouting").str("chatgptAccountId")
+    guard !user.isEmpty else { return "" }
+    let identifier =
+      user + "\0" + (workspace.isEmpty ? response.obj("account").str("workspaceName") : workspace)
+    return SHA256.hash(data: Data(identifier.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+  func restore(_ file: URL) {
+    disk = file
+    if let bytes = try? Data(contentsOf: file),
+      let cache = try? PropertyListDecoder().decode(RecentCache.self, from: bytes)
+    {
+      var seen = Set<String>()
+      pins = cache.pins.filter { seen.insert($0).inserted }
+      seen.removeAll()
+      if rows.isEmpty { rows = cache.rows.filter { !$0.id.isEmpty && seen.insert($0.id).inserted } }
+    }
+  }
+  private func persist() {
+    guard let disk else { return }
+    let cache = RecentCache(
+      rows: (rows.prefix(50) + rows.dropFirst(50).filter { pins.contains($0.id) }).map { x in
+        var r = x
+        r.status = ""
+        return r
+      }, pins: pins)
+    guard lastCache != cache else { return }
+    lastCache = cache
+    Self.writer.async {
+      let fm = FileManager.default
+      do {
+        try fm.createDirectory(
+          at: disk.deletingLastPathComponent(), withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700])
+        try PropertyListEncoder().encode(cache).write(to: disk, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: disk.path)
+      } catch { return }
+    }
+  }
+  private static let writer = DispatchQueue(label: "tandem.recent.index", qos: .utility)
+  func toggle(_ id: String) {
+    if pins.contains(id) { pins.removeAll { $0 == id } } else { pins.insert(id, at: 0) }
+    persist()
+  }
+  func start(_ model: Model, network: Bool) {
+    guard self.model == nil else { return }
+    self.model = model
+    live = network
+    observe(model.tabs)
+    guard network else {
+      rows = (model.snapshots[.codex]?.sessions ?? []).map { RecentEntry($0) }
+      return
+    }
+    NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+      .sink { [weak self] _ in self?.check(active: true) }.store(in: &lifecycle)
+    NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+      .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.restart() }.store(
+        in: &lifecycle)
+    model.meter.$localUpdated.dropFirst().sink { [weak self] _ in self?.schedule() }.store(
+      in: &lifecycle)
+    Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+      .sink { [weak self] _ in self?.check(active: false) }.store(in: &lifecycle)
+    restart()
+  }
+  func stop() {
+    epoch += 1
+    live = false
+    scheduled?.cancel()
+    scheduled = nil
+    rpc?.close()
+    rpc = nil
+    hoverTask?.cancel()
+    connectTask?.cancel()
+    watches.removeAll()
+    lifecycle.removeAll()
+    model = nil
+  }
+  func check(active: Bool) {
+    guard live else { return }
+    let next = signature("session_index.jsonl")
+    if stamp != signature("auth.json") || (!loading && rpc?.connected != true) {
+      restart()
+      return
+    }
+    let age = Date().timeIntervalSince(lastSync)
+    if next != sessionIndexStamp || active || (NSApp.isActive && age > 45) {
+      sessionIndexStamp = next
+      refresh()
+    }
+    retireIdle()
+  }
+  func restart() {
+    guard live, let model else { return }
+    epoch += 1
+    let ticket = epoch
+    paged = false
+    identified = false
+    let current = signature("auth.json")
+    if stamp != current {
+      stamp = current
+      preview = nil
+      rows = []
+      pins = []
+      cursor = ""
+      unread = []
+      disk = nil
+      scope = ""
+      validated = []
+      query = ""
+      stale.removeAll()
+    }
+    rpc?.close()
+    let source = RPC()
+    rpc = source
+    loading = true
+    pending = false
+    source.onLoss = { [weak self] _ in
+      guard let self, self.epoch == ticket else { return }
+      self.failure = "已离线，保留最近会话"
+      self.loading = false
+    }
+    source.onEvent = { [weak self, weak source] method, p, id in
+      guard let self, self.epoch == ticket else { return }
+      if let id {
+        source?.send(["id": id, "error": ["code": -32601, "message": "Read only"]])
+        return
+      }
+      // The CLI also sends account/updated during initialize/account/read.
+      if method == "account/updated" {
+        if self.identified
+          && (self.signature("auth.json") != self.stamp
+            || Date().timeIntervalSince(self.lastAuth) > 3)
+        {
+          self.restart()
+        }
+        return
+      }
+      if method == "thread/status/changed" {
+        let sid = p.str("threadId")
+        let status = p.obj("status")
+        if let i = self.rows.firstIndex(where: { $0.id == sid }) {
+          let flags = status["activeFlags"] as? [String] ?? []
+          self.rows[i].status =
+            flags.contains("waitingOnApproval") ? "waitingOnApproval" : status.str("type")
+          self.revision += 1
+          self.schedule()
+        }
+      }
+      if method == "thread/readState/changed" {
+        let id = p.str("threadId")
+        if p.obj("readState")["firstUnread"] is JSON {
+          self.unread.insert(id)
+        } else {
+          self.unread.remove(id)
+        }
+      }
+      if [
+        "thread/started", "thread/name/updated", "thread/archived", "thread/unarchived",
+        "turn/completed",
+      ].contains(method) {
+        self.schedule()
+      }
+    }
+    let folder = model.storage.deletingLastPathComponent().appendingPathComponent("Recent")
+    marker = loginMarker(folder)
+    if scope.isEmpty, let marker, let cached = try? String(contentsOf: marker, encoding: .utf8),
+      cached.count == 64, cached.allSatisfy({ $0.isHexDigit })
+    {
+      scope = cached
+      restore(folder.appendingPathComponent(cached + ".plist"))
+    }
+    Task { [weak self] in
+      do {
+        try await source.connect(.codex, cwd: NSHomeDirectory())
+        guard let self, self.epoch == ticket else {
+          source.close()
+          return
+        }
+        // The first list is filtered by the server. Never wait on an account
+        // network request just to show it. Check identity before persisting.
+        let requestVersion = self.revision
+        let first = try await source.call("thread/list", Self.listParameters, timeout: 12)
+        guard self.epoch == ticket, self.stamp == self.signature("auth.json") else {
+          if self.epoch == ticket { self.restart() }
+          return
+        }
+        let entries = try Self.parse(first)
+        let localVersion = requestVersion
+        if self.rows.isEmpty && self.revision == requestVersion { self.merge(entries, more: false) }
+        if self.revision == requestVersion { self.validated = Set(entries.map(\.id)) }
+        self.cursor = first.str("nextCursor")
+        let response = try await source.call("account/read", ["refreshToken": false], timeout: 8)
+        guard self.epoch == ticket else { return }
+        if self.stamp != self.signature("auth.json") {
+          self.restart()
+          return
+        }
+        let account = Self.identity(response)
+        self.lastAuth = Date()
+        self.identified = true
+        if self.scope != account {
+          self.scope = account
+          self.rows = []
+          self.cursor = ""
+          self.pins = []
+          self.unread = []
+          self.preview = nil
+          self.disk = nil
+          if !account.isEmpty { self.restore(folder.appendingPathComponent(account + ".plist")) }
+          if self.rows.isEmpty && self.revision == localVersion { self.merge(entries, more: false) }
+        }
+        if let marker = self.marker, !account.isEmpty {
+          try? FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+          try? account.write(to: marker, atomically: true, encoding: .utf8)
+        }
+        self.loading = false
+        self.refresh()
+      } catch {
+        guard let self, self.epoch == ticket else { return }
+        source.close()
+        self.loading = false
+        self.failure = "索引连接失败，点击重试"
+      }
+    }
+  }
+  func schedule() {
+    guard live, scheduled == nil else { return }
+    scheduled = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+      self?.scheduled = nil
+      self?.refresh()
+    }
+  }
+  static var listParameters: JSON {
+    [
+      "limit": 50, "currentAccountOnly": true, "sortKey": "updated_at", "sortDirection": "desc",
+      "archived": false,
+    ]
+  }
+  func refresh(more: Bool = false) {
+    guard live else { return }
+    if loading {
+      if !more { pending = true }
+      return
+    }
+    guard let source = rpc, source.connected else {
+      restart()
+      return
+    }
+    let ticket = epoch
+    let version = revision
+    let after = more ? cursor : ""
+    if more && after.isEmpty { return }
+    loading = true
+    Task {
+      defer {
+        if epoch == ticket {
+          loading = false
+          if pending {
+            pending = false
+            schedule()
+          }
+        }
+      }
+      do {
+        var params = Self.listParameters
+        if more { params["cursor"] = after }
+        let reply = try await source.call("thread/list", params, timeout: 12)
+        guard epoch == ticket, revision == version else { return }
+        let next = reply.str("nextCursor")
+        var page = try Self.parse(reply)
+        // Retain older pages and pins only if the server still considers them visible.
+        if !more {
+          var seen = Set(page.map(\.id))
+          let prior = (pins + rows.map(\.id)).filter { seen.insert($0).inserted }
+          for start in stride(from: 0, to: prior.count, by: 50) {
+            params["includedThreadIds"] = Array(prior.dropFirst(start).prefix(50))
+            let extra = try await source.call("thread/list", params, timeout: 10)
+            guard epoch == ticket, revision == version else { return }
+            page += try Self.parse(extra)
+          }
+        }
+        guard stamp == signature("auth.json") else {
+          restart()
+          return
+        }
+        merge(page, more: more)
+        validated = Set(rows.map(\.id))
+        persist()
+        let value = next == after ? "" : next
+        if more { paged = true }
+        if (more || !paged) && cursor != value { cursor = value }
+        lastSync = Date()
+        failure = nil
+      } catch {
+        guard epoch == ticket else { return }
+        failure = "同步失败，点击重试"
+      }
+    }
+  }
+  static func parse(_ result: JSON) throws -> [RecentEntry] {
+    let raw = result.rows("data")
+    var states = [String: String]()
+    for r in raw {
+      let status = r.obj("status")
+      let flags = status["activeFlags"] as? [String] ?? []
+      states[r.str("id")] =
+        flags.contains("waitingOnApproval") ? "waitingOnApproval" : status.str("type")
+    }
+    return try Bridge.parse(.codex, reply: result).filter { !$0.id.isEmpty }.map {
+      RecentEntry($0, status: states[$0.id] ?? "")
+    }
+  }
+  func merge(_ page: [RecentEntry], more: Bool) {
+    var byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+    var ids = Set<String>()
+    var next = [RecentEntry]()
+    let running = Set(model?.tabs.filter { $0.codex && $0.running }.map(\.sessionID) ?? [])
+    for var r in (more ? rows + page : page) where ids.insert(r.id).inserted {
+      let old = byID.removeValue(forKey: r.id)
+      // A rollout may be touched on every streamed chunk. Re-rank once on
+      // turn start and once on completion. Continue to merge live flags.
+      if let old,
+        running.contains(r.id)
+          || (["active", "waitingOnApproval"].contains(old.status)
+            && ["active", "waitingOnApproval"].contains(r.status))
+      {
+        r.updated = old.updated
+      }
+      if let old, let a = old.updated, let b = r.updated, a > b {
+        next.append(old)
+        continue
+      }
+      next.append(r)
+      if old?.title != r.title || old?.updated != r.updated,
+        let c = model?.tabs.first(where: { $0.codex && $0.sessionID == r.id }), !c.running
+      {
+        if c.title != r.title { c.title = r.title }
+        if let old, old.updated != r.updated {
+          if c === model?.chat { c.reconcile(force: true) } else { stale.insert(r.id) }
+        }
+      }
+    }
+    next.sort { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+    if next != rows { rows = next }
+  }
+  func didChange(_ op: Sessions.Operation, row: Session) {
+    revision += 1
+    if op == .archive { validated.remove(row.id) } else { validated.insert(row.id) }
+    switch op {
+    case .archive:
+      rows.removeAll { $0.id == row.id }
+      pins.removeAll { $0 == row.id }
+    case .rename:
+      if let i = rows.firstIndex(where: { $0.id == row.id }) { rows[i].title = row.title }
+    case .library:
+      rows.removeAll { $0.id == row.id }
+      rows.insert(RecentEntry(row), at: 0)
+    }
+    preview = nil
+    persist()
+    schedule()
+  }
+  func observe(_ tabs: [Chat]) {
+    let ids = Set(tabs.map(\.id))
+    opened.removeAll { !ids.contains($0) }
+    suspended.formIntersection(ids)
+    watches = watches.filter { ids.contains($0.key) }
+    for c in tabs where watches[c.id] == nil {
+      var bag = Set<AnyCancellable>()
+      c.$sessionID.combineLatest(c.$title, c.$running).dropFirst().sink {
+        [weak self, weak c] sid, name, running in
+        guard let self, let c else { return }
+        if c.codex && !sid.isEmpty {
+          if let i = self.rows.firstIndex(where: { $0.id == sid }) {
+            if running && !c.running {
+              self.revision += 1
+              var entry = self.rows.remove(at: i)
+              entry.updated = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+              self.rows.insert(entry, at: 0)
+            }
+          }
+          if c.running != running || c.sessionID != sid { self.schedule() }
+        }
+        self.objectWillChange.send()
+      }.store(in: &bag)
+      c.$link.removeDuplicates().dropFirst().sink { [weak self] link in
+        if link == .normal { self?.schedule() }
+      }.store(in: &bag)
+      watches[c.id] = bag
+    }
+  }
+  func hover(_ entry: RecentEntry?) {
+    hovered = entry?.id
+    hoverTask?.cancel()
+    guard let entry, validated.contains(entry.id), entry.id != preview?.id, let rpc, !fetching,
+      model?.tabs.contains(where: { $0.codex && $0.sessionID == entry.id && !$0.lines.isEmpty })
+        != true
+    else { return }
+    let ticket = epoch
+    hoverTask = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+      guard let self, !self.fetching, self.epoch == ticket else { return }
+      self.fetching = true
+      defer { self.fetching = false }
+      guard let page = try? await HistoryPage.read(rpc, id: entry.id), !Task.isCancelled,
+        self.epoch == ticket, self.hovered == entry.id
+      else { return }
+      self.preview = (entry.id, entry.updated, page)
+    }
+  }
+  func choose(_ entry: RecentEntry, tab: Chat? = nil) {
+    guard let model else { return }
+    if live && stamp != signature("auth.json") {
+      restart()
+      return
+    }
+    let c: Chat
+    if let tab {
+      c = tab
+    } else if let existing = model.tabs.first(where: { $0.codex && $0.sessionID == entry.id }) {
+      c = existing
+    } else {
+      guard !entry.id.isEmpty else { return }
+      c = Chat(.codex, entry.session, entry.cwd.isEmpty ? NSHomeDirectory() : entry.cwd)
+      model.register(c)
+    }
+    if let previous = model.chat, previous !== c, !previous.opened, !previous.sessionID.isEmpty,
+      !previous.running, previous.draft.isEmpty, previous.photos.isEmpty, previous.lines.isEmpty,
+      opened.contains(previous.id), model.alerts[previous.id] == nil
+    {
+      model.chat = c
+      model.dismiss(previous)
+    }
+    if let preview, preview.id == c.sessionID, preview.date == entry.updated, c.lines.isEmpty,
+      !c.opened
+    {
+      c.accept(preview.page)
+      self.preview = nil
+    }
+    hover(nil)
+    connectTask?.cancel()
+    if unread.contains(c.sessionID) { unread.remove(c.sessionID) }
+    opened.removeAll { $0 == c.id }
+    opened.append(c.id)
+    if c.opened && !suspended.contains(c.id) {
+      model.focus(c)
+      if stale.remove(c.sessionID) != nil { c.reconcile(force: true) }
+      if !c.ready && !c.rpc.connected && c.link == .normal { c.retryReading() }
+      return
+    }
+    if model.selected != c.engine { model.selected = c.engine }
+    if model.chat !== c { model.chat = c }
+    model.clearAlert(c)
+    model.scheduleSave()
+    connectTask = Task { [weak self, weak model] in
+      do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
+      guard let self, let model, model.chat === c, !c.ended else { return }
+      if self.suspended.remove(c.id) != nil { c.retryReading() } else { model.focus(c) }
+      self.retireIdle()
+    }
+  }
+  private func retireIdle() {
+    guard let model else { return }
+    let keep = Set(opened.suffix(3))
+    for c in model.tabs
+    where c.codex && c !== model.chat && !keep.contains(c.id)
+      && !c.running && c.ready && c.link == .normal && c.requests.isEmpty && !c.loadingOlder
+      && c.rpc.connected && !c.sessionID.isEmpty
+    {
+      c.rpc.close()
+      c.ready = false
+      suspended.insert(c.id)
+    }
+  }
+}

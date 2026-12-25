@@ -1,0 +1,283 @@
+import SwiftUI
+
+@main struct TimelineTest {
+  @MainActor static func main() async throws {
+    _ = NSApplication.shared
+    let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+    let m = Model()
+    m.storage = dir.appendingPathComponent("test.plist")
+    func sample(_ name: String) -> Chat {
+      let c = Chat(.agy, Session(id: name, title: name, cwd: "/tmp"), "/tmp")
+      c.ready = true
+      c.opened = true
+      for i in 0..<80 {
+        c.lines.append(Line(kind: .user, text: "\(name) · 测试对话  \(i)"))
+        c.lines.append(Line(kind: .tool, text: "abc", label: "工具"))
+        c.lines.append(
+          Line(
+            kind: .agent,
+            text: """
+              ### \(name) · 第 \(i) 轮
+              这一段用于验证切换时的 **首屏** 和滚动流畅度，支持 `Swift` 和 [链接](https://example.com)。
+
+              | 项目 | 状态 | 速度 |
+              | --- | --- | ---: |
+              | 渲染 | 正常 | 120 |
+              | 滚动 | 正常 | 90 |
+
+              ```swift
+              let value = \(i)
+              print(item.value)
+              ```
+
+              已完成第 \(i) 轮检查。
+              """))
+      }
+      m.register(c)
+      return c
+    }
+    let a = sample("ALPHA")
+    let b = sample("BETA")
+    let cold = Chat(.codex, Session(id: "fake", title: "新打开的会话", cwd: "/tmp"), "/tmp")
+    cold.opened = true
+    m.register(cold)
+    m.focus(cold)
+    let host = NSHostingView(
+      rootView: Desk(model: m).frame(width: 1110, height: 720).background(Color.white).environment(
+        \.colorScheme, .light))
+    let w = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1110, height: 720), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    w.contentView = host
+    w.alphaValue = 0
+    w.orderFront(nil)
+    func capture(_ name: String) throws {
+      host.layoutSubtreeIfNeeded()
+      let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+      host.cacheDisplay(in: host.bounds, to: rep)
+      try rep.representation(using: .png, properties: [:])!.write(
+        to: dir.appendingPathComponent(name + ".png"))
+    }
+    try await Task.sleep(for: .milliseconds(400))
+    try capture("cold")
+    var samples = [Double]()
+    for k in 0..<12 {
+      let start = DispatchTime.now().uptimeNanoseconds
+      m.focus(k % 2 == 0 ? a : b)
+      host.layoutSubtreeIfNeeded()
+      host.displayIfNeeded()
+      samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+      try await Task.sleep(for: .milliseconds(100))
+      if k == 1 { try capture("second") }
+    }
+    let warm = samples.dropFirst(2).sorted()
+    print("Switch ms", samples, "median", (warm[4] + warm[5]) / 2)
+    try capture("last")
+    #if !BASELINE
+      @MainActor func active(_ view: NSView) -> FeedScroll? {
+        if view.isHidden { return nil }
+        if let feed = view as? FeedScroll { return feed }
+        for child in view.subviews { if let feed = active(child) { return feed } }
+        return nil
+      }
+      func getFeed(_ c: Chat) -> FeedScroll {
+        host.layoutSubtreeIfNeeded()
+        let feed = active(host)!
+        precondition(feed.chat === c)
+        if !c.lines.isEmpty { precondition(!feed.visibleIDs.isEmpty) }
+        return feed
+      }
+      let feed = getFeed(b)
+      func click(_ point: NSPoint) {
+        for e in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+          w.sendEvent(
+            NSEvent.mouseEvent(
+              with: e, location: point, modifierFlags: [],
+              timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+              context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+      }
+      // Select a real identifier in the last visible code block. Quoting must
+      // append to this tab's draft without sending or leaking to another tab.
+      @MainActor func lastCode(_ view: NSView) -> SelectionView? {
+        if let view = view as? SelectionView, view.isCode, view.string.contains("let value = 79") {
+          return view
+        }
+        for child in view.subviews { if let match = lastCode(child) { return match } }
+        return nil
+      }
+      guard let codeView = lastCode(feed), let wrapper = feed.superview as? FeedContainer else {
+        exit(20)
+      }
+      let expected = (codeView.string as NSString).range(of: "value", options: .backwards)
+      let word = codeView.selectionRange(
+        forProposedRange: NSRange(location: expected.location + 2, length: 0),
+        granularity: .selectByWord)
+      precondition(word == expected)
+      b.draft = "保留草稿"
+      try await Task.sleep(for: .milliseconds(100))
+      w.makeFirstResponder(codeView)
+      codeView.setSelectedRange(word)
+      try await Task.sleep(for: .milliseconds(120))
+      guard let button = wrapper.accessory.bubble else { exit(21) }
+      click(button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil))
+      try await Task.sleep(for: .milliseconds(200))
+      precondition(b.draft == "保留草稿\n\n> value\n\n" && !b.running && a.draft.isEmpty)
+      precondition(
+        (w.firstResponder as? MessageView)?.chat === b && wrapper.accessory.bubble == nil)
+      print("PASS Comment quotes one identifier into the existing draft and restores focus")
+      b.draft = ""
+      try await Task.sleep(for: .milliseconds(120))
+      func move(_ f: FeedScroll, _ y: CGFloat) {
+        f.contentView.scroll(to: NSPoint(x: 0, y: max(0, min(f.maximum, y))))
+        f.reflectScrolledClipView(f.contentView)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        precondition(!f.visibleIDs.isEmpty)
+      }
+      print("start", feed.y, feed.maximum, feed.visibleIDs.count)
+      var frames = [Double]()
+      for i in 0..<60 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        move(feed, feed.y - (i % 3 == 2 ? 360 : 110))
+        frames.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+        try await Task.sleep(for: .milliseconds(18))
+        if i == 15 { try capture("scroll") }
+      }
+      print(
+        "60 scroll checks", frames.sorted()[30], frames.sorted()[56], frames.max()!, feed.y,
+        feed.maximum)
+      try capture("up")
+      guard let bookmark = feed.reading else { exit(11) }
+      m.focus(a)
+      try await Task.sleep(for: .milliseconds(150))
+      _ = getFeed(a)
+      let stamp = feed.stamp
+      for i in 1...18 {
+        b.lines.append(Line(kind: .agent, text: "切换期间后台生成的内容 " + String(i)))
+        try await Task.sleep(for: .milliseconds(20))
+        precondition(feed.stamp == stamp, "background transcript rendered")
+      }
+      b.lines.insert(
+        contentsOf: [Line(kind: .user, text: "加载的历史"), Line(kind: .agent, text: "此前的历史")], at: 0)
+      try await Task.sleep(for: .milliseconds(150))
+      m.focus(b)
+      try await Task.sleep(for: .milliseconds(200))
+      let restored = getFeed(b)
+      guard stamp != b.revision && restored.stamp == b.revision else {
+        print("stale feed", stamp, restored.stamp, b.revision)
+        exit(19)
+      }
+      print("PASS hidden feed stayed at", stamp, "then caught up to", b.revision)
+      print("restore", bookmark, restored.reading as Any)
+      guard restored.reading?.id == bookmark.id,
+        abs((restored.reading?.offset ?? 10000) - bookmark.offset) < 2
+      else { exit(12) }
+      try capture("restored")
+      let pt = restored.convert(
+        NSPoint(x: restored.bounds.midX, y: restored.bounds.maxY - restored.footer - 24), to: nil)
+      click(pt)
+      try await Task.sleep(for: .milliseconds(480))
+      print("jump", restored.y, restored.maximum)
+      try capture("jump")
+      if restored.reading != nil { exit(13) }
+      m.focus(cold)
+      try await Task.sleep(for: .milliseconds(80))
+      cold.lines = [
+        Line(kind: .user, text: "想学习 Swift"), Line(kind: .agent, text: "\n### 第一个标题\n\n这是文字。\n"),
+      ]
+      cold.ready = true
+      cold.running = true
+      try await Task.sleep(for: .milliseconds(200))
+      let f = getFeed(cold)
+      for i in 0..<50 {
+        cold.lines[1].text += "第 \(i) 行 **流式输出**，检查换行与滚动\n\n"
+        try await Task.sleep(for: .milliseconds(20))
+        precondition(!f.visibleIDs.isEmpty)
+      }
+      // Check the live feed before a phase change could mask a missed update.
+      for _ in 0..<50 {
+        if f.stamp == cold.revision && f.maximum > 0 && abs(f.y - f.maximum) < 2 { break }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      guard f.stamp == cold.revision, f.maximum > 0, abs(f.y - f.maximum) < 2 else {
+        print("stalled stream", f.stamp, cold.revision, f.y, f.maximum)
+        exit(24)
+      }
+      print("PASS live stream followed to bottom before completion", f.stamp)
+      cold.finish()
+      try await Task.sleep(for: .milliseconds(300))
+      print("after stream", f.y, f.maximum)
+      try capture("stream")
+      guard abs(f.maximum - f.y) < 2 else { exit(14) }
+      cold.running = true
+      cold.activeTurn = "fixture-turn"
+      cold.rpc.lost()
+      try await Task.sleep(for: .milliseconds(200))
+      precondition(cold.link == .reconnecting(1) && ReplyState.current(cold) == .unknown)
+      try capture("reconnecting")
+      cold.close()
+      // Exercise an actual tool disclosure, reflow after a width change and LRU eviction.
+      m.focus(a)
+      try await Task.sleep(for: .milliseconds(180))
+      let af = getFeed(a)
+      let beforeHeight = af.maximum
+      let tool = af.documentView!.subviews.first { view in
+        view.frame.midY > af.y + 62 && view.frame.midY < af.y + af.bounds.height - af.footer
+          && view.frame.height < 30
+          && view.frame.height > 10
+      }
+      if let tool {
+        click(tool.convert(NSPoint(x: 30, y: tool.bounds.midY), to: nil))
+        try await Task.sleep(for: .milliseconds(260))
+        try capture("tool")
+        print("tool expansion", beforeHeight, af.maximum)
+        if af.maximum <= beforeHeight { exit(15) }
+      } else {
+        exit(16)
+      }
+      move(af, af.maximum - 1750)
+      try await Task.sleep(for: .milliseconds(250))
+      let oldMark = af.reading!
+      let d = sample("DELTA")
+      let e = sample("EPSILON")
+      let g = sample("GAMMA")
+      for session in [d, e, g, a] {
+        m.focus(session)
+        try await Task.sleep(for: .milliseconds(300))
+        _ = getFeed(session)
+      }
+      let again = getFeed(a)
+      print("eviction", oldMark, again.reading as Any)
+      guard again.reading?.id == oldMark.id else { exit(17) }
+      host.rootView = Desk(model: m).frame(width: 920, height: 720).background(Color.white)
+        .environment(\.colorScheme, .light)
+      try await Task.sleep(for: .milliseconds(300))
+      let slim = getFeed(a)
+      print("resize", slim.reading as Any)
+      try capture("slim")
+      guard slim.reading?.id == oldMark.id else { exit(18) }
+      let image = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 768, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+        bytesPerRow: 0, bitsPerPixel: 0)!
+      let data = image.representation(using: .png, properties: [:])!
+      let thumbnail = await ThumbnailStore.decode(data, key: "fixture", pixels: 560)
+      precondition(
+        thumbnail != nil && thumbnail === ThumbnailStore.lookup("fixture")
+          && thumbnail!.size.width <= 560)
+      let code = (0..<300).map { "let x\($0) = 100 // comment" }.joined(separator: "\n")
+      let t = DispatchTime.now().uptimeNanoseconds
+      let body = RichReply.highlight(code)
+      let next = DispatchTime.now().uptimeNanoseconds
+      var check = 0
+      for _ in 0..<100 { check += RichReply.highlight(code).runs.count }
+      let done = DispatchTime.now().uptimeNanoseconds
+      precondition(check == body.runs.count * 100)
+      print("300 lines cold ms", Double(next - t) / 1e6, "warm mean ms", Double(done - next) / 1e8)
+      print("PASS timeline")
+    #endif
+
+    w.orderOut(nil)
+  }
+}

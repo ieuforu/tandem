@@ -1,0 +1,200 @@
+import SwiftUI
+
+#if LIVE
+  @testable import TandemCore
+#endif
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  var window: NSWindow!
+  let model = Model()
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    let menu = NSMenu()
+    let appItem = NSMenuItem()
+    let sub = NSMenu()
+    sub.addItem(
+      withTitle: "退出 Tandem", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    appItem.submenu = sub
+    menu.addItem(appItem)
+    let edit = NSMenuItem()
+    let editing = NSMenu(title: "编辑")
+    for (title, sel, key) in [
+      ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a"),
+    ] { editing.addItem(withTitle: title, action: NSSelectorFromString(sel), keyEquivalent: key) }
+    edit.submenu = editing
+    menu.addItem(edit)
+    NSApp.mainMenu = menu
+    window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.titlebarSeparatorStyle = .none
+    window.title = "Tandem"
+    window.contentMinSize = NSSize(width: 760, height: 480)
+    #if LIVE
+      Live.shared.start(window, model)
+    #else
+      window.contentView = NSHostingView(rootView: Desk(model: model))
+    #endif
+    window.delegate = self
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    #if LIVE
+      if !Live.shared.checking { model.start() }
+    #else
+      model.start()
+    #endif
+    #if DEBUG
+      if let dir = ProcessInfo.processInfo.environment["TANDEM_CHECK"] { Task { await check(dir) } }
+    #endif
+  }
+  func mayClose() -> Bool {
+    if model.tabs.contains(where: { $0.running }) {
+      let alert = NSAlert()
+      alert.messageText = "还有任务执行中，退出会断开连接。"
+      alert.addButton(withTitle: "取消")
+      alert.addButton(withTitle: "退出")
+      guard alert.runModal() == .alertSecondButtonReturn else { return false }
+    }
+    guard model.save() else {
+      let a = NSAlert()
+      a.messageText = "草稿保存失败，已取消退出"
+      a.runModal()
+      return false
+    }
+    model.tabs.forEach { $0.close() }
+    return true
+  }
+  func applicationDidBecomeActive(_ notification: Notification) {
+    if let c = model.chat {
+      model.clearAlert(c)
+      c.reconcile()
+    }
+  }
+  func windowShouldClose(_ sender: NSWindow) -> Bool { mayClose() }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    mayClose() ? .terminateNow : .terminateCancel
+  }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  #if DEBUG
+    func check(_ dir: String) async {
+      let view = window.contentView!
+      func capture(_ name: String) {
+        view.layoutSubtreeIfNeeded()
+        let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try! rep.representation(using: .png, properties: [:])!.write(
+          to: URL(fileURLWithPath: dir + "/" + name + ".png"))
+      }
+      try? await Task.sleep(for: .milliseconds(400))
+      capture("codex")
+      do {
+        for engine in Engine.allCases {
+          let response: [String: Any] =
+            engine == .agy
+            ? [
+              "sessions": [
+                [
+                  "sessionId": "demo", "title": "示例 · 流式渲染", "cwd": "/Demo/Workspace",
+                  "updatedAt": "2026-12-25T01:23:00Z",
+                ]
+              ]
+            ]
+            : [
+              "data": [
+                [
+                  "id": "demo", "preview": "示例 · 流式渲染", "cwd": "/Demo/Workspace",
+                  "updatedAt": 1_798_161_780,
+                ]
+              ]
+            ]
+          let items = try Bridge.parse(engine, reply: response)
+          guard items.count == 1, items.first?.id == "demo", items.first?.updated != nil else {
+            exit(4)
+          }
+          model.snapshots[engine] = Snapshot(info: "fixture", canList: true, sessions: items)
+        }
+      } catch { exit(5) }
+      let items = model.snapshots[.codex]!.sessions!
+      for (q, count) in [("流式", 1), ("workspace", 1), ("not-a-match", 0), ("", 1)] {
+        guard
+          items.filter({
+            q.isEmpty || $0.title.localizedCaseInsensitiveContains(q)
+              || $0.cwd.localizedCaseInsensitiveContains(q)
+          }).count == count
+        else { exit(6) }
+      }
+      print("fixture parsing + search OK")
+      try? await Task.sleep(for: .milliseconds(350))
+      capture("fixture")
+      model.selected = .codex
+      let sim = Chat(
+        .codex, Session(id: "ui-fixture", title: "Tandem · 会话测试", cwd: dir, updated: nil), dir)
+      model.chat = sim
+      sim.lines = [
+        Line(kind: .user, text: "怎么在 Swift 里显示一段消息？"),
+        Line(kind: .tool, text: "swift --version", label: "终端 · completed"),
+        Line(
+          kind: .agent,
+          text:
+            "## 显示消息\n使用 **Text** 可以展示字符串，开启 `textSelection` 后就能复制。\n```swift\nlet message = \"Hello, Tandem\"\nText(message).textSelection(.enabled)\n```"
+        ),
+      ]
+      try? await Task.sleep(for: .milliseconds(500))
+      let probe = Chat(.codex, nil, dir)
+      await probe.open()
+      print("config", probe.selected, probe.effort, probe.choice?.levels ?? [])
+      sim.choices = probe.choices
+      sim.select(probe.selected, preferred: probe.effort)
+      probe.close()
+      guard let editor = window.firstResponder as? MessageView else {
+        print("no focus")
+        exit(9)
+      }
+      let board = NSPasteboard.withUniqueName()
+      board.writeObjects([NSImage(contentsOfFile: dir + "/fixture.png")!])
+      guard editor.attach(board), sim.photos.count == 1,
+        sim.payload("", sim.photos).first?.str("url").hasPrefix("data:image/png;base64,") == true
+      else { exit(10) }
+      board.releaseGlobally()
+      var sent = false
+      editor.send = { sent = true }
+      for flags: NSEvent.ModifierFlags in [.shift, []] {
+        editor.keyDown(
+          with: NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r",
+            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
+        guard sent == flags.isEmpty, sim.draft == "\n" else { exit(11) }
+      }
+      sim.draft = "这张图里有什么？"
+      try? await Task.sleep(for: .milliseconds(400))
+      capture("chat")
+      sim.running = true
+      sim.event(
+        "item/commandExecution/requestApproval",
+        ["command": "swift --version", "threadId": sim.sessionID], 123)
+      guard sim.requests.count == 1 else { exit(7) }
+      try? await Task.sleep(for: .milliseconds(250))
+      capture("approval")
+      sim.respond(sim.requests[0], allow: false)
+      sim.stop()
+      sim.event(
+        "turn/completed", ["turn": ["status": "interrupted"], "threadId": sim.sessionID], nil)
+      guard sim.requests.isEmpty && !sim.running && !sim.stopping else { exit(8) }
+      sim.close()
+      print("chat render, approval and interrupt state OK")
+      NSApp.terminate(nil)
+    }
+  #endif
+}
+@main struct Main {
+  @MainActor static func main() {
+    signal(SIGPIPE, SIG_IGN)
+    let app = NSApplication.shared
+    let delegate = Delegate()
+    app.setActivationPolicy(.regular)
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+  }
+}

@@ -1,0 +1,471 @@
+import SwiftUI
+
+#if LIVE
+  @testable import TandemCore
+#endif
+
+extension Line {
+  // Only an entire agent message can be a completion marker. Never interpret
+  // a quoted example, a code block, user input or tool output as UI metadata.
+  var browserCompletionTitle: String? {
+    guard kind == .agent, text.hasPrefix("::browser-complete{"),
+      let match = text.wholeMatch(of: /::browser-complete\{title="([^"\r\n]+)"\}\s*/)
+    else { return nil }
+    return String(match.1)
+  }
+
+  var activityKind: ToolActivity.Kind { activity?.kind ?? .other }
+  var activityTurn: Substring? {
+    guard let slash = id.firstIndex(of: "/") else { return nil }
+    return id[..<slash]
+  }
+  var activityIcon: String {
+    switch activityKind {
+    case .image: return "photo.on.rectangle"
+    case .web: return "globe"
+    case .edit: return "square.and.pencil"
+    case .plan: return "checklist"
+    case .shell:
+      switch activity?.actions.first {
+      case .read: return "doc.text"
+      case .search: return "magnifyingglass"
+      case .list: return "folder"
+      default: return "terminal"
+      }
+    case .other: return "wrench.and.screwdriver"
+    }
+  }
+  // Display just a familiar executable, never arguments, environment
+  // variables or a guessed description of an opaque script.
+  private var commandTitle: String {
+    var prefix = text.prefix(192)[...]
+    for wrapper in ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c "]
+    where prefix.hasPrefix(wrapper) {
+      prefix = prefix.dropFirst(wrapper.count)
+      if prefix.first == "\"" || prefix.first == "'" { prefix = prefix.dropFirst() }
+      break
+    }
+    let head = prefix.prefix { !$0.isWhitespace && $0 != "'" && $0 != "\"" }
+    let name = (String(head) as NSString).lastPathComponent
+    switch name {
+    case "swiftc", "swift", "xcodebuild", "xcrun", "git", "rg", "node", "npm", "pnpm", "bun",
+      "python3", "go", "cargo", "make", "cmake", "pytest", "sips", "bash", "zsh":
+      return "运行 " + name
+    default: return "执行命令"
+    }
+  }
+  var activityTitle: String {
+    guard let a = activity else { return label.isEmpty ? "工具调用" : label }
+    func name(_ path: String) -> String {
+      path.isEmpty ? "" : " " + (path as NSString).lastPathComponent
+    }
+    switch a.kind {
+    case .shell:
+      switch a.actions.first {
+      case .read(let path): return "读取" + (path.isEmpty ? "文件" : name(path))
+      case .list(let path): return "列出目录" + name(path)
+      case .search(let query):
+        return query.isEmpty ? "搜索文件" : "搜索 “" + String(query.prefix(64)) + "”"
+      default: return commandTitle
+      }
+    case .web: return a.title.isEmpty ? "搜索网页" : "搜索网页 “" + String(a.title.prefix(60)) + "”"
+    case .plan: return "更新计划"
+    case .image: return "查看图片" + name(a.paths.first ?? "")
+    case .edit:
+      if a.paths.count == 1 { return "修改" + name(a.paths[0]) }
+      return a.paths.isEmpty ? "修改文件" : "修改 \(a.paths.count) 个文件"
+    case .other: return a.title.isEmpty ? "调用工具" : a.title
+    }
+  }
+}
+
+// Only completed actions contribute to success totals. A compound shell
+// command can report several reads, searches and an opaque remainder.
+struct ActivityDigest {
+  let title: String
+  let icon: String
+  var live: String?
+  var failures = 0
+  var declined = 0
+  var unresolved = 0
+  var images: [ViewedImageSource] = []
+  var additions = 0
+  var deletions = 0
+  init(_ records: [Line], running: Bool) {
+    let kind = records.first?.activityKind ?? .other
+    var paths = Set<String>()
+    var edited = Set<String>()
+    var unnamedReads = 0
+    var searches = 0
+    var lists = 0
+    var commands = 0
+    var done = 0
+    var unknown = 0
+    var active = [Line]()
+    for record in records {
+      guard let item = record.activity else {
+        unknown += 1
+        continue
+      }
+      switch item.state {
+      case .failed: failures += 1
+      case .declined: declined += 1
+      case .active: if running { active.append(record) } else { unresolved += 1 }
+      case .unspecified: unknown += 1
+      case .done:
+        done += 1
+        if item.kind == .image {
+          images.append(
+            contentsOf: item.paths.map { ViewedImageSource(itemID: record.id, path: $0) })
+        }
+        if item.kind == .edit {
+          edited.formUnion(item.paths)
+          additions += item.additions
+          deletions += item.deletions
+        }
+        for action in item.actions {
+          switch action {
+          case .read(let path): if path.isEmpty { unnamedReads += 1 } else { paths.insert(path) }
+          case .search: searches += 1
+          case .list: lists += 1
+          case .command: commands += 1
+          }
+        }
+      }
+    }
+    if let last = active.last {
+      let action = last.activity?.title == "cua_repl · js" ? "操作界面" : last.activityTitle
+      live = "正在" + action + (active.count > 1 ? " 等 \(active.count) 项" : "") + "…"
+    }
+    var parts = [String]()
+    switch kind {
+    case .shell:
+      let reads = paths.count + unnamedReads
+      if reads > 0 { parts.append("读取了 \(reads) 个文件") }
+      if searches > 0 { parts.append("搜索了 \(searches) 次") }
+      if lists > 0 { parts.append("浏览目录 \(lists) 次") }
+      if commands > 0 { parts.append("执行了 \(commands) 条命令") }
+      icon = reads + searches + lists > 0 ? "book" : "terminal"
+    case .image:
+      if done > 0 { parts.append("查看了 \(done) 张图片") }
+      icon = "photo.on.rectangle"
+    case .edit:
+      if !edited.isEmpty {
+        parts.append("修改了 \(edited.count) 个文件")
+      } else if done > 0 {
+        parts.append("完成了 \(done) 次文件变更")
+      }
+      icon = "square.and.pencil"
+    case .web:
+      if done > 0 { parts.append("搜索了 \(done) 次网页") }
+      icon = "globe"
+    case .plan:
+      if done > 0 { parts.append("已更新计划") }
+      icon = "checklist"
+    case .other:
+      if done > 0 {
+        parts.append(
+          done == 1 && records.count == 1 ? records[0].activityTitle : "完成了 \(done) 次工具调用")
+      }
+      icon = records.first?.activityIcon ?? "wrench.and.screwdriver"
+    }
+    if unknown > 0 {
+      parts.append(kind == .image ? "\(unknown) 次图片查看" : "\(unknown) 次工具调用")
+    }
+    if parts.isEmpty && live == nil {
+      parts.append(records.count == 1 ? records[0].activityTitle : "\(records.count) 次工具调用")
+    }
+    title = parts.joined(separator: "，")
+  }
+}
+
+// Only a completed imageView gets this resolver. Markdown and project
+// navigation continue to use ProjectReader with the workspace root alone.
+struct ViewedImageSource: Hashable, Sendable {
+  let itemID: String
+  let path: String
+
+  enum Failure: String, Error {
+    case outside = "超出预览范围"
+    case missing = "文件不可用"
+    case large = "图片过大"
+    case invalid = "图片无法解码"
+  }
+
+  func key(_ project: String) -> String {
+    ["activity", project, itemID, path].joined(separator: "\0")
+  }
+
+  func read(project: String, temporary: URL = FileManager.default.temporaryDirectory) throws -> Data
+  {
+    let name: String
+    if let url = URL(string: path), url.scheme != nil {
+      guard url.isFileURL, url.host?.isEmpty != false else { throw Failure.outside }
+      name = url.path
+    } else {
+      name = path
+    }
+    guard !name.isEmpty, !name.contains("\0"),
+      Picture.extensions.contains((name as NSString).pathExtension.lowercased())
+    else { throw Failure.invalid }
+    let workspace =
+      project.isEmpty
+      ? nil : ProjectReader.local(name, root: URL(fileURLWithPath: project, isDirectory: true))
+    let file: URL
+    if let workspace {
+      file = workspace
+    } else if (name as NSString).isAbsolutePath, temporary.path != "/",
+      let temp = ProjectReader.local(name, root: temporary)
+    {
+      file = temp
+    } else {
+      throw Failure.outside
+    }
+    guard Picture.extensions.contains(file.pathExtension.lowercased()) else {
+      throw Failure.invalid
+    }
+    let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+    guard fd >= 0 else { throw Failure.missing }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+      workspace != nil || info.st_uid == getuid()
+    else { throw Failure.missing }
+    let limit = 32_000_000
+    guard info.st_size < limit else { throw Failure.large }
+    guard let data = try? handle.read(upToCount: Int(info.st_size)), data.count == info.st_size
+    else {
+      throw Failure.missing
+    }
+    return data
+  }
+
+  @MainActor func load(project: String) async throws -> NSImage {
+    // Preserve a bounded preview for this tool call if its temp file is
+    // removed. A later call reusing the same path gets its own snapshot.
+    let key = key(project)
+    if let cached = ThumbnailStore.lookup(key) { return cached }
+    let bytes = try await Task.detached(priority: .utility) {
+      try read(project: project)
+    }.value
+    try Task.checkCancellation()
+    guard let image = await ThumbnailStore.decode(bytes, key: key, pixels: 1440) else {
+      throw Failure.invalid
+    }
+    return image
+  }
+}
+
+private struct ViewedImage: View {
+  let source: ViewedImageSource
+  let project: String
+  @State private var image: NSImage?
+  @State private var failure: ViewedImageSource.Failure?
+  @State private var attempt = 0
+  @State private var preview = false
+  var body: some View {
+    let name = (source.path as NSString).lastPathComponent
+    Button {
+      if image != nil {
+        preview = true
+      } else {
+        failure = nil
+        attempt += 1
+      }
+    } label: {
+      ZStack {
+        RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.035))
+        if let image {
+          Image(nsImage: image).resizable().scaledToFit()
+        } else if let failure {
+          VStack(spacing: 4) {
+            Image(systemName: "arrow.clockwise")
+            Text(failure.rawValue)
+            Text(verbatim: name).lineLimit(1).truncationMode(.middle)
+          }.font(.caption2).padding(5).foregroundStyle(.secondary)
+        } else {
+          ProgressView().controlSize(.small)
+        }
+      }.frame(width: 94, height: 78).clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.10)))
+        .contentShape(Rectangle())
+    }.buttonStyle(.plain).disabled(image == nil && failure == nil)
+      .accessibilityLabel((failure == nil ? "查看图片 " : "重试加载图片 ") + name)
+      .help((failure.map { $0.rawValue + "，点按重试 · " } ?? "") + source.path)
+      .task(id: attempt) {
+        guard image == nil else { return }
+        do {
+          let result = try await source.load(project: project)
+          guard !Task.isCancelled else { return }
+          failure = nil
+          image = result
+        } catch {
+          if !Task.isCancelled { failure = error as? ViewedImageSource.Failure ?? .invalid }
+        }
+      }
+      .sheet(isPresented: $preview) {
+        VStack {
+          HStack {
+            Text(verbatim: name).fontWeight(.medium).lineLimit(1)
+            Spacer()
+            Button("关闭") { preview = false }.keyboardShortcut(.cancelAction)
+          }
+          if let image { Image(nsImage: image).resizable().scaledToFit() }
+        }.padding(16).frame(width: 720, height: 480)
+      }
+  }
+}
+
+struct ActivityStatus: View {
+  let activity: ToolActivity?
+  let running: Bool
+  @ViewBuilder var body: some View {
+    switch activity?.state {
+    case .failed: Text(activity?.exitCode.map { "失败 · 退出码 \($0)" } ?? "失败").foregroundStyle(.red)
+    case .declined: Text("未执行").foregroundStyle(.orange)
+    case .done: Image(systemName: "checkmark").font(.caption2).accessibilityLabel("完成")
+    case .active: Text(running ? "执行中" : "结果未确认")
+    default: EmptyView()
+    }
+  }
+}
+
+@MainActor final class RowMemory {
+  var expanded = Set<String>()
+  var collapsed = Set<String>()
+  var details = Set<String>()
+  var heights = [String: CGFloat]()
+  var width: CGFloat = 0
+}
+struct ActivityDetail: View {
+  let memory: RowMemory
+  init(row: Line, running: Bool, memory: RowMemory) {
+    self.row = row
+    self.running = running
+    self.memory = memory
+    _open = State(initialValue: memory.details.contains(row.id))
+  }
+  let row: Line
+  let running: Bool
+  @State private var open = false
+  var body: some View {
+    let a = row.activity
+    VStack(alignment: .leading, spacing: 5) {
+      Button {
+        open.toggle()
+        if open { memory.details.insert(row.id) } else { memory.details.remove(row.id) }
+      } label: {
+        HStack(spacing: 7) {
+          Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption2).frame(
+            width: 10)
+          Image(systemName: row.activityIcon).frame(width: 15)
+          Text(row.activityTitle).lineLimit(1).truncationMode(.middle)
+          if let ms = a?.durationMs, ms >= 0 {
+            Text(ms < 1000 ? "\(ms) ms" : String(format: "%.1f s", Double(ms) / 1000)).font(
+              .caption
+            ).monospacedDigit()
+          }
+          ActivityStatus(activity: a, running: running)
+        }.font(.system(size: 13)).foregroundStyle(.secondary).contentShape(Rectangle())
+      }.buttonStyle(.plain)
+      if open {
+        ScrollView([.horizontal, .vertical]) {
+          Text(verbatim: row.text.isEmpty ? "暂无输出" : row.text)
+            .font(.system(size: 12, design: .monospaced)).textSelection(.enabled).fixedSize()
+        }.hoverScroll().frame(maxWidth: .infinity, maxHeight: 196, alignment: .leading).padding(10)
+          .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+      }
+    }
+  }
+}
+
+struct WorkSummary: View {
+  let memory: RowMemory
+  init(group: RunGroup, duration: Int?, project: String, memory: RowMemory) {
+    self.group = group
+    self.duration = duration
+    self.project = project
+    self.memory = memory
+    _expanded = State(initialValue: memory.expanded.contains(group.id))
+    _showImages = State(initialValue: !memory.collapsed.contains(group.id))
+  }
+  let group: RunGroup
+  let duration: Int?
+  let project: String
+  @State private var expanded = false
+  @State private var showImages = true
+  var body: some View {
+    let digest = ActivityDigest(group.rows, running: group.live)
+    let gallery = !digest.images.isEmpty
+    let open = gallery ? showImages : expanded
+    VStack(alignment: .leading, spacing: 10) {
+      Button {
+        if gallery {
+          showImages.toggle()
+          if showImages {
+            memory.collapsed.remove(group.id)
+          } else {
+            memory.collapsed.insert(group.id)
+          }
+        } else {
+          expanded.toggle()
+          if expanded { memory.expanded.insert(group.id) } else { memory.expanded.remove(group.id) }
+        }
+      } label: {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+          Image(systemName: digest.icon).font(.system(size: 12))
+          if !digest.title.isEmpty {
+            Text(digest.title).fixedSize(horizontal: false, vertical: true)
+          }
+          if digest.additions > 0 || digest.deletions > 0 {
+            Text("+\(digest.additions)").foregroundStyle(.green).monospacedDigit()
+            Text("−\(digest.deletions)").foregroundStyle(.red).monospacedDigit()
+          }
+          if digest.failures > 0 {
+            Label("\(digest.failures) 次失败", systemImage: "exclamationmark.circle").foregroundStyle(
+              .red)
+          }
+          if digest.declined > 0 { Text("\(digest.declined) 次未执行").foregroundStyle(.orange) }
+          if digest.unresolved > 0 { Text("\(digest.unresolved) 项结果未确认") }
+          if digest.title.isEmpty, let live = digest.live {
+            ProgressView().controlSize(.mini)
+            Text(live).lineLimit(1).truncationMode(.middle)
+          }
+          Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+            .rotationEffect(.degrees(open ? 90 : 0))
+          if let duration {
+            Text(duration >= 60 ? "本轮 \(duration/60) 分 \(duration%60) 秒" : "本轮 \(duration) 秒")
+              .font(.caption).foregroundStyle(.tertiary).lineLimit(1)
+          }
+        }.font(.system(size: 14)).foregroundStyle(.secondary).contentShape(Rectangle())
+      }.buttonStyle(.plain)
+      if !digest.title.isEmpty, let live = digest.live {
+        HStack(spacing: 7) {
+          ProgressView().controlSize(.mini)
+          Text(live).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
+            .truncationMode(.middle)
+        }
+      }
+      if gallery && showImages {
+        ScrollView(.horizontal) {
+          LazyHStack(spacing: 7) {
+            ForEach(digest.images, id: \.self) { source in
+              ViewedImage(source: source, project: project).id(source.key(project))
+            }
+          }.padding(.vertical, 1)
+        }.scrollIndicators(.hidden).frame(height: 80).padding(.leading, 15)
+          .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 1) }
+      }
+      if (expanded && !gallery)
+        || (gallery && showImages && (digest.failures + digest.unresolved + digest.declined > 0))
+      {
+        VStack(alignment: .leading, spacing: 10) {
+          ForEach(group.rows) { row in ActivityDetail(row: row, running: group.live, memory: memory)
+          }
+        }.padding(.leading, 15)
+          .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 1) }
+      }
+    }
+  }
+}

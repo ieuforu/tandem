@@ -1,0 +1,212 @@
+import SwiftUI
+
+@main struct SessionTests {
+  @MainActor static func main() async throws {
+    _ = NSApplication.shared
+    let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+    let home = dir.appendingPathComponent("home." + UUID().uuidString)
+    let folder = home.appendingPathComponent("sessions/2026/12/25")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    precondition(setenv("CODEX_HOME", home.path, 1) == 0)
+    precondition(ProcessInfo.processInfo.environment["CODEX_HOME"] == home.path)
+    let domain = UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let model = Model()
+    model.storage = home.appendingPathComponent("test.plist")
+    let id = "019b5e88-5123-751b-8de8-123456789012"
+    let timestamp = "2026-12-25T10:00:00.000Z"
+    let fixture: [(String, JSON)] = [
+      (
+        "session_meta",
+        [
+          "id": id, "timestamp": timestamp, "cwd": "/tmp", "originator": "codex_cli_rs",
+          "cli_version": "0.130.0", "source": "cli", "model_provider": "openai",
+        ]
+      ),
+      (
+        "response_item",
+        [
+          "type": "message", "role": "user",
+          "content": [["type": "input_text", "text": "original"]],
+        ]
+      ),
+      (
+        "event_msg",
+        [
+          "type": "user_message", "message": "original", "images": [], "local_images": [],
+          "text_elements": [],
+        ]
+      ),
+    ]
+    var data = Data()
+    for (type, payload) in fixture {
+      data.append(
+        try JSONSerialization.data(withJSONObject: [
+          "timestamp": timestamp, "type": type, "payload": payload,
+        ]))
+      data.append(10)
+    }
+    try data.write(
+      to: folder.appendingPathComponent("rollout-2026-12-25T10-00-00-" + id + ".jsonl"))
+    let row = Session(id: id, title: "original", cwd: "/tmp")
+    for engine in [Engine.agy, .codex] {
+      let s = Sessions(defaults: defaults)
+      model.selected = engine
+      model.snapshots[engine] = Snapshot(info: "", canList: true, sessions: [row])
+      let tab = Chat(engine, row, row.cwd)
+      model.register(tab)
+      let rename = Sessions.Selection(engine: engine, operation: .rename, row: row)
+      await s.apply(rename, row: row, name: "  研究笔记  ", model: model)
+      print(engine, "rename", s.failure ?? tab.title)
+      guard tab.title == "研究笔记" else { exit(1) }
+      let archive = Sessions.Selection(engine: engine, operation: .archive, row: row)
+      tab.draft = "draft"
+      await s.apply(archive, row: row, model: model)
+      precondition(s.failure != nil && model.tabs.count == 1)
+      tab.draft = ""
+      tab.running = true
+      await s.apply(archive, row: row, model: model)
+      precondition(s.failure != nil && model.tabs.count == 1)
+      tab.running = false
+      await s.apply(archive, row: row, model: model)
+      print(engine, "archive", s.failure ?? "ok")
+      guard model.tabs.isEmpty else { exit(2) }
+      let restored = Sessions(defaults: defaults)
+      await restored.load(engine)
+      print(
+        engine, "library", restored.failure ?? String(describing: restored.archived.map(\.title)))
+      guard let saved = restored.archived.first, saved.title == "研究笔记", saved.id == id else {
+        exit(3)
+      }
+      let library = Sessions.Selection(engine: engine, operation: .library)
+      let host = NSHostingView(
+        rootView: SessionSheet(item: library, sessions: restored, model: model).background(
+          Color.white))
+      let w = NSWindow(
+        contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless,
+        backing: .buffered, defer: false)
+      w.contentView = host
+      w.alphaValue = 0
+      w.orderFront(nil)
+      try await Task.sleep(for: .milliseconds(800))
+      host.layoutSubtreeIfNeeded()
+      let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+      host.cacheDisplay(in: host.bounds, to: rep)
+      try rep.representation(using: .png, properties: [:])!.write(
+        to: dir.appendingPathComponent(engine.command + ".png"))
+      for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        w.sendEvent(
+          NSEvent.mouseEvent(
+            with: t, location: NSPoint(x: 484, y: host.bounds.height - (engine == .agy ? 118 : 87)),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        )
+      }
+      try await Task.sleep(for: .milliseconds(900))
+      print(engine, "restore", restored.failure ?? String(restored.archived.count))
+      guard restored.archived.isEmpty,
+        model.snapshots[engine]?.sessions?.first?.title == saved.title
+      else { exit(4) }
+      await restored.load(engine)
+      precondition(restored.archived.isEmpty && restored.failure == nil)
+      if engine == .agy {
+        precondition(
+          Sessions(defaults: defaults).visible([row], engine).first?.title == saved.title)
+      } else {
+        let rpc = RPC()
+        try await rpc.connect(.codex, cwd: "/tmp")
+        let result = try await rpc.call("thread/list", ["currentAccountOnly": true, "limit": 50])
+        rpc.close()
+        let rows = try Bridge.parse(.codex, reply: result)
+        print("refresh", rows.map(\.title))
+        guard rows.first?.title == saved.title else { exit(5) }
+      }
+      w.orderOut(nil)
+    }
+    // Use a second, stock codex app-server against the same isolated home.
+    // No auth files, real threads, model requests or user clipboard involved.
+    let recent = RecentStore()
+    recent.start(model, network: true)
+    defer { recent.stop() }
+    func waitFor(_ name: String, _ test: () -> Bool) async throws {
+      for _ in 0..<200 {
+        if test() {
+          print("PASS", name)
+          return
+        }
+        try await Task.sleep(for: .milliseconds(50))
+      }
+      print("FAIL", name, recent.rows.count, recent.failure ?? "")
+      exit(9)
+    }
+    try await waitFor("initial thread/list") {
+      recent.rows.contains { $0.id == id } && !recent.loading
+    }
+    let peer = RPC()
+    try await peer.connect(.codex, cwd: "/tmp")
+    let changed = Date()
+    _ = try await peer.call("thread/name/set", ["threadId": id, "name": "来自另一进程"])
+    try await waitFor("cross-process rename") {
+      recent.rows.contains { $0.id == id && $0.title == "来自另一进程" }
+    }
+    print("rename delay", Date().timeIntervalSince(changed))
+    _ = try await peer.call("thread/archive", ["threadId": id])
+    recent.check(active: true)
+    try await waitFor("cross-process archive") { !recent.rows.contains { $0.id == id } }
+    _ = try await peer.call("thread/unarchive", ["threadId": id])
+    recent.restart()
+    try await waitFor("reattach restores archived row") {
+      recent.rows.contains { $0.id == id } && !recent.loading
+    }
+    peer.close()
+    let first = RecentStore.identity([
+      "userId": "fake-user", "workspaceRouting": ["chatgptAccountId": "A"],
+    ])
+    let second = RecentStore.identity([
+      "userId": "fake-user", "workspaceRouting": ["chatgptAccountId": "B"],
+    ])
+    precondition(!first.isEmpty && first != second && RecentStore.identity([:]).isEmpty)
+    print("PASS account and workspace separation")
+    let ranking = RecentStore()
+    var a = RecentEntry(
+      Session(id: "A", title: "A", cwd: "/tmp", updated: Date(timeIntervalSince1970: 10)),
+      status: "active")
+    let b = RecentEntry(
+      Session(id: "B", title: "B", cwd: "/tmp", updated: Date(timeIntervalSince1970: 20)))
+    ranking.merge([b, a], more: false)
+    a.updated = Date(timeIntervalSince1970: 30)
+    a.status = "waitingOnApproval"
+    ranking.merge([a, b], more: false)
+    precondition(
+      ranking.rows.map(\.id) == ["B", "A"] && ranking.rows.last?.status == "waitingOnApproval")
+    a.status = "idle"
+    ranking.merge([a, b], more: false)
+    precondition(ranking.rows.map(\.id) == ["A", "B"])
+    print("PASS stable ordering during stream and approval")
+    recent.stop()
+    let many = dir.appendingPathComponent("many")
+    let bulk = many.appendingPathComponent("sessions/2026/12/25")
+    try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: true)
+    for i in 0..<53 {
+      let sid = UUID().uuidString.lowercased()
+      let raw = String(decoding: data, as: UTF8.self).replacingOccurrences(of: id, with: sid)
+        .replacingOccurrences(of: "original", with: "sample-\(i)")
+      try Data(raw.utf8).write(
+        to: bulk.appendingPathComponent("rollout-2026-12-25T10-00-00-" + sid + ".jsonl"))
+    }
+    precondition(setenv("CODEX_HOME", many.path, 1) == 0)
+    let list = RecentStore()
+    list.start(model, network: true)
+    defer { list.stop() }
+    try await waitFor("50 rows, server cursor") {
+      list.rows.count == 50 && !list.loading && !list.cursor.isEmpty
+    }
+    list.refresh(more: true)
+    try await waitFor("53 unique rows") { Set(list.rows.map(\.id)).count == 53 && !list.loading }
+    list.refresh()
+    try await waitFor("older page retained after refresh") {
+      list.rows.count == 53 && !list.loading && list.cursor.isEmpty
+    }
+  }
+}

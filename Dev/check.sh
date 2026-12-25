@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+developer="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+compiler="$developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+sdk="$developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+export TMPDIR="$PWD/.live/check/tmp/"
+export CLANG_MODULE_CACHE_PATH="$PWD/.live/check/modules"
+mkdir -p "$TMPDIR" "$CLANG_MODULE_CACHE_PATH"
+flags=(-swift-version 6 -sdk "$sdk" -module-cache-path "$CLANG_MODULE_CACHE_PATH")
+for script in build.sh dev.sh Dev/*.sh; do bash -n "$script"; done
+"$compiler" "${flags[@]}" -parse Sources/*.swift
+"$compiler" "${flags[@]}" -D LIVE -parse Sources/*.swift Dev/Factory.swift Dev/Live.swift
+for test in Tests/*.swift; do "$compiler" "${flags[@]}" -parse "$test"; done
+echo "脚本及 Swift 语法检查通过"
+"$compiler" "${flags[@]}" -typecheck Sources/{Model,Features,Chat,Attachment,Bridge,RPC,Usage,Runtime,Activity}.swift
+echo "核心模块类型检查通过。未运行界面测试或发送模型请求。"
