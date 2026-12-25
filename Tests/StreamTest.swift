@@ -2,7 +2,31 @@ import SwiftUI
 
 // Measures synchronous event ingestion through FeedScroll.update, not display FPS.
 @main struct StreamTest {
+  static func checkDeferral() {
+    var deferred = false
+    func step(_ distance: Double, following: Bool = false, expect: Bool) {
+      deferred = StreamViewport.shouldDefer(
+        distanceBelow: distance, following: following, deferred: deferred)
+      precondition(deferred == expect, "unexpected deferral at \(distance) pt")
+    }
+    for _ in 0..<3 {
+      for _ in 0..<10 { step(120, expect: false) }
+      step(160, expect: false)
+      step(161, expect: true)
+      for _ in 0..<10 { step(120, expect: true) }
+      step(81, expect: true)
+      step(80, expect: false)
+      step(0, expect: false)
+    }
+    step(999, expect: true)
+    step(999, following: true, expect: false)
+    step(999, following: true, expect: false)
+    step(120, expect: false)
+    print("PASS stable deferral across stationary batches, threshold crossings and bottom follow")
+  }
+
   @MainActor static func main() async throws {
+    checkDeferral()
     let app = NSApplication.shared
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
@@ -154,9 +178,6 @@ import SwiftUI
     chat.upsert(Line(id: "t/before", kind: .agent, text: "trigger"))
     update()
     precondition(f.mergesDuringCommit > merges && f.renderedText(for: "t/next") == "nested")
-    precondition(!StreamViewport.shouldDefer(distanceBelow: 120, following: false, deferred: true))
-    precondition(StreamViewport.shouldDefer(distanceBelow: 120, following: false, deferred: false))
-    precondition(!StreamViewport.shouldDefer(distanceBelow: 999, following: true, deferred: true))
     // Offscreen deltas followed by a correction must converge even without scrolling back.
     f.contentView.scroll(to: NSPoint(x: 0, y: f.maximum - 2300))
     f.reflectScrolledClipView(f.contentView)
@@ -167,6 +188,25 @@ import SwiftUI
     update()
     precondition(f.deferredThrough == nil && f.renderedText(for: "t/next") == "corrected")
     print("PASS nested transactions and correction during freeze")
+    // The shelf can hide this feed between a jump request and its SwiftUI
+    // update. A jump has no transcript revision of its own.
+    let revision = chat.revision
+    guard let beforeHide = f.reading else { preconditionFailure("missing reading anchor") }
+    for jump in [0, 1] {
+      f.isHidden = true
+      f.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .working,
+        jump: jump, footer: f.footer, follow: .constant(false))) { _ in }
+      precondition(f.reading?.id == beforeHide.id)
+      f.isHidden = false
+      f.resumeDisplay()
+      precondition(f.stamp == revision && chat.revision == revision)
+      if jump == 0 {
+        precondition(f.reading?.id == beforeHide.id && abs((f.reading?.offset ?? .infinity) - beforeHide.offset) < 1)
+      } else {
+        precondition(f.reading == nil && abs(f.y - f.maximum) < 1 && !f.visibleIDs.isEmpty)
+      }
+    }
+    print("PASS hidden feed preserves anchor until a same-revision jump")
     var blocks = ReplySlices()
     let code = "正文\n\n" + String(repeating: "中文🙂\n\n", count: 65) + "```swift\n"
     _ = blocks.render(code)
@@ -175,6 +215,51 @@ import SwiftUI
     precondition(blocks.pieces.joined() == more && blocks.pieces.last!.contains("```swift"))
     blocks.appendVerified(more + "```\n\n收尾")
     precondition(blocks.pieces.joined() == more + "```\n\n收尾")
+    // A short, visually expensive reply should yield the same sealed blocks
+    // from arbitrarily small appends and from a single history load.
+    let intro = "说明🙂\n\n"
+    let table = "| 名称 | 次数 |\n| --- | --- |\n| 甲 | 1 |\n| 乙 | 2 |\n\n"
+    let fence = "```swift\nlet name = \"你好\"\n\nprint(name)\n```\n"
+    let mixed = intro + table + fence + "\n收尾"
+    var live = ReplySlices(), history = ReplySlices()
+    var prefix = ""
+    for character in mixed {
+      prefix.append(character)
+      live.appendVerified(prefix)
+      precondition(live.pieces.joined() == prefix)
+    }
+    precondition(mixed.utf8.count < 480 && history.render(mixed) == [intro, table, fence + "\n", "收尾"])
+    precondition(live.pieces == history.pieces)
+    precondition(live.render("修正") == ["修正"])
+    // Finishing a short table may replace its wrapping text blocks with
+    // fixed-pitch rows. Do not follow the new bottom while reading above it.
+    let liveID = "t/table"
+    add(.agent, table, liveID)
+    update()
+    f.contentView.scroll(to: NSPoint(x: 0, y: f.maximum))
+    f.reflectScrolledClipView(f.contentView)
+    func visibleTable(in view: NSView) -> SelectionView? {
+      if let text = view as? SelectionView, text.isTable, text.string.hasPrefix("名称"),
+        !text.visibleRect.isEmpty { return text }
+      for child in view.subviews {
+        if let table = visibleTable(in: child) { return table }
+      }
+      return nil
+    }
+    try await Task.sleep(for: .milliseconds(180))
+    host.layoutSubtreeIfNeeded()
+    precondition(f.reading == nil && visibleTable(in: f)?.tabularRows == 0)
+    f.contentView.scroll(to: NSPoint(x: 0, y: f.maximum - 96))
+    f.reflectScrolledClipView(f.contentView)
+    guard let mark = f.reading else { preconditionFailure("lost reading position") }
+    chat.running = false
+    f.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .done,
+      jump: 0, footer: f.footer, follow: .constant(false))) { _ in }
+    try await Task.sleep(for: .milliseconds(180))
+    host.layoutSubtreeIfNeeded()
+    precondition(f.reading?.id == mark.id && abs((f.reading?.offset ?? 0) - mark.offset) < 1)
+    precondition(visibleTable(in: f)?.tabularRows == 3)
+    print("PASS table finalization preserves the reading anchor")
     print("PASS 3001 lines, 240 flushes, coalescing, invalidation, Markdown")
   }
 }

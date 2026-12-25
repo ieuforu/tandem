@@ -324,6 +324,21 @@ struct DiffText: View {
     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
   }
 }
+// Subscribe only while Activity is visible. Read the records here so a stdout
+// batch refreshes previews, filters and expanded output without resetting them.
+private struct LiveActivityFeed: View {
+  @ObservedObject var chat: Chat
+  #if !LEGACY_COMMAND_OUTPUT
+    @ObservedObject private var output: TranscriptRevision
+    init(chat: Chat) {
+      self.chat = chat
+      self.output = chat.commandOutput
+    }
+  #endif
+  var body: some View {
+    ActivityFeed(records: chat.lines.filter { $0.kind == .tool }, running: chat.running)
+  }
+}
 struct ActivityFeed: View {
   let records: [Line]
   let running: Bool
@@ -610,7 +625,7 @@ struct InspectorPane: View {
       Divider()
       switch tab {
       case .activity:
-        ActivityFeed(records: chat.lines.filter { $0.kind == .tool }, running: chat.running)
+        LiveActivityFeed(chat: chat)
       case .files: FileBrowser(root: root, revision: revision)
       case .diff:
         GitReview(

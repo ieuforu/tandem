@@ -4,6 +4,12 @@ cd "$(dirname "$0")/.."
 d=$(mktemp -d)
 echo "Test artifacts: $d"
 export CODEX_HOME="$d/fixture"
-swiftc -whole-module-optimization -swift-version 6 Sources/{Features,Chat,Bridge,RPC,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Transcript,Workspace,Sessions,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/ScrollTest.swift -o "$d/test"
+mkdir -p "$CODEX_HOME"
+source Dev/rust.sh
+swiftc -O -whole-module-optimization -swift-version 6 -D SCROLL_TEST \
+  ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
+  Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Transcript,Workspace,Sessions,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  Tests/{ScrollTest,ScrollProbe}.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/test"
 "$d/test" "$d"
 "$d/test" "$d" --short
+"$d/test" "$d" --deep

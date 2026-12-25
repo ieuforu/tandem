@@ -46,10 +46,13 @@ struct ReplySlices: Sendable {
   mutating func appendVerified(_ text: String) {
     if !pieces.isEmpty { pieces.removeLast() }
     let start = text.utf8.index(text.utf8.startIndex, offsetBy: consumed)
-    if text.utf8.count - consumed > 480 {
+    // A short reply can still contain a table, fenced code and prose.
+    if text.utf8.count - consumed > 480 || text[start...].contains("```")
+      || text[start...].contains("|")
+    {
       var begin = start
       let scanStart = text.utf8.index(text.utf8.startIndex, offsetBy: scanned)
-      for line in text[scanStart...].split(separator: "\n", omittingEmptySubsequences: false) {
+      for line in text[scanStart...].split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
         guard line.endIndex < text.endIndex else { break }
         let end = text.index(after: line.endIndex)
         // A boundary is only committed once a following character exists.
@@ -60,7 +63,12 @@ struct ReplySlices: Sendable {
           fenced.toggle()
         }
         lines += 1
-        if !fenced && (before || (line.isEmpty && lines >= 6)) {
+        // Give a table and a following code sample separate layout turns.
+        // Only inspect the first character after a blank line. Later characters
+        // may not have arrived yet when streaming one token at a time.
+        let nextBlock = line.isEmpty && lines >= 2 && (text[end] == "|" || text[end] == "`")
+        let paragraph = (before || line.isEmpty) && lines >= 6
+        if !fenced && (nextBlock || paragraph || (before && scanned - consumed > 480)) {
           let part = String(text[begin..<end])
           pieces.append(part)
           consumed = scanned

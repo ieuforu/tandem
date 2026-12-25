@@ -51,13 +51,21 @@ import SwiftUI
     item("b")
     item("plan", type: "plan")
     compare(true)
+    var broad = 0, local = 0, output = 0
+    let whole = chat.objectWillChange.sink { broad += 1 }
+    let timeline = chat.transcript.objectWillChange.sink { local += 1 }
+    let inspector = chat.commandOutput.objectWillChange.sink { output += 1 }
+    defer { whole.cancel(); timeline.cancel(); inspector.cancel() }
     let rev = chat.revision
     stdout("a")
     stdout("b")
     chat.flushText()
     precondition(chat.revision == rev + 1)
+    precondition(broad == 0 && local == 1 && output == 1)
+    precondition(chat.lines.suffix(3).filter { $0.text.hasSuffix("stdout\n") }.count == 2)
     compare(true)
     item("b", final: true)
+    precondition(broad > 0 && local == 2 && output == 1)
     compare(true)
     item("a", final: true)
     item("plan", type: "plan", final: true)
@@ -69,11 +77,16 @@ import SwiftUI
     compare(false)
     chat.upsert(Line(id: "t/text", kind: .agent, text: "进度说明"))
     compare(false)
+    let broadcasts = broad
     stdout("c")
     chat.flushText()
+    precondition(broad > broadcasts && output == 1)
     compare(false)
     item("d")
     compare(true)
+    broad = 0
+    local = 0
+    output = 0
     var costs = [Double]()
     for _ in 0..<100 {
       let start = CACurrentMediaTime()
@@ -83,6 +96,8 @@ import SwiftUI
       costs.append((CACurrentMediaTime() - start) * 1000)
     }
     precondition(feed.toolUpdates == 107)
+    precondition(broad == 0 && local == 100 && output == 100)
+    print("PASS command output notifications", broad, "whole chat,", local, "timeline,", output, "Activity")
     print("PASS 100 tool batches p95", costs.sorted()[94], "ms")
     item("d", final: true)
     compare(true)

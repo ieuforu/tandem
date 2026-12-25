@@ -79,6 +79,8 @@ struct RichReply: View {
   let text: String
   var project: String? = nil
   var streaming = false
+  var columnWidth: CGFloat?
+  var paragraphBuffer: ParagraphBuffer?
   private static let inlineMemo = RenderMemo<AttributedString>(count: 2048, bytes: 4 << 20)
   private static let syntaxMemo = RenderMemo<AttributedString>(count: 96, bytes: 12 << 20)
   private static let partsMemo = RenderMemo<[Part]>(count: 600, bytes: 4 << 20)
@@ -94,7 +96,11 @@ struct RichReply: View {
   // Nearest first. Keep a single worker across scrolling bursts, replace pending
   // work, and keep the current parse alive when the request windows overlap.
   private static var pending: [String] = []
-  private static var active: (text: String, task: Task<ReplyMarkdown.Prepared?, Never>)?
+  private struct Prepared: Sendable {
+    let markdown: ReplyMarkdown.Prepared
+    var syntax = [String: AttributedString]()
+  }
+  private static var active: (text: String, task: Task<Prepared?, Never>)?
   @MainActor static func prefetch(_ texts: [String]) {
     var seen = Set<String>()
     pending = texts.prefix(6).filter {
@@ -110,13 +116,26 @@ struct RichReply: View {
     while !pending.isEmpty {
       let text = pending.removeFirst()
       guard sectionsMemo[text] == nil else { continue }
-      let task = Task.detached(priority: .utility) { ReplyMarkdown.prepare(text) }
+      let task = Task.detached(priority: .utility) { () -> Prepared? in
+        guard let markdown = ReplyMarkdown.prepare(text) else { return nil }
+        var result = Prepared(markdown: markdown)
+        // Match CodeDocument's history path. Don't speculate on an open
+        // fence, or let a reply with many snippets monopolize the worker.
+        for i in stride(from: 1, to: markdown.sections.count - 1, by: 2) {
+          guard !Task.isCancelled else { return nil }
+          let code = codeParts(markdown.sections[i]).body
+          if !code.isEmpty, code.utf8.count < 1200 { result.syntax[code] = colorize(code) }
+          if result.syntax.count >= 3 { break }
+        }
+        return result
+      }
       active = (text, task)
       Task { @MainActor in
         if let prepared = await task.value, !task.isCancelled, sectionsMemo[text] == nil {
-          for (key, value) in prepared.parts { partsMemo[key] = value }
-          for (key, value) in prepared.inline { inlineMemo[key] = value }
-          sectionsMemo[text] = prepared.sections
+          for (key, value) in prepared.markdown.parts { partsMemo[key] = value }
+          for (key, value) in prepared.markdown.inline { inlineMemo[key] = value }
+          for (key, value) in prepared.syntax { syntaxMemo[key] = value }
+          sectionsMemo[text] = prepared.markdown.sections
         }
         active = nil
         prepareNext()
@@ -128,6 +147,7 @@ struct RichReply: View {
     static func warmed(_ text: String, inline: String) -> Bool {
       sectionsMemo[text] != nil && partsMemo[text] != nil && inlineMemo[inline] != nil
     }
+    static func warmedCode(_ text: String) -> Bool { syntaxMemo[text] != nil }
     static var workerBusy: Bool { active != nil }
   #endif
   nonisolated private static let lexer: NSRegularExpression? = {
@@ -141,170 +161,160 @@ struct RichReply: View {
     syntaxMemo[s] = value
     return value
   }
-  nonisolated static func colorize(_ s: String) -> AttributedString {
-    var result = AttributedString(s)
-    guard s.utf8.count < 60000, let re = lexer else {
-      return result
-    }
-    for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
-      guard let r = Range(m.range, in: s), let range = Range(r, in: result) else { continue }
-      let c = s[r].first
-      if m.range(at: 1).location != NSNotFound {
-        result[range].foregroundColor = Color(nsColor: .tandemFunction)
-      } else if c == "/" || c == "#" {
-        result[range].foregroundColor = .secondary
-      } else if c == "\"" || c == "'" {
-        result[range].foregroundColor = .orange
-      } else {
-        result[range].foregroundColor = Color(nsColor: .tandemKeyword)
+  struct Token: Sendable {
+    enum Kind: Sendable { case function, comment, literal, keyword }
+    let range: NSRange
+    let kind: Kind
+    var color: NSColor {
+      switch kind {
+      case .function: .tandemFunction
+      case .comment: .secondaryLabelColor
+      case .literal: .systemOrange
+      case .keyword: .tandemKeyword
       }
+    }
+  }
+  nonisolated static func tokens(_ s: String) -> [Token] {
+    guard s.utf8.count < 60_000, let lexer, !Task.isCancelled else { return [] }
+    let source = s as NSString
+    var result = [Token]()
+    for match in lexer.matches(in: s, range: NSRange(location: 0, length: source.length)) {
+      if Task.isCancelled { return [] }
+      let kind: Token.Kind
+      if match.range(at: 1).location != NSNotFound { kind = .function }
+      else {
+        switch source.character(at: match.range.location) {
+        case 47, 35: kind = .comment  // / or #
+        case 34, 39: kind = .literal  // double or single quote
+        default: kind = .keyword
+        }
+      }
+      result.append(Token(range: match.range, kind: kind))
     }
     return result
   }
-  struct CodeText: View {
-    let code: String
-    let incomplete: Bool
-    @State private var rendered: AttributedString?
-    var body: some View {
-      if incomplete || code.utf8.count >= 60000 {
-        Text(verbatim: code)
-      } else if code.utf8.count < 1200 {
-        SelectableRun(value: ReplyTypography.code(RichReply.highlight(code)), code: true)
-      } else if let value = rendered ?? RichReply.syntaxMemo[code] {
-        SelectableRun(value: ReplyTypography.code(value), code: true)
-      } else {
-        Text(verbatim: code).task {
-          let source = code
-          let value = await Task.detached(priority: .utility) { RichReply.colorize(source) }.value
-          guard !Task.isCancelled else { return }
-          RichReply.syntaxMemo[source] = value
-          rendered = value
-        }
-      }
+  nonisolated static func colorize(_ s: String) -> AttributedString {
+    var result = AttributedString(s)
+    for token in tokens(s) {
+      guard let r = Range(token.range, in: s), let range = Range(r, in: result) else { continue }
+      result[range].foregroundColor = Color(nsColor: token.color)
     }
+    return result
   }
-  @AppStorage("Tandem.showCodeNumbers") var showNumbers = false
-  @ViewBuilder func block(_ s: String, incomplete: Bool, listIndent: CGFloat) -> some View {
-    let split = s.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-    let raw = split.count > 1 ? String(split[1]) : s
-    let body = raw.hasSuffix("\n") ? String(raw.dropLast()) : raw
+  nonisolated private static func codeParts(_ s: String, incomplete: Bool = false) -> (name: String, body: String) {
+    let split = s.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    var raw = split.count > 1 ? String(split[1]) : s
+    // A closing delimiter can arrive in three separate deltas. Defer a
+    // potential delimiter line so the document never grows then shrinks.
+    if incomplete, raw.last == "`" {
+      let pending = raw.hasSuffix("``") ? 2 : 1
+      let prefix = raw.dropLast(pending)
+      if prefix.isEmpty || prefix.last?.isNewline == true { raw = String(prefix) }
+    }
+    let body = raw.last?.isNewline == true ? String(raw.dropLast()) : raw
     let name = split.count > 1 && !split[0].isEmpty ? String(split[0]) : "代码"
-    let language =
-      [
-        "cpp": "C++", "c++": "C++", "swift": "Swift", "typescript": "TypeScript",
-        "js": "JavaScript", "go": "Go", "rust": "Rust", "python": "Python",
-      ][name.lowercased()] ?? name
-    VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Button {
-          showNumbers.toggle()
-        } label: {
-          HStack(spacing: 6) {
-            Image(
-              systemName: showNumbers ? "list.number" : "chevron.left.forwardslash.chevron.right"
-            )
-            .font(.system(size: 12))
-            Text(language)
-          }.font(.system(size: 13)).foregroundStyle(.secondary)
-        }.buttonStyle(.plain).help(showNumbers ? "隐藏行号" : "显示行号")
-        Spacer()
-        Button {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(body, forType: .string)
-        } label: {
-          Image(systemName: "doc.on.doc")
-        }.buttonStyle(.plain).foregroundStyle(.secondary).help("复制代码")
-      }
-      OverflowScroll {
-        HStack(alignment: .top, spacing: 12) {
-          if showNumbers && body.contains("\n") {
-            Text(
-              (1...body.components(separatedBy: "\n").count).map(String.init).joined(
-                separator: "\n")
-            )
-            .font(.system(size: 12.25, design: .monospaced)).lineSpacing(9).multilineTextAlignment(
-              .trailing
-            ).foregroundStyle(.secondary).textSelection(.disabled).fixedSize()
-          }
-          CodeText(code: body, incomplete: incomplete).id(body).font(
-            .system(size: 12.25, design: .monospaced)
-          ).lineSpacing(9)
-            .fixedSize()
-        }
-      }
-    }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14).background(
-      .primary.opacity(0.046), in: RoundedRectangle(cornerRadius: 13)
-    )
-    .padding(.leading, listIndent)
+    return (name, body)
   }
-  private static let widthsMemo = RenderMemo<[CGFloat]>(count: 128, bytes: 2 << 20)
-  private func table(_ rows: [[String]], _ alignments: [Alignment]) -> some View {
-    // Prefix lengths disambiguate cells containing separators or tabs.
-    let key =
-      rows.flatMap { $0 }.map { String($0.utf8.count) + ":" + $0 }.joined()
-      + "/cols=\(alignments.count)"
-    let widths = Self.widthsMemo.value(key) {
-      alignments.indices.map { c in
-        let font = NSFont.systemFont(ofSize: 15, weight: .medium)
-        let longest = rows.reduce(CGFloat(0)) {
-          max($0, ($1[c] as NSString).size(withAttributes: [.font: font]).width)
+
+  private struct CodeBlock: View {
+    let source: String
+    let incomplete: Bool
+    let listIndent: CGFloat
+    @AppStorage("Tandem.showCodeNumbers") private var showNumbers = false
+
+    var body: some View {
+      let (name, body) = RichReply.codeParts(source, incomplete: incomplete)
+      let language =
+        [
+          "cpp": "C++", "c++": "C++", "swift": "Swift", "typescript": "TypeScript",
+          "js": "JavaScript", "go": "Go", "rust": "Rust", "python": "Python",
+        ][name.lowercased()] ?? name
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Button {
+            showNumbers.toggle()
+          } label: {
+            HStack(spacing: 6) {
+              Image(
+                systemName: showNumbers ? "list.number" : "chevron.left.forwardslash.chevron.right"
+              )
+              .font(.system(size: 12))
+              Text(language)
+            }.font(.system(size: 13)).foregroundStyle(.secondary)
+          }.buttonStyle(.plain).help(showNumbers ? "隐藏行号" : "显示行号")
+          Spacer()
+          Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(body, forType: .string)
+          } label: {
+            Image(systemName: "doc.on.doc")
+          }.buttonStyle(.plain).foregroundStyle(.secondary).help("复制代码")
         }
-        return min(320, max(100, ceil(longest) + 32))
-      }
+        OverflowScroll {
+          HStack(alignment: .top, spacing: 12) {
+            if showNumbers && body.utf8.contains(10) {
+              let lineCount = body.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+              Text(
+                (1...lineCount).map(String.init).joined(
+                  separator: "\n")
+              )
+              .font(.system(size: 12.25, design: .monospaced)).lineSpacing(9).multilineTextAlignment(
+                .trailing
+              ).foregroundStyle(.secondary).textSelection(.disabled).fixedSize()
+            }
+            CodeDocument(text: body, closed: !incomplete).fixedSize()
+          }
+        }
+      }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14).background(
+        .primary.opacity(0.046), in: RoundedRectangle(cornerRadius: 13)
+      )
+      .padding(.leading, listIndent)
     }
+  }
+  private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column]) -> some View {
+    let grid = ReplyTypography.table(rows, columns, streaming: streaming)
     return VStack(alignment: .trailing, spacing: 4) {
       Button {
         let board = NSPasteboard.general
         board.clearContents()
         board.setString(
-          rows.map { $0.joined(separator: "\t") }.joined(separator: "\n"), forType: .string)
+          ReplyMarkdown.tsv(rows, columnCount: columns.count), forType: .string)
       } label: {
         Label("复制表格", systemImage: "doc.on.doc").font(.caption)
       }.buttonStyle(.plain).foregroundStyle(.secondary)
-      OverflowScroll {
-        VStack(alignment: .leading, spacing: 0) {
-          ForEach(rows.indices, id: \.self) { r in
-            if r > 0 { Divider() }
-            HStack(alignment: .top, spacing: 0) {
-              ForEach(alignments.indices, id: \.self) { c in
-                inline(rows[r][c]).font(.system(size: 14, weight: r == 0 ? .semibold : .regular))
-                  .multilineTextAlignment(
-                    alignments[c] == .trailing
-                      ? .trailing : alignments[c] == .center ? .center : .leading
-                  )
-                  .fixedSize(horizontal: false, vertical: true)
-                  .padding(.horizontal, 12).padding(.vertical, 9)
-                  .frame(width: widths[c], alignment: alignments[c])
-              }
-            }.background(Color.primary.opacity(r == 0 ? 0.07 : r % 2 == 0 ? 0.025 : 0))
-          }
-        }.fixedSize(horizontal: true, vertical: false)
-          .clipShape(RoundedRectangle(cornerRadius: 10))
-          .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.14)))
+      let content = SelectableRun(value: grid.text, project: project,
+        tableWidth: grid.width, tabularRows: grid.tabularRows)
+        .frame(width: grid.width)
+        .fixedSize(horizontal: false, vertical: true)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.14))
+          .allowsHitTesting(false))
+      // Timeline already knows both widths. Avoid asking ViewThatFits to
+      // create and measure alternative subtrees on every scroll-in.
+      if let columnWidth {
+        if grid.width <= columnWidth { content }
+        else { ScrollView(.horizontal) { content } }
+      } else {
+        OverflowScroll { content }
       }
-    }.frame(maxWidth: widths.reduce(0, +), alignment: .leading).padding(.vertical, 5)
+    }.frame(maxWidth: grid.width, alignment: .leading).padding(.vertical, 5)
   }
   var body: some View {
-    let parts = Self.sectionsMemo.value(text) { text.components(separatedBy: "```") }
+    let parts = streaming ? ReplyMarkdown.sections(text)
+      : Self.sectionsMemo.value(text) { ReplyMarkdown.sections(text) }
     VStack(alignment: .leading, spacing: 9) {
       ForEach(Array(parts.enumerated()), id: \.offset) { i, s in
         if i % 2 == 1 {
-          let preceding = parts[i - 1].split(separator: "\n").last.map(String.init) ?? ""
+          let preceding = parts[i - 1].split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
           let inset = ListItem(preceding).map { $0.inset + 23 } ?? 0
-          block(s, incomplete: streaming && i == parts.count - 1, listIndent: inset)
+          CodeBlock(source: s, incomplete: streaming && i == parts.count - 1, listIndent: inset)
         } else {
           let lines = Self.parse(s)
           VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(lines.enumerated()), id: \.offset) { j, part in
               switch part {
               case .table(let rows, let alignments):
-                table(rows, alignments.map {
-                  switch $0 {
-                  case .leading: .leading
-                  case .center: .center
-                  case .trailing: .trailing
-                  }
-                })
+                table(rows, alignments)
               case .list(let item):
                 HStack(alignment: .top, spacing: 8) {
                   Group {
@@ -342,10 +352,15 @@ struct RichReply: View {
                 } else if line.isEmpty {
                   Color.clear.frame(height: 1)
                 } else {
-                  if streaming && i == parts.count - 1 && j == lines.count - 1 {
+                  // Keep the ink effect on short lines. Animating a whole
+                  // screenful of glyphs per delta stalls long single paragraphs.
+                  let live = streaming && i == parts.count - 1 && j == lines.count - 1
+                  if live && line.utf8.count < 1024 {
                     StreamLine(rendered: inline(line), length: line.count, active: true)
                   } else {
-                    SelectableRun(value: ReplyTypography.prose(line), project: project)
+                    SelectableRun(value: ReplyTypography.prose(line, live: live),
+                      project: project, appending: live,
+                      buffer: i == parts.count - 1 && j == lines.count - 1 ? paragraphBuffer : nil)
                   }
                 }
               }
@@ -620,9 +635,19 @@ struct OutgoingBubble: View {
         }
       }
       .contentShape(Rectangle())
-      .onHover { value in
-        withAnimation(reduce ? nil : .easeOut(duration: 0.12)) { hover = value }
-        if !value { copied = false }
+      .background {
+        // SwiftUI onHover invalidates every mounted message on clip changes.
+        // Track only rows with a copy button and leave hit testing to the text.
+        if sideCopy {
+          HoverRegion(inside: $hover.animation(reduce ? nil : .easeOut(duration: 0.12)), message: true)
+        }
+      }
+      .onChange(of: row.id) { _, _ in
+        hover = false
+        copied = false
+      }
+      .onChange(of: hover) { _, inside in
+        if !inside { copied = false }
       }
       .contextMenu { buttons }
       .task(id: copied) {
@@ -785,7 +810,9 @@ struct Conversation: View {
       if !chat.lines.isEmpty && !chat.ready && chat.error.isEmpty {
         ProgressView().controlSize(.small)
       }
-      if !follow && phase != .idle && phase != .done && available > 820 { ReplyBadge(state: phase) }
+      if phase != .idle && phase != .done && available > 820 {
+        WhileReadingHistory(follow: $follow) { ReplyBadge(state: phase) }
+      }
       InspectorButtons(selection: $inspector)
     }.frame(height: 52).padding(.leading, collapsed ? 140 : 16).padding(.trailing, 16)
   }
@@ -934,12 +961,10 @@ struct Conversation: View {
       }
     }
     .overlay(alignment: .bottom) {
-      if !follow {
-        JumpToBottom {
-          follow = true
-          jump &+= 1
-        }.padding(.bottom, footerHeight + 10)
-      }
+      JumpToBottom(follow: $follow) {
+        follow = true
+        jump &+= 1
+      }.padding(.bottom, footerHeight + 10)
     }
     .overlay(alignment: .bottom) {
       composer.frame(maxWidth: .infinity)
@@ -1060,45 +1085,64 @@ extension View {
 }
 struct HoverRegion: NSViewRepresentable {
   @Binding var inside: Bool
+  var message = false
   final class Region: NSView {
     var change: ((Bool) -> Void)?
-    private var area: NSTrackingArea?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    private var message = false
+    func installTracking(message: Bool) {
+      self.message = message
+      // AppKit keeps an inVisibleRect area up to date as the clip changes.
+      var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .inVisibleRect]
+      if message {
+        options.insert(.activeInKeyWindow)
+      } else {
+        options.formUnion([.activeAlways, .mouseMoved, .enabledDuringMouseDrag])
+      }
+      addTrackingArea(NSTrackingArea(rect: .zero, options: options, owner: self, userInfo: nil))
+    }
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if window != nil { installTracking() }
+      if message && window?.isKeyWindow == true {
+        DispatchQueue.main.async { [weak self] in self?.syncPointer() }
+      }
     }
     override func updateTrackingAreas() {
       super.updateTrackingAreas()
-      installTracking()
-    }
-    private func installTracking() {
-      if let area { removeTrackingArea(area) }
-      let next = NSTrackingArea(
-        rect: .zero,
-        options: [
-          .activeAlways, .mouseEnteredAndExited, .mouseMoved, .inVisibleRect,
-          .enabledDuringMouseDrag,
-        ], owner: self, userInfo: nil)
-      addTrackingArea(next)
-      area = next
-      DispatchQueue.main.async { [weak self] in self?.syncPointer() }
+      if !message {
+        DispatchQueue.main.async { [weak self] in self?.syncPointer() }
+      }
     }
     func syncPointer() {
-      guard let window else { return }
+      guard let window, !message || window.isKeyWindow else { return }
       change?(visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)))
     }
     override func mouseEntered(with event: NSEvent) { change?(true) }
     override func mouseMoved(with event: NSEvent) { change?(true) }
     override func mouseExited(with event: NSEvent) { change?(false) }
   }
-  func makeNSView(context: Context) -> Region { Region() }
+  func makeNSView(context: Context) -> Region {
+    let view = Region()
+    view.installTracking(message: message)
+    return view
+  }
   func updateNSView(_ view: Region, context: Context) {
     view.change = { value in if inside != value { inside = value } }
   }
 }
 
+// Keep the first scroll away from the bottom local to the two controls.
+// Reading follow in Conversation.body would also invalidate the composer.
+private struct WhileReadingHistory<Content: View>: View {
+  @Binding var follow: Bool
+  @ViewBuilder var content: () -> Content
+  var body: some View {
+    if !follow { content() }
+  }
+}
+
 struct JumpToBottom: View {
+  @Binding var follow: Bool
   @Environment(\.colorScheme) private var scheme
   let action: () -> Void
   var body: some View {
@@ -1115,6 +1159,12 @@ struct JumpToBottom: View {
     .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
     .help("回到底部")
     .accessibilityLabel("回到底部")
+    // Keep the button laid out so that the first scroll doesn't have to
+    // construct it. At the bottom it's absent from input and accessibility.
+    .disabled(follow)
+    .allowsHitTesting(!follow)
+    .accessibilityHidden(follow)
+    .opacity(follow ? 0 : 1)
   }
 }
 

@@ -21,10 +21,22 @@ import SwiftUI
     m.chat = chat
     m.tabs = [chat]
     m.selected = .codex
+    let deep = CommandLine.arguments.contains("--deep")
+    let short = CommandLine.arguments.contains("--short")
+    if deep {
+      // Distinct turn IDs keep adjacent tool calls in separate groups. Start
+      // near the front so a changed height has a long suffix of offsets.
+      chat.lines = (0..<30_000).map { i in
+        if i < 2_000 {
+          return Line(id: "dense\(i)/cmd", kind: .tool, text: "pwd", label: "终端")
+        }
+        return Line(id: "past\(i)/reply", kind: .agent, text: "历史 \(i)")
+      }
+    }
     func add(_ kind: Line.Kind, _ text: String, _ id: String) {
       chat.lines.append(Line(id: id, kind: kind, text: text))
     }
-    for i in 0..<100 {
+    for i in 0..<(deep ? 0 : 100) {
       add(.user, "测试对话 \(i)", "user\(i)")
       add(.tool, "abc", "tool\(i)")
       add(
@@ -46,15 +58,16 @@ import SwiftUI
         已完成第 \(i) 轮检查。
         """, "rich\(i)")
     }
-    if CommandLine.arguments.contains("--short") {
+    if short && !deep {
       for i in 0..<100 {
         add(.agent, "接下来看看修改的效果，确认图片和表格的位置是否正确。第 \(i) 次", "progress\(i)")
         add(.tool, "abc", "toolB\(i)")
       }
     }
-    let host = NSHostingView(rootView: Desk(model: m).frame(width: 1110, height: 720))
+    let height: CGFloat = deep ? 1_000 : 720
+    let host = NSHostingView(rootView: Desk(model: m).frame(width: 1110, height: height))
     let w = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 1110, height: 720), styleMask: .borderless,
+      contentRect: NSRect(x: 0, y: 0, width: 1110, height: height), styleMask: .borderless,
       backing: .buffered, defer: false)
     w.contentView = host
     w.alphaValue = 0
@@ -76,60 +89,149 @@ import SwiftUI
     let f = active(host)!
     var failures = 0
     var allLayout = [Double]()
-    let short = CommandLine.arguments.contains("--short")
-    print(short ? "short progress and tools" : "Markdown, tables and code")
+    if deep {
+      f.contentView.scroll(to: NSPoint(x: 0, y: 24_000))
+      f.reflectScrolledClipView(f.contentView)
+      host.layoutSubtreeIfNeeded()
+      try await Task.sleep(for: .milliseconds(450))
+      precondition(f.visibleIDs.count >= 10 && f.visibleIDs.allSatisfy { $0.hasPrefix("m/dense") })
+    }
+    print(deep ? "30k history, dense tools" : short ? "short progress and tools" : "Markdown, tables and code")
     print(
       "ready", f.y, f.maximum, f.documentView!.subviews.count, w.screen?.maximumFramesPerSecond ?? 0
     )
-    func run(_ name: String, _ n: Int, _ delta: CGFloat, _ wait: Double) async throws {
+    func run(_ name: String, _ n: Int, _ delta: CGFloat, _ wait: Double, reverse: Bool = false) async throws {
       var costs = [Double]()
       var late = [Double]()
       var total = [Double]()
+      var first = [Double]()
+      var slow = [(step: Int, move: Double, layout: Double, display: Double)]()
       var missed = 0
       var checked = 0
       var drift = 0
+      var peak = 0
+      #if SCROLL_TEST
+        var holes = 0
+        var overlaps = 0
+        var delayedDrift = 0
+        func snapshot() -> [String: CGRect] {
+          peak = max(peak, f.documentView!.subviews.count)
+          let y = f.y
+          let frames = f.visibleFrames.mapValues { $0.offsetBy(dx: 0, dy: -y) }
+          let ordered = frames.values.sorted { $0.minY < $1.minY }
+          guard let first = ordered.first, let last = ordered.last else {
+            missed += 1
+            return frames
+          }
+          // Allow the fixed leading inset, footer and largest natural gap (21 pt).
+          let bottom = f.contentView.bounds.height + min(0, f.maximum - y - f.footer)
+          if first.minY > max(22, 63 - y) || last.maxY < bottom - 22 { holes += 1 }
+          for (a, b) in zip(ordered, ordered.dropFirst()) {
+            if b.minY < a.maxY { overlaps += 1 }
+            if b.minY - a.maxY > 22 { holes += 1 }
+          }
+          return frames
+        }
+        func shifted(_ before: [String: CGRect], _ after: [String: CGRect], by dy: CGFloat) -> Bool {
+          var shared = false
+          for (id, frame) in before {
+            if let current = after[id] {
+              shared = true
+              if abs(current.minY - frame.minY + dy) > 1.5 { return true }
+            } else if frame.maxY - dy > 1.5 && frame.minY - dy < f.contentView.bounds.height - 1.5 {
+              return true
+            }
+          }
+          return !shared
+        }
+        var previous = snapshot()
+      #else
+        let holes = 0, overlaps = 0, delayedDrift = 0
+      #endif
       for i in 0..<n {
         let prev = f.documentView!.subviews.filter { $0.frame.intersects(f.contentView.bounds) }.map
         { ($0, $0.frame.minY - f.y) }
         let start = now()
-        let dy = delta * (i % 3 == 2 ? 3 : 1)
-        let next = max(0, min(f.maximum, f.y + dy))
+        let direction: CGFloat = reverse && (i / 6) % 2 == 1 ? -1 : 1
+        let dy = direction * delta * (i % 3 == 2 ? 3 : 1)
+        let origin = f.y
+        let next = max(0, min(f.maximum, origin + dy))
         f.contentView.scroll(to: NSPoint(x: 0, y: next))
         f.reflectScrolledClipView(f.contentView)
         let moved = now()
         host.layoutSubtreeIfNeeded()
+        let laidOut = now()
         host.displayIfNeeded()
         let finish = now()
-        if f.visibleIDs.isEmpty { missed += 1 }
-        // Compare the position of a row which stayed visible. Measuring a
-        // new row may change the document offset but must not move this row.
+        if i == 0 {
+          first = [moved - start, laidOut - moved, finish - laidOut, finish - start]
+        }
+        if finish - start > 8.34 {
+          slow.append((i, moved - start, laidOut - moved, finish - laidOut))
+        }
+        // Preserve the original surviving-host check in addition to stable IDs.
+        var unstable = false
         if let a = prev.first(where: {
           $0.0.superview != nil && $0.0.frame.intersects(f.contentView.bounds)
         }), next > 2, f.y < f.maximum - 2 {
           checked += 1
-          if abs(a.0.frame.minY - f.y - a.1 + dy) > 1.5 { drift += 1 }
+          unstable = abs(a.0.frame.minY - f.y - a.1 + dy) > 1.5
         }
+        #if SCROLL_TEST
+          let immediate = snapshot()
+          if next > 2, f.y < f.maximum - 2, shifted(previous, immediate, by: next - origin) {
+            unstable = true
+          }
+        #else
+          peak = max(peak, f.documentView!.subviews.count)
+          if f.visibleIDs.isEmpty { missed += 1 }
+        #endif
+        if unstable { drift += 1 }
         costs.append(moved - start)
         total.append(finish - start)
         try await Task.sleep(for: .milliseconds(max(0.1, wait - (now() - start))))
         late.append(now() - start)
+        #if SCROLL_TEST
+          // Catch remeasurement or speculative work between two input events.
+          previous = snapshot()
+          if shifted(immediate, previous, by: 0) { delayedDrift += 1 }
+        #endif
       }
-      if missed != 0 || drift != 0 || checked < n / 2 || f.documentView!.subviews.count > 110 {
+      if missed != 0 || drift != 0 || checked < n / 2 || peak > 110
+        || holes != 0 || overlaps != 0 || delayedDrift != 0 {
         failures += 1
       }
       print(
         "==", name, n, "checked", checked, "gap", missed, "drift", drift, "hosts",
-        f.documentView!.subviews.count)
+        f.documentView!.subviews.count, "peak", peak, "holes", holes, "overlaps", overlaps,
+        "delayed drift", delayedDrift)
+      print("first", name, "move/layout/display/total ms", first.map { String(format: "%.2f", $0) })
+      for spike in slow.prefix(5) {
+        print("slow", name, spike.step, "move/layout/display ms",
+          [spike.move, spike.layout, spike.display].map { String(format: "%.2f", $0) })
+      }
       report("move", costs)
       allLayout += total
       report("layout", total)
       report("cadence", late)
     }
-    try await run("up", 180, -32, 8.33)
-    try await run("return", 180, 32, 8.33)
-    try await run("fling", 60, -115, 16.67)
-    try await run("return2", 60, 115, 16.67)
+    #if SCROLL_TEST
+      f.resetScrollProbe()
+    #endif
+    if deep {
+      try await run("dense-up", 120, -64, 8.33)
+      try await run("reverse", 240, -88, 8.33, reverse: true)
+      try await run("dense-return", 120, 64, 8.33)
+    } else {
+      try await run("up", 180, -32, 8.33)
+      try await run("return", 180, 32, 8.33)
+      try await run("fling", 60, -115, 16.67)
+      try await run("return2", 60, 115, 16.67)
+    }
     report("combined", allLayout)
+    #if SCROLL_TEST
+      f.reportScrollProbe()
+    #endif
     // Exercise an actual jump outside the prepared range, followed by
     // a live append while the user is reading older history.
     f.contentView.scroll(to: NSPoint(x: 0, y: f.maximum / 3))
@@ -149,8 +251,11 @@ import SwiftUI
       print("Lost reading position after jump", anchor, f.reading as Any)
       exit(27)
     }
+    #if SCROLL_TEST
+      f.verifyOffsets()
+    #endif
     w.orderOut(nil)
-    if !short { try await checkOverflow() }
+    if !short && !deep { try await checkOverflow() }
     if failures > 0 { exit(28) }
     print("PASS scroll coverage, stable rows, direction changes, stream while reading")
   }
@@ -160,7 +265,7 @@ import SwiftUI
       "| Column1 | Column2 | Column3 | Column4 | Column5 |\n| --- | --- | --- | --- | --- |\n| A | B | C | D | E |"
     let text =
       table + "\n\n```swift\nlet a = \"" + String(repeating: "abcdef", count: 12) + "\"\n```"
-    let host = NSHostingView(rootView: RichReply(text: text).frame(width: 380))
+    let host = NSHostingView(rootView: RichReply(text: text, columnWidth: 380).frame(width: 380))
     let w = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 380, height: 445), styleMask: .borderless,
       backing: .buffered, defer: false)
@@ -182,11 +287,40 @@ import SwiftUI
     }
     guard wide.count == 2 && wide.allSatisfy({ $0.contentView.bounds.minX > 0 }) else { exit(30) }
     w.setContentSize(NSSize(width: 840, height: 445))
-    host.rootView = RichReply(text: text).frame(width: 840)
+    host.rootView = RichReply(text: text, columnWidth: 840).frame(width: 840)
     try await Task.sleep(for: .milliseconds(400))
     host.layoutSubtreeIfNeeded()
     print("fit rails", list(host).count)
     guard list(host).isEmpty else { exit(31) }
+
+    // Reach the last column beyond the normal 8,000 pt prose container.
+    let header = "|" + String(repeating: "列|", count: 90)
+    let rule = "|" + String(repeating: "---|", count: 90)
+    let data = "|" + String(repeating: "值|", count: 89) + "末列END|"
+    host.rootView = RichReply(text: [header, rule, data].joined(separator: "\n"), columnWidth: 840)
+      .frame(width: 840)
+    try await Task.sleep(for: .milliseconds(150))
+    host.layoutSubtreeIfNeeded()
+    @MainActor func tableView(_ node: NSView) -> SelectionView? {
+      if let v = node as? SelectionView, v.string.contains("END") { return v }
+      for child in node.subviews {
+        if let found = tableView(child) { return found }
+      }
+      return nil
+    }
+    guard let rail = list(host).first, let doc = rail.documentView, let view = tableView(doc),
+      let manager = view.layoutManager, let container = view.textContainer else { exit(32) }
+    let x = doc.bounds.width - rail.contentView.bounds.width
+    rail.contentView.scroll(to: NSPoint(x: x, y: 0))
+    rail.reflectScrolledClipView(rail.contentView)
+    try await Task.sleep(for: .milliseconds(60))
+    host.displayIfNeeded()
+    let end = (view.string as NSString).range(of: "END")
+    let glyphs = manager.glyphRange(forCharacterRange: end, actualCharacterRange: nil)
+    let last = manager.boundingRect(forGlyphRange: glyphs, in: container)
+      .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
+    print("90 columns, last glyphs", last, "visible", view.visibleRect)
+    guard last.minX > 8_000, last.width > 0, view.visibleRect.contains(last) else { exit(33) }
     w.orderOut(nil)
   }
 }

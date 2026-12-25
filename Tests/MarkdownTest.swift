@@ -40,6 +40,10 @@ import SwiftUI
     let text = source + "\n\n```swift\nlet result = 42\n```\n\n完成"
     RichReply.prefetch([String(repeating: "a", count: 17000), text])
     try await waitForWorker()
+    precondition(RichReply.warmedCode("let result = 42"))
+    RichReply.prefetch(["```swift\nlet open = 42"])
+    try await waitForWorker()
+    precondition(!RichReply.warmedCode("let open = 42"))
     let host = NSHostingView(rootView: RichReply(text: text)
       .padding(20).frame(width: 520).background(.white).environment(\.colorScheme, .light))
     host.setFrameSize(host.fittingSize)
@@ -54,6 +58,338 @@ import SwiftUI
     host.cacheDisplay(in: host.bounds, to: image)
     try image.representation(using: .png, properties: [:])!.write(
       to: dir.appendingPathComponent("markdown.png"))
+    await codeDocuments()
+    try await liveParagraph(in: window)
+    try await preparedParagraph(in: window)
+    try await tables(in: window, output: dir)
     print("PASS background prefetch, cancellation, cache reuse and Markdown layout")
+  }
+
+  @MainActor static func preparedParagraph(in window: NSWindow) async throws {
+    let width: CGFloat = 520
+    let sample = String(repeating: "中文 👩‍💻 Résumé سلام 123 ", count: 128)
+    func wait(_ cache: ParagraphBuffer, _ text: String) async throws {
+      cache.prepare(text)
+      for _ in 0..<1000 {
+        if cache.preparedLength == text.utf16.count { return }
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      preconditionFailure("paragraph did not become ready")
+    }
+    let buffer = ParagraphBuffer(item: "a", width: width)
+    var text = ""
+    for _ in 0..<3 {
+      text += sample
+      try await wait(buffer, text)
+    }
+    text += "未预排的末尾🙂"
+    let value = ReplyTypography.prose(text, live: true)
+    let run = SelectableRun(value: value, appending: true, buffer: buffer)
+    let host = NSHostingView(rootView: run.frame(width: width).fixedSize(horizontal: false, vertical: true))
+    window.contentView = host
+    try await Task.sleep(for: .milliseconds(16))
+    host.layoutSubtreeIfNeeded()
+    func find(_ v: NSView) -> SelectionView? {
+      if let text = v as? SelectionView { return text }
+      for child in v.subviews { if let result = find(child) { return result } }
+      return nil
+    }
+    let actual = find(host)!
+    precondition(actual.usedPreparedStorage && actual.string.utf8.elementsEqual(text.utf8))
+    precondition(buffer.take(value, coordinator: .init()) == nil)
+    let regular = SelectableRun.makeTextView()
+    regular.textStorage!.setAttributedString(value)
+    for w in [width, 348, 800] {
+      func positions(_ view: SelectionView) -> [NSRect] {
+        let container = view.textContainer!, manager = view.layoutManager!
+        container.containerSize = CGSize(width: w, height: CGFloat.greatestFiniteMagnitude)
+        manager.ensureLayout(for: container)
+        var result = [manager.usedRect(for: container)]
+        manager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs)) {
+          _, rect, _, range, _ in
+          result.append(rect)
+          result.append(manager.boundingRect(forGlyphRange: range, in: container))
+        }
+        return result
+      }
+      precondition(positions(actual) == positions(regular))
+    }
+    let token = "未预排的末尾🙂"
+    let range = (text as NSString).range(of: token)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    actual.setSelectedRange(range)
+    precondition(actual.writeSelection(to: board, types: actual.writablePasteboardTypes))
+    precondition(board.string(forType: .string) == token && actual.quotedText(in: range) == token)
+    let stale = ParagraphBuffer(item: "b", width: width)
+    try await wait(stale, sample)
+    precondition(stale.take(ReplyTypography.plain("更正" + text), coordinator: .init()) == nil)
+    let inFlight = ParagraphBuffer(item: "in-flight", width: width)
+    inFlight.prepare(text)
+    inFlight.cancel()
+    let paused = ParagraphBuffer(item: "paused", width: width)
+    try await wait(paused, sample)
+    paused.prepare(sample + "剩余")
+    let suffix = sample + "剩余几个字🙂"
+    try await wait(paused, suffix)
+    let ready = paused.take(ReplyTypography.plain(suffix), coordinator: .init())
+    precondition(ready?.string == suffix)
+    let resumed = ParagraphBuffer(item: "resumed", width: width)
+    try await wait(resumed, sample)
+    resumed.prepare(suffix)
+    let large = suffix + sample
+    try await wait(resumed, large)
+    let cancelled = ParagraphBuffer(item: "c", width: width)
+    try await wait(cancelled, sample)
+    cancelled.prepare(suffix)
+    cancelled.cancel()
+    try await Task.sleep(for: .milliseconds(200))
+    precondition(inFlight.take(value, coordinator: .init()) == nil)
+    precondition(cancelled.preparedLength == 0 && resumed.preparedLength == large.utf16.count)
+    precondition(cancelled.take(ReplyTypography.plain(suffix), coordinator: .init()) == nil)
+    print("PASS quiet suffix preparation, larger batch supersession and cancellation")
+    print("PASS paragraph handoff, fresh layout equivalence, width changes, copy, correction and cancellation")
+  }
+
+  @MainActor static func liveParagraph(in window: NSWindow) async throws {
+    let prefix = String(repeating: "长段落🙂 ", count: 120)
+    precondition(ReplyTypography.prose(prefix, live: true).isEqual(to: ReplyTypography.prose(prefix)))
+    func reply(_ text: String) -> some View {
+      RichReply(text: text, streaming: true).frame(width: 520).fixedSize(horizontal: false, vertical: true)
+    }
+    let host = NSHostingView(rootView: reply(prefix))
+    window.contentView = host
+    func run(in view: NSView) -> SelectionView? {
+      if let text = view as? SelectionView { return text }
+      for child in view.subviews {
+        if let text = run(in: child) { return text }
+      }
+      return nil
+    }
+    func render(_ source: String) async throws -> SelectionView {
+      host.rootView = reply(source)
+      try await Task.sleep(for: .milliseconds(16))
+      host.layoutSubtreeIfNeeded()
+      let actual = run(in: host)!
+      precondition(actual.string.utf8.elementsEqual(ReplyTypography.prose(source).string.utf8))
+      return actual
+    }
+    let live = try await render(prefix + "**important")
+    let updated = try await render(prefix + "**important** 后续🙂")
+    precondition(updated === live)
+    let font = updated.textStorage!.attribute(.font, at: prefix.utf16.count, effectiveRange: nil) as! NSFont
+    precondition(NSFontManager.shared.traits(of: font).contains(.boldFontMask))
+    let linked = try await render(prefix + "**important** 后续🙂 [链接](https://example.org)")
+    let link = (linked.string as NSString).range(of: "链接")
+    precondition(linked.textStorage!.attribute(.link, at: link.location, effectiveRange: nil) != nil)
+    let revised = try await render(prefix + "important 已更正")
+    let regular = revised.textStorage!.attribute(.font, at: prefix.utf16.count, effectiveRange: nil) as! NSFont
+    precondition(revised === live && !NSFontManager.shared.traits(of: regular).contains(.boldFontMask))
+    print("PASS live CJK paragraph, emoji, Markdown closure, links and in-place correction")
+  }
+
+  @MainActor static func codeDocuments() async {
+    let ticks = String(repeating: "`", count: 3)
+    let mixed = "说明\r\n\r\n| A | B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n"
+      + ticks + "swift\r\nlet x = 12\r\n\r\nprint(x)\r\n" + ticks + "\r\n\r\n结束"
+    for input in ["", mixed, "测试🐈\(ticks)\n🍎\(ticks)", "a `b` c", ticks + ticks]
+      + (1...7).map({ String(repeating: "`", count: $0) }) {
+      precondition(ReplyMarkdown.sections(input) == input.components(separatedBy: ticks))
+    }
+    var prefix = "", live = ReplySlices(), history = ReplySlices()
+    for scalar in mixed.unicodeScalars {
+      prefix.unicodeScalars.append(scalar)
+      live.appendVerified(prefix)
+      precondition(live.pieces.joined().utf8.elementsEqual(prefix.utf8))
+    }
+    precondition(live.pieces == history.render(mixed))
+    precondition(live.pieces.contains { $0.hasPrefix(ticks + "swift\r\n") && $0.contains("print(x)") })
+
+    func view() -> SelectionView {
+      let v = SelectableRun.makeTextView()
+      v.isCode = true
+      v.textContainer?.containerSize = CGSize(width: 2_000_000, height: CGFloat.greatestFiniteMagnitude)
+      return v
+    }
+    let v = view(), coordinator = CodeDocument.Coordinator()
+    precondition(coordinator.size(in: v)!.height >= 17)
+    let original = String(repeating: "let value = 42 // 原始内容\r\n", count: 200)
+    coordinator.update(original, closed: true, view: v)
+    let pending = coordinator.highlight!
+    let size = coordinator.size(in: v)!
+    coordinator.update("let é", closed: false, view: v)
+    precondition(coordinator.size(in: v)!.width < size.width)
+    let corrected = "let e\u{301} = 3\n"
+    coordinator.update(corrected, closed: false, view: v)
+    await pending.value
+    precondition(v.layoutManager!.temporaryAttribute(.foregroundColor, atCharacterIndex: 0,
+      effectiveRange: nil) == nil)
+    var current = corrected
+    for suffix in ["// 🧑", "\u{200D}💻", "\r", "\n", "let i = 1", ""] {
+      current += suffix
+      coordinator.update(current, closed: false, view: v)
+      precondition(v.string.utf8.elementsEqual(current.utf8))
+      let fresh = CodeDocument.Coordinator(), reference = view()
+      fresh.update(current, closed: false, view: reference)
+      precondition(coordinator.size(in: v) == fresh.size(in: reference))
+    }
+    coordinator.update(current, closed: true, view: v)
+    await coordinator.highlight!.value
+    precondition(v.layoutManager!.temporaryAttribute(.foregroundColor, atCharacterIndex: 0,
+      effectiveRange: nil) != nil)
+    coordinator.update("", closed: false, view: v)
+    precondition(v.string.isEmpty && coordinator.size(in: v)!.width <= 2)
+    print("PASS CRLF splits, byte-exact corrections, stable code measurements and syntax cancellation")
+  }
+
+  @MainActor static func tables(in window: NSWindow, output: URL) async throws {
+    let regular = [["项目", "状态", "速度"], ["渲染", "正常", "120"], ["滚动", "正常", "90"]]
+    let aligned: [ReplyMarkdown.Column] = [.leading, .center, .trailing]
+    let compact = ReplyTypography.table(regular, aligned)
+    let simple = ReplyTypography.table(regular, aligned, streaming: true)
+    precondition(compact.tabularRows == 3 && compact.width == 300 && simple.tabularRows == 0)
+    precondition(ReplyTypography.table(regular, aligned).tabularRows == 3)
+    for row in [["空格", "", "3"], ["少一列", "2"], ["第一列", "A\tB", "2"],
+      ["第一列", "A\nB", "2"], ["**粗体**", "B", "2"], ["[链接](https://example.org)", "B", "2"],
+      ["这列需要更宽的空间", "B", "2"]] {
+      precondition(ReplyTypography.table([regular[0], row], aligned).tabularRows == 0)
+    }
+    let mixed = ReplyTypography.table([
+      ["名称", "详情"], ["[链接](https://example.org)", "**加粗**"], ["末行", "代码"],
+      [String(repeating: "末格为空也要完整显示", count: 6)]
+    ], [.leading, .leading])
+    let data = (0..<46).map { ["行\($0)", "\($0)", "\($0 * 3)"] }
+    let long = ReplyTypography.table(data, aligned)
+    let host = NSHostingView(rootView: VStack(alignment: .leading, spacing: 8) {
+      ForEach([compact, simple, mixed, long].indices, id: \.self) { i in
+        let grid = [compact, simple, mixed, long][i]
+        SelectableRun(value: grid.text, tableWidth: grid.width, tabularRows: grid.tabularRows).frame(width: grid.width)
+          .fixedSize(horizontal: false, vertical: true).border(Color.secondary.opacity(0.2))
+      }
+    }.padding(12).background(.white).environment(\.colorScheme, .light))
+    host.setFrameSize(host.fittingSize)
+    window.setContentSize(host.frame.size)
+    window.contentView = host
+    try await Task.sleep(for: .milliseconds(150))
+    host.layoutSubtreeIfNeeded()
+    func views(_ v: NSView) -> [SelectionView] {
+      if let text = v as? SelectionView { return [text] }
+      return v.subviews.flatMap { views($0) }
+    }
+    let items = views(host)
+    precondition(items.count == 4)
+    let table = items.first { $0.string.hasPrefix("项目\n") }!
+    func checkCopy(_ view: SelectionView, range: NSRange, expected: String) {
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      view.setSelectedRange(range)
+      precondition(view.writeSelection(to: board, types: [.string]))
+      precondition(board.string(forType: .string) == expected && view.quotedText(in: range) == expected)
+    }
+    let full = NSRange(location: 0, length: table.string.utf16.count)
+    checkCopy(table, range: full, expected: ReplyMarkdown.tsv(regular, columnCount: 3))
+    checkCopy(table, range: (table.string as NSString).range(of: "态\n速度\n渲"), expected: "态\t速度\n渲")
+    precondition(ReplyMarkdown.tsv([["甲"], ["", "乙"]], columnCount: 3) == "甲\t\t\n\t乙\t")
+    precondition(abs(table.frame.height - 107) <= 2)
+    let first = simple.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+    let other = ReplyTypography.table(regular, [.trailing, .center, .leading], streaming: true)
+    let second = other.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+    precondition(first.alignment == .left && second.alignment == .right)
+    let fixed = items.first { $0.tabularRows == 3 }!
+    checkCopy(fixed, range: NSRange(location: 0, length: fixed.string.utf16.count),
+      expected: ReplyMarkdown.tsv(regular, columnCount: 3))
+    checkCopy(fixed, range: (fixed.string as NSString).range(of: "态\t速度\n渲"), expected: "态\t速度\n渲")
+    func bounds(_ token: String) -> NSRect {
+      let manager = fixed.layoutManager!, box = fixed.textContainer!
+      manager.ensureLayout(for: box)
+      let range = (fixed.string as NSString).range(of: token)
+      return manager.boundingRect(forGlyphRange: manager.glyphRange(forCharacterRange: range,
+        actualCharacterRange: nil), in: box)
+    }
+    precondition(abs(bounds("渲染").minX - 12) <= 1 && abs(bounds("正常").midX - 150) <= 1)
+    precondition(abs(bounds("120").maxX - 288) <= 1 && abs(bounds("90").maxX - 288) <= 1)
+    let link = (mixed.text.string as NSString).range(of: "链接")
+    precondition(mixed.text.attribute(.link, at: link.location, effectiveRange: nil) != nil)
+    for view in items {
+      let manager = view.layoutManager!, container = view.textContainer!
+      manager.ensureLayout(for: container)
+      let bounds = manager.boundingRect(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs),
+        in: container)
+        .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
+      print("grid", view.bounds, "glyph bounds", bounds)
+      if view.tabularRows > 0 {
+        let last = manager.boundingRect(forGlyphRange: NSRange(location: manager.numberOfGlyphs - 1, length: 1),
+          in: container).offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
+        precondition(last.minY >= view.bounds.height - SelectionView.rowHeight && last.maxY <= view.bounds.height)
+      }
+      precondition(bounds.maxY <= view.bounds.height + 1 && bounds.maxX <= view.bounds.width + 1)
+    }
+    let rect = NSRect(x: 0, y: 0, width: host.bounds.width, height: 480)
+    let bitmap = host.bitmapImageRepForCachingDisplay(in: rect)!
+    host.cacheDisplay(in: rect, to: bitmap)
+    try bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent("tables.png"))
+
+    var uneven = data
+    uneven[1] = ["", "左", "右"]
+    uneven[2] = ["**粗\u{2028}体**", "A\tB", "C\rD"]
+    let right = ReplyTypography.table(uneven, [.trailing, .leading, .center])
+    let actual = items.first { $0.tabularRows == data.count }!
+    actual.textStorage!.setAttributedString(right.text)
+    precondition(actual.string.components(separatedBy: .newlines).count == uneven.count)
+    checkCopy(actual, range: NSRange(location: 0, length: "\t行0\t0\t0\n\t\t左\t右".utf16.count),
+      expected: "行0\t0\t0\n\t左\t右")
+    checkCopy(actual, range: (actual.string as NSString).range(of: "\t左\t右"), expected: "\t左\t右")
+    let header = "|" + String(repeating: "列|", count: 1000)
+    let rule = "|" + String(repeating: "-|", count: 1000)
+    let sparse = header + "\n" + rule + String(repeating: "\n|x|", count: 1000)
+    guard case let .table(rows, cols) = ReplyMarkdown.parse(sparse).first else {
+      preconditionFailure("lost sparse table")
+    }
+    precondition(rows.count == 1001 && cols.count == 1000 && rows.reduce(0) { $0 + $1.count } == 2000)
+    let grid = ReplyTypography.table(rows, cols)
+    precondition(grid.text.length < 10_000 && grid.width >= 100_000)
+    // Jump straight to the bottom of a previously unseen document. Checking
+    // all glyphs up front would mask non-contiguous layout errors.
+    let large = ReplyTypography.table((0..<500).map { ["第 \($0) 行", "\($0)", "\($0 * 3)"] }, aligned)
+    let doc = NSHostingView(rootView: SelectableRun(value: large.text,
+      tableWidth: large.width, tabularRows: large.tabularRows)
+      .frame(width: large.width).fixedSize().background(.white).environment(\.colorScheme, .light))
+    doc.setFrameSize(doc.fittingSize)
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: large.width, height: 144))
+    scroll.documentView = doc
+    window.setContentSize(scroll.frame.size)
+    window.contentView = scroll
+    try await Task.sleep(for: .milliseconds(60))
+    scroll.layoutSubtreeIfNeeded()
+    doc.layoutSubtreeIfNeeded()
+    guard let view = views(doc).first, let manager = view.layoutManager, let box = view.textContainer
+    else { preconditionFailure("missing table") }
+    view.scrollToVisible(NSRect(x: 0, y: view.bounds.height - 144, width: large.width, height: 144))
+    try await Task.sleep(for: .milliseconds(60))
+    scroll.layoutSubtreeIfNeeded()
+    let visible = view.visibleRect
+    let preview = scroll.bitmapImageRepForCachingDisplay(in: scroll.bounds)!
+    scroll.cacheDisplay(in: scroll.bounds, to: preview)
+    try preview.representation(using: .png, properties: [:])!
+      .write(to: output.appendingPathComponent("last.png"))
+    // Check the rendered rows before asking TextKit for geometry. Querying
+    // a glyph range can itself force pending layout and hide a blank draw.
+    for i in 0..<4 {
+      let y0 = preview.pixelsHigh * i / 4, y1 = preview.pixelsHigh * (i + 1) / 4
+      let ink = (y0..<y1).contains { y in
+        (0..<(preview.pixelsWide / 3)).contains { x in
+          guard let color = preview.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+          return color.alphaComponent > 0.8 && color.brightnessComponent < 0.5
+        }
+      }
+      precondition(ink, "missing visible text in last four rows")
+    }
+    let end = (view.string as NSString).range(of: "第 499 行")
+    let last = manager.boundingRect(forGlyphRange: manager.glyphRange(forCharacterRange: end,
+      actualCharacterRange: nil), in: box)
+      .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
+    print("last row", last, "visible", visible)
+    precondition(visible.contains(last) && abs(view.bounds.maxY - last.maxY - 9) <= 1)
+    print("PASS table copy, links, wrapping, sparse input and jumping to row 500")
   }
 }

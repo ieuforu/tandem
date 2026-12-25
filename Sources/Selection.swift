@@ -1,4 +1,6 @@
 import AppKit
+import os
+import CoreText
 import SwiftUI
 
 #if LIVE
@@ -54,10 +56,39 @@ private struct CommentPill: View {
 }
 
 @MainActor final class SelectionView: NSTextView {
+  // A view initialized with an external text container doesn't own its storage.
+  fileprivate var preparedStorage: NSTextStorage?
+  #if SCROLL_TEST || MARKDOWN_TEST
+    var usedPreparedStorage: Bool { preparedStorage != nil }
+  #endif
   private weak var activeContainer: FeedContainer?
   var project: String?
   var isCode = false
   private var selecting = false
+  var isTable = false
+  var tabularRows = 0
+  static let rowHeight: CGFloat = 36
+
+  override func draw(_ dirtyRect: NSRect) {
+    if tabularRows > 0 {
+      let h = Self.rowHeight
+      let start = max(0, min(tabularRows, Int(floor(dirtyRect.minY / h))))
+      let end = min(tabularRows, max(start, Int(ceil(dirtyRect.maxY / h))))
+      for i in start..<end {
+        var row = NSRect(x: 0, y: CGFloat(i) * h, width: bounds.width, height: h)
+        if i.isMultiple(of: 2) {
+          NSColor.labelColor.withAlphaComponent(i == 0 ? 0.07 : 0.025).setFill()
+          row.fill()
+        }
+        if i > 0 {
+          row.size.height = 1 / (window?.backingScaleFactor ?? 1)
+          NSColor.separatorColor.setFill()
+          row.fill()
+        }
+      }
+    }
+    super.draw(dirtyRect)
+  }
 
   // TextKit treats element.IsLoaded as one word. In a code block a double
   // click should pick just the identifier under the pointer.
@@ -134,7 +165,8 @@ private struct CommentPill: View {
   func presentSelection() {
     activeContainer?.accessory.dismiss(from: self)
     let range = selectedRange()
-    guard range.length > 0, range.location != NSNotFound, !isHiddenOrHasHiddenAncestor,
+    guard range.length > 0, range.location != NSNotFound, NSMaxRange(range) <= (string as NSString).length,
+      !isHiddenOrHasHiddenAncestor,
       let layoutManager, let textContainer
     else { return }
     var node = superview
@@ -148,13 +180,53 @@ private struct CommentPill: View {
     container.accessory.show(self, in: container, bounds: convert(rect, to: container))
   }
 
+  override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+    let range = selectedRange()
+    if isTable, type == .string, selectedRanges.count == 1, range.length > 0,
+      range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count
+    {
+      return pasteboard.setString(quotedText(in: range), forType: type)
+    }
+    return super.writeSelection(to: pasteboard, type: type)
+  }
+
+  // TextKit separates table cells with paragraph breaks. Restore tabs for
+  // cells from the same row and omit the last selected cell's terminator.
+  func quotedText(in range: NSRange) -> String {
+    let source = string as NSString
+    guard let store = textStorage, range.length > 0,
+      let style = store.attribute(.paragraphStyle, at: range.location, effectiveRange: nil)
+        as? NSParagraphStyle
+    else { return source.substring(with: range) }
+    if tabularRows > 0 && style.firstLineHeadIndent == 0 {
+      // The leading tab aligns the first column. Never remove a real
+      // empty field, or a field separator at the start of a partial selection.
+      let text = source.substring(with: range)
+      let atStart = range.location == 0 || source.character(at: range.location - 1) == 10
+      let body = atStart && text.hasPrefix("\t") ? String(text.dropFirst()) : text
+      return body.replacingOccurrences(of: "\n\t", with: "\n")
+    }
+    guard style.textBlocks.first is NSTextTableBlock else { return source.substring(with: range) }
+    var result = ""
+    var previous: Int?
+    store.enumerateAttribute(.paragraphStyle, in: range) { value, span, _ in
+      guard let block = (value as? NSParagraphStyle)?.textBlocks.first as? NSTextTableBlock
+      else { return }
+      if let previous { result += previous == block.startingRow ? "\t" : "\n" }
+      previous = block.startingRow
+      let raw = source.substring(with: span)
+      result += raw.hasSuffix("\n") ? String(raw.dropLast()) : raw
+    }
+    return result
+  }
+
   @objc func quoteSelection() {
     let range = selectedRange()
     guard !isHiddenOrHasHiddenAncestor, range.length > 0, range.location != NSNotFound,
       NSMaxRange(range) <= (string as NSString).length, let chat = activeContainer?.scroll?.chat,
       !chat.ended
     else { return }
-    let text = (string as NSString).substring(with: range).replacingOccurrences(
+    let text = quotedText(in: range).replacingOccurrences(
       of: "\u{FFFC}", with: "")
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
     let quote = text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
@@ -178,12 +250,152 @@ private struct CommentPill: View {
   }
 }
 
+private extension NSAttributedString {
+  func hasSamePrefix(_ previous: NSAttributedString) -> Bool {
+    length >= previous.length
+      && previous.isEqual(to: attributedSubstring(from: NSRange(location: 0, length: previous.length)))
+  }
+  func apply(to storage: NSTextStorage, appendingTo previous: NSAttributedString?) {
+    let offset = storage.length
+    // Markdown can restyle existing characters when a delimiter closes.
+    if let previous, previous.length == offset, offset > 0, offset < length, hasSamePrefix(previous) {
+      storage.append(attributedSubstring(from: NSRange(location: offset, length: length - offset)))
+    } else {
+      storage.setAttributedString(self)
+    }
+  }
+}
+
+// A single-use head start for a reader returning to a long streaming paragraph.
+// This object belongs to one feed, item and column width. It never waits for a
+// worker on the display path, even if the user jumps during preparation.
+@MainActor final class ParagraphBuffer {
+  nonisolated static let minimum = 3072
+  private final class Document {
+    let storage = NSTextStorage()
+    let container: NSTextContainer
+    private let manager = NSLayoutManager()
+    private(set) var source = NSAttributedString(string: "")
+
+    init(width: CGFloat) {
+      manager.backgroundLayoutEnabled = false
+      container = NSTextContainer(containerSize: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+      container.widthTracksTextView = false
+      container.heightTracksTextView = false
+      container.lineFragmentPadding = 0
+      storage.addLayoutManager(manager)
+      manager.addTextContainer(container)
+    }
+
+    func update(_ line: String) {
+      let next = ReplyTypography.plain(line)
+      next.apply(to: storage, appendingTo: source)
+      source = next
+      if !Task.isCancelled { manager.ensureLayout(for: container) }
+    }
+  }
+
+  let item: String
+  private var offeredBytes = 0
+  private var trailing: Task<Void, Never>?
+  private let input: AsyncStream<String>.Continuation
+  private let worker: Task<Void, Never>
+  // Only swap ownership under the lock. Neither TextKit layout nor view
+  // creation runs under it. The worker never touches a document after take().
+  private let slot = OSAllocatedUnfairLock(uncheckedState: Optional<Document>.none)
+  #if MARKDOWN_TEST
+    var preparedLength: Int { slot.withLockUnchecked { $0?.source.length ?? 0 } }
+  #endif
+
+  init(item: String, width: CGFloat) {
+    self.item = item
+    let (stream, input) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    self.input = input
+    worker = Task.detached(priority: .utility) { [slot] in
+      var spare: Document?
+      for await text in stream {
+        guard !Task.isCancelled else { return }
+        let limit = 96 * 1024
+        let bytes = text.utf8.suffix(limit + 1)
+        let start = bytes.lastIndex(of: 10).map { bytes.index(after: $0) } ?? bytes.startIndex
+        guard (Self.minimum...limit).contains(bytes[start...].count) else { continue }
+        let line = start == text.startIndex ? text : String(text[start...])
+        guard !ReplyTypography.needsInlineParsing(line) else { continue }
+        // Two independent text networks. Keep the last completed prefix
+        // available while extending the other one. No views on this worker.
+        if spare == nil { spare = Document(width: width) }
+        spare?.update(line)
+        slot.withLockUnchecked { ready in
+          if !Task.isCancelled { swap(&ready, &spare) }
+        }
+      }
+    }
+  }
+  deinit { trailing?.cancel(); worker.cancel(); input.finish() }
+  func prepare(_ text: String) {
+    let bytes = text.utf8.count
+    guard !worker.isCancelled, bytes >= Self.minimum, bytes > offeredBytes else { return }
+    trailing?.cancel()
+    trailing = nil
+    if bytes - offeredBytes >= 1024 {
+      offer(text)
+      return
+    }
+    // A tool or server pause can leave a short suffix below the next
+    // batch boundary. Prepare it while the reader is still in history.
+    trailing = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+      guard !Task.isCancelled, let self else { return }
+      self.trailing = nil
+      self.offer(text)
+    }
+  }
+  private func offer(_ text: String) {
+    offeredBytes = text.utf8.count
+    input.yield(text)
+  }
+  func stop() {
+    trailing?.cancel()
+    trailing = nil
+    worker.cancel()
+    input.finish()
+  }
+  func cancel() {
+    stop()
+    slot.withLockUnchecked { $0 = nil }
+  }
+  func take(_ value: NSAttributedString, coordinator: SelectableRun.Coordinator) -> SelectionView? {
+    let document = slot.withLockUnchecked { ready in
+      defer { ready = nil }
+      return ready
+    }
+    stop()
+    guard let doc = document, value.hasSamePrefix(doc.source) else { return nil }
+    let view = SelectionView(frame: .zero, textContainer: doc.container)
+    view.preparedStorage = doc.storage
+    coordinator.source = doc.source
+    return view
+  }
+}
+
 struct SelectableRun: NSViewRepresentable {
   let value: NSAttributedString
   var project: String?
-  var code = false
+  var appending = false
+  var buffer: ParagraphBuffer?
+  var tableWidth: CGFloat?
+  var tabularRows = 0
+  // TextKit replaces the requested system font with fallback faces during
+  // shaping. Compare immutable inputs, never the resulting text storage.
+  @MainActor final class Coordinator {
+    var source: NSAttributedString?
+  }
+  func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> SelectionView {
-    let view = SelectionView(frame: .zero)
+    Self.makeTextView(buffer?.take(value, coordinator: context.coordinator))
+  }
+  static func makeTextView(_ prepared: SelectionView? = nil) -> SelectionView {
+    let view = prepared ?? SelectionView(frame: .zero)
     view.isEditable = false
     view.isSelectable = true
     view.drawsBackground = false
@@ -199,33 +411,195 @@ struct SelectableRun: NSViewRepresentable {
   }
   func updateNSView(_ view: SelectionView, context: Context) {
     view.project = project
-    view.isCode = code
-    if let store = view.textStorage, !store.isEqual(to: value) { store.setAttributedString(value) }
+    view.isTable = tableWidth != nil
+    if view.tabularRows != tabularRows {
+      view.tabularRows = tabularRows
+      view.textContainerInset = NSSize(width: 0, height: tabularRows > 0 ? 9 : 0)
+      // Keep contiguous layout. TextKit's estimated origins for an unvisited
+      // paragraph ignore the tabular row pitch on a jump into deep history.
+      view.layoutManager?.backgroundLayoutEnabled = tabularRows == 0
+    }
+    guard let store = view.textStorage else { return }
+    let previous = context.coordinator.source
+    if let previous, previous === value || previous.isEqual(to: value) { return }
+    context.coordinator.source = value
+    value.apply(to: store, appendingTo: appending ? previous : nil)
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView view: SelectionView, context: Context)
     -> CGSize?
   {
     guard let container = view.textContainer, let manager = view.layoutManager else { return nil }
     let proposed = proposal.width ?? 800
-    let width: CGFloat = code ? 2_000_000 : max(1, min(proposed, 8_000))
+    let width: CGFloat = tableWidth ?? max(1, min(proposed, 8_000))
     let size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
     if container.containerSize != size { container.containerSize = size }
+    if tabularRows > 0 {
+      // Use the fixed row pitch for measuring the host. The layout manager
+      // only needs the glyphs up to the drawing region at display time.
+      return CGSize(width: width, height: CGFloat(tabularRows) * SelectionView.rowHeight)
+    }
     manager.ensureLayout(for: container)
     let box = manager.usedRect(for: container)
-    return CGSize(width: code ? ceil(box.width) + 2 : width, height: max(17, ceil(box.height)))
+    // The final cell terminator produces an extra, empty insertion line.
+    // It belongs to the editor, outside the table's last row.
+    let height = tableWidth != nil && !manager.extraLineFragmentRect.isEmpty
+      ? manager.extraLineFragmentRect.minY : box.height
+    return CGSize(width: width, height: max(17, ceil(height)))
+  }
+}
+
+// Keep one TextKit document while an open fence grows and while a long
+// completed block is highlighted. Text selection stays in the same view.
+struct CodeDocument: NSViewRepresentable {
+  let text: String
+  let closed: Bool
+
+  @MainActor final class Coordinator {
+    var snapshot = ""
+    var highlight: Task<Void, Never>?
+    var measured: CGSize?
+    private var prepared = false
+    var sealedWidth: CGFloat = 0
+    var lastLine = 0
+
+    private func extendsSnapshot(_ text: String) -> Bool {
+      if snapshot.isEmpty { return true }
+      guard text.utf8.count >= snapshot.utf8.count else { return false }
+      var incoming = text
+      return incoming.withUTF8 { current in
+        snapshot.withUTF8 { previous in
+          guard let a = current.baseAddress, let b = previous.baseAddress else { return false }
+          return memcmp(a, b, previous.count) == 0
+        }
+      }
+    }
+    func update(_ text: String, closed: Bool, view: SelectionView) {
+      guard let storage = view.textStorage, let manager = view.layoutManager else { return }
+      let oldCount = snapshot.utf8.count
+      let bytes = text.utf8
+      // Replayed items and corrections can have the same ID. Compare actual
+      // bytes so a canonically equivalent spelling can't shift UTF-16 ranges.
+      let samePrefix = extendsSnapshot(text)
+      let changed = !samePrefix || bytes.count != oldCount
+      if prepared && closed && !changed { return }
+      // Short blocks loaded from history can use already prepared attributes.
+      // Never replace a live document just because its closing fence arrived.
+      if (snapshot.isEmpty || prepared) && closed && !text.isEmpty && bytes.count < 1200 {
+        let value = ReplyTypography.code(text, RichReply.highlight(text))
+        if value.string.utf8.elementsEqual(bytes) {
+          storage.setAttributedString(value)
+          snapshot = text
+          measured = nil
+          lastLine = 0
+          sealedWidth = 0
+          prepared = true
+          return
+        }
+      }
+      let appending = samePrefix && !prepared
+      if (changed || !closed), let highlight {
+        highlight.cancel()
+        self.highlight = nil
+        manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange:
+          NSRange(location: 0, length: storage.length))
+      }
+      if changed || prepared {
+        prepared = false
+        let suffix = appending ? String(decoding: bytes.dropFirst(oldCount), as: UTF8.self) : text
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 9
+        let fragment = NSAttributedString(string: suffix, attributes: [
+          .font: NSFont.monospacedSystemFont(ofSize: 12.25, weight: .regular),
+          .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
+        if appending {
+          storage.append(fragment)
+        } else {
+          storage.setAttributedString(fragment)
+          sealedWidth = 0
+          lastLine = 0
+        }
+        measured = nil
+        snapshot = text
+      }
+      guard closed, !text.isEmpty, highlight == nil, bytes.count < 60_000 else { return }
+      // Syntax changes color only. Replacing the entire storage here also
+      // invalidates geometry and the user's selection at the end of a reply.
+      let scan = Task.detached(priority: .utility) { RichReply.tokens(text) }
+      highlight = Task { [weak manager] in
+        let tokens = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        guard !Task.isCancelled, let manager else { return }
+        var began = CACurrentMediaTime()
+        for token in tokens {
+          manager.addTemporaryAttribute(.foregroundColor, value: token.color,
+            forCharacterRange: token.range)
+          if CACurrentMediaTime() - began > 0.0015 {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            began = CACurrentMediaTime()
+          }
+        }
+      }
+    }
+
+    func size(in view: SelectionView) -> CGSize? {
+      if let measured { return measured }
+      guard let container = view.textContainer, let manager = view.layoutManager else { return nil }
+      manager.ensureLayout(for: container)
+      let end = manager.numberOfGlyphs
+      // After appending a newline, usedRect can span the full unwrapped
+      // container. Measure the actual line fragments, revisiting the last
+      // unsealed line in case a new character changes its shaping.
+      if lastLine > end {
+        lastLine = 0
+        sealedWidth = 0
+      }
+      var width = sealedWidth
+      let range = NSRange(location: lastLine, length: end - lastLine)
+      manager.enumerateLineFragments(forGlyphRange: range) { _, used, _, glyphs, _ in
+        width = max(width, used.maxX)
+        if NSMaxRange(glyphs) < end {
+          self.lastLine = NSMaxRange(glyphs)
+          self.sealedWidth = width
+        }
+      }
+      measured = CGSize(width: ceil(width) + 2, height: max(17, ceil(manager.usedRect(for: container).height)))
+      return measured
+    }
+  }
+  func makeCoordinator() -> Coordinator { Coordinator() }
+  func makeNSView(context: Context) -> SelectionView {
+    let view = SelectableRun.makeTextView()
+    view.isCode = true
+    view.textContainer?.containerSize = CGSize(width: 2_000_000, height: CGFloat.greatestFiniteMagnitude)
+    return view
+  }
+  func updateNSView(_ view: SelectionView, context: Context) {
+    context.coordinator.update(text, closed: closed, view: view)
+  }
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: SelectionView, context: Context)
+    -> CGSize? {
+    context.coordinator.size(in: view)
+  }
+  static func dismantleNSView(_ view: SelectionView, coordinator: Coordinator) {
+    coordinator.highlight?.cancel()
   }
 }
 
 @MainActor enum ReplyTypography {
   private static let cache = RenderMemo<NSAttributedString>(count: 1024, bytes: 4 << 20)
   private static let source = RenderMemo<NSAttributedString>(count: 96, bytes: 8 << 20)
-  private static func paragraph(_ gap: CGFloat) -> NSParagraphStyle {
+  nonisolated private static func paragraph(_ gap: CGFloat) -> NSParagraphStyle {
     let style = NSMutableParagraphStyle()
     style.lineSpacing = gap
     return style
   }
-  static func prose(_ input: String) -> NSAttributedString {
-    cache.value(input) {
+  nonisolated static func plain(_ input: String) -> NSAttributedString {
+    NSAttributedString(string: input, attributes: [.font: NSFont.systemFont(ofSize: 14),
+      .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph(9)])
+  }
+  static func prose(_ input: String, live: Bool = false) -> NSAttributedString {
+    if live && !needsInlineParsing(input) { return plain(input) }
+    return cache.value(input) {
       let output = NSMutableAttributedString()
       let parsed = RichReply.parsedInline(input)
       let style = paragraph(9)
@@ -278,9 +652,194 @@ struct SelectableRun: NSViewRepresentable {
       return output
     }
   }
-  static func code(_ value: AttributedString) -> NSAttributedString {
-    let key = String(value.characters)
-    return source.value(key) {
+  struct Table {
+    let width: CGFloat
+    let text: NSAttributedString
+    var tabularRows = 0
+  }
+  private static let tables = RenderMemo<Table>(count: 48, bytes: 2 << 20)
+
+  // One selectable TextKit document per table. Keep the existing column
+  // widths, alignment, padding and stripes without laying out a view per cell.
+  static func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column], streaming: Bool = false) -> Table {
+    let alignment: [NSTextAlignment] = columns.map {
+      switch $0 {
+      case .leading: .left
+      case .center: .center
+      case .trailing: .right
+      }
+    }
+    // Include alignments and cell boundaries. Count actual cells only
+    // when building the cache key, even if most of the table is empty.
+    var key = (streaming ? "live/" : "") + alignment.map { String($0.rawValue) }.joined(separator: ",")
+    for row in rows {
+      key += "/"
+      for cell in row { key += String(cell.utf8.count) + ":" + cell }
+    }
+    if let hit = tables[key] { return hit }
+    if rows.count * columns.count > 128 {
+      let table = tabbedTable(rows, alignment)
+      tables[key] = table
+      return table
+    }
+    // A complete, short, plain grid fits the same 100 pt columns as the
+    // wrapping layout. Reuse the fixed-pitch document so measuring a row
+    // during a fling doesn't lay out a separate NSTextTableBlock per cell.
+    // Keep incomplete tables, inline formatting and empty cells on TextKit's
+    // block path. The contents of a streaming cell can still change width.
+    if !streaming, !columns.isEmpty, !rows.isEmpty, rows.allSatisfy({ row in
+      row.count == columns.count && row.allSatisfy { cell in
+        !cell.isEmpty && cell.utf8.count <= 64 && !needsInlineParsing(cell)
+          && cell.rangeOfCharacter(from: separators) == nil
+      }
+    }) {
+      let table = tabbedTable(rows, alignment)
+      if table.width == CGFloat(columns.count) * 100 {
+        tables[key] = table
+        return table
+      }
+    }
+    let font = NSFont.systemFont(ofSize: 15, weight: .medium)
+    let widths = columns.indices.map { c in
+      let longest = rows.reduce(CGFloat(0)) {
+        guard c < $1.count else { return $0 }
+        return max($0, ($1[c] as NSString).size(withAttributes: [.font: font]).width)
+      }
+      return min(320, max(100, ceil(longest) + 32))
+    }
+    let grid = NSTextTable()
+    grid.numberOfColumns = columns.count
+    grid.layoutAlgorithm = .fixed
+    let width = widths.reduce(0, +)
+    grid.setContentWidth(width, type: .absolute)
+    let text = NSMutableAttributedString()
+    for (r, row) in rows.enumerated() {
+      let font = NSFont.systemFont(ofSize: 14, weight: r == 0 ? .semibold : .regular)
+      for c in columns.indices {
+        let cell = c < row.count ? row[c] : ""
+        let block = NSTextTableBlock(table: grid, startingRow: r, rowSpan: 1,
+          startingColumn: c, columnSpan: 1)
+        block.setContentWidth(widths[c] - 24, type: .absolute)
+        block.setWidth(9, type: .absolute, for: .padding)
+        block.setWidth(12, type: .absolute, for: .padding, edge: .minX)
+        block.setWidth(12, type: .absolute, for: .padding, edge: .maxX)
+        if r > 0 {
+          block.setWidth(0.5, type: .absolute, for: .border, edge: .minY)
+          block.setBorderColor(.separatorColor)
+        }
+        if r.isMultiple(of: 2) {
+          block.backgroundColor = NSColor.labelColor.withAlphaComponent(r == 0 ? 0.07 : 0.025)
+        }
+        let style = NSMutableParagraphStyle()
+        style.textBlocks = [block]
+        style.alignment = alignment[c]
+        let start = text.length
+        text.append(prose(cell))
+        text.append(NSAttributedString(string: "\n", attributes: [.font: font]))
+        let range = NSRange(location: start, length: text.length - start)
+        if r == 0 { text.applyFontTraits(.boldFontMask, range: range) }
+        text.addAttribute(.paragraphStyle, value: style, range: range)
+      }
+    }
+    let table = Table(width: width, text: text)
+    tables[key] = table
+    return table
+  }
+  private static let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: "\t"))
+  nonisolated static func needsInlineParsing(_ value: String) -> Bool {
+    value.utf8.contains { "*_`[~<&\\".utf8.contains($0) }
+  }
+  // TextKit lays out text blocks eagerly, including empty cells. Larger
+  // tables use one paragraph per actual row and share aligned tab stops.
+  private static func tabbedTable(_ rows: [[String]], _ alignment: [NSTextAlignment]) -> Table {
+    let body = NSFont.systemFont(ofSize: 14)
+    let header = NSFont.systemFont(ofSize: 14, weight: .semibold)
+    var widths = Array(repeating: CGFloat(100), count: alignment.count)
+    let text = NSMutableAttributedString()
+    var spans = [(column: Int, range: CFRange)]()
+    text.beginEditing()
+    for (r, row) in rows.enumerated() {
+      let font = r == 0 ? header : body
+      var plain = r == 0 ? "" : "\n"
+      var offset = text.length + plain.utf16.count
+      func flush() {
+        guard !plain.isEmpty else { return }
+        text.append(NSAttributedString(string: plain, attributes: [
+          .font: font, .foregroundColor: NSColor.labelColor]))
+        plain = ""
+      }
+      for (c, value) in row.enumerated() {
+        if c > 0 || alignment[0] != .left {
+          plain += "\t"
+          offset += 1
+        }
+        guard !value.isEmpty else { continue }
+        if needsInlineParsing(value) {
+          flush()
+          let parsed = prose(value)
+          // Decoded line breaks and tabs must not shift the remaining columns.
+          let rich: NSAttributedString
+          if parsed.string.rangeOfCharacter(from: separators) == nil {
+            rich = parsed
+          } else {
+            let cleaned = NSMutableAttributedString(attributedString: parsed)
+            let source = parsed.string as NSString
+            var search = NSRange(location: 0, length: source.length)
+            while search.length > 0 {
+              let match = source.rangeOfCharacter(from: separators, options: .backwards, range: search)
+              guard match.location != NSNotFound else { break }
+              cleaned.replaceCharacters(in: match, with: " ")
+              search.length = match.location
+            }
+            rich = cleaned
+          }
+          text.append(rich)
+          widths[c] = max(widths[c], ceil(rich.size().width) + 32)
+          offset = text.length
+        } else {
+          let cell = value.rangeOfCharacter(from: separators) == nil
+            ? value : value.components(separatedBy: separators).joined(separator: " ")
+          plain += cell
+          let length = cell.utf16.count
+          spans.append((c, CFRange(location: offset, length: length)))
+          offset += length
+        }
+      }
+      flush()
+    }
+    // Shape the document once. Creating a new layout stack for every
+    // plain cell took longer than drawing the rest of the visible page.
+    let typesetter = CTTypesetterCreateWithAttributedString(text)
+    for (column, range) in spans {
+      let line = CTTypesetterCreateLine(typesetter, range)
+      let w = CTLineGetTypographicBounds(line, nil, nil, nil)
+      widths[column] = max(widths[column], ceil(w) + 32)
+    }
+    let style = NSMutableParagraphStyle()
+    style.minimumLineHeight = 18
+    style.maximumLineHeight = 18
+    style.paragraphSpacingBefore = 9
+    style.paragraphSpacing = 9
+    style.firstLineHeadIndent = alignment.first == .left ? 12 : 0
+    var edge: CGFloat = 0
+    style.tabStops = widths.indices.compactMap { c in
+      defer { edge += widths[c] }
+      if c == 0 && alignment[c] == .left { return nil }
+      let inset: CGFloat = switch alignment[c] {
+      case .right: widths[c] - 12
+      case .center: widths[c] / 2
+      default: 12
+      }
+      return NSTextTab(textAlignment: alignment[c], location: edge + inset)
+    }
+    text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
+    text.endEditing()
+    return Table(width: edge, text: text, tabularRows: rows.count)
+  }
+
+  static func code(_ key: String, _ highlighted: @autoclosure () -> AttributedString) -> NSAttributedString {
+    source.value(key) {
+      let value = highlighted()
       let output = NSMutableAttributedString()
       let font = NSFont.monospacedSystemFont(ofSize: 12.25, weight: .regular)
       let style = paragraph(9)

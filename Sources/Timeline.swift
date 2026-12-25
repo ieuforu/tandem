@@ -70,6 +70,15 @@ private struct TimelineRow {
     if case .group(let group, _, _) = content, group.userIndex != nil { return 23 }
     return 0
   }
+  enum Reuse { case prose, table, code }
+  var reuse: Reuse? {
+    // Live responses, image previews and expandable tools own interactive
+    // state. Reuse only compact, settled Markdown within this conversation.
+    guard case .reply(_, _, let text, _, false) = content, text.utf8.count <= 16_384,
+      !text.contains("![") else { return nil }
+    if text.contains("```") { return .code }
+    return text.contains("|") ? .table : .prose
+  }
   // Equality is checked only on mounted rows. A stable row keeps its hosting
   // view, text selection, disclosure state and parsed body.
   func matches(_ other: Self) -> Bool {
@@ -95,6 +104,7 @@ private struct RowContent: View {
   let row: TimelineRow
   let chat: Chat
   let width: CGFloat
+  var paragraphBuffer: ParagraphBuffer?
   let resized: (CGFloat) -> Void
   @ViewBuilder var bodyContent: some View {
     switch row.content {
@@ -122,7 +132,8 @@ private struct RowContent: View {
           group: group, duration: duration, project: chat.cwd, memory: Timeline.memory(chat.id))
       }
     case .reply(let line, let question, let text, let final, let streaming):
-      RichReply(text: text, project: chat.cwd, streaming: streaming)
+      RichReply(text: text, project: chat.cwd, streaming: streaming, columnWidth: width,
+        paragraphBuffer: paragraphBuffer)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(
           MessageTools(
@@ -174,6 +185,34 @@ private final class PageCanvas: NSView {
       self.view = view
     }
   }
+  #if SCROLL_TEST
+    private var probe = ScrollProbe()
+    var visibleFrames: [String: CGRect] {
+      mounted.compactMapValues { entry in
+        entry.view.frame.intersects(contentView.bounds) ? entry.view.frame : nil
+      }
+    }
+    func visibleHost(_ id: String) -> NSView? {
+      guard let host = mounted[id]?.view, !host.isHidden,
+        host.frame.intersects(contentView.bounds) else { return nil }
+      return host
+    }
+    func resetScrollProbe() { probe = ScrollProbe() }
+    func reportScrollProbe() {
+      probe.report()
+      precondition(probe.discarded == 0, "prefetched a row outside the retained range")
+      verifyOffsets()
+    }
+    func verifyOffsets() {
+      var expected: CGFloat = 62
+      precondition(rows.count == offsets.count)
+      for (i, row) in rows.enumerated() {
+        precondition(offsets[i] == expected, "offset mismatch at row \(i)")
+        expected += (heights[row.id] ?? row.estimate) + gap(row)
+      }
+      precondition(total == expected + footer)
+    }
+  #endif
   private let canvas = PageCanvas()
   private var rows = [TimelineRow]()
   private var tail: (index: Int, part: Int)?
@@ -189,6 +228,7 @@ private final class PageCanvas: NSView {
   private var toolPrefix: ToolPrefix?
   private(set) var toolUpdates = 0
   private var firstResized = Int.max
+  private var lastResized = -1
   private(set) var incrementalUpdates = 0
   #if STREAM_TEST
     private(set) var prependUpdates = 0
@@ -207,6 +247,14 @@ private final class PageCanvas: NSView {
   private var heights = [String: CGFloat]()
   private var offsets = [CGFloat]()
   private var mounted = [String: Mounted]()
+  // One inactive host per reply kind, scoped to this feed. Prefetch is the
+  // only consumer, so a new root can settle before it reaches the viewport.
+  private var spares = [TimelineRow.Reuse: NSHostingView<RowContent>]()
+  private var retiring = [NSView]()
+  #if SCROLL_TEST
+    private(set) var reused = 0
+    var pendingRemoval: Int { retiring.count }
+  #endif
   private var slices = [String: ReplySlices]()
   private var total: CGFloat = 0
   private var width: CGFloat = 0
@@ -216,6 +264,7 @@ private final class PageCanvas: NSView {
   private var needsLayoutPass = false
   private var layoutAnchor: Anchor?
   private(set) var deferredThrough: Int?
+  private var paragraphBuffer: ParagraphBuffer?
   private var lastPrefetch: (index: Int, up: Bool)?
   #if STREAM_TEST
     private(set) var layoutPasses = 0
@@ -273,13 +322,59 @@ private final class PageCanvas: NSView {
     automaticallyAdjustsContentInsets = false
   }
   required init?(coder: NSCoder) { fatalError() }
+  private func discardSpares() {
+    for host in spares.values { host.removeFromSuperview() }
+    spares.removeAll(keepingCapacity: true)
+  }
+  // Jumping across many screens can evict an entire window of SwiftUI
+  // graphs. Hide them in the current commit and tear down one small batch
+  // per run-loop turn. Never keep more than a single outgoing window.
+  private func releaseAfterJump() {
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(10))
+      while let self, !self.retiring.isEmpty {
+        let start = CACurrentMediaTime()
+        for _ in 0..<3 {
+          guard let view = self.retiring.popLast() else { return }
+          view.removeFromSuperview()
+          if CACurrentMediaTime() - start >= 0.001 { break }
+        }
+        if self.retiring.isEmpty { return }
+        try? await Task.sleep(for: .milliseconds(4))
+      }
+    }
+  }
+  private func retire(_ entry: Mounted) {
+    let host = entry.view
+    func ownsInteraction(_ node: NSView) -> Bool {
+      if node is NSScrollView { return true }
+      if let view = node as? NSTextView, view.selectedRange().length > 0 { return true }
+      return node.subviews.contains(where: ownsInteraction)
+    }
+    guard entry.width == width, let kind = entry.row.reuse,
+      !NSWorkspace.shared.isVoiceOverEnabled,
+      (window?.firstResponder as? NSView)?.isDescendant(of: host) != true,
+      !ownsInteraction(host)
+    else { host.removeFromSuperview(); return }
+    // Keep the hosting graph attached, but outside hit testing, visible
+    // geometry and accessibility. Never move a selection to another row.
+    host.isHidden = true
+    host.setFrameOrigin(NSPoint(x: -host.frame.width - 1, y: 0))
+    spares.updateValue(host, forKey: kind)?.removeFromSuperview()
+  }
   private func releasePresentation() {
+    discardParagraph()
+    discardSpares()
     #if !LEGACY_FRAME
       chat.clearStreamingView(self)
     #endif
     preparing?.cancel()
     preparing = nil
     lastPrefetch = nil
+  }
+  private func discardParagraph() {
+    paragraphBuffer?.cancel()
+    paragraphBuffer = nil
   }
   func detach() {
     releasePresentation()
@@ -330,9 +425,11 @@ private final class PageCanvas: NSView {
     defer { prepareNearby() }
     if let state = latestState, let report {
       let phase = ReplyState.current(chat, fallback: state.phase)
+      let pending = chat.running && chat.promptID.isEmpty && chat.activeTurn.isEmpty ? state.pending : nil
       #if !LEGACY_CORE
         guard
-          stamp != chat.revision || currentPhase != phase || preview != nil
+          stamp != chat.revision || currentPhase != phase || preview != pending?.row.id
+            || jumping != state.jump || arriving != state.arriving
             || footer != state.footer
             || pageState != chat.earlier + (chat.loadingOlder ? "*" : "") + chat.olderError
         else {
@@ -341,7 +438,7 @@ private final class PageCanvas: NSView {
         }
       #endif
       let current = Timeline(
-        chat: chat, pending: chat.running ? state.pending : nil, arriving: nil,
+        chat: chat, pending: pending, arriving: state.arriving,
         phase: phase, jump: state.jump, footer: state.footer, follow: state.$follow)
       update(current, notify: report)
     }
@@ -366,6 +463,10 @@ private final class PageCanvas: NSView {
       #endif
       return
     }
+    #if SCROLL_TEST
+      let began = ScrollProbe.now()
+      defer { probe.record(work, began) }
+    #endif
     committing = true
     defer { committing = false }
     while !pendingWork.isEmpty {
@@ -373,7 +474,11 @@ private final class PageCanvas: NSView {
       pendingWork = []
       guard !isHiddenOrHasHiddenAncestor else { return }
       if batch.contains(.scroll) { applyScroll() }
-      if batch.contains(.content), let state = latestState { project(state) }
+      // A native wheel/scrollbar return can reach the bottom without a
+      // SwiftUI jump. Project the deferred text before measuring the tail,
+      // otherwise we mount an obsolete viewport and immediately replace it.
+      let returning = batch.contains(.scroll) && pinned && deferredThrough != nil
+      if batch.contains(.content) || returning, let state = latestState { project(state) }
       if batch.contains(.measurement) { applyMeasurements() }
       if batch.contains(.viewport) { invalidate(anchor: reading) }
       let moved = needsLayoutPass || !batch.intersection([.scroll, .prefetch]).isEmpty
@@ -432,12 +537,18 @@ private final class PageCanvas: NSView {
       return
     }
     #if !LEGACY_STREAM && !LEGACY_CORE
+      if let buffer = paragraphBuffer, buffer.item != chat.lines.last?.id { discardParagraph() }
       if stamp != version, currentPhase == state.phase, state.pending == nil, preview == nil,
         arriving == state.arriving, pageState == page, chat.running, shouldDeferTail,
         let line = chat.lines.last, chat.textAppends.accepts(line.id, since: stamp) {
         // Keep stamp at the last rendered version. A structural mutation
         // invalidates the append range even if several flushes were skipped.
         deferredThrough = version
+        if width > 0, line.text.utf8.count >= ParagraphBuffer.minimum,
+          !line.text.utf8.suffix(ParagraphBuffer.minimum).contains(10) {
+          if paragraphBuffer == nil { paragraphBuffer = ParagraphBuffer(item: line.id, width: width) }
+          paragraphBuffer?.prepare(line.text)
+        }
         if insetChanged { invalidate(anchor: reading) }
         return
       }
@@ -673,7 +784,12 @@ private final class PageCanvas: NSView {
   }
 
   private func rebuildOffsets(from start: Int = 0) {
+    #if SCROLL_TEST
+      let began = ScrollProbe.now()
+      defer { probe.offsets.append(ScrollProbe.ms(began)) }
+    #endif
     firstResized = Int.max
+    lastResized = -1
     total = start == 0 ? 62 : offsets[start]
     offsets.removeSubrange(start...)
     for row in rows[start...] {
@@ -681,6 +797,39 @@ private final class PageCanvas: NSView {
       total += (heights[row.id] ?? row.estimate) + gap(row)
     }
     total += footer
+  }
+  // A measurement changes only the heights. Recompute the measured span
+  // and translate the remaining positions without looking up any old rows.
+  @discardableResult private func measure(_ height: CGFloat, at index: Int) -> Bool {
+    let row = rows[index]
+    let previous = heights.updateValue(height, forKey: row.id) ?? row.estimate
+    guard previous != height else { return false }
+    firstResized = min(firstResized, index)
+    lastResized = max(lastResized, index)
+    return true
+  }
+  private func updateOffsets() {
+    guard firstResized <= lastResized else { return }
+    #if SCROLL_TEST
+      let began = ScrollProbe.now()
+      defer { probe.offsets.append(ScrollProbe.ms(began)) }
+    #endif
+    let end = lastResized + 1
+    let prior = end < rows.count ? offsets[end] : total - footer
+    var position = offsets[firstResized]
+    for i in firstResized...lastResized {
+      let row = rows[i]
+      offsets[i] = position
+      position += (heights[row.id] ?? row.estimate) + gap(row)
+    }
+    firstResized = Int.max
+    lastResized = -1
+    let delta = position - prior
+    guard delta != 0 else { return }
+    total += delta
+    offsets.withUnsafeMutableBufferPointer { values in
+      for i in end..<values.count { values[i] += delta }
+    }
   }
   private func gap(_ row: TimelineRow) -> CGFloat {
     if case .reply(_, _, _, false, _) = row.content { return 9 }
@@ -725,22 +874,20 @@ private final class PageCanvas: NSView {
     let ids = pendingSizes
     pendingSizes.removeAll(keepingCapacity: true)
     let mark = reading
-    var first = rows.count
     for key in ids {
       guard let entry = mounted[key], entry.width == width else { continue }
       let i = entry.index
       guard rows.indices.contains(i), rows[i].id == key, rows[i].matches(entry.row) else { continue }
       let h = ceil(entry.view.intrinsicContentSize.height)
       guard h > 0, h.isFinite, h != heights[key] else { continue }
-      heights[key] = h
-      first = min(first, i)
+      measure(h, at: i)
     }
-    guard first < rows.count else { return }
-    rebuildOffsets(from: first)
+    guard firstResized <= lastResized else { return }
+    updateOffsets()
     ready = 0..<0
     invalidate(anchor: mark)
   }
-  @discardableResult private func mount(_ i: Int) -> Bool {
+  @discardableResult private func mount(_ i: Int, preparing: Bool = false) -> Bool {
     let row = rows[i]
     let id = row.id
     let existing = mounted[id]
@@ -750,7 +897,18 @@ private final class PageCanvas: NSView {
       (existing.index == i && ready.contains(i)) || row.matches(existing.row) {
       return false
     }
-    let content = RowContent(row: row, chat: chat, width: width) { [weak self] h in
+    #if SCROLL_TEST
+      let began = ScrollProbe.now()
+      defer { probe.mounts.append(ScrollProbe.ms(began)) }
+    #endif
+    var buffer: ParagraphBuffer?
+    if deferredThrough == nil, let pending = paragraphBuffer,
+      case .reply(let line, _, _, true, _) = row.content, pending.item == line.id {
+      pending.stop()
+      buffer = pending
+      paragraphBuffer = nil
+    }
+    let content = RowContent(row: row, chat: chat, width: width, paragraphBuffer: buffer) { [weak self] h in
       self?.sizeChanged(id, h)
     }
     let host: NSHostingView<RowContent>
@@ -762,9 +920,21 @@ private final class PageCanvas: NSView {
       // A reused host can still report the outgoing tool layout during
       // updateNSView. Verify after SwiftUI has applied the new root.
       if case .group = row.content { remeasure(id) }
+    } else if preparing, let kind = row.reuse, let spare = spares.removeValue(forKey: kind) {
+      host = spare
+      host.rootView = content
+      host.isHidden = false
+      mounted[id] = Mounted(row, host, width: width)
+      remeasure(id)
+      #if SCROLL_TEST
+        reused += 1
+      #endif
     } else {
       host = NSHostingView(rootView: content)
       host.sizingOptions = [.intrinsicContentSize]
+      // The timeline owns the header/footer insets. A row follows its frame,
+      // not the clip view's changing safe area during a scroll.
+      host.safeAreaRegions = []
       if case .group(let group, _, _) = row.content, group.rows.first?.kind == .tool {
         host.clipsToBounds = true
       }
@@ -772,15 +942,12 @@ private final class PageCanvas: NSView {
       canvas.addSubview(host)
     }
     let measured = ceil(host.intrinsicContentSize.height)
-    let old = heights[id] ?? row.estimate
     guard measured > 0, measured.isFinite else {
-      heights[id] = old
+      if heights[id] == nil { heights[id] = row.estimate }
       remeasure(id)
       return false
     }
-    heights[id] = measured
-    if old != measured { firstResized = min(firstResized, i) }
-    return old != measured
+    return measure(measured, at: i)
   }
   override func layout() {
     super.layout()
@@ -795,10 +962,13 @@ private final class PageCanvas: NSView {
     #endif
     layingOut = true
     defer { layingOut = false }
+    let resized = viewport != contentView.bounds.size
     viewport = contentView.bounds.size
     let viewH = viewport.height
     let column = min(800, floor(contentView.bounds.width - 48))
     if width != column {
+      discardParagraph()
+      discardSpares()
       ready = 0..<0
       width = column
       heights.removeAll()
@@ -814,21 +984,29 @@ private final class PageCanvas: NSView {
       pinned = true
       notify()
     }
-    if let ahead, rows.indices.contains(ahead) {
+    // A resize invalidates the candidate as well as its distances. The next
+    // prepareNearby() will pick a fresh candidate after measuring the viewport.
+    if let ahead, !resized, !ready.isEmpty, rows.indices.contains(ahead) {
       let started = CACurrentMediaTime()
-      let step = ahead < ready.lowerBound ? -1 : 1
+      let budget = inMotion ? 0.001 : 0.0025
+      let up = ahead < ready.lowerBound
+      let limit = up ? index(at: y) - reserve : index(at: y + viewH) + reserve
+      var distance = up ? y - offsets[ahead + 1] : offsets[ahead] - y - viewH
       var i = ahead
-      var changed = mount(i)
-      // When a flick enters dense tool history, prepare a few adjacent
-      // short rows per pass. Keep the preparation budget below half a frame.
-      while abs(i - ahead) < 5, CACurrentMediaTime() - started < 0.0025,
-        rows.indices.contains(i + step),
-        step < 0 ? y - offsets[i] < viewH * 2 : offsets[i] - y - viewH < viewH * 2
-      {
-        i += step
-        if mount(i) { changed = true }
+      // Use measured heights, not stale estimates. One tall block can consume
+      // the entire runway. Don't build more hosts than this pass will retain.
+      while rows.indices.contains(i), up ? i >= limit : i <= limit {
+        let row = rows[i]
+        if i != ahead, case .reply(_, _, let text, _, _) = row.content, text.utf8.contains(UInt8(ascii: "\n")) {
+          break // Give a multiline reply its own main-thread turn.
+        }
+        mount(i, preparing: true)
+        distance += (heights[row.id] ?? row.estimate) + gap(row)
+        guard distance < viewH * 1.75, abs(i - ahead) < 5,
+          CACurrentMediaTime() - started < budget else { break }
+        i += up ? -1 : 1
       }
-      if changed { rebuildOffsets(from: firstResized) }
+      updateOffsets()
     }
     var top: CGFloat = 0
     var first = 0
@@ -846,11 +1024,11 @@ private final class PageCanvas: NSView {
           space -= (heights[rows[i].id] ?? rows[i].estimate) + gap(rows[i])
           if space <= 0 { break }
         }
-        if changed { rebuildOffsets(from: firstResized) }
+        if changed { updateOffsets() }
       }
       // A resized or restored row may be shorter than its saved offset.
       // Measure the anchor itself first, even if the estimate skips past it.
-      if !pinned, let target, mount(target) { rebuildOffsets(from: firstResized) }
+      if !pinned, let target, mount(target) { updateOffsets() }
       while true {
         let position = target.map { i in
           let height = heights[rows[i].id] ?? rows[i].estimate
@@ -862,13 +1040,16 @@ private final class PageCanvas: NSView {
         var changed = false
         for i in first...last { if mount(i) { changed = true } }
         if !changed { break }
-        rebuildOffsets(from: firstResized)
+        updateOffsets()
       }
     }
     let size = CGSize(width: contentView.bounds.width, height: max(viewH, total))
     if canvas.frame.size != size { canvas.setFrameSize(size) }
-    let start = max(0, first - reserve, index(at: top - viewH * 3.5))
-    let end = min(rows.count, last + reserve + 1, index(at: top + viewH * 4.5) + 1)
+    // Keep a margin beyond the warm window for reversals without asking
+    // dozens of distant SwiftUI hosts to participate in every display pass.
+    let margin = viewH * 2.1
+    let start = max(0, first - reserve, index(at: top - margin))
+    let end = min(rows.count, last + reserve + 1, index(at: top + viewH + margin) + 1)
     var low = start
     var high = min(last + 1, end)
     var keep = Set<String>()
@@ -886,13 +1067,28 @@ private final class PageCanvas: NSView {
       let f = NSRect(
         x: floor((size.width - width) / 2), y: offsets[i], width: width + entry.row.copyMargin,
         height: h)
-      if entry.view.frame != f { entry.view.frame = f }
+      // An estimate above the viewport moved every row equally. A translation
+      // doesn't need to invalidate each hosted SwiftUI view's layout.
+      let current = entry.view.frame
+      if current.size != f.size { entry.view.frame = f }
+      else if current.origin != f.origin { entry.view.setFrameOrigin(f.origin) }
     }
     ready = low..<high
+    let largeJump = pinned && retiring.isEmpty && mounted.count - keep.count >= 6
+      && !NSWorkspace.shared.isVoiceOverEnabled
     for (id, entry) in mounted where !keep.contains(id) {
-      entry.view.removeFromSuperview()
+      #if SCROLL_TEST
+        if entry.index < 0 { probe.discarded += 1 }
+      #endif
+      if largeJump, (window?.firstResponder as? NSView)?.isDescendant(of: entry.view) != true {
+        entry.view.isHidden = true
+        retiring.append(entry.view)
+      } else {
+        retire(entry)
+      }
       mounted[id] = nil
     }
+    if largeJump && !retiring.isEmpty { releaseAfterJump() }
     if abs(top - y) > 0.5 { contentView.scroll(to: NSPoint(x: 0, y: top)) }
     lastY = y
     if !rows.isEmpty { saved = nil }
@@ -915,9 +1111,18 @@ private final class PageCanvas: NSView {
     let hi = ready.upperBound
     let before = y - offsets[lo]
     let after = hi < rows.count ? offsets[hi] - y - viewport.height : .infinity
-    let distance = viewport.height * (moving ? 1.6 : 3)
-    let up = lo > 0 && before < distance && index(at: y) - lo < reserve
-    let down = hi < rows.count && after < distance && hi - index(at: y + viewport.height) <= reserve
+    // A screen of tall blocks buys time without keeping several expensive
+    // tables and photos in every window layout. A run of short tool rows
+    // consumes more mounts per scroll step, so keep its longer runway.
+    func needsMore(_ distance: CGFloat, rows: @autoclosure () -> Int) -> Bool {
+      let extended = viewport.height * (moving ? 1.25 : 1.75)
+      guard distance < extended else { return false }
+      let count = rows()
+      guard count < reserve else { return false }
+      return distance < CGFloat(count) * 64 || distance < viewport.height * (moving ? 0.8 : 1)
+    }
+    let up = lo > 0 && needsMore(before, rows: index(at: y) - lo)
+    let down = hi < rows.count && needsMore(after, rows: hi - 1 - index(at: y + viewport.height))
     if moving {
       return towardsTop ? (up ? lo - 1 : nil) : (down ? hi : nil)
     }
@@ -942,16 +1147,22 @@ private final class PageCanvas: NSView {
     guard preparing == nil || waitingForIdle, !ready.isEmpty, window != nil,
       !isHiddenOrHasHiddenAncestor, candidate(moving: false) != nil
     else { return }
-    let wait = inMotion && candidate(moving: true) == nil
-    if !wait, let start = candidate(moving: inMotion) { prefetchMarkdown(at: start) }
+    let moving = inMotion
+    let wait = moving && candidate(moving: true) == nil
+    if !wait, let start = candidate(moving: moving) { prefetchMarkdown(at: start) }
     if preparing != nil {
       if wait { return }
       preparing?.cancel()
     }
-    let delay = wait ? 100 : (inMotion ? 1 : 4)
+    // A coalesced timer can let a fling overtake the prepared rows. Only
+    // constrain the delay while actively filling the approaching edge.
+    let urgent = moving && !wait
+    let delay = wait ? 100 : (urgent ? 1 : 4)
     waitingForIdle = wait
     preparing = Task { [weak self] in
-      do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+      do {
+        try await Task.sleep(for: .milliseconds(delay), tolerance: urgent ? .zero : nil)
+      } catch { return }
       guard !Task.isCancelled, let self else { return }
       self.preparing = nil
       guard self.window != nil, !self.isHiddenOrHasHiddenAncestor else { return }
@@ -1089,6 +1300,22 @@ struct Timeline: NSViewRepresentable {
   let jump: Int
   let footer: CGFloat
   @Binding var follow: Bool
+  #if !LEGACY_TRANSCRIPT
+    @ObservedObject private var transcript: TranscriptRevision
+
+    init(chat: Chat, pending: Outgoing?, arriving: Int?, phase: ReplyState,
+      jump: Int, footer: CGFloat, follow: Binding<Bool>) {
+      self.chat = chat
+      self.transcript = chat.transcript
+      self.pending = pending
+      self.arriving = arriving
+      self.phase = phase
+      self.jump = jump
+      self.footer = footer
+      self._follow = follow
+    }
+  #endif
+
   private static var states = [UUID: RowMemory]()
   static func memory(_ id: UUID) -> RowMemory {
     if let saved = states[id] { return saved }

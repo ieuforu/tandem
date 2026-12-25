@@ -3,6 +3,26 @@ import Foundation
 // Parsing is independent of AppKit. Only immutable values cross the task
 // boundary. Fonts, text views, attachments and measurement remain on MainActor.
 enum ReplyMarkdown {
+  // A live code block can be hundreds of KiB. Look for the ASCII delimiter
+  // directly, keeping empty sections so even/odd indices still mean prose/code.
+  static func sections(_ text: String) -> [String] {
+    let bytes = text.utf8
+    let tick = UInt8(ascii: "`")
+    var start = bytes.startIndex
+    var cursor = start
+    var parts = [String]()
+    while let next = bytes[cursor...].firstIndex(of: tick) {
+      cursor = bytes.index(after: next)
+      guard bytes[cursor...].starts(with: [tick, tick]) else { continue }
+      parts.append(String(decoding: bytes[start..<next], as: UTF8.self))
+      cursor = bytes.index(cursor, offsetBy: 2)
+      start = cursor
+    }
+    if parts.isEmpty { return [text] }
+    parts.append(String(decoding: bytes[start...], as: UTF8.self))
+    return parts
+  }
+
   struct ListItem: Sendable {
     var marker: String
     var text: String
@@ -68,6 +88,14 @@ enum ReplyMarkdown {
     if line.hasPrefix("|") { result.removeFirst() }
     return result.isEmpty ? nil : result
   }
+  static func tsv(_ rows: [[String]], columnCount: Int) -> String {
+    // Materialize missing separators on explicit copy only. Bound the
+    // amount of padding for pathological sparse input.
+    let pad = rows.count * columnCount <= 1_000_000
+    return rows.map { row in
+      row.joined(separator: "\t") + String(repeating: "\t", count: pad ? max(0, columnCount - row.count) : 0)
+    }.joined(separator: "\n")
+  }
   static func parse(_ text: String) -> [Part] {
     let lines = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
       .components(separatedBy: "\n")
@@ -93,7 +121,9 @@ enum ReplyMarkdown {
       i += 2
       while i < lines.count, let row = cells(lines[i]) {
         if row.count > header.count { break }
-        rows.append(row + Array(repeating: "", count: header.count - row.count))
+        // Preserve sparse source rows. A wide header followed by short
+        // rows must not allocate a dense matrix of trailing empty strings.
+        rows.append(row)
         i += 1
       }
       parts.append(.table(rows, alignments))
@@ -119,7 +149,7 @@ enum ReplyMarkdown {
     #if MARKDOWN_TEST
       precondition(!Thread.isMainThread)
     #endif
-    let sections = text.components(separatedBy: "```")
+    let sections = sections(text)
     var result = Prepared(sections: sections)
     // Limit speculative work for dense source, including sparse tables
     // whose expanded cells can far exceed the original Markdown byte size.

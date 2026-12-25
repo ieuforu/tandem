@@ -3,7 +3,9 @@
 // freeze only when the entire mutable block is below the viewport.
 enum StreamViewport {
   static func shouldDefer(distanceBelow: Double, following: Bool, deferred: Bool) -> Bool {
-    !following && distanceBelow > (deferred ? 160 : 80)
+    // In the 80–160 pt band retain the previous state, so a stationary
+    // reader doesn't trigger a catch-up every other batch.
+    !following && distanceBelow > (deferred ? 80 : 160)
   }
 }
 

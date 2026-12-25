@@ -172,6 +172,12 @@ struct HistoryPage: Sendable {
     return page
   }
 }
+// Observe this counter at the timeline boundary. An append to an existing
+// reply does not change the composer, sidebar, toolbar or inspector.
+@MainActor final class TranscriptRevision: ObservableObject {
+  @Published fileprivate(set) var value = 0
+}
+
 @MainActor final class Chat: ObservableObject, Identifiable {
   let id = UUID()
   weak var meter: Meter?
@@ -182,23 +188,39 @@ struct HistoryPage: Sendable {
   @Published var sessionID: String
   // Publish a scalar so appending to uniquely held storage doesn't copy
   // every historical Line through @Published's get/set accessor.
-  @Published private(set) var revision = 0
+  let transcript = TranscriptRevision()
+  var revision: Int { transcript.value }
   private(set) var textAppends = TextAppendRange()
   // A revision barrier, not a boolean "last change": two events may
   // straddle an unrelated replacement before the next display frame.
   private(set) var toolBarrier = 0
-  private var editingToolSuffix = false
-  private var appendingID: String?
+  // Only Activity needs the contents of a running command outside the timeline.
+  let commandOutput = TranscriptRevision()
+  private enum LineEdit {
+    case structural, reply(String), toolSuffix, commandOutput
+  }
+  private var nextEdit = LineEdit.structural
   // Valid for one exact revision only. Every other edit invalidates it.
   private(set) var prependedCount = 0
   var lines: [Line] = [] {
     didSet {
       prependedCount = 0
-      textAppends.record(revision: revision &+ 1, appending: appendingID)
-      appendingID = nil
-      if !editingToolSuffix { toolBarrier = revision &+ 1 }
-      editingToolSuffix = false
-      revision &+= 1
+      let edit = nextEdit
+      nextEdit = .structural
+      let next = revision &+ 1
+      switch edit {
+      case .reply(let id):
+        textAppends.record(revision: next, appending: id)
+        toolBarrier = next
+      case .commandOutput:
+        textAppends.record(revision: next, appending: nil)
+        commandOutput.value &+= 1
+      case .structural, .toolSuffix:
+        textAppends.record(revision: next, appending: nil)
+        if case .structural = edit { toolBarrier = next }
+        objectWillChange.send()
+      }
+      transcript.value &+= 1
     }
   }
   @Published var earlier = ""
@@ -242,7 +264,7 @@ struct HistoryPage: Sendable {
     if pendingText.count == 1, let (key, text) = pendingText.first,
       let last = lines.indices.last, lines[last].kind == .agent, lines[last].id == key {
       pendingText.removeAll(keepingCapacity: true)
-      appendingID = key
+      nextEdit = .reply(key)
       lines[last].text.append(text)
       return
     }
@@ -256,7 +278,10 @@ struct HistoryPage: Sendable {
         if let text = missing.removeValue(forKey: lines[i].id) { changes.append((i, text)) }
         if missing.isEmpty {
           pendingText.removeAll(keepingCapacity: true)
-          editingToolSuffix = true
+          // Starting or completing a tool still broadcasts the structural
+          // change. Only a batch of existing shell output can stay local.
+          nextEdit = changes.allSatisfy { lines[$0.0].activity?.kind == .shell }
+            ? .commandOutput : .toolSuffix
           Self.applyOutput(changes, to: &lines)
           return
         }
@@ -759,10 +784,10 @@ struct HistoryPage: Sendable {
 
   func upsert(_ row: Line) {
     if let i = lines.lastIndex(where: { $0.id == row.id }) {
-      editingToolSuffix = row.kind == .tool && lines[i...].allSatisfy { $0.kind == .tool }
+      if row.kind == .tool && lines[i...].allSatisfy({ $0.kind == .tool }) { nextEdit = .toolSuffix }
       lines[i] = row
     } else {
-      editingToolSuffix = row.kind == .tool
+      if row.kind == .tool { nextEdit = .toolSuffix }
       lines.append(row)
     }
   }
@@ -798,7 +823,7 @@ struct HistoryPage: Sendable {
       if lines.lastIndex(where: { $0.id == key }) != nil {
         enqueue(text, for: key)
       } else {
-        editingToolSuffix = kind == .tool
+        if kind == .tool { nextEdit = .toolSuffix }
         lines.append(Line(id: key, kind: kind, text: text, label: kind == .tool ? "执行中" : ""))
       }
     case .finished(let result):

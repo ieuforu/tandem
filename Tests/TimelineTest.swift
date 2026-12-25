@@ -51,12 +51,14 @@ import SwiftUI
     w.contentView = host
     w.alphaValue = 0
     w.orderFront(nil)
-    func capture(_ name: String) throws {
-      host.layoutSubtreeIfNeeded()
-      let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
-      host.cacheDisplay(in: host.bounds, to: rep)
-      try rep.representation(using: .png, properties: [:])!.write(
-        to: dir.appendingPathComponent(name + ".png"))
+    @discardableResult func capture(_ name: String, view: NSView? = nil) throws -> Data {
+      let target = view ?? host
+      target.layoutSubtreeIfNeeded()
+      let rep = target.bitmapImageRepForCachingDisplay(in: target.bounds)!
+      target.cacheDisplay(in: target.bounds, to: rep)
+      let data = rep.representation(using: .png, properties: [:])!
+      try data.write(to: dir.appendingPathComponent(name + ".png"))
+      return data
     }
     try await Task.sleep(for: .milliseconds(400))
     try capture("cold")
@@ -97,6 +99,39 @@ import SwiftUI
               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
         }
       }
+      // The copy affordance tracks enter/exit in AppKit without capturing
+      // text or forcing every SwiftUI host to observe the scrolling clip.
+      @MainActor func messageRegion(_ view: NSView) -> HoverRegion.Region? {
+        if let region = view as? HoverRegion.Region,
+          region.trackingAreas.contains(where: { $0.options.contains(.activeInKeyWindow) }) {
+          let r = region.convert(region.bounds, to: host)
+          if r.width > 300 && r.minY > 65 && r.maxY < host.bounds.height - feed.footer {
+            return region
+          }
+        }
+        for child in view.subviews {
+          if let result = messageRegion(child) { return result }
+        }
+        return nil
+      }
+      guard let region = messageRegion(feed) else { exit(22) }
+      let position = region.convert(region.bounds, to: host)
+      precondition(region.hitTest(NSPoint(x: region.frame.midX, y: region.frame.midY)) == nil)
+      let area = region.trackingAreas.filter { $0.options.contains(.inVisibleRect) }
+      precondition(area.count == 1)
+      let before = feed.y
+      var hovered: Data?
+      for entering in [true, false] {
+        let event = NSEvent.enterExitEvent(with: entering ? .mouseEntered : .mouseExited,
+          location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: w.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        if entering { region.mouseEntered(with: event) } else { region.mouseExited(with: event) }
+        try await Task.sleep(for: .milliseconds(240))
+        let image = try capture(entering ? "hover" : "exit")
+        if entering { hovered = image } else { precondition(hovered != image) }
+        precondition(feed.y == before && region.convert(region.bounds, to: host) == position)
+      }
+      print("PASS copy hover preserves layout and passes through text hits", position)
       // Select a real identifier in the last visible code block. Quoting must
       // append to this tab's draft without sending or leaking to another tab.
       @MainActor func lastCode(_ view: NSView) -> SelectionView? {
@@ -326,6 +361,31 @@ import SwiftUI
       let done = DispatchTime.now().uptimeNanoseconds
       precondition(check == body.runs.count * 100)
       print("300 lines cold ms", Double(next - t) / 1e6, "warm mean ms", Double(done - next) / 1e8)
+      // Use a separate Chat and mount Activity before the output arrives.
+      // A stale snapshot would leave the preview showing only "pwd".
+      let task = Chat(.codex, Session(id: "task", title: "测试", cwd: "/tmp"), "/tmp")
+      task.running = true
+      task.activeTurn = "t"
+      task.event("item/started", [
+        "threadId": "task", "turnId": "t",
+        "item": ["id": "cmd", "type": "commandExecution", "command": "pwd", "status": "inProgress"]
+      ], nil)
+      let inspector = NSHostingView(rootView:
+        InspectorPane(chat: task, selection: .constant(.activity)).frame(width: 360, height: 440))
+      w.contentView = inspector
+      w.setContentSize(NSSize(width: 360, height: 440))
+      try await Task.sleep(for: .milliseconds(240))
+      let original = try capture("activity-before", view: inspector)
+      task.event("item/commandExecution/outputDelta", [
+        "threadId": "task", "turnId": "t", "itemId": "cmd", "delta": "/tmp/tandem-stdout"
+      ], nil)
+      task.flushText()
+      try await Task.sleep(for: .milliseconds(180))
+      let updated = try capture("activity-after", view: inspector)
+      precondition(original != updated, "visible Activity preview did not update")
+      precondition(task.commandOutput.value == 1 && task.lines.last?.text.hasSuffix("tandem-stdout") == true)
+      print("PASS visible Activity preview updated on command output")
+      task.close()
       print("PASS timeline")
     #endif
 
