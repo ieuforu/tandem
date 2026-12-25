@@ -184,27 +184,62 @@ import SwiftUI
       m.focus(cold)
       try await Task.sleep(for: .milliseconds(80))
       cold.lines = [
-        Line(kind: .user, text: "想学习 Swift"), Line(kind: .agent, text: "\n### 第一个标题\n\n这是文字。\n"),
+        Line(kind: .user, text: "想学习 Swift"), Line(id: "t/live", kind: .agent, text: "\n### 第一个标题\n\n这是文字。\n"),
       ]
       cold.ready = true
       cold.running = true
       try await Task.sleep(for: .milliseconds(200))
       let f = getFeed(cold)
       for i in 0..<50 {
-        cold.lines[1].text += "第 \(i) 行 **流式输出**，检查换行与滚动\n\n"
+        cold.event("item/agentMessage/delta", ["threadId": cold.sessionID, "turnId": "t",
+          "itemId": "live", "delta": "第 \(i) 行 **流式输出**，检查换行与滚动\n\n"], nil)
         try await Task.sleep(for: .milliseconds(20))
         precondition(!f.visibleIDs.isEmpty)
       }
       // Check the live feed before a phase change could mask a missed update.
       for _ in 0..<50 {
-        if f.stamp == cold.revision && f.maximum > 0 && abs(f.y - f.maximum) < 2 { break }
+        if cold.lines.last?.text.contains("第 49 行") == true,
+          f.stamp == cold.revision && f.maximum > 0 && abs(f.y - f.maximum) < 2 { break }
         try await Task.sleep(for: .milliseconds(20))
       }
-      guard f.stamp == cold.revision, f.maximum > 0, abs(f.y - f.maximum) < 2 else {
+      guard cold.lines.last?.text.contains("第 49 行") == true,
+        f.stamp == cold.revision, f.maximum > 0, abs(f.y - f.maximum) < 2 else {
         print("stalled stream", f.stamp, cold.revision, f.y, f.maximum)
         exit(24)
       }
+      precondition(f.incrementalUpdates > 0)
+      try capture("streaming")
       print("PASS live stream followed to bottom before completion", f.stamp)
+      // Exercise production scheduling and SwiftUI observation without a
+      // manual flush or explicit feed update during Chinese text composition.
+      move(f, 95)
+      try await Task.sleep(for: .milliseconds(200))
+      guard let editor = w.firstResponder as? MessageView, editor.chat === cold,
+        let reading = f.reading else { exit(25) }
+      editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
+        replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
+      let patches = f.incrementalUpdates
+      let expectedText = cold.lines.last!.text + String(repeating: "继续🙂", count: 36)
+      for _ in 0..<36 {
+        cold.event("item/agentMessage/delta", ["threadId": cold.sessionID, "turnId": "t",
+          "itemId": "live", "delta": "继续🙂"], nil)
+        try await Task.sleep(for: .milliseconds(8))
+        precondition(f.reading?.id == reading.id && abs((f.reading?.offset ?? -100) - reading.offset) < 1)
+      }
+      for _ in 0..<50 {
+        if cold.lines.last?.text == expectedText && f.deferredThrough == cold.revision { break }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      precondition(cold.lines.last?.text == expectedText && f.deferredThrough == cold.revision)
+      precondition(editor.hasMarkedText() && editor.string.hasSuffix("周末"))
+      precondition(f.incrementalUpdates == patches)
+      try capture("reading")
+      move(f, f.maximum)
+      precondition(f.stamp == cold.revision && f.incrementalUpdates == patches + 1)
+      precondition(editor.hasMarkedText() && abs(f.maximum - f.y) < 2)
+      editor.unmarkText()
+      editor.didChangeText()
+      print("PASS real event queue, deferred while reading, single catch-up, marked Chinese input")
       cold.finish()
       try await Task.sleep(for: .milliseconds(300))
       print("after stream", f.y, f.maximum)

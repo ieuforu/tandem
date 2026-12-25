@@ -74,6 +74,8 @@ private struct OverflowScroll<Content: View>: View {
 }
 
 struct RichReply: View {
+  private typealias ListItem = ReplyMarkdown.ListItem
+  private typealias Part = ReplyMarkdown.Part
   let text: String
   var project: String? = nil
   var streaming = false
@@ -81,14 +83,53 @@ struct RichReply: View {
   private static let syntaxMemo = RenderMemo<AttributedString>(count: 96, bytes: 12 << 20)
   private static let partsMemo = RenderMemo<[Part]>(count: 600, bytes: 4 << 20)
   private static let sectionsMemo = RenderMemo<[String]>(count: 400, bytes: 4 << 20)
-  private func inline(_ s: String) -> Text {
-    if let hit = Self.inlineMemo[s] { return Text(hit) }
-    let value = try? AttributedString(
-      markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-    let ready = value ?? AttributedString(s)
-    Self.inlineMemo[s] = ready
-    return Text(ready)
+  static func parsedInline(_ text: String) -> AttributedString {
+    inlineMemo.value(text) { ReplyMarkdown.inline(text) }
   }
+  private func inline(_ text: String) -> Text { Text(Self.parsedInline(text)) }
+  private static func parse(_ text: String) -> [Part] {
+    partsMemo.value(text) { ReplyMarkdown.parse(text) }
+  }
+
+  // Nearest first. Keep a single worker across scrolling bursts, replace pending
+  // work, and keep the current parse alive when the request windows overlap.
+  private static var pending: [String] = []
+  private static var active: (text: String, task: Task<ReplyMarkdown.Prepared?, Never>)?
+  @MainActor static func prefetch(_ texts: [String]) {
+    var seen = Set<String>()
+    pending = texts.prefix(6).filter {
+      !$0.isEmpty && $0.utf8.count <= 16384 && seen.insert($0).inserted && sectionsMemo[$0] == nil
+    }
+    if let active {
+      if !seen.contains(active.text) { active.task.cancel() }
+      return
+    }
+    prepareNext()
+  }
+  private static func prepareNext() {
+    while !pending.isEmpty {
+      let text = pending.removeFirst()
+      guard sectionsMemo[text] == nil else { continue }
+      let task = Task.detached(priority: .utility) { ReplyMarkdown.prepare(text) }
+      active = (text, task)
+      Task { @MainActor in
+        if let prepared = await task.value, !task.isCancelled, sectionsMemo[text] == nil {
+          for (key, value) in prepared.parts { partsMemo[key] = value }
+          for (key, value) in prepared.inline { inlineMemo[key] = value }
+          sectionsMemo[text] = prepared.sections
+        }
+        active = nil
+        prepareNext()
+      }
+      return
+    }
+  }
+  #if MARKDOWN_TEST
+    static func warmed(_ text: String, inline: String) -> Bool {
+      sectionsMemo[text] != nil && partsMemo[text] != nil && inlineMemo[inline] != nil
+    }
+    static var workerBusy: Bool { active != nil }
+  #endif
   nonisolated private static let lexer: NSRegularExpression? = {
     let pattern =
       ##"(?m)(?://[^\n]*|#[^\n]*|"(?:\\.|[^"\\])*"|'[^'\n]*'|\b(?:actor|enum|extension|typealias|protocol|throws|static|override|final|mutating|yield|export|interface|type|match|impl|fn|pub|var|let|func|return|import|from|if|else|guard|async|await|class|def|struct|for|in|while|switch|case|public|private|const|function|throw|try|true|false|null|nil|int|void|[0-9]+)\b|(\b[A-Za-z_][A-Za-z_0-9]*)(?=\s*\())"##
@@ -196,104 +237,6 @@ struct RichReply: View {
     )
     .padding(.leading, listIndent)
   }
-  struct ListItem {
-    var marker: String
-    var text: String
-    var inset: CGFloat
-    var task: Bool?
-    init?(_ raw: String) {
-      let leading = raw.prefix { $0 == " " || $0 == "\t" }
-      let line = raw.dropFirst(leading.count)
-      guard let split = line.firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
-      let tag = line[..<split]
-      var value = line[split...].drop(while: { $0 == " " || $0 == "\t" })
-      if ["*", "+", "-"].contains(String(tag)) {
-        marker = "•"
-        if value.hasPrefix("[ ] ") || value.prefix(4).lowercased() == "[x] " {
-          task = !value.hasPrefix("[ ] ")
-          value = value.dropFirst(4)
-        }
-      } else if tag.count > 1 && tag.count < 11 && (tag.last == "." || tag.last == ")")
-        && tag.dropLast().allSatisfy(\.isNumber)
-      {
-        marker = String(tag)
-      } else {
-        return nil
-      }
-      text = String(value)
-      let spaces = leading.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
-      inset = CGFloat(min(5, spaces / 2)) * 17
-    }
-  }
-  enum Part {
-    case list(ListItem)
-    case line(String)
-    case table([[String]], [Alignment])
-  }
-  static func cells(_ raw: String) -> [String]? {
-    let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard line.contains("|") else { return nil }
-    var result = [String]()
-    var cell = ""
-    var escaped = false
-    var inCode = false
-    for ch in line {
-      if escaped {
-        if ch != "|" { cell.append("\\") }
-        cell.append(ch)
-        escaped = false
-      } else if ch == "\\" {
-        escaped = true
-      } else if ch == "|" && !inCode {
-        result.append(cell.trimmingCharacters(in: .whitespaces))
-        cell = ""
-      } else {
-        if ch == "`" { inCode.toggle() }
-        cell.append(ch)
-      }
-    }
-    if escaped { cell.append("\\") }
-    guard !result.isEmpty else { return nil }
-    if !cell.isEmpty || !line.hasSuffix("|") {
-      result.append(cell.trimmingCharacters(in: .whitespaces))
-    }
-    if line.hasPrefix("|") { result.removeFirst() }
-    return result.isEmpty ? nil : result
-  }
-  static func parse(_ text: String) -> [Part] {
-    if let hit = partsMemo[text] { return hit }
-    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
-      .components(separatedBy: "\n")
-    var parts = [Part]()
-    var i = 0
-    while i < lines.count {
-      guard i + 1 < lines.count, let header = cells(lines[i]), let rule = cells(lines[i + 1]),
-        header.count == rule.count,
-        rule.allSatisfy({ $0.range(of: "^:?-+:?$", options: .regularExpression) != nil })
-      else {
-        if let item = ListItem(lines[i]) {
-          parts.append(.list(item))
-        } else {
-          parts.append(.line(lines[i]))
-        }
-        i += 1
-        continue
-      }
-      let alignments: [Alignment] = rule.map {
-        $0.hasSuffix(":") ? ($0.hasPrefix(":") ? .center : .trailing) : .leading
-      }
-      var rows = [header]
-      i += 2
-      while i < lines.count, let row = cells(lines[i]) {
-        if row.count > header.count { break }
-        rows.append(row + Array(repeating: "", count: header.count - row.count))
-        i += 1
-      }
-      parts.append(.table(rows, alignments))
-    }
-    partsMemo[text] = parts
-    return parts
-  }
   private static let widthsMemo = RenderMemo<[CGFloat]>(count: 128, bytes: 2 << 20)
   private func table(_ rows: [[String]], _ alignments: [Alignment]) -> some View {
     // Prefix lengths disambiguate cells containing separators or tabs.
@@ -354,7 +297,14 @@ struct RichReply: View {
           VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(lines.enumerated()), id: \.offset) { j, part in
               switch part {
-              case .table(let rows, let alignments): table(rows, alignments)
+              case .table(let rows, let alignments):
+                table(rows, alignments.map {
+                  switch $0 {
+                  case .leading: .leading
+                  case .center: .center
+                  case .trailing: .trailing
+                  }
+                })
               case .list(let item):
                 HStack(alignment: .top, spacing: 8) {
                   Group {
@@ -385,9 +335,7 @@ struct RichReply: View {
                       width: 3)
                     inline(String(line.dropFirst(2))).foregroundStyle(.secondary)
                   }.fixedSize(horizontal: false, vertical: true)
-                } else if let prefix = ["###### ", "##### ", "#### ", "### ", "## ", "# "].first(
-                  where: { line.hasPrefix($0) })
-                {
+                } else if let prefix = ReplyMarkdown.heading(line) {
                   inline(String(line.dropFirst(prefix.count))).font(
                     .system(size: prefix.count == 2 ? 20 : 16, weight: .semibold)
                   ).padding(.top, 5)
@@ -552,7 +500,7 @@ struct RunGroup: Identifiable {
   var userIndex: Int? = nil
   var question: Line? = nil
   var id: String { rows[0].id }
-  static func group(_ source: [Line], pending: Outgoing? = nil) -> [Self] {
+  static func group(_ source: some Sequence<Line>, pending: Outgoing? = nil) -> [Self] {
     var groups = [Self]()
     var users = 0
     var question: Line?

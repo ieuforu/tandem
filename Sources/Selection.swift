@@ -227,11 +227,7 @@ struct SelectableRun: NSViewRepresentable {
   static func prose(_ input: String) -> NSAttributedString {
     cache.value(input) {
       let output = NSMutableAttributedString()
-      let parsed =
-        (try? AttributedString(
-          markdown: input,
-          options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-        ?? AttributedString(input)
+      let parsed = RichReply.parsedInline(input)
       let style = paragraph(9)
       var lastLink: URL?
       for run in parsed.runs {

@@ -1,4 +1,88 @@
 import SwiftUI
+import QuartzCore
+
+// One clock per chat. The visible transcript provides the clock source, not
+// ownership of the text. NSView's link follows the window between displays.
+@MainActor private final class DeltaClock {
+  // The run loop retains a display link even while paused. Never let its
+  // target hold the owner, and invalidate on detach as well as destruction.
+  private final class Tick: NSObject {
+    weak var clock: DeltaClock?
+    @MainActor @objc func fire(_ sender: CADisplayLink) {
+      guard let clock, sender === clock.link, !sender.isPaused else { return }
+      clock.deliver()
+    }
+  }
+
+  weak private(set) var view: NSView?
+  private var link: CADisplayLink?
+  private var fallback: Task<Void, Never>?
+  private var delivery: (() -> Void)?
+
+  isolated deinit { link?.invalidate() }
+
+  func bind(_ next: NSView?) {
+    guard next !== view || (next == nil && link != nil) else { return }
+    link?.invalidate()
+    link = nil
+    view = next
+    // An already scheduled fallback still commits the pending batch if
+    // the transcript goes away. Never publish during a SwiftUI view update.
+    if delivery != nil { armDisplay() }
+  }
+
+  // Allocate the native source while waiting for the first answer. Creating
+  // it on the first text delta can take most of an 8 ms frame on a cold link.
+  func prepare() {
+    guard link == nil, let view else { return }
+    DispatchQueue.main.async { [weak self, weak view] in
+      guard let self, let view, self.view === view, self.link == nil else { return }
+      self.armDisplay()
+    }
+  }
+
+  private func armDisplay() {
+    guard let view, !view.isHiddenOrHasHiddenAncestor, let window = view.window,
+      window.isVisible, !window.isMiniaturized, window.screen != nil else { return }
+    if link == nil {
+      let target = Tick()
+      target.clock = self
+      let source = view.displayLink(target: target, selector: #selector(Tick.fire(_:)))
+      source.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+      source.isPaused = true
+      link = source
+      source.add(to: .main, forMode: .common)
+    }
+    if delivery != nil { link?.isPaused = false }
+  }
+
+  func schedule(_ action: @escaping () -> Void) {
+    guard delivery == nil else { return }
+    delivery = action
+    armDisplay()
+    // A view may disappear, be occluded or change displays after arming.
+    // Keep the original batching cadence when no display is available.
+    let delay = link?.isPaused == false ? 40 : 16
+    fallback = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+      self?.deliver()
+    }
+  }
+
+  private func deliver() {
+    let action = delivery
+    cancel()
+    action?()
+  }
+
+  func cancel() {
+    guard delivery != nil else { return }
+    delivery = nil
+    fallback?.cancel()
+    fallback = nil
+    link?.isPaused = true
+  }
+}
 
 struct Line: Identifiable, Sendable {
   enum Kind: Sendable { case user, agent, tool }
@@ -96,8 +180,24 @@ struct HistoryPage: Sendable {
   let cwd: String
   @Published var title: String
   @Published var sessionID: String
-  @Published var lines: [Line] = [] { didSet { revision &+= 1 } }
-  private(set) var revision = 0
+  // Publish a scalar so appending to uniquely held storage doesn't copy
+  // every historical Line through @Published's get/set accessor.
+  @Published private(set) var revision = 0
+  private(set) var textAppends = TextAppendRange()
+  // A revision barrier, not a boolean "last change": two events may
+  // straddle an unrelated replacement before the next display frame.
+  private(set) var toolBarrier = 0
+  private var editingToolSuffix = false
+  private var appendingID: String?
+  var lines: [Line] = [] {
+    didSet {
+      textAppends.record(revision: revision &+ 1, appending: appendingID)
+      appendingID = nil
+      if !editingToolSuffix { toolBarrier = revision &+ 1 }
+      editingToolSuffix = false
+      revision &+= 1
+    }
+  }
   @Published var earlier = ""
   @Published var loadingOlder = false
   @Published var olderError = ""
@@ -105,7 +205,7 @@ struct HistoryPage: Sendable {
   @Published var lastStatus = ""
   var durations = [String: Int]()
   private var pendingText = [String: String]()
-  private var flushTask: Task<Void, Never>?
+  private let flushClock = DeltaClock()
   private var usageTask: Task<Void, Never>?
   private var generation = 0
   private var opening = false
@@ -121,24 +221,53 @@ struct HistoryPage: Sendable {
   private var uncertainTurn: String?
   private var pendingUser: Line?
   private var sent = false
+  func setStreamingView(_ view: NSView?) {
+    guard !ended else { return }
+    flushClock.bind(view)
+    if running { flushClock.prepare() }
+  }
+  func clearStreamingView(_ view: NSView) {
+    if flushClock.view === view { flushClock.bind(nil) }
+  }
   private func enqueue(_ text: String, for key: String) {
     pendingText[key, default: ""] += text
-    guard flushTask == nil else { return }
-    flushTask = Task { [weak self] in
-      do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
-      self?.flushText()
-    }
+    flushClock.schedule { [weak self] in self?.flushText() }
   }
   func flushText() {
-    flushTask?.cancel()
-    flushTask = nil
+    flushClock.cancel()
     guard !pendingText.isEmpty else { return }
+    if pendingText.count == 1, let (key, text) = pendingText.first,
+      let last = lines.indices.last, lines[last].kind == .agent, lines[last].id == key {
+      pendingText.removeAll(keepingCapacity: true)
+      appendingID = key
+      lines[last].text.append(text)
+      return
+    }
+    // A single inout modification publishes even interleaved stdout chunks
+    // once. Only admit keys resolved within the trailing tool run.
+    if lines.last?.kind == .tool {
+      var changes = [(Int, String)]()
+      var missing = pendingText
+      for i in lines.indices.reversed() {
+        guard lines[i].kind == .tool else { break }
+        if let text = missing.removeValue(forKey: lines[i].id) { changes.append((i, text)) }
+        if missing.isEmpty {
+          pendingText.removeAll(keepingCapacity: true)
+          editingToolSuffix = true
+          Self.applyOutput(changes, to: &lines)
+          return
+        }
+      }
+    }
     var next = lines
     for (key, text) in pendingText {
       if let i = next.lastIndex(where: { $0.id == key }) { next[i].text += text }
     }
     pendingText.removeAll(keepingCapacity: true)
     lines = next
+  }
+  private static func applyOutput(_ changes: [(Int, String)], to lines: inout [Line]) {
+    for (index, text) in changes { lines[index].text += text }
   }
   @discardableResult
   func accept(_ page: HistoryPage) -> Bool {
@@ -183,7 +312,9 @@ struct HistoryPage: Sendable {
   @Published var contextUsed: Int?
   @Published var contextMax: Int?
   @Published var tokenTotal: Int?
-  @Published var running = false
+  @Published var running = false {
+    didSet { if running && !oldValue { flushClock.prepare() } }
+  }
   var sandbox: String { mode.sandbox }
   func usage(_ p: JSON) {
     let value = p.obj("tokenUsage")
@@ -603,8 +734,10 @@ struct HistoryPage: Sendable {
 
   func upsert(_ row: Line) {
     if let i = lines.lastIndex(where: { $0.id == row.id }) {
+      editingToolSuffix = row.kind == .tool && lines[i...].allSatisfy { $0.kind == .tool }
       lines[i] = row
     } else {
+      editingToolSuffix = row.kind == .tool
       lines.append(row)
     }
   }
@@ -638,6 +771,7 @@ struct HistoryPage: Sendable {
       if lines.last?.id == key || lines.contains(where: { $0.id == key }) {
         enqueue(text, for: key)
       } else {
+        editingToolSuffix = kind == .tool
         lines.append(Line(id: key, kind: kind, text: text, label: kind == .tool ? "执行中" : ""))
       }
     case .finished(let result):
@@ -848,7 +982,8 @@ struct HistoryPage: Sendable {
     syncing?.cancel()
     rpc.onLoss = nil
     rpc.onEvent = nil
-    flushTask?.cancel()
+    flushClock.bind(nil)
+    flushText()
     usageTask?.cancel()
     ready = false
     rpc.close()

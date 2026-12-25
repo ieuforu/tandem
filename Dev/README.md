@@ -1,3 +1,17 @@
+## 流式回复和时间线
+
+- `Chat` 按事件顺序更新模型。可见对话通过 `NSView.displayLink` 合批，目标 60 Hz，空闲暂停。没有显示源时约 16 ms 提交一次，已绑定但收不到刷新时约 40 ms 兜底。收到最终内容、断线和结束前会先提交待处理文本。
+- `FeedScroll` 把滚动、内容变化、行高、视口和预排版放进同一主线程队列。布局时收到的新请求合并到下一次处理。队列合并显示请求，模型仍接收每个事件。已测量范围内的行复用现有视图。行高回调按挂载行的索引和 ID 核对。
+- 连续追加只更新回复末段。上翻时，若整个可变分片位于视口下方 80 pt 以外，保留最后一次渲染版本。滚回距分片 160 pt 以内或跳到底部时补齐。服务端修正、插入历史和阶段变化会立即核对。连续工具输出只重分组当前轮尾部工具。遇到跨轮、生成图片和非尾部修改时重新核对完整列表。
+- 按滚动方向预取最多五段已完成的回复，单段最多 16 KiB。用一个后台任务预解析 Markdown，结果进入有上限的内存缓存。取消过期任务，缓存未命中时直接解析，字体、视图和行高仍由主线程处理。
+- `Sources/Streaming.swift`、`ReplyMarkdown.swift` 和 `TimelinePolicy.swift` 不依赖 AppKit，可单独用 iOS SDK 检查。显示时钟与视图仍由 macOS 端提供。旧进程可以热更 UI，时钟和工具增量分组需重开应用生效。
+
+调度设计参考 [Lody 的滚动处理](https://github.com/LodyAI/lody-ios/blob/610e1353b71c87dd1501155adcad26f1ef90485c/packages/LodyKit/Sources/LodyKit/Chat/LodyChatView%2BScroll.swift) 和 [Telegram 的列表事务队列](https://github.com/TelegramMessenger/Telegram-iOS/blob/4334a025cfdfcbf10ed5d98d5f07914797e7c19f/submodules/Display/Source/ListViewTransactionQueue.swift)。
+
+`Tests/stream.sh` 和 `Tests/tool-stream.sh` 计时从注入事件到同步更新 FeedScroll，不含网络、等待合批和屏幕合成。`Tests/frame-clock.sh` 在显示器休眠时会明确标记为 SYNTHETIC，不能据此判断物理帧率。
+
+## 版本记录
+
 0.13.0 通过单独的只读 app-server 连接维护 Codex 最近会话索引。缓存位置为 ~/Library/Application Support/Tandem/Recent，按用户和工作区的组合哈希隔离。登录文件的元数据用于快速定位上次验证过的缓存。登录标识不可用时只用服务器结果。索引含标题、路径、时间和置顶 ID。已有的 workspace.plist 仍是设备级的本地草稿。搜索只覆盖已载入的页。
 
 首批 50 条，悬停 150 ms 后最多预读一个最近页。切换时先显示已知内容，停留 65 ms 后连接冷会话。保留三个页面，回收空闲的旧连接，保留 Chat 数据和阅读状态。运行中、审批中或读取历史中的连接不参与回收。窗口激活、唤醒、索引文件变化和真实事件触发校准。账号切换与请求版本分开校验。

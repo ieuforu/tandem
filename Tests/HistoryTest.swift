@@ -56,8 +56,8 @@ import Combine
     defer { c.close() }
     let start = DispatchTime.now().uptimeNanoseconds
     var elapsed = 0.0
-    let token = c.$lines.sink { lines in
-      if elapsed == 0 && !lines.isEmpty {
+    let token = c.$revision.sink { _ in
+      if elapsed == 0 && !c.lines.isEmpty {
         elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
       }
     }

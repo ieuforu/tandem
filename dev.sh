@@ -21,8 +21,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 echo "$run"
-swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name TandemCore -emit-module-path "$run/TandemCore.swiftmodule" Sources/{Model,Features,Chat,Attachment,Bridge,RPC,Usage,Runtime,Activity}.swift -o "$run/libTandemCore.dylib"
-touch "$run/activity" "$run/paged" "$run/usage" "$run/runtime"
+swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name TandemCore -emit-module-path "$run/TandemCore.swiftmodule" Sources/{Model,Features,Chat,Attachment,Bridge,RPC,Usage,Runtime,Streaming,Activity}.swift -o "$run/libTandemCore.dylib"
+touch "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"
 swiftc -swift-version 6 -DLIVE -parse-as-library "$run/Build.swift"  -I "$run" -L "$run" -lTandemCore "$PWD/Sources/Tandem.swift" "$PWD/Dev/Live.swift" -o "$app/Contents/MacOS/Tandem"
