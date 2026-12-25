@@ -469,7 +469,9 @@ struct HistoryPage: Sendable {
     guard codex, !ended, !ready, manual || recovery == nil else { return }
     recovery?.cancel()
     recovery = Task { [weak self] in
-      for (index, seconds) in (manual ? [0] : [1, 3, 8]).enumerated() {
+      let delays: [Int] = manual ? [0] : [1, 3, 8]
+      for index in delays.indices {
+        let seconds = delays[index]
         if Task.isCancelled { return }
         self?.link = manual ? .refreshing : .reconnecting(index + 1)
         do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
