@@ -1,14 +1,38 @@
+## Codex 消息从管道到屏幕
+
+1. `RPC.startReading` 在后台读取 JSONL，半行留到下一次读取。完整行立即处理，首条增量无需等待凑批。
+2. 启用 Rust 时，`CodexWire` 通过 [C 接口](../RustCore/include/tandem_wire.h) 批量解析 Codex 正文、命令输出、计划三类增量。缓冲区由 Swift 持有，Rust 在调用返回前写完。一次最多 64 KiB 或 512 行，任一容量不足或返回值校验失败时整批交给 Foundation，成功校验前不会分发任何事件。
+3. 连续增量每组最多 64 条，一次切到主线程，按原顺序逐条交给 Chat。遇到请求 ID、审批、完成、额外字段或其他格式时，先处理前面的增量，再交给原解析器处理该行。历史分页仍在后台展开。Antigravity 全程沿用原解析器。
+4. 会话、轮次校验、最终内容覆盖和显示时机由 Swift 管理。Rust 静态库不读写会话或文件。开发版只在 TandemCore 链接一次，换核心需要重启。可用 `TANDEM_RUST=0 build/Tandem.app/Contents/MacOS/Tandem` 让含 Rust 的程序在本次启动走原路径。
+
+`Tests/wire.sh` 用同一优化构建交替跑两条路径。每组计时从写入测试管道到 Chat 收到批尾标记并提交文本，包含解析、调度和合批，不含模型、布局和屏幕合成。`Tests/performance.sh` 另用隔离的 app-server 验证历史和重连，再向原生窗口写入合成事件，检查上翻阅读与中文组字。
+
 ## 流式回复和时间线
 
 - `Chat` 按事件顺序更新模型。可见对话通过 `NSView.displayLink` 合批，目标 60 Hz，空闲暂停。没有显示源时约 16 ms 提交一次，已绑定但收不到刷新时约 40 ms 兜底。收到最终内容、断线和结束前会先提交待处理文本。
 - `FeedScroll` 把滚动、内容变化、行高、视口和预排版放进同一主线程队列。布局时收到的新请求合并到下一次处理。队列合并显示请求，模型仍接收每个事件。已测量范围内的行复用现有视图。行高回调按挂载行的索引和 ID 核对。
 - 连续追加只更新回复末段。上翻时，若整个可变分片位于视口下方 80 pt 以外，保留最后一次渲染版本。滚回距分片 160 pt 以内或跳到底部时补齐。服务端修正、插入历史和阶段变化会立即核对。连续工具输出只重分组当前轮尾部工具。遇到跨轮、生成图片和非尾部修改时重新核对完整列表。
 - 按滚动方向预取最多五段已完成的回复，单段最多 16 KiB。用一个后台任务预解析 Markdown，结果进入有上限的内存缓存。取消过期任务，缓存未命中时直接解析，字体、视图和行高仍由主线程处理。
-- `Sources/Streaming.swift`、`ReplyMarkdown.swift` 和 `TimelinePolicy.swift` 不依赖 AppKit，可单独用 iOS SDK 检查。显示时钟与视图仍由 macOS 端提供。旧进程可以热更 UI，时钟和工具增量分组需重开应用生效。
+- 输入框发出问题后，临时预览只保留到本地消息入列。交错的命令输出从末尾查找目标，长代码块从上次扫描完的行继续检查围栏，服务端改写时重置。
+- 分页时，若原页以用户问题开头、新旧回合互不重叠且视图只差这一版，空闲时间线只为新增页构造行，复用已显示的内容。遇到重复 ID、跨页回合、运行中或并发修改时完整重建。去重和重算纵向偏移仍会遍历历史。`Tests/prepend.sh` 在计时外逐行对照全量结果并检查阅读锚点。
+- `Sources/CodexWire.swift`、`Streaming.swift`、`ReplyMarkdown.swift` 和 `TimelinePolicy.swift` 不依赖 AppKit，可单独用 iOS SDK 检查。显示时钟与视图由 macOS 端提供。iOS 类型检查不含 Rust 目标链接或真机验证。
 
 调度设计参考 [Lody 的滚动处理](https://github.com/LodyAI/lody-ios/blob/610e1353b71c87dd1501155adcad26f1ef90485c/packages/LodyKit/Sources/LodyKit/Chat/LodyChatView%2BScroll.swift) 和 [Telegram 的列表事务队列](https://github.com/TelegramMessenger/Telegram-iOS/blob/4334a025cfdfcbf10ed5d98d5f07914797e7c19f/submodules/Display/Source/ListViewTransactionQueue.swift)。
 
 `Tests/stream.sh` 和 `Tests/tool-stream.sh` 计时从注入事件到同步更新 FeedScroll，不含网络、等待合批和屏幕合成。`Tests/frame-clock.sh` 在显示器休眠时会明确标记为 SYNTHETIC，不能据此判断物理帧率。
+
+### 本机回放记录 · 2026-12-25
+
+Apple Silicon，Swift 6.4，基于 `31e2fb9` 的本地改动。管道测试在同一可执行文件中切换解码和分发方式。输入框测试把同一个模拟服务接到改动前后的界面。分页测试在同一构建内交替插入历史，每次从 1,000 条消息开始，连续插入 5 页，每页 20 条。
+
+| 测试 | 对照 | 本次结果 |
+| --- | --- | --- |
+| 管道到 Chat，单条 P95，各 400 批 | Swift 0.085 ms | Rust 解析和合批 0.053 ms |
+| 管道到 Chat，32 条 P95，各 400 批 | Swift 0.465 ms | Rust 解析和合批 0.079 ms |
+| 输入框发送后，可见追加、离屏延迟、工具组更新命中次数 | 每组 0/50 | 每组 50/50 |
+| 历史前插同步耗时，15 页中位数 / 最大值 | 全量 10.05 / 23.19 ms | 局部 8.71 / 18.54 ms |
+
+分页回放的阅读锚点最大偏差为 0 pt。用 `-O -whole-module-optimization` 链接 Rust 重跑 `RecentBench` 和 `ScrollTest`，100 次热切的同步 P95 为 7.07 ms。两组各 480 步滚动，图文代码布局 P95 / P99 为 3.44 / 5.59 ms，短消息和工具为 2.84 / 5.87 ms，单步最高 17.79 ms。显示器休眠，未测真实上屏帧率。上述项目计时范围不同，不能相加。
 
 ## 版本记录
 

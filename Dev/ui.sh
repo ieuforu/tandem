@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 flags=(-DLIVE)
+if [[ ! -f "$1/prepend" ]]; then flags+=(-DLEGACY_PREPEND); fi
 if [[ ! -f "$1/pipeline" ]]; then flags+=(-DLEGACY_FRAME -DLEGACY_TOOLS); fi
 if [[ ! -f "$1/stream" ]]; then flags+=(-DLEGACY_STREAM Sources/Streaming.swift); fi
 if [[ ! -f "$1/activity" ]]; then flags+=(-DLEGACY_ACTIVITY Sources/Activity.swift); fi

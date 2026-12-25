@@ -21,6 +21,11 @@ struct TextAppendRange: Sendable {
 // fences intact. A live reply reparses its final slice as it grows.
 struct ReplySlices: Sendable {
   private var consumed = 0
+  // Scan only complete lines and resume at a stable UTF-8 line boundary.
+  // Keep the unfinished line mutable, even inside a very long code fence.
+  private var scanned = 0
+  private var fenced = false
+  private var lines = 0
   private var last = ""
   private(set) var pieces = [String]()
   mutating func render(_ text: String) -> [String] {
@@ -28,6 +33,9 @@ struct ReplySlices: Sendable {
     if !text.utf8.starts(with: last.utf8) {
       pieces = []
       consumed = 0
+      scanned = 0
+      fenced = false
+      lines = 0
     }
     appendVerified(text)
     return pieces
@@ -38,23 +46,24 @@ struct ReplySlices: Sendable {
   mutating func appendVerified(_ text: String) {
     if !pieces.isEmpty { pieces.removeLast() }
     let start = text.utf8.index(text.utf8.startIndex, offsetBy: consumed)
-    let tail = text[start...]
-    if tail.utf8.count > 480 {
-      var begin = tail.startIndex
-      var fenced = false
-      var lines = 0
-      for line in tail.split(separator: "\n", omittingEmptySubsequences: false) {
+    if text.utf8.count - consumed > 480 {
+      var begin = start
+      let scanStart = text.utf8.index(text.utf8.startIndex, offsetBy: scanned)
+      for line in text[scanStart...].split(separator: "\n", omittingEmptySubsequences: false) {
+        guard line.endIndex < text.endIndex else { break }
+        let end = text.index(after: line.endIndex)
+        // A boundary is only committed once a following character exists.
+        guard end < text.endIndex else { break }
+        scanned += text[line.startIndex..<end].utf8.count
         let before = fenced
         if line.contains("```") && line.components(separatedBy: "```").count % 2 == 0 {
           fenced.toggle()
         }
         lines += 1
-        if !fenced && (before || (line.isEmpty && lines >= 6)) && line.endIndex < tail.endIndex {
-          let end = tail.index(after: line.endIndex)
-          if end == tail.endIndex { break }
-          let part = String(tail[begin..<end])
+        if !fenced && (before || (line.isEmpty && lines >= 6)) {
+          let part = String(text[begin..<end])
           pieces.append(part)
-          consumed += part.utf8.count
+          consumed = scanned
           begin = end
           lines = 0
         }

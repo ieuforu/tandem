@@ -1,6 +1,7 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
+source Dev/rust.sh
 if [[ ${1:-} == --check ]]; then
   temp=$(mktemp -d)
   cp -R Sources Dev dev.sh "$temp/"
@@ -21,8 +22,15 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 echo "$run"
-swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name TandemCore -emit-module-path "$run/TandemCore.swiftmodule" Sources/{Model,Features,Chat,Attachment,Bridge,RPC,Usage,Runtime,Streaming,Activity}.swift -o "$run/libTandemCore.dylib"
-touch "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline"
+if [[ ${#WIRE_LINK[@]} -gt 0 ]]; then
+  # UI reloads already search -I "$run". Keep matching headers with this core.
+  cp -R "$wire_root/include" "$run/CTandemWire"
+fi
+swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name TandemCore \
+  -emit-module-path "$run/TandemCore.swiftmodule" ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
+  Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift \
+  ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$run/libTandemCore.dylib"
+touch "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"
 swiftc -swift-version 6 -DLIVE -parse-as-library "$run/Build.swift"  -I "$run" -L "$run" -lTandemCore "$PWD/Sources/Tandem.swift" "$PWD/Dev/Live.swift" -o "$app/Contents/MacOS/Tandem"

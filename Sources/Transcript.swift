@@ -909,7 +909,10 @@ struct Conversation: View {
   }
   private var feed: some View {
     Timeline(
-      chat: chat, pending: chat.running ? outgoing : nil, arriving: arrivingIndex,
+      // The local user row replaces the preview before turn/start. A server echo
+      // can clear promptID in that same frame, by which point activeTurn is set.
+      chat: chat, pending: chat.running && chat.promptID.isEmpty && chat.activeTurn.isEmpty ? outgoing : nil,
+      arriving: arrivingIndex,
       phase: phase, jump: jump, footer: footerHeight, follow: $follow
     )
     .frame(maxWidth: .infinity, maxHeight: .infinity)

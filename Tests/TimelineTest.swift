@@ -190,9 +190,22 @@ import SwiftUI
       cold.running = true
       try await Task.sleep(for: .milliseconds(200))
       let f = getFeed(cold)
+      let pipe = Pipe()
+      #if TANDEM_RUST
+        let direct = cold.rpc.onDelta!
+        var accelerated = 0
+        cold.rpc.onDelta = { accelerated += 1; direct($0) }
+      #endif
+      cold.rpc.startReading(pipe.fileHandleForReading, engine: .codex, useRust: true)
+      func send(_ text: String) throws {
+        let params = ["threadId": cold.sessionID, "turnId": "t", "itemId": "live", "delta": text]
+        var line = try JSONSerialization.data(withJSONObject:
+          ["method": "item/agentMessage/delta", "params": params] as JSON)
+        line.append(10)
+        try pipe.fileHandleForWriting.write(contentsOf: line)
+      }
       for i in 0..<50 {
-        cold.event("item/agentMessage/delta", ["threadId": cold.sessionID, "turnId": "t",
-          "itemId": "live", "delta": "第 \(i) 行 **流式输出**，检查换行与滚动\n\n"], nil)
+        try send("第 \(i) 行 **流式输出**，检查换行与滚动\n\n")
         try await Task.sleep(for: .milliseconds(20))
         precondition(!f.visibleIDs.isEmpty)
       }
@@ -221,8 +234,7 @@ import SwiftUI
       let patches = f.incrementalUpdates
       let expectedText = cold.lines.last!.text + String(repeating: "继续🙂", count: 36)
       for _ in 0..<36 {
-        cold.event("item/agentMessage/delta", ["threadId": cold.sessionID, "turnId": "t",
-          "itemId": "live", "delta": "继续🙂"], nil)
+        try send("继续🙂")
         try await Task.sleep(for: .milliseconds(8))
         precondition(f.reading?.id == reading.id && abs((f.reading?.offset ?? -100) - reading.offset) < 1)
       }
@@ -239,6 +251,10 @@ import SwiftUI
       precondition(editor.hasMarkedText() && abs(f.maximum - f.y) < 2)
       editor.unmarkText()
       editor.didChangeText()
+      #if TANDEM_RUST
+        precondition(accelerated == 86)
+        print("PASS 86 Rust deltas through the production reader and AppKit timeline")
+      #endif
       print("PASS real event queue, deferred while reading, single catch-up, marked Chinese input")
       cold.finish()
       try await Task.sleep(for: .milliseconds(300))
@@ -247,7 +263,7 @@ import SwiftUI
       guard abs(f.maximum - f.y) < 2 else { exit(14) }
       cold.running = true
       cold.activeTurn = "fixture-turn"
-      cold.rpc.lost()
+      try pipe.fileHandleForWriting.close()
       try await Task.sleep(for: .milliseconds(200))
       precondition(cold.link == .reconnecting(1) && ReplyState.current(cold) == .unknown)
       try capture("reconnecting")

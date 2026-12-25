@@ -191,6 +191,7 @@ private final class PageCanvas: NSView {
   private var firstResized = Int.max
   private(set) var incrementalUpdates = 0
   #if STREAM_TEST
+    private(set) var prependUpdates = 0
     func matchesProjection(_ other: FeedScroll) -> Bool {
       rows.count == other.rows.count && zip(rows, other.rows).allSatisfy { a, b in
         a.id == b.id && a.matches(b)
@@ -238,6 +239,7 @@ private final class PageCanvas: NSView {
   private var preview: String?
   private var arriving: Int?
   private var pageState = ""
+  private var pageCursor = ""
   private(set) var footer: CGFloat = 0
   private var jumping: Int?
   private var report: ((Bool) -> Void)?
@@ -467,6 +469,27 @@ private final class PageCanvas: NSView {
         return
       }
     #endif
+    var prepend = 0
+    #if !LEGACY_CORE && !LEGACY_PREPEND
+      // A spinner or retry only changes the pager, not the rest of the page.
+      if stamp == version, currentPhase == state.phase, preview == nil, state.pending == nil,
+        arriving == state.arriving, pageCursor == chat.earlier, rows.first?.id == "earlier" {
+        rows[0] = earlierRow()
+        pageState = page
+        ready = 0..<0
+        invalidate(anchor: mark)
+        return
+      }
+      // Project the new turns through the same code as a full rebuild. Only
+      // splice across a verified boundary with an unchanged, settled suffix.
+      if chat.codex, !chat.running, state.phase == .idle || state.phase == .done,
+        currentPhase == state.phase, state.pending == nil, preview == nil,
+        arriving == nil, state.arriving == nil, tail == nil, stamp &+ 1 == version,
+        chat.prependedCount > 0, rows.first?.id == "earlier",
+        rows.dropFirst().first?.id == "m/" + chat.lines[chat.prependedCount].id {
+        prepend = chat.prependedCount
+      }
+    #endif
     toolPrefix = nil
     lastPrefetch = nil
     tail = nil
@@ -477,16 +500,14 @@ private final class PageCanvas: NSView {
     arriving = state.arriving
     var next = [TimelineRow]()
     #if !LEGACY_CORE
-      if !chat.earlier.isEmpty {
-        next.append(
-          TimelineRow(
-            id: "earlier", content: .earlier(chat.loadingOlder, chat.olderError), estimate: 24))
-      }
+      pageCursor = chat.earlier
+      if !pageCursor.isEmpty { next.append(earlierRow()) }
     #endif
     var seen = Set<String>()
     var timed = Set<String>()
     var liveTool = false
-    let groups = RunGroup.group(chat.lines, pending: state.pending)
+    let count = prepend > 0 ? prepend : chat.lines.count
+    let groups = RunGroup.group(chat.lines.prefix(count), pending: state.pending)
     let firstTool = (groups.lastIndex { $0.rows[0].kind != .tool } ?? -1) + 1
     let lastUser = groups.lastIndex { $0.userIndex != nil } ?? -1
     // Keep generated assets outside collapsible tool details, after the
@@ -502,7 +523,7 @@ private final class PageCanvas: NSView {
       if !outputs.isEmpty && (first.kind == .user || first.activityTurn != groups[index - 1].rows[0].activityTurn) {
         flushOutputs()
       }
-      if index == firstTool && outputs.isEmpty {
+      if prepend == 0 && index == firstTool && outputs.isEmpty {
         let count = groups[index...].reduce(0) { $0 + $1.rows.count }
         toolPrefix = ToolPrefix(input: chat.lines.count - count, output: next.count,
           live: liveTool, timed: timed.contains(chat.activeTurn), turn: chat.activeTurn,
@@ -555,7 +576,7 @@ private final class PageCanvas: NSView {
             estimate: line.kind == .tool ? 20 : 60))
       }
     }
-    if firstTool == groups.count && outputs.isEmpty {
+    if prepend == 0 && firstTool == groups.count && outputs.isEmpty {
       toolPrefix = ToolPrefix(input: chat.lines.count, output: next.count,
         live: liveTool, timed: timed.contains(chat.activeTurn), turn: chat.activeTurn,
         question: groups.last?.question)
@@ -565,10 +586,22 @@ private final class PageCanvas: NSView {
       next.append(TimelineRow(id: "phase", content: .badge(state.phase), estimate: 20))
     }
     ready = 0..<0
-    rows = next
+    if prepend > 0 {
+      rows.replaceSubrange(0..<1, with: next)
+      #if STREAM_TEST
+        prependUpdates += 1
+      #endif
+    } else {
+      rows = next
+    }
     rebuildOffsets()
     invalidate(anchor: mark)
   }
+  #if !LEGACY_CORE
+    private func earlierRow() -> TimelineRow {
+      TimelineRow(id: "earlier", content: .earlier(chat.loadingOlder, chat.olderError), estimate: 24)
+    }
+  #endif
   private func replyRow(_ line: Line, _ question: Line?, _ piece: String, _ i: Int,
     _ final: Bool, _ streaming: Bool) -> TimelineRow {
     // A frozen slice needs the ID for actions, not a snapshot of every

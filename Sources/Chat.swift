@@ -189,8 +189,11 @@ struct HistoryPage: Sendable {
   private(set) var toolBarrier = 0
   private var editingToolSuffix = false
   private var appendingID: String?
+  // Valid for one exact revision only. Every other edit invalidates it.
+  private(set) var prependedCount = 0
   var lines: [Line] = [] {
     didSet {
+      prependedCount = 0
       textAppends.record(revision: revision &+ 1, appending: appendingID)
       appendingID = nil
       if !editingToolSuffix { toolBarrier = revision &+ 1 }
@@ -297,12 +300,26 @@ struct HistoryPage: Sendable {
     do {
       let page = try await HistoryPage.read(rpc, id: sessionID, before: earlier)
       guard !ended, stamp == generation else { return }
-      var ids = Set(lines.map(\.id))
-      let prefix = page.lines.filter { ids.insert($0.id).inserted }
-      durations.merge(page.durations) { current, _ in current }
-      earlier = page.next
-      if !prefix.isEmpty { lines.insert(contentsOf: prefix, at: 0) }
+      prepend(page)
     } catch { if !ended && stamp == generation { olderError = error.localizedDescription } }
+  }
+
+  func prepend(_ page: HistoryPage) {
+    var ids = Set(lines.map(\.id))
+    let unique = ids.count == lines.count
+    let prefix = page.lines.filter { ids.insert($0.id).inserted }
+    durations.merge(page.durations) { current, _ in current }
+    earlier = page.next
+    guard !prefix.isEmpty else { return }
+
+    // A user message resets the question and ends the previous tool group.
+    // Shared turns may also change duration labels and generated-image placement.
+    let newTurns = Set(prefix.map(\.turnID)).union(page.durations.keys)
+    let independent = unique && prefix.count == page.lines.count && lines.first?.kind == .user
+      && !newTurns.contains("generated") && !newTurns.contains("")
+      && !lines.contains { newTurns.contains($0.turnID) || $0.id.hasPrefix("generated/") }
+    lines.insert(contentsOf: prefix, at: 0)
+    if independent { prependedCount = prefix.count }
   }
   @Published var draft = ""
   @Published var ready = false
@@ -395,6 +412,14 @@ struct HistoryPage: Sendable {
       guard let self, self.rpc === source, !self.ended else { return }
       self.event(method, params, key)
     }
+    #if TANDEM_RUST
+      rpc.onDelta = { [weak self, weak source] delta in
+        guard let self, self.rpc === source, !self.ended, self.running,
+          self.sessionID == delta.threadID, self.acceptTurn(delta.turnID, method: delta.method)
+        else { return }
+        self.receiveDelta(delta.method, turn: delta.turnID, item: delta.itemID, text: delta.text)
+      }
+    #endif
     rpc.onLoss = { [weak self, weak source] reason in
       guard let self, self.rpc === source, !self.ended else { return }
       self.receive(.disconnected(reason))
@@ -768,7 +793,9 @@ struct HistoryPage: Sendable {
       }
     case .delta(let key, let kind, let text):
       guard !finalized.contains(key), !text.isEmpty else { return }
-      if lines.last?.id == key || lines.contains(where: { $0.id == key }) {
+      // Interleaved stdout usually targets one of the newest tools. Walk
+      // from the tail just like flushText, including for non-last commands.
+      if lines.lastIndex(where: { $0.id == key }) != nil {
         enqueue(text, for: key)
       } else {
         editingToolSuffix = kind == .tool
@@ -982,11 +1009,26 @@ struct HistoryPage: Sendable {
     syncing?.cancel()
     rpc.onLoss = nil
     rpc.onEvent = nil
+    #if TANDEM_RUST
+      rpc.onDelta = nil
+    #endif
     flushClock.bind(nil)
     flushText()
     usageTask?.cancel()
     ready = false
     rpc.close()
+  }
+  private func acceptTurn(_ id: String, method: String) -> Bool {
+    guard !id.isEmpty else { return true }
+    guard !settled.contains(id), activeTurn.isEmpty || activeTurn == id else { return false }
+    if activeTurn.isEmpty && (method.hasPrefix("item/") || method.hasPrefix("turn/")) {
+      activeTurn = id
+    }
+    return true
+  }
+  private func receiveDelta(_ method: String, turn: String, item: String, text: String) {
+    receive(.delta(id: turn + "/" + item,
+      kind: method == "item/agentMessage/delta" ? .agent : .tool, text: text))
   }
   func event(_ method: String, _ p: JSON, _ requestID: Any?) {
     if let key = requestID {
@@ -1047,23 +1089,14 @@ struct HistoryPage: Sendable {
     }
     let turn = p.obj("turn")
     let tid = p.str("turnId").isEmpty ? turn.str("id") : p.str("turnId")
-    if !tid.isEmpty {
-      if settled.contains(tid) || (!activeTurn.isEmpty && activeTurn != tid) { return }
-      if activeTurn.isEmpty && (method.hasPrefix("item/") || method.hasPrefix("turn/")) {
-        activeTurn = tid
-      }
-    }
+    guard acceptTurn(tid, method: method) else { return }
     switch method {
     case "item/started", "item/completed":
       if let row = Self.line(p.obj("item"), turn: tid, started: method == "item/started") {
         receive(.item(row, final: method == "item/completed"))
       }
     case "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/plan/delta":
-      let key = tid + "/" + p.str("itemId")
-      receive(
-        .delta(
-          id: key, kind: method == "item/agentMessage/delta" ? .agent : .tool,
-          text: p.str("delta")))
+      receiveDelta(method, turn: tid, item: p.str("itemId"), text: p.str("delta"))
     case "turn/completed":
       if let ms = turn["durationMs"] as? Int { durations[tid] = max(1, ms / 1000) }
       receive(.finished(.codex(turn)))

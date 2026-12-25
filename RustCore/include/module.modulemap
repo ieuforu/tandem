@@ -1,0 +1,4 @@
+module CTandemWire {
+  header "tandem_wire.h"
+  export *
+}

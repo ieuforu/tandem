@@ -31,6 +31,8 @@
 
 用带 Swift 6 的 Xcode 工具链，在项目根目录执行 `./build.sh build`。生成的 `build/Tandem.app` 是独立本机签名版本。先退出已打开的 Tandem，再启动这个版本。此命令不会更新 Dock。
 
+构建脚本检测到 Cargo 时会静态链接 Rust 解码器，首次构建需要下载锁定的依赖。没有 Cargo 时使用 Swift。用 `TANDEM_RUST=0 ./build.sh build` 可强制纯 Swift 构建，设为 `1` 则要求编入 Rust。两种版本都能独立运行，直接用 SwiftPM 构建时走纯 Swift 路径。
+
 日常开发用 `./dev.sh --defer`。它会构建并原位更新 `~/Applications/Tandem.app`，保留正在运行的进程。等任务结束后按 ⌘Q，从 Dock 重新打开。界面代码可在原窗口热更新，核心模块需要重启。安装后的开发版依赖当前源码目录和 `.live/`，请保留它们。
 
 ## 使用边界
@@ -44,6 +46,10 @@
 | 命令 | 检查内容 |
 | --- | --- |
 | `bash Dev/check.sh` | 脚本、Swift 语法和核心类型 |
+| `bash Tests/wire.sh` | Rust 单测、混合事件顺序和从管道到 Chat 的两条路径对照，需要 Cargo |
+| `bash Tests/send-path.sh` | 用原生输入框发送到模拟服务，检查预览、失败恢复、可见和离屏更新 |
+| `bash Tests/prepend.sh` | 分页前插与全量构建对照，检查阅读位置、重复消息和服务端修正 |
+| `bash Tests/edge-bench.sh` | 长历史里的并行命令输出，以及未闭合长代码块的切片耗时 |
 | `bash Tests/activity.sh` | 进度行高度、图片预览与重试、多图粘贴、工具展开与收起，可加 `--dark` |
 | `bash Tests/stream.sh` | 3,001 条消息下的增量刷新、阅读锚点、Markdown 分片、历史插入和服务端修正 |
 | `bash Tests/frame-clock.sh` | 显示时钟、空闲暂停、停帧兜底和切换窗口 |

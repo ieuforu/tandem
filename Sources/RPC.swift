@@ -29,6 +29,9 @@ struct RPCTimeout: LocalizedError {
   private var closed = false
   var connected: Bool { !closed && process.isRunning }
   var onEvent: ((String, JSON, Any?) -> Void)?
+  #if TANDEM_RUST
+    var onDelta: ((CodexWire.Delta) -> Void)?
+  #endif
   var onLoss: ((String) -> Void)?
 
   func connect(_ engine: Engine, cwd: String) async throws {
@@ -70,28 +73,7 @@ struct RPCTimeout: LocalizedError {
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
     try process.run()
-    let handle = output.fileHandleForReading
-    Task.detached { [weak self, pageIDs] in
-      var data = Data()
-      var scanned = 0
-      var bytes = [UInt8](repeating: 0, count: 32768)
-      while true {
-        let count = Darwin.read(handle.fileDescriptor, &bytes, 32768)
-        if count < 0 && errno == EINTR { continue }
-        guard count > 0 else { break }
-        data.append(contentsOf: bytes.prefix(count))
-        while let end = data[scanned...].firstIndex(of: 10) {
-          let line = Data(data[..<end])
-          data.removeSubrange(...end)
-          scanned = 0
-          // Parse on the serial pipe reader. Transfer ownership once, in wire order.
-          if let packet = Self.decode(line, pageIDs: pageIDs) { await self?.consume(packet) }
-        }
-        scanned = data.count
-        if data.count > 128 * 1024 * 1024 { break }
-      }
-      await self?.lost()
-    }
+    startReading(output.fileHandleForReading, engine: engine, useRust: inherited["TANDEM_RUST"] != "0")
     let client = ["name": "tandem", "version": "0.13.0"]
     let params: JSON =
       engine == .codex
@@ -101,6 +83,67 @@ struct RPCTimeout: LocalizedError {
     images = info.obj("agentCapabilities").obj("promptCapabilities")["image"] as? Bool == true
     if engine == .codex { send(["method": "initialized"]) }
   }
+
+  func startReading(_ handle: FileHandle, engine: Engine, useRust: Bool) {
+    Task.detached { [weak self, pageIDs] in
+      #if TANDEM_RUST
+        var wire = engine == .codex && useRust ? CodexWire() : nil
+      #endif
+      var data = Data()
+      var bytes = [UInt8](repeating: 0, count: 32768)
+      while true {
+        let count = Darwin.read(handle.fileDescriptor, &bytes, 32768)
+        if count < 0 && errno == EINTR { continue }
+        guard count > 0 else { break }
+        let scanned = data.endIndex
+        data.append(contentsOf: bytes.prefix(count))
+        if let last = data[scanned...].lastIndex(of: 10) {
+          // Never wait for a timer or another read to fill a batch.
+          let block = data[...last]
+          data.removeSubrange(...last)
+          #if TANDEM_RUST
+            if let batches = wire?.decode(block) {
+              for batch in batches {
+                switch batch {
+                case .deltas(let deltas): await self?.consume(deltas)
+                case .original(let range):
+                  if let packet = Self.decode(block[range], pageIDs: pageIDs) {
+                    await self?.consume(packet)
+                  }
+                }
+              }
+              continue
+            }
+          #endif
+          var start = block.startIndex
+          while let end = block[start...].firstIndex(of: 10) {
+            if let packet = Self.decode(block[start..<end], pageIDs: pageIDs) {
+              await self?.consume(packet)
+            }
+            start = end + 1
+          }
+        }
+        if data.count > 128 * 1024 * 1024 { break }
+      }
+      await self?.lost()
+    }
+  }
+
+  #if TANDEM_RUST
+    private func consume(_ deltas: [CodexWire.Delta]) {
+      for delta in deltas {
+        guard !closed else { return }
+        if let onDelta {
+          onDelta(delta)
+        } else {
+          // Keep the generic event contract for read-only and other clients.
+          onEvent?(delta.method, ["threadId": delta.threadID, "turnId": delta.turnID,
+            "itemId": delta.itemID, "delta": delta.text], nil)
+        }
+      }
+    }
+  #endif
+
   nonisolated private static func decode(_ line: Data, pageIDs: OSAllocatedUnfairLock<Set<Int>>)
     -> sending JSON?
   {
