@@ -15,7 +15,18 @@ struct RPCTimeout: LocalizedError {
 }
 
 @MainActor final class RPC {
+  // Requested before initialize, negotiated afterward. Older Codex builds
+  // accept currentAccountOnly as an unknown field and silently ignore it.
   var experimentalSearch = false
+  static func supportsScopedSearch(_ userAgent: String) -> Bool {
+    // The first token identifies the CLI. A trailing "(tandem; …)" is our
+    // own client version and must never be used to authorize search.
+    let token = userAgent.prefix { !$0.isWhitespace }
+    guard let v = token.wholeMatch(of: /tandem\/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?/),
+      let major = Int(v.1), let minor = Int(v.2), let patch = Int(v.3) else { return false }
+    if (major, minor, patch) == (0, 168, 0) { return v.4 == nil }
+    return (major, minor, patch) > (0, 168, 0)
+  }
   let process = Process()
   private let input = Pipe(), output = Pipe()
   private let writes = DispatchQueue(label: "tandem.stdin")
@@ -82,6 +93,9 @@ struct RPCTimeout: LocalizedError {
       ? ["clientInfo": client, "capabilities": capabilities]
       : ["protocolVersion": 1, "clientInfo": client, "clientCapabilities": JSON()]
     let info = try await call("initialize", params)
+    if experimentalSearch {
+      experimentalSearch = engine == .codex && Self.supportsScopedSearch(info.str("userAgent"))
+    }
     images = info.obj("agentCapabilities").obj("promptCapabilities")["image"] as? Bool == true
     if engine == .codex { send(["method": "initialized"]) }
   }

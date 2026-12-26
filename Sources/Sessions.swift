@@ -66,10 +66,11 @@ extension Model {
     selection = Selection(engine: engine, operation: op, row: row)
   }
 
-  private func request(_ method: String, _ params: JSON) async throws -> JSON {
+  private func request(_ method: String, _ params: JSON, generation: Int? = nil) async throws -> JSON {
     let rpc = RPC()
     defer { rpc.close() }
     try await rpc.connect(.codex, cwd: NSHomeDirectory())
+    if let generation, recent?.searchIsCurrent(generation) != true { throw Issue("账号已变化，请重新搜索。") }
     return try await rpc.call(method, params)
   }
 
@@ -97,7 +98,7 @@ extension Model {
     } catch { failure = error.localizedDescription }
   }
 
-  func apply(_ item: Selection, row: Session, name: String = "", model: Model) async {
+  func apply(_ item: Selection, row: Session, name: String = "", model: Model, generation: Int? = nil) async {
     guard !working else { return }
     working = true
     defer { working = false }
@@ -135,7 +136,7 @@ extension Model {
           recent?.archivingID = id
           selection = nil
           _ = try await request("thread/archive", ["threadId": id])
-        case .library: _ = try await request("thread/unarchive", ["threadId": id])
+        case .library: _ = try await request("thread/unarchive", ["threadId": id], generation: generation)
         }
       } else {
         switch item.operation {
@@ -151,6 +152,7 @@ extension Model {
         }
       }
       while !archive && model.busy.contains(e) { try? await Task.sleep(for: .milliseconds(40)) }
+      if let generation, recent?.searchIsCurrent(generation) != true { return }
       var rows = model.snapshots[e]?.sessions
       switch item.operation {
       case .rename:
@@ -373,6 +375,7 @@ struct RecentCache: Codable, Equatable {
   @Published private(set) var pages = [Bool: Page]()
   @Published private(set) var busy = false
   @Published private(set) var failure = false
+  private(set) var failureMessage = "历史搜索失败，重试"
   private(set) var query: Query?
   private var cursors = [Bool: [String]]()
   private var source: RPC?
@@ -388,6 +391,7 @@ struct RecentCache: Codable, Equatable {
     cursors = [:]
     if busy { busy = false }
     if failure { failure = false }
+    failureMessage = "历史搜索失败，重试"
   }
 
   func start(_ next: Query?) {
@@ -395,7 +399,12 @@ struct RecentCache: Codable, Equatable {
     guard let next, !next.text.isEmpty else { return }
     query = next
     guard next.text.utf8.count <= 65_536 else { failure = true; return }
-    run(next, scopes: next.includeArchived ? [false, true] : [false], debounce: true)
+    #if LEGACY_SEARCH
+      failureMessage = "请重启新版 Tandem 以启用账号隔离的全文搜索"
+      failure = true
+    #else
+      run(next, scopes: next.includeArchived ? [false, true] : [false], debounce: true)
+    #endif
   }
 
   func number(_ archive: Bool) -> Int { 1 + (cursors[archive]?.count ?? 0) }
@@ -437,6 +446,17 @@ struct RecentCache: Codable, Equatable {
       }
       do {
         try await rpc.connect(.codex, cwd: NSHomeDirectory())
+        guard !Task.isCancelled, self.source === rpc else { return }
+        #if !LEGACY_SEARCH
+          // Gate both thread/search and the paginated thread/list fallback
+          // before sending a query or requesting any history.
+          guard rpc.experimentalSearch else {
+            self.pages = [:]
+            self.failureMessage = "全文搜索需要 Codex CLI 0.168.0 或更高版本，升级后重试"
+            self.failure = true
+            return
+          }
+        #endif
         for archived in scopes {
           try Task.checkCancellation()
           let cursor = self.cursors[archived]?.last ?? ""
@@ -450,7 +470,7 @@ struct RecentCache: Codable, Equatable {
     }
   }
 
-  static func fetch(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
+  private static func fetch(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
     #if !LEGACY_SEARCH
       do {
         let params = query.parameters(archived: archived, cursor: cursor)

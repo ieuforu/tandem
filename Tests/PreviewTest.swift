@@ -239,6 +239,7 @@ import SwiftUI
     window.appearance = NSAppearance(named: .darkAqua)
     try await capture("math-dark")
     window.appearance = NSAppearance(named: .aqua)
+    NSApplication.shared.applicationIconImage = NSImage(contentsOfFile: "Assets/Tandem.icns")
     let updates = TandemUpdater(), sampler = SessionSampler()
     let sample = SessionSampler()
     sample.start(window) {}

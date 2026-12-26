@@ -16,6 +16,16 @@ import Foundation
     precondition(page.hits.count == 1 && page.next == "page-3" && hit.archived && hit.title == "会话")
     precondition(hit.snippet.contains("子串🧑🏽‍💻AbC 继续") && hit.snippet.count <= 114)
     precondition(!hit.snippet.contains("\n") && hit.snippet.hasPrefix("…") && hit.snippet.hasSuffix("…"))
+    for text in ["两处  空格", String(repeating: "长", count: 150)] {
+      let thread = ["id": "body"]
+      let result = try HistorySearch.Page(["data": [["thread": thread, "snippet": text]]],
+        query: text, archived: false, cursor: "")
+      precondition(result.hits[0].bodyMatch && !result.hits[0].snippet.contains(text))
+      let titleOnly = HistorySearch.Hit(thread: thread, body: "", query: text, archived: false)
+      precondition(titleOnly?.bodyMatch == false)
+      let scanned = HistorySearch.Hit(thread: thread, body: text, query: text, archived: false)
+      precondition(scanned?.bodyMatch == true)
+    }
     for bad: [String: Any] in [["data": [row], "nextCursor": "t"], ["data": [["id": "missing"]]], [:]] {
       precondition((try? HistorySearch.Page(bad, query: "测试", archived: false, cursor: "t")) == nil)
     }

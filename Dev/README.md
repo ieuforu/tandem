@@ -7,9 +7,18 @@
 
 `Tests/wire.sh` 用同一优化构建交替跑两条路径。每组计时从写入测试管道到 Chat 收到批尾标记并提交文本，包含解析、调度和合批，不含模型、布局和屏幕合成。`Tests/performance.sh` 另用隔离的 app-server 验证历史和重连，再向原生窗口写入合成事件，检查上翻阅读与中文组字。
 
+## 0.16 运行与验收
+
+- 搜索先查侧栏，输入停顿 280 ms 后在独立的只读 RPC 连接上按当前账号调用 thread/search，普通与归档分别翻页。关闭、换词、账号变化取消之前的任务，搜索摘要不进入最近会话缓存。较老的 CLI 可能静默忽略账号过滤字段，全文模式需要 0.168.0 起的版本。Tests/recents.sh 在隔离的 CODEX_HOME 建立超过一页的真实历史。
+- 阅读位置保存在工作区旁边的 workspace.reading.plist。不可用的 ID、无效偏移和损坏文件直接跳过。空闲 700 ms 合并写入，退出保存工作区时刷新。Tests/scroll.sh 用新存储实例重新挂载时间线，检查位置、取消和边界。
+- Sources/Formula.swift 在共享层识别有界 TeX 子集，Selection.swift 将结果交给原生文字系统。复杂度超限、无法识别或缺少闭合标记时保留源文。Tests/markdown.sh 检查增量、复制及原生几何，Tests/preview.sh 检查实际窗口。
+- Tests/streaming-core.sh --bench 交替回放两种短消息分片路径，每组 28,000 条。9,000 行代码回放仅测 Swift 分片。Tests/motion.sh --returns 的三组滚动和点击分别在独立进程回放，计时包含强制 Core Animation 提交。Tests/scroll.sh 的进程资源由 macOS time -l 记录。进程 CPU、峰值内存和显示回调无法直接换算实际功耗或上屏帧率。
+- Tests/update.sh 用当前构建的应用再包一层归档，在临时目录模拟更新。它检查可信分支、过期、哈希不符、重复安装、签名和原子交换，保留旧版。测试不读取个人 GitHub 凭据。CI 还会在工作区构建热更新宿主，不替换用户安装。
+- 调度参考 [Telegram DisplayLinkAnimator](https://github.com/TelegramMessenger/Telegram-iOS/blob/master/submodules/Display/Source/DisplayLinkAnimator.swift)。更新流程对照 [Zed 自动更新实现](https://github.com/zed-industries/zed/blob/main/crates/auto_update/src/auto_update.rs)。Tandem 限定私有仓库、成功主分支构建和退出时替换。
+
 ## 流式回复和时间线
 
-- `Chat` 按事件顺序更新模型。可见对话通过 `NSView.displayLink` 合批，目标 60 Hz，空闲暂停。没有显示源时约 16 ms 提交一次，已绑定但收不到刷新时约 40 ms 兜底。收到最终内容、断线和结束前会先提交待处理文本。
+- `Chat` 按事件顺序更新模型。可见对话通过 `NSView.displayLink` 合批，按显示器申请最高 120 Hz，可选 60 或 30 Hz，低电量或严重热状态时降至 30 Hz，空闲暂停。隐藏页面约 32 ms 提交一次，没有显示源时约 16 ms 提交一次，已绑定但收不到刷新时约 40 ms 兜底。收到最终内容、断线和结束前会先提交待处理文本。
 - 末条助理消息追加文字时，只有时间线订阅的 `transcript` 计数器更新。当前连续工具组里已有命令追加输出时，另更新 `commandOutput`，只由打开的 Activity 面板订阅。新消息、工具开始或结束、混合批次、历史和服务端修正仍通知整个 `Chat`。旧热加载核心通过 `LEGACY_TRANSCRIPT` 和 `LEGACY_COMMAND_OUTPUT` 兼容，启用新核心需重启。
 - `FeedScroll` 把滚动、内容变化、行高、视口和预排版放进同一主线程队列。布局时收到的新请求合并到下一次处理。队列合并显示请求，模型仍接收每个事件。已测量范围内的行复用现有视图。行高回调按挂载行的索引和 ID 核对。
 - 时间线统一计算顶部留白与输入区高度。每行的 `NSHostingView` 只使用分配到的边界。复制按钮使用随可见区域更新的 AppKit 跟踪区，只在有复制按钮的消息段安装，鼠标事件仍由文字和按钮处理。
@@ -20,7 +29,7 @@
 - 表格以一个可选中的 TextKit 文档显示。最多 128 格时，已完成、每格都有短纯文本且每列可放进 100 pt 的表格按 36 pt 固定行距显示，其他小表用 `NSTextTable` 支持换行和富文本。固定行距的小表和超过 128 格的大表都按实际数据构造段落，Core Text 批量测量列宽，使用制表位对齐并允许横向滚动。滚到文档深处时维持连续布局，避免 TextKit 猜错首个可见段落的位置。普通复制和引用保留列边界，工具栏复制保留原始 Markdown 单元格。对于超过 100 万个逻辑格的稀疏表格，复制时不补齐末尾的空列。
 - 输入框发出问题后，临时预览只保留到本地消息入列。交错的命令输出从末尾查找目标，长代码块从上次扫描完的行继续检查围栏，服务端改写时重置。
 - 分页时，若原页以用户问题开头、新旧回合互不重叠且视图只差这一版，空闲时间线只为新增页构造行，复用已显示的内容。遇到重复 ID、跨页回合、运行中或并发修改时完整重建。去重和重算纵向偏移仍会遍历历史。`Tests/prepend.sh` 在计时外逐行对照全量结果并检查阅读锚点。
-- `Sources/CodexWire.swift`、`Streaming.swift`、`ReplyMarkdown.swift` 和 `TimelinePolicy.swift` 不依赖 AppKit，可单独用 iOS SDK 检查。显示时钟与视图由 macOS 端提供。iOS 类型检查不含 Rust 目标链接或真机验证。
+- `Sources/CodexWire.swift`、`Streaming.swift`、`ReplyMarkdown.swift`、`Formula.swift`、`HistorySearch.swift` 和 `TimelinePolicy.swift` 不依赖 AppKit，可单独用 iOS SDK 检查。显示时钟与视图由 macOS 端提供。iOS 类型检查不含 Rust 目标链接或真机验证。
 
 调度设计参考 [Lody 的滚动处理](https://github.com/LodyAI/lody-ios/blob/610e1353b71c87dd1501155adcad26f1ef90485c/packages/LodyKit/Sources/LodyKit/Chat/LodyChatView%2BScroll.swift) 和 [Telegram 的列表事务队列](https://github.com/TelegramMessenger/Telegram-iOS/blob/4334a025cfdfcbf10ed5d98d5f07914797e7c19f/submodules/Display/Source/ListViewTransactionQueue.swift)。
 

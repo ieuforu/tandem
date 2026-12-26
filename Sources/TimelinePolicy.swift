@@ -1,3 +1,5 @@
+import Foundation
+
 // Pure Swift: both scroll adapters can use the same policy, in points.
 // A partially visible Markdown block can reflow above the insertion point;
 // freeze only when the entire mutable block is below the viewport.
@@ -72,5 +74,36 @@ extension StreamViewport {
     let bytes = text.utf8
     return bytes.count <= 480 && !bytes.contains(UInt8(ascii: "|"))
       && !bytes.contains(UInt8(ascii: "`"))
+  }
+}
+
+// thread/search returns an excerpt, not an item ID. Match the literal query
+// first. Context disambiguates repeated hits but can never exclude one.
+struct TranscriptLocator: Sendable {
+  let query: String
+  private let context: NSRegularExpression?
+  init(_ query: String, snippet: String = "") {
+    self.query = query
+    let body = String(snippet.prefix(224)).trimmingCharacters(in: CharacterSet(charactersIn: "…. ")
+      .union(.whitespacesAndNewlines))
+    // The sidebar collapses whitespace. Escape all user and message text.
+    if body.utf8.count > query.utf8.count && body.localizedCaseInsensitiveContains(query) {
+      let parts = body.split(whereSeparator: { $0.isWhitespace })
+      let pattern = parts.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "\\s+")
+      context = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+    } else { context = nil }
+  }
+
+  func match(_ text: String) -> (range: NSRange, preferred: Bool)? {
+    let source = text as NSString
+    let all = NSRange(location: 0, length: source.length)
+    let first = source.range(of: query, options: .caseInsensitive, range: all, locale: .current)
+    guard first.location != NSNotFound else { return nil }
+    guard let context else { return (first, true) }
+    if let excerpt = context.firstMatch(in: text, range: all) {
+      let specific = source.range(of: query, options: .caseInsensitive, range: excerpt.range, locale: .current)
+      if specific.location != NSNotFound { return (specific, true) }
+    }
+    return (first, false)
   }
 }

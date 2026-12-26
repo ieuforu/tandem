@@ -64,6 +64,11 @@ jobs:
           path: build/DisplayCheck-*.zip
           if-no-files-found: error
           retention-days: 14
+      - name: Verify scroll anchors, restart and search in deep history
+        run: TANDEM_RUST=1 bash Tests/scroll.sh
+      - name: Compile the separate live UI and application host
+        if: ${{ !cancelled() }}
+        run: TANDEM_RUST=0 bash dev.sh --stage
   preview:
     runs-on: macos-26
     timeout-minutes: 20
@@ -166,9 +171,6 @@ jobs:
       - name: Stream code fences and long paragraphs
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: bash Tests/fence.sh
-      - name: Verify scroll anchors including deep history
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        run: bash Tests/scroll.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Tandem-macOS

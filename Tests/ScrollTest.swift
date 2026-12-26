@@ -403,11 +403,37 @@ import SwiftUI
     Timeline.find("#25!", in: reopened)
     try await Task.sleep(for: .milliseconds(200))
     precondition(second.visibleIDs.contains("a/t25/reply/0"))
+    // Same word in two replies and twice in one fence. The excerpt must
+    // select the earlier message and the actual line deep within the block.
+    let source = (0..<120).map { i in
+      "let sample\(i) = " + (i == 3 || i == 96 ? "repeatedHit" : "0")
+    }.joined(separator: "\n")
+    reopened.lines.insert(Line(id: "code/reply", kind: .agent, text: "```swift\n" + source + "\n```"), at: 0)
+    reopened.lines.append(Line(id: "new/reply", kind: .agent, text: "repeatedHit"))
+    Timeline.find("repeatedHit", in: reopened, snippet: "…let sample96 = repeatedHit…")
+    try await Task.sleep(for: .milliseconds(300))
+    #if SCROLL_TEST
+      @MainActor func code(_ node: NSView) -> SelectionView? {
+        if let text = node as? SelectionView, text.isCode { return text }
+        for child in node.subviews { if let view = code(child) { return view } }
+        return nil
+      }
+      guard let host = second.visibleHost("a/code/reply/0"), let text = code(host),
+        let manager = text.layoutManager, let container = text.textContainer else {
+        throw Issue("Search selected the wrong message")
+      }
+      let range = (text.string as NSString).range(of: "sample96")
+      precondition(range.location != NSNotFound)
+      let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+      let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
+        .offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
+      precondition(text.visibleRect.intersects(rect), "Matched line outside visible code")
+    #endif
     precondition(second.returnToLatest() && second.reading == nil)
     guard restarted.save(), ReadingStore(model.storage).position(key) == nil else {
       throw Issue("Return to latest retained a stale bookmark")
     }
-    print("PASS bookmark after restart, delayed history, draft, search and return to latest")
+    print("PASS bookmark after restart, delayed history, draft, repeated hits in long code, search and return to latest")
   }
 
   @MainActor static func checkOverflow() async throws {

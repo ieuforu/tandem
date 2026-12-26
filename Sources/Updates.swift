@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CryptoKit
 import Darwin
 #if LIVE
@@ -67,7 +68,7 @@ enum UpdateFeed {
     process.environment = env
     process.standardInput = FileHandle.nullDevice
     #if UPDATE_TEST
-      process.standardError = .standardError
+      process.standardError = FileHandle.standardError
     #else
       process.standardError = FileHandle.nullDevice
     #endif
@@ -189,10 +190,10 @@ enum UpdateFeed {
   @Published private(set) var message = "更新来自通过全部检查的 GitHub 主分支。"
   @Published private(set) var pending: UpdateFeed.Prepared?
   private var work: Task<Void, Never>?
-  private var installRequested = false
+  private(set) var installRequested = false
   private let defaults = UserDefaults.standard
   private let root = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/Tandem/Updates")
+    .appendingPathComponent("Library/Application Support/Tandem/Updates", isDirectory: true)
   static var version: String {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.16.0"
   }
@@ -210,13 +211,14 @@ enum UpdateFeed {
     #endif
   }
   func automatic() {
-    guard defaults.bool(forKey: "Tandem.autoUpdate"),
+    guard pending == nil, defaults.bool(forKey: "Tandem.autoUpdate"),
       Date().timeIntervalSince1970 - defaults.double(forKey: "Tandem.updateCheckTime") >= 86_400
     else { return }
     check()
   }
   func check() {
-    guard available, !busy, pending == nil else { return }
+    guard available, !busy else { return }
+    if pending != nil { discard() }
     busy = true
     defaults.set(Date().timeIntervalSince1970, forKey: "Tandem.updateCheckTime")
     message = "正在检查主分支并校验安装包…"
@@ -237,32 +239,46 @@ enum UpdateFeed {
       }
     }
   }
-  func apply() {
+  func apply(running: Bool) {
     guard pending != nil else { return }
+    guard !running else {
+      message = "请先等待运行中的任务完成，再退出安装。"
+      return
+    }
     installRequested = true
     NSApp.terminate(nil)
     installRequested = false
   }
-  func finish(hasRunningTasks: Bool) throws {
-    guard let pending else { work?.cancel(); return }
-    let folder = pending.app.deletingLastPathComponent().deletingLastPathComponent()
-    guard !hasRunningTasks, installRequested ||
-      (defaults.bool(forKey: "Tandem.autoUpdate") && defaults.bool(forKey: "Tandem.installOnQuit"))
-    else {
-      if installRequested { throw UpdateFeed.Failure("请先等待运行中的任务完成。") }
-      if folder.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL {
-        try? FileManager.default.removeItem(at: folder)
-      }
-      return
-    }
-    guard NSRunningApplication.runningApplications(withBundleIdentifier: UpdateFeed.identifier)
-      .allSatisfy({ $0.processIdentifier == ProcessInfo.processInfo.processIdentifier }) else {
-      throw UpdateFeed.Failure("请先关闭其他 Tandem 实例。")
-    }
+  func discard() {
+    work?.cancel()
+    guard let item = pending else { return }
+    pending = nil
+    defaults.removeObject(forKey: "Tandem.updateCheckTime")
+    let dir = item.app.deletingLastPathComponent().deletingLastPathComponent()
+    guard dir.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
+      UUID(uuidString: dir.lastPathComponent) != nil else { return }
+    try? FileManager.default.removeItem(at: dir)
+  }
+  var shouldInstall: Bool {
+    pending != nil && (installRequested ||
+      (defaults.bool(forKey: "Tandem.autoUpdate") && defaults.bool(forKey: "Tandem.installOnQuit")))
+  }
+
+  // Invoked only while AppKit is waiting for the deferred termination reply.
+  // Keep disk access, process waits and signature validation off the UI thread.
+  func finish() async throws {
+    guard let item = pending else { return }
     do {
-      try UpdateFeed.swap(pending, into: Bundle.main.bundleURL, current: build)
-      defaults.set(pending.app.path, forKey: "Tandem.previousBuild")
-      self.pending = nil
+      guard NSRunningApplication.runningApplications(withBundleIdentifier: UpdateFeed.identifier)
+        .allSatisfy({ $0.processIdentifier == ProcessInfo.processInfo.processIdentifier }) else {
+        throw UpdateFeed.Failure("请先关闭其他 Tandem 实例。")
+      }
+      let dest = Bundle.main.bundleURL, current = build
+      try await Task.detached(priority: .userInitiated) {
+        try UpdateFeed.swap(item, into: dest, current: current)
+      }.value
+      defaults.set(item.app.path, forKey: "Tandem.previousBuild")
+      pending = nil
     } catch {
       defaults.set(false, forKey: "Tandem.installOnQuit")
       message = error.localizedDescription

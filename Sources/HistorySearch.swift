@@ -30,9 +30,11 @@ enum HistorySearch {
     let cwd: String
     let updated: Date?
     let archived: Bool
+    let bodyMatch: Bool
     let snippet: String
 
-    init?(thread: [String: Any], body: String, query: String, archived: Bool) {
+    init?(thread: [String: Any], body: String, query: String, archived: Bool,
+      fromFullTextSearch: Bool = false) {
       guard let key = thread["id"] as? String, !key.isEmpty else { return nil }
       id = key
       let name = ["name", "title", "preview"].compactMap { thread[$0] as? String }
@@ -41,6 +43,10 @@ enum HistorySearch {
       cwd = thread["cwd"] as? String ?? ""
       updated = (thread["updatedAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
       self.archived = archived
+      // thread/search is body-only. The older list-and-scan fallback
+      // passes an empty body for metadata hits. A displayed excerpt can
+      // truncate a long query or collapse its whitespace.
+      bodyMatch = fromFullTextSearch || !body.isEmpty
       snippet = HistorySearch.excerpt(body, matching: query)
     }
   }
@@ -67,7 +73,8 @@ enum HistorySearch {
       var seen = Set<String>()
       for row in rows {
         guard let thread = row["thread"] as? [String: Any],
-          let hit = Hit(thread: thread, body: row["snippet"] as? String ?? "", query: query, archived: archived)
+          let hit = Hit(thread: thread, body: row["snippet"] as? String ?? "", query: query,
+            archived: archived, fromFullTextSearch: true)
         else { throw Invalid.response }
         if seen.insert(hit.id).inserted { hits.append(hit) }
       }

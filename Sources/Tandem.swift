@@ -9,6 +9,7 @@ import SwiftUI
   private let updates = TandemUpdater()
   private let sampler = SessionSampler()
   private var closing = false
+  private var installing = false
   @objc private func preferencesAction(_ sender: Any?) { show(.general) }
   @objc private func updateAction(_ sender: Any?) {
     show(.updates)
@@ -105,9 +106,7 @@ import SwiftUI
       if let dir = ProcessInfo.processInfo.environment["TANDEM_CHECK"] { Task { await check(dir) } }
     #endif
   }
-  func mayClose() -> Bool {
-    if closing { return true }
-    let running = model.tabs.contains(where: { $0.running })
+  private func mayClose(running: Bool) -> Bool {
     if running {
       let alert = NSAlert()
       alert.messageText = "还有任务执行中，退出会断开连接。"
@@ -121,15 +120,14 @@ import SwiftUI
       a.runModal()
       return false
     }
-    do { try updates.finish(hasRunningTasks: running) } catch {
-      NSAlert(error: error).runModal()
-      return false
-    }
+    return true
+  }
+  private func closeWorkspace() {
     closing = true
+    updates.discard()
     sampler.stop()
     preferences?.close()
     model.tabs.forEach { $0.close() }
-    return true
   }
   func applicationDidBecomeActive(_ notification: Notification) {
     updates.automatic()
@@ -138,9 +136,34 @@ import SwiftUI
       c.reconcile()
     }
   }
-  func windowShouldClose(_ sender: NSWindow) -> Bool { mayClose() }
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if closing { return true }
+    if !installing { NSApp.terminate(nil) }
+    return false
+  }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    mayClose() ? .terminateNow : .terminateCancel
+    if closing { return .terminateNow }
+    if installing { return .terminateLater }
+    let running = model.tabs.contains(where: { $0.running })
+    guard mayClose(running: running) else { return .terminateCancel }
+    guard !running, updates.shouldInstall else {
+      closeWorkspace()
+      return .terminateNow
+    }
+    let manual = updates.installRequested
+    installing = true
+    Task { @MainActor in
+      defer { installing = false }
+      do { try await updates.finish() } catch {
+        let alert = NSAlert(error: error)
+        alert.informativeText = manual ? "当前版本将保持打开。" : "本次将跳过更新并正常退出。"
+        alert.runModal()
+        if manual { sender.reply(toApplicationShouldTerminate: false); return }
+      }
+      closeWorkspace()
+      sender.reply(toApplicationShouldTerminate: true)
+    }
+    return .terminateLater
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
   #if DEBUG

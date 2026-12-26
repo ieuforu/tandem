@@ -20,7 +20,7 @@ echo "核心模块类型检查通过。未运行界面测试或发送模型请�
 ios="$developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
 if [[ -d "$ios" ]]; then
   "$compiler" -swift-version 6 -target arm64-apple-ios17.0 -sdk "$ios" -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
-    ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} -typecheck Sources/{CodexWire,Streaming,TimelinePolicy,ReplyMarkdown,Formula}.swift
+    ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} -typecheck Sources/{CodexWire,Streaming,TimelinePolicy,ReplyMarkdown,Formula,HistorySearch}.swift
   echo "共享 Swift 源码通过 iOS SDK 类型检查。"
 else
   echo "未安装 iOS SDK，跳过共享代码的 iOS 类型检查。"

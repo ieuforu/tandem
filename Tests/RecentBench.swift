@@ -12,6 +12,19 @@ import SwiftUI
   // Populate only the temporary home created by recents.sh, before the CLI
   // has built its first local history index. Never use a developer's account.
   @MainActor static func testHistorySearch(in dir: URL) async throws {
+    // Real initialize.userAgent shapes. Reject old or ambiguous CLI
+    // versions even when the trailing client version looks new enough.
+    for token in ["tandem/0.168.0", "tandem/0.172.0-alpha.2", "tandem/0.172.0", "tandem/0.180.0"] {
+      guard RPC.supportsScopedSearch(token + " (Mac OS; arm64) unknown (tandem; 0.16.0)") else {
+        throw Issue("Did not recognize account-scoped CLI")
+      }
+    }
+    for token in ["", "unknown", "tandem/0.130.0", "tandem/0.160.0", "tandem/0.167.9",
+      "tandem/0.168.0-alpha.1", "tandem/0.180", "tandem/0.180.0garbage", "other/0.180.0"] {
+      guard !RPC.supportsScopedSearch(token + " (tandem; 0.180.0)") else {
+        throw Issue("Unsafe CLI admitted to history search")
+      }
+    }
     let root = dir.appendingPathComponent("fixture")
     guard let home = ProcessInfo.processInfo.environment["CODEX_HOME"],
       URL(fileURLWithPath: home).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path,

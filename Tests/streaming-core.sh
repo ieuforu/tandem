@@ -10,6 +10,6 @@ swiftc "${flags[@]}" ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
   ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/test"
 "$d/test"
 if [[ ${1:-} == --bench ]]; then
-  swiftc "${flags[@]}" Sources/Streaming.swift Tests/StreamingCoreBench.swift -o "$d/bench"
+  swiftc "${flags[@]}" Sources/{Streaming,TimelinePolicy}.swift Tests/StreamingCoreBench.swift -o "$d/bench"
   "$d/bench"
 fi

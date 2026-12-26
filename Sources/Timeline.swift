@@ -366,6 +366,7 @@ private final class PageCanvas: NSView {
       !Task.isCancelled && !chat.ended && chat.sessionID == sid && window != nil
         && !isHiddenOrHasHiddenAncestor && latestState != nil
     }
+    var nearest: String?
     var prior: (first: String, count: Int)?
     while current() {
       #if !LEGACY_BOOKMARKS
@@ -374,7 +375,7 @@ private final class PageCanvas: NSView {
       #endif
       guard restorePosition != nil || locateRequest != nil else { return }
       if let request = locateRequest {
-        let query = request.query
+        let locator = request.locator
         // Older pages prepend messages. Avoid a quadratic rescan of every
         // loaded page; on a replacement or changed boundary search it all.
         var lines = chat.lines[...]
@@ -382,31 +383,21 @@ private final class PageCanvas: NSView {
           lines = lines.prefix(lines.count - prior.count)
         }
         prior = chat.lines.first.map { ($0.id, chat.lines.count) }
-        let match = await Task.detached(priority: .userInitiated) { [lines] in
-          lines.last { $0.kind != .tool && $0.text.localizedCaseInsensitiveContains(query) }?.id
-        }.value
-        guard current() else { return }
-        if let match {
-          submit(.content)
-          if let row = rows.first(where: {
-            switch $0.content {
-            case .reply(let line, _, let piece, _, _):
-              return line.id == match && piece.localizedCaseInsensitiveContains(query)
-            case .group(let group, _, _): return group.id == match
-            case .browserCompletion: return $0.id == "ui/" + match
-            default: return false
-            }
-          }) ?? rows.first(where: { $0.id == "a/" + match + "/0" }) {
-            locateRequest = nil
-            scannedPages.removeAll()
-            pinned = false
-            saved = Anchor(id: row.id, offset: -84)
-            (superview as? FeedContainer)?.accessory.dismiss()
-            submit(.viewport)
-            notify()
-            persistReading()
-            return
+        let scan = Task.detached(priority: .userInitiated) { [lines] () -> (String?, Bool) in
+          var fallback: String?
+          for line in lines.reversed() where line.kind != .tool {
+            if Task.isCancelled { return (nil, false) }
+            guard let hit = locator.match(line.text) else { continue }
+            if hit.preferred { return (line.id, true) }
+            if fallback == nil { fallback = line.id }
           }
+          return (fallback, false)
+        }
+        let match = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        guard current() else { return }
+        if let id = match.0 {
+          if match.1, reveal(id, using: locator) { return }
+          if nearest == nil { nearest = id }
         }
       }
       #if !LEGACY_CORE
@@ -429,6 +420,7 @@ private final class PageCanvas: NSView {
       #endif
     }
     guard current() else { return }
+    if let nearest, let request = locateRequest, reveal(nearest, using: request.locator) { return }
     let failed = locateRequest?.failed
     #if !LEGACY_BOOKMARKS && !LEGACY_CORE
       if restorePosition != nil, chat.ready && chat.earlier.isEmpty, let key = storageKey {
@@ -438,6 +430,57 @@ private final class PageCanvas: NSView {
     cancelSeek()
     failed?()
   }
+  private func reveal(_ match: String, using locator: TranscriptLocator) -> Bool {
+    submit(.content)
+    var chosen: String?
+    for row in rows {
+      switch row.content {
+      case .reply(let line, _, let piece, _, _) where line.id == match:
+        guard let hit = locator.match(piece) else { continue }
+        if chosen == nil || hit.preferred { chosen = row.id }
+        if !hit.preferred { continue }
+      case .group(let group, _, _) where group.id == match: chosen = row.id
+      case .browserCompletion where row.id == "ui/" + match: chosen = row.id
+      default: continue
+      }
+      break
+    }
+    guard let id = chosen ?? rows.first(where: { $0.id == "a/" + match + "/0" })?.id else { return false }
+    locateRequest = nil
+    scannedPages.removeAll()
+    pinned = false
+    saved = Anchor(id: id, offset: -84)
+    (superview as? FeedContainer)?.accessory.dismiss()
+    submit(.viewport)
+    // A single Markdown piece can be thousands of lines tall. Refine the
+    // vertical offset from TextKit without changing selection or first responder.
+    if let host = mounted[id]?.view, host.frame.height > viewport.height - footer - 84 {
+      host.layoutSubtreeIfNeeded()
+      if let hit = glyphY(in: host, using: locator),
+        hit > y + viewport.height - footer - 32 || hit < y + 62 {
+        saved = Anchor(id: id, offset: hit - host.frame.minY - 100)
+        submit(.viewport)
+      }
+    }
+    notify()
+    persistReading()
+    return true
+  }
+
+  private func glyphY(in node: NSView, using locator: TranscriptLocator) -> CGFloat? {
+    if let text = node as? SelectionView, let manager = text.layoutManager,
+      let container = text.textContainer, let hit = locator.match(text.string) {
+      let glyphs = manager.glyphRange(forCharacterRange: hit.range, actualCharacterRange: nil)
+      let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
+        .offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
+      if !rect.isEmpty { return text.convert(rect, to: canvas).minY }
+    }
+    for child in node.subviews where !child.isHidden {
+      if let hit = glyphY(in: child, using: locator) { return hit }
+    }
+    return nil
+  }
+
   let chat: Chat
   var reading: Anchor? { pinned ? nil : saved ?? anchor() }
   var visibleIDs: [String] {
@@ -1597,14 +1640,15 @@ struct Timeline: NSViewRepresentable {
   #endif
 
   struct FindRequest {
-    let query: String
+    let locator: TranscriptLocator
     let failed: @MainActor () -> Void
   }
   private static var pendingFind = [UUID: FindRequest]()
   private static let feeds = NSMapTable<NSUUID, FeedScroll>(keyOptions: .strongMemory, valueOptions: .weakMemory)
-  static func find(_ query: String, in chat: Chat, failed: @escaping @MainActor () -> Void = {}) {
+  static func find(_ query: String, in chat: Chat, snippet: String = "",
+    failed: @escaping @MainActor () -> Void = {}) {
     guard !query.isEmpty, !chat.ended else { return }
-    let request = FindRequest(query: query, failed: failed)
+    let request = FindRequest(locator: TranscriptLocator(query, snippet: snippet), failed: failed)
     if let feed = feeds.object(forKey: chat.id as NSUUID) {
       feed.find(request)
     } else {

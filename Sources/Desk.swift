@@ -249,16 +249,15 @@ private struct Recents: View {
       guard request == history.query, store.searchIsCurrent(request.generation) else { return }
       if hit.archived {
         guard !sessions.working else { searchError = "请等待当前会话操作完成。"; return }
-        await sessions.apply(.init(engine: .codex, operation: .library), row: row, model: model)
+        await sessions.apply(.init(engine: .codex, operation: .library), row: row, model: model,
+          generation: request.generation)
         if let error = sessions.failure { searchError = error; return }
         guard request == history.query, store.searchIsCurrent(request.generation) else { return }
       }
       store.choose(RecentEntry(row))
       closeSearch()
-      if let chat = model.chat, chat.codex, chat.sessionID == hit.id,
-        hit.snippet.localizedCaseInsensitiveContains(request.text)
-      {
-        Timeline.find(request.text, in: chat) { [weak chat] in
+      if hit.bodyMatch, let chat = model.chat, chat.codex, chat.sessionID == hit.id {
+        Timeline.find(request.text, in: chat, snippet: hit.snippet) { [weak chat] in
           if let chat, chat === model.chat { searchError = "已打开会话，但在加载的消息中未找到该内容。" }
         }
       }
@@ -298,10 +297,10 @@ private struct Recents: View {
       if history.busy {
         ProgressView("正在搜索历史会话…").controlSize(.small).padding()
       } else if history.failure {
-        Button("历史搜索失败，重试") { history.start(query) }.buttonStyle(.link).padding(.vertical, 12)
+        Button(history.failureMessage) { history.start(query) }.buttonStyle(.link).padding(.vertical, 12)
       } else if noLocal && history.pages.values.allSatisfy({ $0.hits.isEmpty }) {
         VStack(spacing: 8) {
-          Text("没有匹配的会话").foregroundStyle(.secondary)
+          Text(store.cursor.isEmpty ? "没有匹配的会话" : "正文和已加载的标题、路径中没有匹配项").foregroundStyle(.secondary)
           Button("清空搜索") { store.query = ""; searching = true }.buttonStyle(.link)
         }.padding(.vertical, 12)
       }
@@ -457,6 +456,12 @@ private struct Recents: View {
           }
           ForEach(recents) { r in row(r, opened[r.id]) }
           if let request {
+            // thread/search only covers message text. Keep metadata pages
+            // accessible for renamed sessions and older project paths.
+            if !store.cursor.isEmpty {
+              Button("加载更多标题和路径") { store.refresh(more: true) }
+                .buttonStyle(.link).disabled(store.loading).padding(8)
+            }
             historyContent(request, noLocal: recents.isEmpty && pinned.isEmpty && local.isEmpty)
           } else if recents.isEmpty && pinned.isEmpty && local.isEmpty {
             if store.loading {
