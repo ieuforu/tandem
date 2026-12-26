@@ -89,6 +89,16 @@ import SwiftUI
     precondition(MessageView.focus(chat, in: host) && window.firstResponder === editor)
     let undo = editor.undoManager!
     precondition(undo !== window.undoManager && undo !== MessageView().undoManager)
+    type("undo fixture")
+    editor.breakUndoCoalescing()
+    await Task.yield()
+    undo.undo()
+    precondition(editor.string.isEmpty && chat.draft.isEmpty && undo.canRedo)
+    undo.redo()
+    precondition(editor.string == "undo fixture" && chat.draft == editor.string)
+    undo.undo()
+    precondition(editor.string.isEmpty && chat.draft.isEmpty)
+    print("PASS native undo and redo update only the active draft")
     editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: 0, length: 0))
     editor.syncDraft("")

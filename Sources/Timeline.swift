@@ -1376,11 +1376,23 @@ struct ConversationShelf: NSViewRepresentable {
     }
     private var pages = [Page]()
     private weak var retiring: Page?
+    private var pending: ConversationShelf?
+    func select(_ state: ConversationShelf) {
+      // Hiding a first-responder hosting view during updateNSView can
+      // re-enter the outer SwiftUI graph. Apply the last selection in the
+      // same AppKit layout pass, before drawing or accepting another click.
+      pending = state
+      needsLayout = true
+    }
     override func layout() {
       super.layout()
+      if let state = pending {
+        pending = nil
+        activate(state)
+      }
       if let active = pages.last, active.frame != bounds { active.frame = bounds }
     }
-    func activate(_ state: ConversationShelf) {
+    private func activate(_ state: ConversationShelf) {
       // Finish a previous eviction before any same-run-loop reactivation.
       retiring?.removeFromSuperview()
       retiring = nil
@@ -1431,7 +1443,7 @@ struct ConversationShelf: NSViewRepresentable {
     }
   }
   func makeNSView(context: Context) -> Shelf { Shelf() }
-  func updateNSView(_ v: Shelf, context: Context) { v.activate(self) }
+  func updateNSView(_ v: Shelf, context: Context) { v.select(self) }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: Shelf, context: Context) -> CGSize? {
     proposal.replacingUnspecifiedDimensions(by: CGSize(width: 500, height: 380))
   }

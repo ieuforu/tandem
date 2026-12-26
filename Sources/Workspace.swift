@@ -174,8 +174,34 @@ struct ImageReference {
       first == "!" || CharacterSet.whitespacesAndNewlines.contains(first) else { return nil }
     let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
     guard s.hasPrefix("!["), s.last == ")", let middle = s.range(of: "](") else { return nil }
-    let path = String(s[middle.upperBound...].dropLast()).trimmingCharacters(
-      in: CharacterSet(charactersIn: "<> "))
+    // Only replace a standalone image. A second link or caption that also
+    // ends in ")" must go through the ordinary inline Markdown renderer.
+    let destination = s[middle.upperBound...].dropLast().trimmingCharacters(in: .whitespaces)
+    let path: String
+    if destination.first == "<" {
+      guard destination.last == ">", !destination.dropLast().contains(">") else { return nil }
+      path = String(destination.dropFirst().dropLast())
+    } else {
+      var depth = 0, escaped = false
+      var value = ""
+      for ch in destination {
+        if escaped {
+          if ch != "(" && ch != ")" && ch != "\\" { value.append("\\") }
+          escaped = false
+        } else if ch == "\\" {
+          escaped = true
+          continue
+        } else if ch == "(" {
+          depth += 1
+        } else if ch == ")" {
+          guard depth > 0 else { return nil }
+          depth -= 1
+        }
+        value.append(ch)
+      }
+      guard depth == 0, !escaped else { return nil }
+      path = value
+    }
     guard !path.isEmpty else { return nil }
     return Self(alt: String(s[..<middle.lowerBound].dropFirst(2)), path: path)
   }

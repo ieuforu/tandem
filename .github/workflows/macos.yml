@@ -30,8 +30,6 @@ jobs:
           path: build/previews/*.png
           if-no-files-found: error
           retention-days: 7
-      - name: Check editor, composition and simulated send failures
-        run: bash Tests/send-path.sh
       - name: Install isolated Codex CLI for fixture tests
         run: |
           npm install -g --prefix "$HOME/.local" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0
@@ -39,9 +37,25 @@ jobs:
           "$HOME/.local/bin/codex" --version
       - name: Check search, focus, hot switching and drafts
         run: bash Tests/recents.sh
+      - name: Save synthetic interaction screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: recents-diagnostics
+          path: build/recents/*.png
+          if-no-files-found: ignore
+          retention-days: 2
+      - name: Check editor, composition and simulated send failures
+        run: bash Tests/send-path.sh
+        if: ${{ !cancelled() }}
       - name: Check history recovery and simulated timeline
         run: bash Tests/performance.sh
         if: ${{ !cancelled() }}
+      - name: Check display link fallback, tool updates and pagination
+        run: |
+          bash Tests/frame-clock.sh
+          bash Tests/tool-stream.sh
+          bash Tests/prepend.sh
   regression:
     runs-on: macos-26
     timeout-minutes: 35

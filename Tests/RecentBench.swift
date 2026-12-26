@@ -1,8 +1,15 @@
 import SwiftUI
 
 @main struct Bench {
-  @MainActor static func main() async throws {
-    NSApplication.shared.setActivationPolicy(.prohibited)
+  @MainActor static func main() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+      do { try await run(); exit(0) } catch { print("FAIL", error); exit(1) }
+    }
+    app.run()
+  }
+  @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     let model = Model()
     model.storage = dir.appendingPathComponent("test.plist")
@@ -59,6 +66,7 @@ import SwiftUI
     w.contentView = host
     w.alphaValue = 0
     w.makeKeyAndOrderFront(nil)
+    NSApp.activate()
     func feed(_ v: NSView) -> FeedScroll? {
       if v.isHidden { return nil }
       if let f = v as? FeedScroll { return f }
@@ -181,11 +189,16 @@ import SwiftUI
     }
     e.unmarkText()
     e.didChangeText()
+    // The hosted Mac may shrink the requested 1150 pt window to the screen.
+    // The notification is centered over the transcript, not the whole window.
+    guard let visible = feed(host) else { exit(5) }
+    let center = visible.convert(visible.bounds, to: host).midX
+    print("window", host.bounds.size, "center", center, "key", w.isKeyWindow)
     for i in 0...1 {
       index.notices = [.init(chatID: chats[i].id, title: "示例会话", result: .init(status: "completed"))]
       try await Task.sleep(for: .milliseconds(100))
       try snap("notice-\(i)")
-      try await click(720 + (i == 0 ? 36 : 63), 69)
+      try await click(center + (i == 0 ? 36 : 63), 69)
       guard index.notices.isEmpty, model.chat === chats[0] else { print("dismiss failed", i); exit(12) }
     }
     print("PASS notice dismissal")
@@ -216,8 +229,8 @@ import SwiftUI
       try await click(CGFloat(x), 16)
       precondition(model.chat === chats[1])
     }
-    for (x, name) in [(1002, "activity"), (1090, "files"), (1090, "closed")] {
-      try await click(CGFloat(x), 26)
+    for (inset, name) in [(128, "activity"), (54, "files"), (54, "closed")] {
+      try await click(host.bounds.width - CGFloat(inset), 26)
       try await Task.sleep(for: .milliseconds(450))
       try snap(name)
       precondition(model.chat === chats[1])
@@ -242,7 +255,10 @@ import SwiftUI
     print("PASS keyboard navigation")
     try await click(218, 68)
     try snap("search")
-    guard let field = w.firstResponder as? NSTextView, field.isFieldEditor else { exit(14) }
+    guard let field = w.firstResponder as? NSTextView, field.isFieldEditor else {
+      print("missing search editor", w.isKeyWindow)
+      exit(14)
+    }
     let missing = "不存在的会话"
     field.insertText(missing, replacementRange: NSRange(location: 0, length: 0))
     try await Task.sleep(for: .milliseconds(90))
@@ -259,7 +275,11 @@ import SwiftUI
     guard index.query == "开发笔记" else { exit(15) }
     try snap("filtered")
     try await click(218, 68)
-    guard index.query.isEmpty, (w.firstResponder as? MessageView)?.chat === chats[1] else { exit(16) }
+    guard index.query.isEmpty, (w.firstResponder as? MessageView)?.chat === chats[1] else {
+      print("composer not restored", index.query, w.isKeyWindow, w.firstResponder as Any)
+      try snap("focus-failed")
+      exit(16)
+    }
     print("PASS empty search retains focus, closing search restores the composer")
     for width in [980, 1300, 760, 895, 1150] {
       w.setContentSize(NSSize(width: width, height: 720))
@@ -272,7 +292,10 @@ import SwiftUI
     for _ in 0..<100 where model.chat?.ready != true { try await Task.sleep(for: .milliseconds(40)) }
     try snap("new-home")
     guard let blank = model.chat, blank.sessionID.isEmpty, blank.cwd == NSHomeDirectory(),
-      blank.ready, blank.error.isEmpty, blank.lines.isEmpty, w.attachedSheet == nil else { exit(17) }
+      blank.ready, blank.error.isEmpty, blank.lines.isEmpty, w.attachedSheet == nil else {
+      print("new conversation failed", model.chat?.error ?? "no chat")
+      exit(17)
+    }
     model.focus(chats[1])
     model.dismiss(blank)
     try await Task.sleep(for: .milliseconds(120))

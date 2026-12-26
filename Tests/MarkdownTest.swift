@@ -83,6 +83,14 @@ import SwiftUI
       let ref = ImageReference.parse(whitespace + "![图](<a b.png>)  ")
       precondition(ref?.alt == "图" && ref?.path == "a b.png")
     }
+    for mixed in ["![图](preview.png) [下载](original.png)", "![甲](a.png) ![乙](b.png)",
+      "![图](<a.png>) [打开](<b.png>)", "![图](a.png) 文字(2025)", "![图](broken(.png)"] {
+      precondition(ImageReference.parse(mixed) == nil)
+    }
+    precondition(ImageReference.parse("![图](图(1).png)")?.path == "图(1).png")
+    precondition(ImageReference.parse("![图](<图) 1.png>)")?.path == "图) 1.png")
+    precondition(ImageReference.parse("![图](图\\)1.png)")?.path == "图)1.png")
+    print("PASS standalone images preserve captions, adjacent links and parentheses")
     let table = [
       "| 表达式 | 结果 |", "| --- | --- |", "| ``a|b`` | 1 |", "| ``a`|b`` | 2 |",
       "| a` | 3 |", "| a\\|b | 4 |", "| a\\` | 5 |",
@@ -242,6 +250,23 @@ import SwiftUI
     }
     let embedded = "swift\nlet x = \"```\"\n"
     precondition(ReplyMarkdown.sections(ticks + embedded + ticks) == ["", embedded, ""])
+    precondition(RichReply.codeParts("swift", incomplete: true) == ("swift", ""))
+    precondition(RichReply.codeParts("fallback") == ("代码", "fallback"))
+    precondition(RichReply.codeParts("swift\n`").body == "`")
+    precondition(RichReply.codeParts("swift\n`\n", incomplete: true).body == "`")
+    precondition(RichReply.codeParts("swift\nlet s = `", incomplete: true).body == "let s = `")
+    precondition(RichReply.codeParts("swift\n`value`", incomplete: true).body == "`value`")
+    for width in [3, 4, 7] {
+      let marker = String(repeating: "`", count: width)
+      var input = marker + "swift\r\nprint(x)\r\n"
+      for ch in "   " + marker {
+        input.append(ch)
+        let sections = ReplyMarkdown.sections(input)
+        let result = RichReply.codeParts(sections[1], incomplete: sections.count == 2)
+        precondition(result == ("swift", "print(x)"))
+      }
+    }
+    print("PASS stable code while opening and closing indented fences, plus literal backticks")
     var prefix = "", live = ReplySlices(), history = ReplySlices()
     for scalar in mixed.unicodeScalars {
       prefix.unicodeScalars.append(scalar)

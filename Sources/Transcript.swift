@@ -234,19 +234,24 @@ struct RichReply: View {
     }
     return result
   }
-  nonisolated private static func codeParts(_ s: String, incomplete: Bool = false) -> (name: String, body: String) {
-    let split = s.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-    var raw = split.count > 1 ? String(split[1]) : s
-    // A closing delimiter can arrive in three separate deltas. Defer a
-    // potential delimiter line so the document never grows then shrinks.
-    if incomplete, raw.last == "`" {
-      let pending = raw.hasSuffix("``") ? 2 : 1
-      let prefix = raw.dropLast(pending)
-      if prefix.isEmpty || prefix.last?.isNewline == true { raw = String(prefix) }
+  nonisolated static func codeParts(_ s: String, incomplete: Bool = false) -> (name: String, body: String) {
+    guard let newline = s.firstIndex(where: \.isNewline) else {
+      // While the opener is arriving, its language isn't part of the code.
+      return incomplete && !s.isEmpty ? (s, "") : ("代码", s)
     }
-    let body = raw.last?.isNewline == true ? String(raw.dropLast()) : raw
-    let name = split.count > 1 && !split[0].isEmpty ? String(split[0]) : "代码"
-    return (name, body)
+    let name = newline == s.startIndex ? "代码" : String(s[..<newline])
+    var raw = s[s.index(after: newline)...]
+    // A closing run of any width may arrive one tick at a time, optionally
+    // indented. Inspect only the pending suffix. A literal run is restored
+    // once its line continues, ends, or the message settles.
+    if incomplete, raw.last == "`" || raw.last == " " {
+      var prefix = raw
+      while prefix.last == "`" { prefix.removeLast() }
+      for _ in 0..<3 where prefix.last == " " { prefix.removeLast() }
+      if prefix.isEmpty || prefix.last?.isNewline == true { raw = prefix }
+    }
+    if raw.last?.isNewline == true { raw.removeLast() }
+    return (name, String(raw))
   }
 
   private struct CodeBlock: View {
@@ -1205,10 +1210,10 @@ extension View {
 
   fileprivate func composerGlass() -> some View {
     self.background {
-      RoundedRectangle(cornerRadius: 23, style: .continuous)
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
         .fill(Color(nsColor: .textBackgroundColor).opacity(0.64))
-        .surface(23)
-        .overlay(RoundedRectangle(cornerRadius: 23, style: .continuous)
+        .surface(20)
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
           .strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
         .shadow(color: .black.opacity(0.075), radius: 12, y: 4)
     }

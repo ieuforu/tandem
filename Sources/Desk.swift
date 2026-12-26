@@ -292,7 +292,7 @@ private struct Recents: View {
               closeSearch()
             }
           Button(action: closeSearch) {
-            Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28)
+            Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28).contentShape(Rectangle())
           }.help("关闭搜索  Esc").accessibilityLabel("关闭搜索")
         } else {
           Image(systemName: "square.3.layers.3d").symbolVariant(.fill).symbolRenderingMode(.monochrome)
