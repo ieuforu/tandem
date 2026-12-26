@@ -4,20 +4,22 @@ cd "$(dirname "$0")"
 source Dev/rust.sh
 if [[ ${1:-} == --check ]]; then
   temp=$(mktemp -d)
-  cp -R Sources Dev dev.sh "$temp/"
+  cp -R Sources Dev Assets dev.sh "$temp/"
   cd "$temp"
 fi
 mkdir -p .live
 run=$(mktemp -d "$PWD/.live/run.XXXXXX")
 app="$run/Tandem.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp Assets/Tandem.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Tandem</string>
+<key>CFBundleIconFile</key><string>Tandem.icns</string>
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
-<key>CFBundleShortVersionString</key><string>0.13.0</string>
-<key>CFBundleVersion</key><string>17</string>
+<key>CFBundleShortVersionString</key><string>0.14.0</string>
+<key>CFBundleVersion</key><string>18</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST
@@ -30,7 +32,7 @@ swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name 
   -emit-module-path "$run/TandemCore.swiftmodule" ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
   Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift \
   ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$run/libTandemCore.dylib"
-touch "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend" "$run/transcript" "$run/command-output"
+touch "$run/fence-boundary" "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend" "$run/transcript" "$run/command-output"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"
 swiftc -swift-version 6 -DLIVE -parse-as-library "$run/Build.swift"  -I "$run" -L "$run" -lTandemCore "$PWD/Sources/Tandem.swift" "$PWD/Dev/Live.swift" -o "$app/Contents/MacOS/Tandem"

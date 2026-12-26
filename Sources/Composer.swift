@@ -7,9 +7,33 @@ import UniformTypeIdentifiers
 final class MessageView: NSTextView {
   weak var chat: Chat?
   var send: (() -> Void)?
+  // Cached conversation pages share one NSWindow. Keep typing undo local
+  // to the editor so it can't change a hidden conversation's draft.
+  private let edits = UndoManager()
+  override var undoManager: UndoManager? { edits }
+  func syncDraft(_ draft: String) {
+    guard !hasMarkedText(), string != draft else { return }
+    breakUndoCoalescing()
+    string = draft
+    edits.removeAllActions()
+  }
   override func didChangeText() {
     super.didChangeText()
     if chat?.draft != string { chat?.draft = string }
+  }
+  func finishComposition() {
+    guard hasMarkedText() else { return }
+    unmarkText()
+    didChangeText()
+  }
+  // Returning from sidebar search doesn't activate the shelf again when
+  // the selected chat hasn't changed. Skip any cached, hidden pages.
+  static func focus(_ chat: Chat, in view: NSView) -> Bool {
+    guard !view.isHidden else { return false }
+    if let input = view as? MessageView, input.chat === chat {
+      return input.window?.makeFirstResponder(input) == true
+    }
+    return view.subviews.contains { focus(chat, in: $0) }
   }
   override func keyDown(with event: NSEvent) {
     if [36, 76].contains(event.keyCode), !hasMarkedText() {
@@ -74,7 +98,7 @@ final class MessageView: NSTextView {
     guard let window, window.firstResponder === self,
       let scroll = enclosingScrollView, !scroll.bounds.contains(scroll.convert(point, from: nil))
     else { return }
-    if hasMarkedText() { unmarkText(); didChangeText() }
+    finishComposition()
     window.makeFirstResponder(nil)
   }
   override func viewDidMoveToWindow() {
@@ -110,6 +134,8 @@ struct Composer: NSViewRepresentable {
     scroll.scrollerStyle = .overlay
     scroll.autohidesScrollers = true
     let view = MessageView(frame: scroll.contentView.bounds)
+    view.setAccessibilityLabel("消息输入框")
+    view.setAccessibilityHelp("按回车发送，按 Shift 和回车换行。")
     view.isRichText = false
     view.allowsUndo = true
     view.drawsBackground = false
@@ -127,7 +153,7 @@ struct Composer: NSViewRepresentable {
     guard let view = scroll.documentView as? MessageView else { return }
     view.chat = chat
     view.send = send
-    if view.string != draft && !view.hasMarkedText() { view.string = draft }
+    view.syncDraft(draft)
   }
 }
 

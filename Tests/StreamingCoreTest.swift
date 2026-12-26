@@ -21,6 +21,21 @@ import Foundation
     check(["foo\n\n", "|\u{301}foo|"])
     check(["```swift\n" + String(repeating: "长🙂", count: 100) + "\n```\r\n", "done"])
     check([String(repeating: "无换行🙂", count: 100)])
+    let intro = "说明\n\n", end = "结束"
+    let embedded = "swift\nlet x = \"```\"\n\n\n\nprint(x)\n"
+    let nested = "markdown\r\n```swift\r\n\r\n\r\nprint(1)\r\n```\r\n"
+    for (ticks, source) in [("```", embedded), ("````", nested)] {
+      let block = ticks + source + ticks + "\n"
+      check([intro, block, end])
+      precondition(ReplyFence.sections(intro + block + end) == [intro, source, "\n" + end])
+      let open = intro + ticks + source
+      precondition(ReplyFence.sections(open) == [intro, source])
+    }
+    for sample in ["内联 ```abc```", "    ```swift", "\u{0600}```", "\\```", "```bad`info"] {
+      precondition(ReplyFence.sections(sample) == [sample])
+    }
+    precondition(ReplyFence.sections("  ```swift\nx\n ````  \t\n") == ["", "swift\nx\n", "\n"])
+    print("PASS literal backticks, indented fences, longer closing runs and nested examples")
     print("PASS short tail, correction, split Unicode, CRLF, tables and fences")
 
     var range = TextAppendRange()

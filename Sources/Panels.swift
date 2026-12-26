@@ -31,7 +31,7 @@ struct WeekPanel: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
-        Text("Weekly Usage").font(.title2.bold())
+        Text("本周用量").font(.title2.bold())
         Spacer()
         if meter.loading && meter.updated == nil { ProgressView().controlSize(.small) }
         Button {

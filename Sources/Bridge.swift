@@ -99,7 +99,7 @@ struct Bridge {
       }
       throw Issue("连接超时，请重试。")
     }
-    let client = ["name": "tandem", "version": "0.13.0"]
+    let client = ["name": "tandem", "version": "0.14.0"]
     let codex = engine == .codex
     let initParams: Object =
       codex

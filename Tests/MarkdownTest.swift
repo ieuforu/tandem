@@ -83,6 +83,14 @@ import SwiftUI
       let ref = ImageReference.parse(whitespace + "![图](<a b.png>)  ")
       precondition(ref?.alt == "图" && ref?.path == "a b.png")
     }
+    let table = [
+      "| 表达式 | 结果 |", "| --- | --- |", "| ``a|b`` | 1 |", "| ``a`|b`` | 2 |",
+      "| a` | 3 |", "| a\\|b | 4 |", "| a\\` | 5 |",
+    ].joined(separator: "\n")
+    guard case let .table(rows, _)? = ReplyMarkdown.parse(table).first else { preconditionFailure() }
+    precondition(rows == [["表达式", "结果"], ["``a|b``", "1"], ["``a`|b``", "2"],
+      ["a`", "3"], ["a|b", "4"], ["a\\`", "5"]])
+    print("PASS table delimiters with matched, unmatched and escaped inline backticks")
     print("PASS long paragraph, list marker limit, boundary newlines and image references")
   }
 
@@ -224,10 +232,16 @@ import SwiftUI
     let ticks = String(repeating: "`", count: 3)
     let mixed = "说明\r\n\r\n| A | B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n"
       + ticks + "swift\r\nlet x = 12\r\n\r\nprint(x)\r\n" + ticks + "\r\n\r\n结束"
-    for input in ["", mixed, "测试🐈\(ticks)\n🍎\(ticks)", "a `b` c", ticks + ticks]
-      + (1...7).map({ String(repeating: "`", count: $0) }) {
-      precondition(ReplyMarkdown.sections(input) == input.components(separatedBy: ticks))
+    precondition(ReplyMarkdown.sections(mixed) == mixed.components(separatedBy: ticks))
+    for input in ["", "测试🐈\(ticks)\n🍎\(ticks)", "a `b` c", "例 ```a|b```"] {
+      precondition(ReplyMarkdown.sections(input) == [input])
     }
+    for count in 1...7 {
+      let run = String(repeating: "`", count: count)
+      precondition(ReplyMarkdown.sections(run) == (count < 3 ? [run] : ["", ""]))
+    }
+    let embedded = "swift\nlet x = \"```\"\n"
+    precondition(ReplyMarkdown.sections(ticks + embedded + ticks) == ["", embedded, ""])
     var prefix = "", live = ReplySlices(), history = ReplySlices()
     for scalar in mixed.unicodeScalars {
       prefix.unicodeScalars.append(scalar)

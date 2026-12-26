@@ -664,6 +664,11 @@ private final class ProbeWindow: NSWindow {
         throw Issue("last glyph not visible above composer")
       }
       print("tail visible", text.string.utf8.count, "prepared", text.usedPreparedStorage, "clicked", click)
+      if text.usedPreparedStorage {
+        let draw = text.firstDrawMS.map { String(format: "%.3f", $0) } ?? "not observed"
+        print("return paragraph UTF16 prepared", text.preparedLength, "final", expected.utf16.count,
+          "handoff ms", text.handoffMS, "measure total ms", text.measuredMS, "first draw ms", draw)
+      }
       if click {
         let more = "仍在输出🙂"
         let started = now()

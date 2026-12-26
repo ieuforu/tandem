@@ -25,11 +25,40 @@ import SwiftUI
     print("PASS stable deferral across stationary batches, threshold crossings and bottom follow")
   }
 
+  @MainActor static func checkPartialHandoff() async throws {
+    let text = "正在回复。" + (0..<1600).map { "继续\($0)🙂 " }.joined()
+    let prefix = String(text.dropLast(100))
+    func prepared() async throws -> ParagraphBuffer {
+      let buffer = ParagraphBuffer(item: "t/live", width: 800)
+      buffer.prepare(prefix)
+      for _ in 0..<1000 {
+        if buffer.preparedLength == prefix.utf16.count { return buffer }
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      preconditionFailure("timed out preparing prefix")
+    }
+    let cache = try await prepared()
+    let value = ReplyTypography.plain(text)
+    let coordinator = SelectableRun.Coordinator()
+    guard let view = cache.take(value, coordinator: coordinator) else { preconditionFailure("missed prefix") }
+    // The pending suffix must already be present before the SwiftUI update.
+    precondition(view.string.utf8.elementsEqual(text.utf8) && coordinator.source === value)
+    let revised = try await prepared()
+    let correction = ReplyTypography.plain("改" + text.dropFirst())
+    precondition(revised.take(correction, coordinator: .init()) == nil)
+    let restyled = try await prepared()
+    let changed = NSMutableAttributedString(attributedString: value)
+    changed.addAttribute(.foregroundColor, value: NSColor.red, range: NSRange(location: 2, length: 1))
+    precondition(restyled.take(changed, coordinator: .init()) == nil)
+    print("PASS partial paragraph handoff, prefix correction and changed style")
+  }
+
   @MainActor static func main() async throws {
     checkDeferral()
     let app = NSApplication.shared
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
+    try await checkPartialHandoff()
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
     let chat = Chat(.codex, Session(id: "demo", title: "demo", cwd: root.path), root.path)
     chat.ready = true

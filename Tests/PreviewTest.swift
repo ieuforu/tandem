@@ -57,7 +57,7 @@ import SwiftUI
         """)
     ]
     model.register(chat)
-    model.focus(chat)
+    model.chat = chat
     try await capture("chat")
     window.appearance = NSAppearance(named: .darkAqua)
     try await capture("dark")

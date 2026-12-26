@@ -74,7 +74,7 @@ struct RPCTimeout: LocalizedError {
     process.standardError = FileHandle.nullDevice
     try process.run()
     startReading(output.fileHandleForReading, engine: engine, useRust: inherited["TANDEM_RUST"] != "0")
-    let client = ["name": "tandem", "version": "0.13.0"]
+    let client = ["name": "tandem", "version": "0.14.0"]
     let params: JSON =
       engine == .codex
       ? ["clientInfo": client, "capabilities": JSON()]

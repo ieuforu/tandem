@@ -17,6 +17,67 @@ struct TextAppendRange: Sendable {
   }
 }
 
+// Both the streaming splitter and Markdown renderer need to agree on which
+// complete lines open or close code. A shorter run within a longer fence, or
+// literal backticks in a string, must not turn the rest of the code into prose.
+struct ReplyFence {
+  private var width = 0
+  var open: Bool { width != 0 }
+
+  mutating func consume(_ line: Substring) -> Range<String.Index>? {
+    let bytes = line.utf8
+    let tick = UInt8(ascii: "`")
+    guard let marker = bytes.prefix(4).firstIndex(where: { $0 != 32 }), bytes[marker] == tick else {
+      return nil
+    }
+    let suffix = bytes[marker...].drop(while: { $0 == tick })
+    let count = bytes.distance(from: marker, to: suffix.startIndex)
+    guard count >= max(width, 3) else { return nil }
+    if open {
+      guard suffix.allSatisfy({ $0 == 32 || $0 == 9 }) else { return nil }
+      width = 0
+      return line.startIndex..<line.endIndex
+    }
+    guard !suffix.contains(tick) else { return nil }
+    width = count
+    return line.startIndex..<suffix.startIndex
+  }
+
+  static func sections(_ text: String) -> [String] {
+    let bytes = text.utf8
+    let tick = UInt8(ascii: "`")
+    var start = bytes.startIndex
+    var cursor = start
+    var parts = [String]()
+    var fence = Self()
+    // Scan for candidate markers in UTF-8. Avoid splitting a large live
+    // document into a new array of lines on every update.
+    while let next = bytes[cursor...].firstIndex(of: tick) {
+      cursor = bytes.index(after: next)
+      guard bytes[cursor...].starts(with: [tick, tick]) else { continue }
+      var left = next
+      for _ in 0..<3 where left != bytes.startIndex {
+        let prior = bytes.index(before: left)
+        guard bytes[prior] == 32 else { break }
+        left = prior
+      }
+      // An ASCII tick can share a grapheme with a preceding Unicode scalar.
+      // Check the actual scalar immediately before the candidate indentation.
+      let scalars = text.unicodeScalars
+      guard left == text.startIndex || Character(scalars[scalars.index(before: left)]).isNewline else {
+        continue
+      }
+      cursor = text[left...].firstIndex(where: \.isNewline) ?? text.endIndex
+      guard let range = fence.consume(text[left..<cursor]) else { continue }
+      parts.append(String(decoding: bytes[start..<range.lowerBound], as: UTF8.self))
+      start = range.upperBound
+    }
+    if parts.isEmpty { return [text] }
+    parts.append(String(decoding: bytes[start...], as: UTF8.self))
+    return parts
+  }
+}
+
 // Split only between paragraphs outside fenced code. Keep tables and open
 // fences intact. A live reply reparses its final slice as it grows.
 struct ReplySlices: Sendable {
@@ -25,7 +86,7 @@ struct ReplySlices: Sendable {
   // A line is parsed only once, after its terminator becomes stable.
   private var lineStart = 0
   private var searched = 0
-  private var fenced = false
+  private var fence = ReplyFence()
   private var lines = 0
   private var last = ""
   private(set) var pieces = [String]()
@@ -70,17 +131,15 @@ struct ReplySlices: Sendable {
         let line = text[bytes.index(bytes.startIndex, offsetBy: lineStart)..<newline]
         lineStart = bytes.distance(from: bytes.startIndex, to: end)
         cursor = end
-        let before = fenced
-        if line.contains("```") && line.components(separatedBy: "```").count % 2 == 0 {
-          fenced.toggle()
-        }
+        let before = fence.open
+        _ = fence.consume(line)
         lines += 1
         // Give a table and a following code sample separate layout turns.
         // A later combining mark can change a Character, but not its first byte.
         let nextBlock = line.isEmpty && lines >= 2
           && (bytes[end] == UInt8(ascii: "|") || bytes[end] == UInt8(ascii: "`"))
         let paragraph = (before || line.isEmpty) && lines >= 6
-        if !fenced && (nextBlock || paragraph || (before && lineStart - consumed > 480)) {
+        if !fence.open && (nextBlock || paragraph || (before && lineStart - consumed > 480)) {
           let part = String(text[begin..<end])
           pieces.append(part)
           consumed = lineStart

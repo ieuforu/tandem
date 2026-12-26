@@ -13,6 +13,10 @@ import Foundation
       }
       measure("motion batch=\(batch)", seed, inputs, repeats: batch == 8 ? 10 : 200)
     }
+    // Returning after a long scroll can deliver thousands of complete
+    // source lines in one append. Include the fence scan, not only its tail.
+    let code = "```swift\n" + String(repeating: "let x = a * b\n", count: 9000)
+    measure("fence catch-up", "", [code], repeats: 100)
     for (name, seed) in [
       ("short", String(repeating: "正文🙂", count: 30)),
       ("long line", String(repeating: "正文🙂", count: 13000)),

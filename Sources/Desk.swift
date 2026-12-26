@@ -13,33 +13,38 @@ extension View {
     }
   }
 }
+private extension View {
+  func sessionStatus(_ value: String) -> some View {
+    help(value).accessibilityLabel(value)
+  }
+}
 private struct SessionIndicator: View {
   @ObservedObject var chat: Chat
   let unread: Bool
   var body: some View {
     Group {
       if !chat.requests.isEmpty {
-        Image(systemName: "hand.raised.fill").foregroundStyle(.orange).help("等待审批")
+        Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
       } else if chat.running {
-        ProgressView().controlSize(.mini).help(chat.stopping ? "正在停止" : "运行中")
+        ProgressView().controlSize(.mini).sessionStatus(chat.stopping ? "正在停止" : "运行中")
       } else if let label = chat.link.label {
         Image(systemName: chat.link == .offline ? "bolt.slash" : "arrow.triangle.2.circlepath")
-          .help(label)
+          .sessionStatus(label)
       } else if chat.lastStatus == "failed" || !chat.error.isEmpty {
-        Image(systemName: "exclamationmark.circle").foregroundStyle(.red).help("执行失败或连接错误")
+        Image(systemName: "exclamationmark.circle").foregroundStyle(.red).sessionStatus("执行失败或连接错误")
       } else if unread {
-        Circle().fill(Color.accentColor).frame(width: 7, height: 7).help("未读")
+        Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
       } else if !chat.draft.isEmpty || !chat.photos.isEmpty {
-        Image(systemName: "pencil").help("有草稿")
+        Image(systemName: "pencil").sessionStatus("有草稿")
       }
     }.font(.system(size: 12)).foregroundStyle(.secondary)
   }
 }
 private struct RowHitArea: NSViewRepresentable {
-  var buttons: Bool
+  var buttons: Int
   var tap: (Int) -> Void
   final class Hit: NSView {
-    var buttons = false
+    var buttons = 0
     var tap: ((Int) -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
@@ -52,7 +57,9 @@ private struct RowHitArea: NSViewRepresentable {
       {
         return nil
       }
-      if buttons && (26..<70).contains(frame.maxX - point.x) { return nil }
+      // Trailing padding, status, and gap precede the 22 pt action buttons.
+      // Antigravity rows only have an archive action.
+      if (26..<(26 + CGFloat(buttons) * 22)).contains(frame.maxX - point.x) { return nil }
       return super.hitTest(point)
     }
   }
@@ -83,18 +90,15 @@ private struct RecentRow: View, Equatable {
     sessions.present(op, engine, item.session)
   }
   func select() {
-    if let editor = NSApp.keyWindow?.firstResponder as? MessageView, editor.hasMarkedText() {
-      editor.unmarkText()
-      editor.didChangeText()
-    }
+    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     store.choose(item, tab: chat)
   }
   var body: some View {
     HStack(spacing: 2) {
       Text(verbatim: item.title).font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
         .frame(maxWidth: .infinity, alignment: .leading)
-      HStack(spacing: 0) {
-        if hover && canManage {
+      if hover && canManage {
+        HStack(spacing: 0) {
           if engine == .codex {
             Button {
               store.toggle(item.id)
@@ -108,34 +112,45 @@ private struct RecentRow: View, Equatable {
           } label: {
             Image(systemName: "archivebox").frame(width: 22, height: 27).contentShape(Rectangle())
           }.help("归档")
-        }
-      }.buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 12)).frame(width: 44)
+        }.buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 12))
+          .accessibilityHidden(true)
+      }
       ZStack {
         if item.status == "waitingOnApproval" {
-          Image(systemName: "hand.raised.fill").foregroundStyle(.orange).help("等待审批")
+          Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
         } else if let chat {
           SessionIndicator(chat: chat, unread: unread)
         } else if item.status == "active" {
-          ProgressView().controlSize(.mini).help("运行中")
+          ProgressView().controlSize(.mini).sessionStatus("运行中")
         } else if item.status == "systemError" {
-          Image(systemName: "exclamationmark.circle").foregroundStyle(.red)
+          Image(systemName: "exclamationmark.circle").foregroundStyle(.red).sessionStatus("连接错误")
         } else if unread {
-          Circle().fill(Color.accentColor).frame(width: 7, height: 7).help("未读")
+          Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
         }
       }.frame(width: 15)
     }.padding(.horizontal, 9).frame(height: 32)
       .background(
-        selected ? Color.blue.opacity(0.12) : Color.primary.opacity(hover ? 0.045 : 0),
+        selected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(hover ? 0.045 : 0),
         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
       )
       .contentShape(Rectangle())
       .overlay {
-        RowHitArea(buttons: hover && canManage) { n in
+        RowHitArea(buttons: hover && canManage ? (engine == .codex ? 2 : 1) : 0) { n in
           if n == 2 && canManage { action(.rename) } else { select() }
         }
       }
+      .accessibilityElement(children: .combine)
       .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
       .accessibilityAction { select() }
+      .accessibilityActions {
+        if canManage {
+          if engine == .codex {
+            Button(pinned ? "取消置顶" : "置顶") { store.toggle(item.id) }
+          }
+          Button("重命名") { action(.rename) }
+          Button("归档") { action(.archive) }
+        }
+      }
       .onHover { inside in
         hover = inside
         if engine == .codex && canManage { store.hover(inside ? item : nil) }
@@ -195,6 +210,7 @@ private struct Recents: View {
   @State private var showSearch = false
   @State private var filter = "全部"
   func beginSearch() {
+    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     focus = 0
     showSearch = true
     searching = true
@@ -203,6 +219,9 @@ private struct Recents: View {
     store.query = ""
     searching = false
     showSearch = false
+    if let chat = model.chat, let root = NSApp.keyWindow?.contentView {
+      _ = MessageView.focus(chat, in: root)
+    }
   }
   func matches(_ title: String, _ cwd: String) -> Bool {
     store.query.isEmpty || title.localizedCaseInsensitiveContains(store.query)
@@ -211,7 +230,7 @@ private struct Recents: View {
   @ViewBuilder func label(_ name: String) -> some View {
     Text(name).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
       .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.top, 13)
-      .padding(.bottom, 4)
+      .padding(.bottom, 4).accessibilityAddTraits(.isHeader)
   }
   func row(_ entry: RecentEntry, _ c: Chat?) -> some View {
     RecentRow(
@@ -253,22 +272,28 @@ private struct Recents: View {
     return VStack(spacing: 5) {
       HStack(spacing: 4) {
         if showSearch {
-          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-          TextField("搜索会话", text: $store.query).textFieldStyle(.plain)
+          Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+          TextField(compact ? "标题或路径" : "搜索标题或路径", text: $store.query).textFieldStyle(.plain)
+            .accessibilityLabel("搜索会话标题或路径")
+            .help("按标题或路径搜索已加载的会话，回车打开第一项，Esc 关闭搜索")
             .focused($searching).onAppear { searching = true }
             .onExitCommand { closeSearch() }
             .onSubmit {
               if let c = local.first {
                 store.choose(
                   RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
-              } else if let r = (pinned + recents).first {
+              } else if let r = pinned.first ?? recents.first {
                 store.choose(r)
+              } else {
+                // AppKit may end editing after the submit handler returns.
+                DispatchQueue.main.async { if showSearch { searching = true } }
+                return
               }
               closeSearch()
             }
           Button(action: closeSearch) {
             Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28)
-          }.help("关闭搜索")
+          }.help("关闭搜索  Esc").accessibilityLabel("关闭搜索")
         } else {
           Image(systemName: "square.3.layers.3d").symbolVariant(.fill).symbolRenderingMode(.monochrome)
             .font(.system(size: 20, weight: .semibold)).foregroundStyle(.blue)
@@ -286,10 +311,11 @@ private struct Recents: View {
             Image(systemName: filter == "全部" ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
               .foregroundStyle(filter == "全部" ? Color.secondary : Color.blue).frame(width: 26, height: 28)
           }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("筛选会话 · " + filter)
+            .accessibilityLabel("筛选会话").accessibilityValue(filter)
           Button(action: beginSearch) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 26, height: 28).contentShape(
               Rectangle())
-          }.help("搜索会话  ⌘K")
+          }.help("搜索会话  ⌘K").accessibilityLabel("搜索会话")
         }
         SidebarToggle(hidden: false, action: collapse)
       }.buttonStyle(.plain).font(.system(size: 14)).padding(.horizontal, 9).frame(height: 32)
@@ -298,8 +324,7 @@ private struct Recents: View {
           Image(systemName: "square.and.pencil").frame(width: 17)
           Text("新对话")
           Spacer()
-          Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary)
-
+          Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 9).frame(height: 32).contentShape(Rectangle())
       }.buttonStyle(.plain).help("新对话  ⌘N").font(.system(size: 15, weight: .regular))
@@ -317,18 +342,33 @@ private struct Recents: View {
           }
           label(filter == "全部" ? "最近活跃" : filter)
           ForEach(recents) { r in row(r, opened[r.id]) }
+          if recents.isEmpty && pinned.isEmpty && local.isEmpty {
+            if store.loading {
+              ProgressView().controlSize(.small).accessibilityLabel("正在加载会话").padding()
+            } else {
+              VStack(spacing: 8) {
+                if !store.query.isEmpty {
+                  Text(store.cursor.isEmpty ? "没有匹配的会话" : "已加载的会话中没有匹配项")
+                } else {
+                  Text(filter == "全部" ? "暂无会话" : filter == "未读" ? "暂无未读会话" : "暂无运行中的会话")
+                }
+                if filter != "全部" {
+                  Button("取消筛选") {
+                    filter = "全部"
+                    if showSearch { searching = true }
+                  }.buttonStyle(.link)
+                } else if !store.query.isEmpty {
+                  Button("清空搜索") {
+                    store.query = ""
+                    searching = true
+                  }.buttonStyle(.link)
+                }
+              }.foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.vertical, 12)
+            }
+          }
           if !store.cursor.isEmpty {
             Button("加载更多") { store.refresh(more: true) }.buttonStyle(.plain).disabled(store.loading)
               .padding(8)
-          }
-          if recents.isEmpty && pinned.isEmpty && local.isEmpty {
-            if store.loading {
-              ProgressView().controlSize(.small).padding()
-            } else {
-              Text(store.query.isEmpty && filter == "全部" ? "暂无会话" : "没有匹配的会话").foregroundStyle(
-                .secondary
-              ).padding()
-            }
           }
         }
       }.scrollIndicators(.hidden)
@@ -357,7 +397,7 @@ private struct Recents: View {
         } label: {
           Image(systemName: "archivebox").frame(width: 26, height: 26)
         }
-        .buttonStyle(.plain).help("已归档")
+        .buttonStyle(.plain).help("已归档").accessibilityLabel("已归档会话")
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
       .onChange(of: focus) { _, _ in if focus > 0 { beginSearch() } }
@@ -384,6 +424,7 @@ struct Desk: View {
     guard let id = forward ? next.last : previous.last,
       let c = model.tabs.first(where: { $0.id == id })
     else { return }
+    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     navigating = id
     if forward {
       next.removeLast()
@@ -395,7 +436,63 @@ struct Desk: View {
     store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
   }
   func newChat() {
+    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     model.newHomeChat()
+  }
+  private func welcome(hidden: Bool) -> some View {
+    let latest = store.rows.first { $0.id != store.archivingID && !$0.id.isEmpty }
+    let hasSessions = latest != nil || !model.tabs.isEmpty
+    return VStack(spacing: 16) {
+      Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 28))
+        .foregroundStyle(.secondary).accessibilityHidden(true)
+      Text(hasSessions ? "继续最近的对话" : "开始新对话")
+        .font(.title2.weight(.medium)).accessibilityAddTraits(.isHeader)
+      if let latest {
+        Button {
+          store.choose(latest)
+        } label: {
+          HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+              Text(verbatim: latest.title).font(.body.weight(.medium)).lineLimit(1)
+              if !latest.cwd.isEmpty {
+                let folder = URL(fileURLWithPath: latest.cwd, isDirectory: true).lastPathComponent
+                Label(latest.cwd == NSHomeDirectory() ? "~" : folder, systemImage: "folder")
+                  .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+              }
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "arrow.right").foregroundStyle(Color.accentColor)
+          }.padding(.horizontal, 14).padding(.vertical, 10)
+            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).frame(maxWidth: 320)
+          .help(latest.title + "\n" + latest.cwd)
+      } else if store.loading {
+        HStack {
+          ProgressView().controlSize(.small)
+          Text("正在读取最近会话…").foregroundStyle(.secondary)
+        }
+      } else if !hasSessions {
+        Text("新对话会在你的主目录（~）中打开。").foregroundStyle(.secondary)
+      }
+      HStack {
+        if hasSessions {
+          Button("搜索会话  ⌘K") {
+            visibility = 1
+            search += 1
+          }
+        }
+        Button("新对话  ⌘N") { newChat() }.buttonStyle(.borderedProminent)
+      }
+      if hidden, let failure = store.failure ?? model.errors[.codex] {
+        Text(failure).font(.callout).foregroundStyle(.secondary)
+          .lineLimit(2).multilineTextAlignment(.center).help(failure)
+        Button("重试加载会话") {
+          model.errors[.codex] = nil
+          store.restart()
+        }
+      }
+    }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
   var body: some View {
     GeometryReader { geo in
@@ -446,18 +543,7 @@ struct Desk: View {
                 }
               }
           } else {
-            VStack(spacing: 16) {
-              Image(systemName: "bubble.left.and.text.bubble.right").font(.system(size: 28))
-                .foregroundStyle(.secondary)
-              Text("继续最近的对话").font(.title2.weight(.medium))
-              HStack {
-                Button("搜索会话  ⌘K") {
-                  visibility = 1
-                  search += 1
-                }
-                Button("新对话  ⌘N") { newChat() }.buttonStyle(.borderedProminent)
-              }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            welcome(hidden: hidden)
           }
         }
         .overlay(alignment: .top) {

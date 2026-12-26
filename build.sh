@@ -2,19 +2,22 @@
 set -eu
 cd "$(dirname "$0")"
 if [[ $# == 0 ]]; then exec ./dev.sh; fi
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 source Dev/rust.sh
 out="${1:-build}/Tandem.app"
-mkdir -p "$out/Contents/MacOS"
+mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
+cp Assets/Tandem.icns "$out/Contents/Resources/"
 swiftc -swift-version 6 -parse-as-library -O ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
   Sources/*.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$out/Contents/MacOS/Tandem"
 cat > "$out/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Tandem</string>
+<key>CFBundleIconFile</key><string>Tandem.icns</string>
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
-<key>CFBundleVersion</key><string>17</string>
-<key>CFBundleShortVersionString</key><string>0.13.0</string>
+<key>CFBundleVersion</key><string>18</string>
+<key>CFBundleShortVersionString</key><string>0.14.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST

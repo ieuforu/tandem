@@ -240,16 +240,27 @@ import SwiftUI
       }
     }
     print("PASS keyboard navigation")
-    try await click(218,68)
+    try await click(218, 68)
     try snap("search")
-    guard let field=w.firstResponder as? NSTextView,field.isFieldEditor else {print("search focus failed");exit(14)}
-    field.insertText("开发笔记",replacementRange:NSRange(location:0,length:0))
-    try await Task.sleep(for:.milliseconds(90))
-    guard index.query=="开发笔记" else {exit(15)}
+    guard let field = w.firstResponder as? NSTextView, field.isFieldEditor else { exit(14) }
+    let missing = "不存在的会话"
+    field.insertText(missing, replacementRange: NSRange(location: 0, length: 0))
+    try await Task.sleep(for: .milliseconds(90))
+    guard index.query == missing else { exit(15) }
+    w.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+      context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!)
+    try await Task.sleep(for: .milliseconds(90))
+    guard index.query == missing, model.chat === chats[1],
+      let active = w.firstResponder as? NSTextView, active.isFieldEditor
+    else { print("empty search submitted or lost focus"); exit(19) }
+    active.insertText("开发笔记", replacementRange: NSRange(location: 0, length: active.string.utf16.count))
+    try await Task.sleep(for: .milliseconds(90))
+    guard index.query == "开发笔记" else { exit(15) }
     try snap("filtered")
-    try await click(218,68)
-    guard index.query.isEmpty else {exit(16)}
-    print("PASS navigation and search")
+    try await click(218, 68)
+    guard index.query.isEmpty, (w.firstResponder as? MessageView)?.chat === chats[1] else { exit(16) }
+    print("PASS empty search retains focus, closing search restores the composer")
     for width in [980, 1300, 760, 895, 1150] {
       w.setContentSize(NSSize(width: width, height: 720))
       try await Task.sleep(for: .milliseconds(90))

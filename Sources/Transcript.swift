@@ -73,6 +73,39 @@ private struct OverflowScroll<Content: View>: View {
   }
 }
 
+// Materialize table text on demand. The confirmation stays local to the
+// control and does not replace the code document or change its selection.
+private struct CopyTextButton: View {
+  let title: String
+  let value: () -> String
+  @State private var copied = false
+  var body: some View {
+    Button {
+      let text = value()
+      let board = NSPasteboard.general
+      board.clearContents()
+      copied = board.setString(text, forType: .string)
+    } label: {
+      Label {
+        Text(copied ? "已复制" : title)
+      } icon: {
+        if copied {
+          Image(systemName: "checkmark").foregroundStyle(.tint)
+            .task {
+              do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+              copied = false
+            }
+        } else {
+          Image(systemName: "doc.on.doc")
+        }
+      }
+    }
+    .buttonStyle(.plain).foregroundStyle(.secondary)
+    .help(copied ? "已复制" : title).accessibilityLabel(copied ? "已复制" : title)
+    .onDisappear { copied = false }
+  }
+}
+
 struct RichReply: View {
   private typealias ListItem = ReplyMarkdown.ListItem
   private typealias Part = ReplyMarkdown.Part
@@ -243,12 +276,8 @@ struct RichReply: View {
             }.font(.system(size: 13)).foregroundStyle(.secondary)
           }.buttonStyle(.plain).help(showNumbers ? "隐藏行号" : "显示行号")
           Spacer()
-          Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(body, forType: .string)
-          } label: {
-            Image(systemName: "doc.on.doc")
-          }.buttonStyle(.plain).foregroundStyle(.secondary).help("复制代码")
+          CopyTextButton(title: "复制代码") { body }
+            .labelStyle(.iconOnly).frame(width: 22, height: 18)
         }
         OverflowScroll {
           HStack(alignment: .top, spacing: 12) {
@@ -274,14 +303,9 @@ struct RichReply: View {
   private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column]) -> some View {
     let grid = ReplyTypography.table(rows, columns, streaming: streaming)
     return VStack(alignment: .trailing, spacing: 4) {
-      Button {
-        let board = NSPasteboard.general
-        board.clearContents()
-        board.setString(
-          ReplyMarkdown.tsv(rows, columnCount: columns.count), forType: .string)
-      } label: {
-        Label("复制表格", systemImage: "doc.on.doc").font(.caption)
-      }.buttonStyle(.plain).foregroundStyle(.secondary)
+      CopyTextButton(title: "复制表格") {
+        ReplyMarkdown.tsv(rows, columnCount: columns.count)
+      }.font(.caption)
       let content = SelectableRun(value: grid.text, project: project,
         tableWidth: grid.width, tabularRows: grid.tabularRows)
         .frame(width: grid.width)
@@ -403,7 +427,6 @@ private struct SentPhotos: View {
 }
 struct Bubble: View {
   let row: Line
-  @Environment(\.colorScheme) private var scheme
   @Environment(\.colorSchemeContrast) private var contrast
   var body: some View {
     switch row.kind {
@@ -419,9 +442,9 @@ struct Bubble: View {
               .padding(.horizontal, 16).padding(.vertical, 14)
               .foregroundStyle(.white)
               .background(
-                scheme == .dark || contrast == .increased
-                  ? Color(red: 0.10, green: 0.41, blue: 0.76)
-                  : Color(red: 0.443, green: 0.710, blue: 0.94),
+                contrast == .increased
+                  ? Color(red: 0.03, green: 0.25, blue: 0.59)
+                  : Color(red: 0.10, green: 0.41, blue: 0.76),
                 in: RoundedRectangle(cornerRadius: 20, style: .continuous))
           }
         }.frame(maxWidth: 580, alignment: .trailing)
@@ -882,15 +905,14 @@ struct Conversation: View {
                 width: 25, height: 30
               ).contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
-              "添加图片")
+              "添加图片").accessibilityLabel("添加图片")
             Composer(chat: chat, draft: chat.draft, send: sendMessage)
               .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
                 if chat.draft.isEmpty {
                   Text(chat.running && chat.codex ? "补充当前任务…" : "输入任务…").font(.system(size: 14)).lineLimit(1).foregroundStyle(
                     Color(nsColor: .placeholderTextColor)
                   )
-                  .padding(.leading, 5).allowsHitTesting(
-                    false)
+                  .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
                 }
               }
           }
@@ -904,13 +926,13 @@ struct Conversation: View {
                   Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
                 }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
                   .keyboardShortcut(.return, modifiers: .command).disabled(!chat.canSupplement)
-                  .help("补充到当前任务，不中断生成")
+                  .help("补充到当前任务，不中断生成").accessibilityLabel("补充到当前任务")
               }
               Button {
                 chat.stop()
               } label: {
                 Image(systemName: "stop.circle.fill").font(.system(size: 27))
-              }.buttonStyle(.plain).disabled(chat.stopping).help("停止生成")
+              }.buttonStyle(.plain).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")
             } else {
               Button(action: sendMessage) {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
@@ -920,7 +942,7 @@ struct Conversation: View {
                 .return, modifiers: .command
               ).disabled(
                 !chat.canSend
-              ).help("发送")
+              ).help("发送  ↩  ·  换行  ⇧↩").accessibilityLabel("发送")
             }
           }
         }
@@ -1186,6 +1208,8 @@ extension View {
       RoundedRectangle(cornerRadius: 23, style: .continuous)
         .fill(Color(nsColor: .textBackgroundColor).opacity(0.64))
         .surface(23)
+        .overlay(RoundedRectangle(cornerRadius: 23, style: .continuous)
+          .strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
         .shadow(color: .black.opacity(0.075), radius: 12, y: 4)
     }
   }

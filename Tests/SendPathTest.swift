@@ -77,20 +77,40 @@ import SwiftUI
       editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
       precondition(chat.draft == text)
     }
-    func enter() {
-      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+    func pressReturn(_ flags: NSEvent.ModifierFlags = [], repeating: Bool = false) {
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
         windowNumber: window.windowNumber, context: nil, characters: "\r",
-        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        charactersIgnoringModifiers: "\r", isARepeat: repeating, keyCode: 36)!
       editor.keyDown(with: event)
-      precondition(chat.running && chat.draft.isEmpty)
     }
     func projected() -> Bool { (feed.deferredThrough ?? feed.stamp) == chat.revision }
     func promptCount() -> Int { feed.visibleIDs.filter { $0.hasPrefix("m/") || $0 == "landing" }.count }
+    // Keyboard navigation can leave the composer without an outside mouse event.
+    precondition(MessageView.focus(chat, in: host) && window.firstResponder === editor)
+    let undo = editor.undoManager!
+    precondition(undo !== window.undoManager && undo !== MessageView().undoManager)
+    editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
+      replacementRange: NSRange(location: 0, length: 0))
+    editor.syncDraft("")
+    precondition(editor.hasMarkedText() && editor.string == "周末")
+    editor.finishComposition()
+    precondition(!editor.hasMarkedText() && chat.draft == "周末")
+    precondition(window.makeFirstResponder(nil))
+    precondition(MessageView.focus(chat, in: host) && window.firstResponder === editor)
+    editor.setSelectedRange(NSRange(location: 2, length: 0))
+    pressReturn(.shift)
+    pressReturn(repeating: true)
+    precondition(chat.draft == "周末\n" && !chat.running && rpc.submitted.isEmpty)
+    print("PASS composing across focus changes, Shift-Return and repeated Return")
     // The optimistic row must survive beyond the 420 ms arrival animation.
     for phase in ["resume", "start", "ok"] {
       type(phase)
-      enter()
+      editor.breakUndoCoalescing()
+      precondition(undo.canUndo)
+      pressReturn()
+      precondition(chat.running && chat.draft.isEmpty)
       try await wait("waiting to resume") { rpc.resume != nil && editor.string.isEmpty }
+      precondition(!undo.canUndo && !undo.canRedo)
       try await Task.sleep(for: .milliseconds(550))
       try await wait("slow resume placeholder") { promptCount() == 1 }
       precondition(chat.lines.count == 3000)

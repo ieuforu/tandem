@@ -25,7 +25,7 @@ private struct CommentPill: View {
     Button(action: action) {
       HStack(spacing: 5) {
         Image(systemName: "bubble.left.fill").font(.system(size: 11))
-        Text("Comment").font(.system(size: 13, weight: .medium))
+        Text("引用选区").font(.system(size: 13, weight: .medium))
       }.frame(width: 102, height: 30).contentShape(Capsule())
     }.buttonStyle(.plain)
       .background(.regularMaterial, in: Capsule())
@@ -71,6 +71,12 @@ private struct CommentPill: View {
   #if SCROLL_TEST || MARKDOWN_TEST
     var usedPreparedStorage: Bool { preparedStorage != nil }
   #endif
+  #if SCROLL_TEST
+    var preparedLength = 0
+    var handoffMS = 0.0
+    var measuredMS = 0.0
+    var firstDrawMS: Double?
+  #endif
   private weak var activeContainer: FeedContainer?
   var project: String?
   var isCode = false
@@ -97,6 +103,14 @@ private struct CommentPill: View {
         }
       }
     }
+    #if SCROLL_TEST
+      if usedPreparedStorage && firstDrawMS == nil {
+        let start = ScrollProbe.now()
+        super.draw(dirtyRect)
+        firstDrawMS = ScrollProbe.ms(start)
+        return
+      }
+    #endif
     super.draw(dirtyRect)
   }
 
@@ -263,8 +277,23 @@ private struct CommentPill: View {
 private extension NSAttributedString {
   func hasSamePrefix(_ previous: NSAttributedString) -> Bool {
     if length == previous.length { return previous.isEqual(to: self) }
-    return length > previous.length
-      && previous.isEqual(to: attributedSubstring(from: NSRange(location: 0, length: previous.length)))
+    guard length > previous.length else { return false }
+    // The plain paragraphs prepared offscreen have one style. Compare that
+    // style and the literal text without copying the entire growing prefix.
+    // A Markdown closure can split an old run, so retain the full comparison
+    // whenever either prefix contains multiple runs.
+    if previous.length >= 1024 {
+      var span = NSRange()
+      let old = previous.attributes(at: 0, effectiveRange: &span)
+      if span.length == previous.length {
+        let current = attributes(at: 0, effectiveRange: &span)
+        if span.length >= previous.length {
+          return (old as NSDictionary).isEqual(current as NSDictionary)
+            && string.utf8.starts(with: previous.string.utf8)
+        }
+      }
+    }
+    return previous.isEqual(to: attributedSubstring(from: NSRange(location: 0, length: previous.length)))
   }
   func apply(to storage: NSTextStorage, appendingTo previous: NSAttributedString?) {
     let offset = storage.length
@@ -314,7 +343,7 @@ private extension NSAttributedString {
   // Only swap ownership under the lock. Neither TextKit layout nor view
   // creation runs under it. The worker never touches a document after take().
   private let slot = OSAllocatedUnfairLock(uncheckedState: Optional<Document>.none)
-  #if MARKDOWN_TEST
+  #if MARKDOWN_TEST || STREAM_TEST
     var preparedLength: Int { slot.withLockUnchecked { $0?.source.length ?? 0 } }
   #endif
 
@@ -376,17 +405,30 @@ private extension NSAttributedString {
     slot.withLockUnchecked { $0 = nil }
   }
   func take(_ value: NSAttributedString, coordinator: SelectableRun.Coordinator) -> SelectionView? {
+    #if SCROLL_TEST
+      let start = ScrollProbe.now()
+    #endif
     let document = slot.withLockUnchecked { ready in
       defer { ready = nil }
       return ready
     }
     stop()
-    guard let doc = document, value.hasSamePrefix(doc.source) else { return nil }
+    guard let doc = document, doc.storage.length == doc.source.length,
+      value.hasSamePrefix(doc.source) else { return nil }
+    // Finish a partial hit before attaching the view. updateNSView can then
+    // use identity for both full and partial hits, avoiding a second prefix
+    // check and text view invalidation while the row is being mounted.
+    let offset = doc.source.length
+    if offset < value.length {
+      doc.storage.append(value.attributedSubstring(from: NSRange(location: offset, length: value.length - offset)))
+    }
     let view = SelectionView(frame: .zero, textContainer: doc.container)
     view.preparedStorage = doc.storage
-    // A complete match already checked the text and styles. Let updateNSView
-    // skip a second comparison by identity. A partial hit still needs its suffix.
-    coordinator.source = value.length == doc.source.length ? value : doc.source
+    coordinator.source = value
+    #if SCROLL_TEST
+      view.preparedLength = offset
+      view.handoffMS = ScrollProbe.ms(start)
+    #endif
     return view
   }
 }
@@ -442,6 +484,10 @@ struct SelectableRun: NSViewRepresentable {
     -> CGSize?
   {
     guard let container = view.textContainer, let manager = view.layoutManager else { return nil }
+    #if SCROLL_TEST
+      let start = view.usedPreparedStorage ? ScrollProbe.now() : nil
+      defer { if let start { view.measuredMS += ScrollProbe.ms(start) } }
+    #endif
     let proposed = proposal.width ?? 800
     let width: CGFloat = tableWidth ?? max(1, min(proposed, 8_000))
     let size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)

@@ -10,18 +10,33 @@ import SwiftUI
     let menu = NSMenu()
     let appItem = NSMenuItem()
     let sub = NSMenu()
+    sub.addItem(withTitle: "关于 Tandem", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    sub.addItem(.separator())
+    sub.addItem(withTitle: "隐藏 Tandem", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     sub.addItem(
       withTitle: "退出 Tandem", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = sub
     menu.addItem(appItem)
     let edit = NSMenuItem()
     let editing = NSMenu(title: "编辑")
+    editing.addItem(withTitle: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
+    let redo = editing.addItem(withTitle: "重做", action: NSSelectorFromString("redo:"), keyEquivalent: "z")
+    redo.keyEquivalentModifierMask = [.command, .shift]
+    editing.addItem(.separator())
     for (title, sel, key) in [
-      ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a"),
+      ("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a"),
     ] { editing.addItem(withTitle: title, action: NSSelectorFromString(sel), keyEquivalent: key) }
     edit.submenu = editing
     menu.addItem(edit)
+    let windows = NSMenu(title: "窗口")
+    windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+    windows.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+    windows.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    let windowItem = NSMenuItem()
+    windowItem.submenu = windows
+    menu.addItem(windowItem)
     NSApp.mainMenu = menu
+    NSApp.windowsMenu = windows
     window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],

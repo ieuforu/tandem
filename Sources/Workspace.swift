@@ -6,9 +6,9 @@ import SwiftUI
 #endif
 
 enum InspectorTab: String, CaseIterable {
-  case activity = "Activity"
-  case files = "Files"
-  case diff = "Diff"
+  case activity = "动态"
+  case files = "文件"
+  case diff = "差异"
   var icon: String {
     switch self {
     case .activity: "waveform.path.ecg"
@@ -609,8 +609,8 @@ struct InspectorPane: View {
           Label(tab.rawValue, systemImage: tab.icon).font(.headline)
         } else {
           Picker("文件视图", selection: $selection) {
-            Text("Files").tag(Optional(InspectorTab.files))
-            Text("Diff").tag(Optional(InspectorTab.diff))
+            Text("文件").tag(Optional(InspectorTab.files))
+            Text("差异").tag(Optional(InspectorTab.diff))
           }.labelsHidden().pickerStyle(.segmented).frame(width: 148)
         }
         Spacer()

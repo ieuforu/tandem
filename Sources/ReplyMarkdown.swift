@@ -1,26 +1,17 @@
 import Foundation
+#if LIVE && !LEGACY_STREAM && !LEGACY_FENCE_BOUNDARY
+  @testable import TandemCore
+#endif
 
 // Parsing is independent of AppKit. Only immutable values cross the task
 // boundary. Fonts, text views, attachments and measurement remain on MainActor.
 enum ReplyMarkdown {
-  // A live code block can be hundreds of KiB. Look for the ASCII delimiter
-  // directly, keeping empty sections so even/odd indices still mean prose/code.
   static func sections(_ text: String) -> [String] {
-    let bytes = text.utf8
-    let tick = UInt8(ascii: "`")
-    var start = bytes.startIndex
-    var cursor = start
-    var parts = [String]()
-    while let next = bytes[cursor...].firstIndex(of: tick) {
-      cursor = bytes.index(after: next)
-      guard bytes[cursor...].starts(with: [tick, tick]) else { continue }
-      parts.append(String(decoding: bytes[start..<next], as: UTF8.self))
-      cursor = bytes.index(cursor, offsetBy: 2)
-      start = cursor
-    }
-    if parts.isEmpty { return [text] }
-    parts.append(String(decoding: bytes[start...], as: UTF8.self))
-    return parts
+    #if LEGACY_FENCE_BOUNDARY
+      return text.components(separatedBy: "```")
+    #else
+      return ReplyFence.sections(text)
+    #endif
   }
 
   struct ListItem: Sendable {
@@ -60,28 +51,59 @@ enum ReplyMarkdown {
     case table([[String]], [Column])
   }
   static func cells(_ raw: String) -> [String]? {
-    let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard line.contains("|") else { return nil }
+    let pipe = UInt8(ascii: "|")
+    guard raw.utf8.contains(pipe) else { return nil }
+    let line = raw.utf8.first == pipe && raw.utf8.last == pipe
+      ? raw : raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    // An unmatched tick is literal. Only start a code span when a later
+    // backtick run has exactly the same length. Index the last such run
+    // once, so malformed input cannot make us rescan the rest of the row.
+    func runEnd(_ start: String.Index) -> String.Index {
+      line[start...].firstIndex { $0 != "`" } ?? line.endIndex
+    }
+    var lastRun = [Int: String.Index]()
+    if line.utf8.contains(UInt8(ascii: "`")) {
+      var cursor = line.startIndex
+      while let start = line[cursor...].firstIndex(of: "`") {
+        cursor = runEnd(start)
+        lastRun[line.distance(from: start, to: cursor)] = start
+      }
+    }
+
     var result = [String]()
     var cell = ""
-    var escaped = false
-    var inCode = false
-    for ch in line {
-      if escaped {
-        if ch != "|" { cell.append("\\") }
-        cell.append(ch)
-        escaped = false
-      } else if ch == "\\" {
-        escaped = true
-      } else if ch == "|" && !inCode {
+    var codeWidth = 0
+    var cursor = line.startIndex
+    while cursor < line.endIndex {
+      let ch = line[cursor]
+      let next = line.index(after: cursor)
+      if ch == "`" {
+        let end = runEnd(cursor)
+        let count = line.distance(from: cursor, to: end)
+        if codeWidth == count {
+          codeWidth = 0
+        } else if codeWidth == 0, let close = lastRun[count], close > cursor {
+          codeWidth = count
+        }
+        cell.append(contentsOf: line[cursor..<end])
+        cursor = end
+        continue
+      }
+      if ch == "\\", next < line.endIndex, codeWidth == 0 || line[next] == "|" {
+        if line[next] != "|" { cell.append(ch) }
+        cell.append(line[next])
+        cursor = line.index(after: next)
+        continue
+      }
+      if ch == "|" && codeWidth == 0 {
         result.append(cell.trimmingCharacters(in: .whitespaces))
         cell = ""
       } else {
-        if ch == "`" { inCode.toggle() }
         cell.append(ch)
       }
+      cursor = next
     }
-    if escaped { cell.append("\\") }
     guard !result.isEmpty else { return nil }
     if !cell.isEmpty || !line.hasSuffix("|") {
       result.append(cell.trimmingCharacters(in: .whitespaces))

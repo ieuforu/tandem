@@ -17,7 +17,7 @@ concurrency:
 jobs:
   preview:
     runs-on: macos-26
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -30,6 +30,18 @@ jobs:
           path: build/previews/*.png
           if-no-files-found: error
           retention-days: 7
+      - name: Check editor, composition and simulated send failures
+        run: bash Tests/send-path.sh
+      - name: Install isolated Codex CLI for fixture tests
+        run: |
+          npm install -g --prefix "$HOME/.local" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0
+          ln -sf "$(command -v node)" "$HOME/.local/bin/node"
+          "$HOME/.local/bin/codex" --version
+      - name: Check search, focus, hot switching and drafts
+        run: bash Tests/recents.sh
+      - name: Check history recovery and simulated timeline
+        run: bash Tests/performance.sh
+        if: ${{ !cancelled() }}
   regression:
     runs-on: macos-26
     timeout-minutes: 35
@@ -77,3 +89,11 @@ jobs:
         run: bash Tests/fence.sh
       - name: Verify scroll anchors including deep history
         run: bash Tests/scroll.sh
+      - name: Verify and package the signed application
+        run: bash Dev/package.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Tandem-macOS
+          path: build/Tandem-*.zip
+          if-no-files-found: error
+          retention-days: 14
