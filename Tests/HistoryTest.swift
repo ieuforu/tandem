@@ -2,10 +2,159 @@ import AppKit
 import Combine
 
 @main struct HistoryTest {
+  @MainActor static func checkPreparedHistory() async {
+    var page = HistoryPage([["id": "t", "status": "completed"]])
+    page.lines = (0..<4096).map { Line(id: "t/\($0)", kind: .agent, text: "正文 \($0)") }
+    let original = page.lines
+    guard let replay = await page.preparing(original, unique: true, revision: 10) else {
+      preconditionFailure("unexpected cancellation")
+    }
+    precondition(replay.revision == 10 && replay.tail == nil)
+    page.lines[4095].text = "a\u{340}"
+    guard let edit = await page.preparing(original, unique: true, revision: 11),
+      let tail = edit.tail else { preconditionFailure("missing correction") }
+    precondition(edit.revision == 11 && tail.start == 4095 && tail.lines.count == 1)
+    precondition(tail.lines[0].text.utf8.elementsEqual("a\u{340}".utf8))
+    precondition(original[4095].text == "正文 4095")
+    page.lines[4094].id = "t/renumbered"
+    guard let replacement = await page.preparing(original, unique: true, revision: 12),
+      let full = replacement.tail else { preconditionFailure("missing renumber") }
+    precondition(full.start == 0 && full.lines.count == 4096)
+    precondition(full.lines[4094].id == "t/renumbered" && original[4094].id == "t/4094")
+    print("PASS prepared no-op, correction, renumbering, original versions and source bytes")
+  }
+
+  @MainActor static func checkOrderedHistory() {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    func message(_ id: String, _ text: String) -> JSON {
+      ["type": "agentMessage", "id": id, "text": text]
+    }
+    let header: JSON = ["id": "p", "status": "completed", "items": [message("x", "prefix")]]
+    let question: JSON = [
+      "type": "userMessage", "id": "q",
+      "content": [["type": "image", "url": "data:image/png;base64,AQID"]],
+    ]
+    let reply: JSON = [
+      "id": "t", "status": "completed", "items": [question, message("r", "a\u{340}")],
+    ]
+    let original = HistoryPage([header, reply])
+    precondition(chat.accept(original) && chat.lines.count == 3)
+    let stamp = chat.revision, held = chat.lines
+    let photo = held[1].photos.first!.id
+    var refresh = HistoryPage([reply])
+    refresh.lines[1].text = "a\u{300}"
+    refresh.durations["t"] = 65
+    precondition(chat.accept(refresh) && chat.revision == stamp + 1)
+    precondition(held[2].text.utf8.elementsEqual("a\u{340}".utf8))
+    precondition(chat.lines[2].text.utf8.elementsEqual("a\u{300}".utf8))
+    precondition(chat.lines[1].photos.first?.id == photo && chat.durations["t"] == 65)
+    precondition(chat.accept(refresh) && chat.revision == stamp + 1)
+    // A matching suffix does not prove the entire turn was contiguous.
+    chat.lines.insert(Line(id: "t/early", kind: .agent, text: "retired"), at: 0)
+    precondition(chat.accept(refresh) && chat.lines.map(\.id) == ["p/x", "t/q", "t/r"])
+    // Duplicate IDs from both sides cannot go through an aligned zip.
+    let duplicate = refresh.lines[1]
+    chat.lines.append(duplicate)
+    refresh.lines.append(duplicate)
+    refresh.lines[2].text = "ignore"
+    precondition(chat.accept(refresh) && chat.lines.count == 3)
+    precondition(chat.lines[2].text.utf8.elementsEqual(duplicate.text.utf8))
+    precondition(chat.lines[1].photos.first?.id == photo)
+    print("PASS ordered history, canonical edit, held rows, image identity, interleaving and duplicate IDs")
+  }
+
+  // Synchronous, simulated transport loss. Close cancels automatic recovery
+  // before yielding the main actor. Only synthetic pages enter this Chat.
+  @MainActor static func checkInterruptedCommand() {
+    for status in ["completed", "failed", ""] {
+      for output: Any? in ["A\n", "", nil, NSNull()] {
+        let chat = Chat(.codex, nil, "/tmp")
+        defer { chat.close() }
+        chat.sessionID = "fixture"
+        chat.running = true
+        var notices = [String]()
+        chat.changed = { notices.append($0) }
+        func event(_ method: String, _ parameters: JSON) {
+          var params = parameters
+          params["threadId"] = "fixture"
+          params["turnId"] = "t"
+          chat.rpc.onEvent?(method, params, nil)
+        }
+        func page(_ item: JSON) -> HistoryPage {
+          HistoryPage([["id": "t", "status": "inProgress", "items": [item]]])
+        }
+        var command: JSON = [
+          "type": "commandExecution", "id": "c", "command": "read", "status": "inProgress",
+        ]
+        event("item/started", ["item": command])
+        event("item/commandExecution/outputDelta", ["itemId": "c", "delta": "A\nB\n"])
+        command["status"] = status
+        command["aggregatedOutput"] = output
+        event("item/completed", ["item": command])
+        let prior = chat.lines[0], revision = chat.revision, barrier = chat.toolBarrier
+        let outputs = chat.commandOutput.value
+        precondition(prior.text == "read\n" + ((output as? String) ?? "A\nB\n"))
+        chat.rpc.onLoss?("fixture")
+        command["status"] = "inProgress"
+        command["aggregatedOutput"] = "A\nB\n"
+        for _ in 0..<2 {
+          precondition(chat.accept(page(command)) && chat.lines[0].sameContent(as: prior))
+          precondition(chat.revision == revision && chat.toolBarrier == barrier)
+          precondition(chat.commandOutput.value == outputs && notices == ["结果待确认"])
+        }
+        // The turn can be terminal while its last persisted command is
+        // still marked in progress. Only the turn should finish here.
+        for outcome in ["interrupted", "completed", "failed"] {
+          let stale = HistoryPage([["id": "t", "status": outcome, "items": [command]]])
+          precondition(stale.lines[0].activity?.state == .active && !stale.lines[0].commandOutput.finished)
+          precondition(chat.accept(stale) && chat.lines[0].sameContent(as: prior))
+          precondition(chat.accept(stale) && chat.revision == revision && chat.toolBarrier == barrier)
+        }
+        command["status"] = "completed"
+        command["aggregatedOutput"] = "e\u{301}\n"
+        precondition(chat.accept(page(command)) && chat.revision == revision + 1)
+        precondition(chat.lines[0].text.utf8.elementsEqual("read\ne\u{301}\n".utf8))
+        precondition(chat.accept(page(command)) && chat.revision == revision + 1)
+        command["command"] = "read\nnext"
+        command["status"] = "inProgress"
+        command["aggregatedOutput"] = nil
+        precondition(chat.accept(page(command)) && chat.lines[0].text == "read\nnext\n")
+        precondition(chat.lines[0].activity?.state == .active)
+      }
+    }
+    let live = Chat(.codex, nil, "/tmp")
+    defer { live.close() }
+    live.sessionID = "fixture"
+    live.running = true
+    func finish(_ command: String, _ output: Any?) {
+      var item: JSON = [
+        "type": "commandExecution", "id": "c", "command": command, "status": "completed",
+      ]
+      item["aggregatedOutput"] = output
+      live.event("item/completed", ["threadId": "fixture", "turnId": "t", "item": item], nil)
+    }
+    finish("a\u{340}", NSNull())
+    finish("a\u{340}", "A\nB\n")
+    precondition(live.lines[0].text.hasSuffix("A\nB\n"))
+    finish("a\u{340}", "A\n")
+    let version = live.revision
+    finish("a\u{340}", "A\n")
+    finish("a\u{340}", nil)
+    finish("a\u{300}", "wrong")
+    precondition(live.lines[0].text.utf8.elementsEqual("a\u{340}\nA\n".utf8) && live.revision == version)
+    finish("a\u{340}", "")
+    precondition(live.lines[0].text.utf8.elementsEqual("a\u{340}\n".utf8))
+    print("PASS interrupted commands, stale pages, explicit corrections and command identity")
+  }
+
   @MainActor static func main() async throws {
     signal(SIGPIPE, SIG_IGN)
     let old = ProcessInfo.processInfo.environment
     guard let path = old["CODEX_HOME"], path.hasSuffix("/fixture") else { exit(1) }
+    checkInterruptedCommand()
+    checkOrderedHistory()
+    await checkPreparedHistory()
     let id = "019b5e88-5123-751b-8de8-123456789012"
     let d = URL(fileURLWithPath: path).appendingPathComponent("sessions/2026/12/25")
     try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -69,7 +218,7 @@ import Combine
     guard c.ready, c.lines.count == 16, c.lines.first?.text == "Test 92",
       c.lines.last?.text == "Answer 99", !c.earlier.isEmpty
     else { exit(2) }
-    await c.older()
+    guard await c.older() else { exit(3) }
     let cursor = c.earlier
     precondition(!cursor.isEmpty && c.lines.count == 48)
     let latest = try await HistoryPage.read(c.rpc, id: id)
@@ -77,8 +226,7 @@ import Combine
     precondition(c.earlier == cursor && c.lines.count == 48)
     var n = 1
     while !c.earlier.isEmpty && n < 9 {
-      await c.older()
-      guard c.olderError.isEmpty else {
+      guard await c.older(), c.olderError.isEmpty else {
         print(c.olderError)
         exit(3)
       }
@@ -153,6 +301,19 @@ import Combine
     precondition(c.lines.count == 234 && c.lines.last?.text == "Answer 116")
     precondition(c.lastStatus == "completed" && alerts.last == "已完成")
     print("PASS previous completion ignored, manual reconnect recovered exact turn")
+    // The first eight and the next two pages of sixteen are all newer
+    // than our last loaded turn. Find it on the fourth read.
+    for i in 117...165 { try record(i) }
+    try data.write(to: log, options: .atomic)
+    let preservedDraft = c.draft
+    c.reconcile(force: true)
+    try await waitFor { c.link != .refreshing }
+    precondition(c.ready && c.link == .normal && c.earlier.isEmpty && c.lines.count == 332)
+    for i in 0...165 {
+      precondition(c.lines[2 * i].text == "Test \(i)" && c.lines[2 * i + 1].text == "Answer \(i)")
+    }
+    precondition(c.draft == preservedDraft && c.lastStatus == "completed")
+    print("PASS four-page refresh, original order, draft and completion")
     let oldRevision = c.revision
     c.reconcile(force: true)
     try await waitFor { c.link != .refreshing }
@@ -208,6 +369,84 @@ import Combine
     partial.accept(HistoryPage([["id": "active", "status": "inProgress", "items": [item, item]]]))
     precondition(partial.lines.count == 1 && partial.lines[0].text == "完整的消息")
     partial.close()
+    let unicode = Chat(.codex, nil, "/tmp")
+    func correctedPage(_ text: String) -> HistoryPage {
+      let row: JSON = ["id": "a", "type": "agentMessage", "text": text]
+      return HistoryPage([["id": "t", "status": "completed", "items": [row]]])
+    }
+    for spelling in ["é", "e\u{301}", "a\u{340}", "a\u{300}"] {
+      let page = correctedPage(spelling)
+      let before = unicode.revision
+      precondition(unicode.accept(page) && unicode.revision > before)
+      precondition(unicode.lines[0].text.utf8.elementsEqual(spelling.utf8))
+      let after = unicode.revision
+      precondition(unicode.accept(page) && unicode.revision == after)
+    }
+    unicode.close()
+    // Reloading only the latest turns must also handle interleaved old
+    // items, repeated IDs and a history cursor unrelated to this page.
+    let reloaded = Chat(.codex, nil, "/tmp")
+    let fixturePrefix = Line(id: "p/0", kind: .user, text: "保留")
+    let interleaved = Line(id: "other/m", kind: .agent, text: "插入")
+    let liveQuestion = Line(id: "t/q", kind: .user, text: "提问",
+      photos: [Attachment(data: Data([1, 2, 3]))])
+    reloaded.lines = [
+      fixturePrefix, liveQuestion, interleaved,
+      Line(id: "t/r", kind: .agent, text: "e\u{301}后续"),
+      Line(id: "t/r", kind: .agent, text: "过时"),
+      Line(id: "t/extra", kind: .agent, text: "正在生成"),
+    ]
+    reloaded.earlier = "kept"
+    let q: JSON = ["type": "userMessage", "id": "q", "content": [["type": "text", "text": "提问"]]]
+    let r: JSON = ["type": "agentMessage", "id": "r", "text": "e"]
+    var tailPage = HistoryPage([["id": "t", "status": "inProgress", "items": [q, r, r]]])
+    tailPage.next = "newer"
+    let reloadedStamp = reloaded.revision
+    precondition(reloaded.accept(tailPage) && reloaded.revision == reloadedStamp + 1)
+    precondition(reloaded.earlier == "kept" && reloaded.lastStatus == "inProgress")
+    precondition(reloaded.lines.map(\.id) == ["p/0", "other/m", "t/q", "t/r", "t/extra"])
+    precondition(reloaded.lines[2].photos.first?.id == liveQuestion.photos.first?.id)
+    precondition(reloaded.lines[3].text.utf8.elementsEqual("e\u{301}后续".utf8))
+    tailPage = HistoryPage([["id": "t", "status": "completed", "items": [r, q]]])
+    precondition(reloaded.accept(tailPage) && reloaded.revision == reloadedStamp + 2)
+    precondition(reloaded.lines.map(\.id) == ["p/0", "other/m", "t/r", "t/q"])
+    precondition(reloaded.lines[2].text == "e" && reloaded.lines[3].photos.first?.id == liveQuestion.photos.first?.id)
+    let priorLines = reloaded.lines
+    tailPage.durations["t"] = 17
+    reloaded.olderError = "stale"
+    precondition(reloaded.accept(tailPage) && reloaded.revision == reloadedStamp + 2)
+    precondition(reloaded.earlier.isEmpty && reloaded.olderError.isEmpty && reloaded.durations["t"] == 17)
+    tailPage.lines[0].text = "e\u{301}"
+    precondition(reloaded.accept(tailPage) && reloaded.revision == reloadedStamp + 3)
+    precondition(priorLines[2].text == "e" && reloaded.lines[2].text.utf8.elementsEqual("e\u{301}".utf8))
+    precondition(!reloaded.accept(HistoryPage([])) && reloaded.revision == reloadedStamp + 3)
+    for value in ["", "a", "/item", "t/q", "会话/1", "t/\u{301}q/end", "\u{600}/a/b"] {
+      let derived = Line(id: value, kind: .agent, text: "").turnID
+      precondition(derived.utf8.elementsEqual(String(value.prefix { $0 != "/" }).utf8))
+    }
+    reloaded.close()
+    // Replayed prefixes may stop before the last grapheme has finished.
+    // A final correction must still be accepted, including a shorter one.
+    let replay = Chat(.codex, nil, "/tmp")
+    replay.sessionID = "fixture"
+    replay.running = true
+    func publish(_ method: String, _ value: String) {
+      let row: JSON = ["id": "r", "type": "agentMessage", "text": value]
+      replay.event(method, ["threadId": "fixture", "turnId": "t", "item": row], nil)
+    }
+    publish("item/started", "e")
+    let initialStamp = replay.revision
+    replay.event("item/agentMessage/delta",
+      ["threadId": "fixture", "turnId": "t", "itemId": "r", "delta": "\u{301}后续"], nil)
+    publish("item/started", "e")
+    precondition(replay.lines[0].text.utf8.elementsEqual("e\u{301}后续".utf8))
+    precondition(replay.revision == initialStamp + 1)
+    let earlierItem: JSON = ["id": "r", "type": "agentMessage", "text": "e"]
+    replay.accept(HistoryPage([["id": "t", "status": "inProgress", "items": [earlierItem]]]))
+    precondition(replay.revision == initialStamp + 1)
+    publish("item/completed", "e")
+    precondition(replay.lines[0].text == "e")
+    replay.close()
     let quota: JSON = ["status": "failed", "error": ["codexErrorInfo": "usageLimitExceeded"]]
     precondition(TurnResult.codex(quota).message.contains("额度"))
     precondition(

@@ -262,11 +262,35 @@ import UniformTypeIdentifiers
       for child in v.subviews { if let e = editor(child) { return e } }
       return nil
     }
+    // Projection only stores the exact nearest committed question ID.
+    let ownerRows = [
+      Line(id: "t/é", kind: .user, text: "旧问题"),
+      Line(id: "t/s", kind: .tool, text: "旧工具"),
+      Line(id: "t/e\u{301}", kind: .user, text: "新问题"),
+      Line(id: "t/x", kind: .tool, text: "工具"),
+      Line(id: "t/y", kind: .tool, text: "同组"),
+      Line(id: "t/r", kind: .agent, text: "回答"),
+    ]
+    let owned = RunGroup.group(ownerRows, pending: Outgoing(index: 2, row: Line(kind: .user, text: "待发送")))
+    precondition(owned.count == 6 && owned[3].rows.count == 2 && owned[5].questionID == nil)
+    for i in 0..<5 {
+      precondition(owned[i].questionID?.utf8.elementsEqual(ownerRows[i < 2 ? 0 : 2].id.utf8) == true)
+    }
+    // Compare history keys with the original character-delimited split.
+    for key in ["", "t", "/x", "a/", "t/x/y", "t/\u{301}", "t/\u{301}/x", "\u{600}/x", "🍀/x"] {
+      let expected = key.firstIndex(of: "/").map { key[..<$0] }
+      precondition(Line(id: key, kind: .tool, text: "").activityTurn == expected)
+    }
     let marker = #"::browser-complete{title="Checked the live transcript"}"#
     precondition(Line(kind: .user, text: marker).browserCompletionTitle == nil)
     precondition(Line(kind: .tool, text: marker).browserCompletionTitle == nil)
     precondition(Line(kind: .agent, text: marker + " more").browserCompletionTitle == nil)
     precondition(Line(kind: .agent, text: "Example " + marker).browserCompletionTitle == nil)
+    var completion = Line.BrowserCompletion()
+    for text in [marker, marker + " extra", "::browser-complete{title=\"中🙂\"}\r\n", marker] {
+      let line = Line(kind: .agent, text: text)
+      precondition(completion.title(of: line) == line.browserCompletionTitle)
+    }
     say("marker", marker)
     try await checkUpdate("ui/t/marker")
     precondition(c.lines.last?.browserCompletionTitle == "Checked the live transcript")
@@ -454,17 +478,69 @@ import UniformTypeIdentifiers
     let event: JSON = ["id": "exec-test", "type": "imageGeneration", "status": "completed",
       "savedPath": file.path]
     let generated = Chat.line(event, turn: "gen")!
-    let fallback = Chat.line(["id": "exec-test", "type": "imageGeneration", "status": "completed",
-      "result": png.base64EncodedString()], turn: "gen")!
+    let incomplete: JSON = ["id": "exec-test", "type": "imageGeneration", "status": "completed"]
+    func embedded(_ bytes: Data) -> JSON {
+      var item = incomplete
+      item["result"] = bytes.base64EncodedString()
+      return item
+    }
+    func snapshot(_ item: JSON, status: String = "completed") -> HistoryPage {
+      let answer: JSON = ["type": "agentMessage", "id": "reply", "text": "这是生成的预览图。"]
+      return HistoryPage([["id": "gen", "status": status, "items": [item, answer]]])
+    }
+    let fallback = Chat.line(embedded(png), turn: "gen")!
     precondition(fallback.photos.first?.data == png)
     precondition(ViewedImageSource.generated(generated, thread: "other") == nil)
     let image = ViewedImageSource.generated(generated, thread: "demo")!
     precondition(ViewedImageSource.generated(fallback, thread: "demo") == image)
-    c.lines = [generated, Line(id: "gen/reply", kind: .agent, text: "这是生成的预览图。")]
+    c.lines = []
+    c.accept(snapshot(event))
     try await checkUpdate("generated/gen/exec-test")
     try await Task.sleep(for: .milliseconds(500))
     try snap("generated")
     precondition(ThumbnailStore.lookup(image.key(output.path)) != nil)
+    let smallBitmap = NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: 48, pixelsHigh: 32, bitsPerSample: 8,
+      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+      bytesPerRow: 0, bitsPerPixel: 0)!
+    let replacement = smallBitmap.representation(using: .png, properties: [:])!
+    for (bytes, width) in [(png, 128), (replacement, 48)] {
+      c.accept(snapshot(embedded(bytes)))
+      let line = c.lines[0]
+      precondition(ViewedImageSource.generated(line, thread: "demo") == image)
+      precondition(line.photos.first?.data == bytes)
+      let key = image.key(output.path, embeddedID: line.photos.first!.id)
+      c.accept(snapshot(embedded(bytes)))
+      c.accept(snapshot(incomplete))
+      precondition(c.lines[0].photos.first?.id == line.photos.first?.id)
+      try await checkUpdate("generated/gen/exec-test")
+      for _ in 0..<100 {
+        if ThumbnailStore.lookup(key) != nil { break }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      precondition(ThumbnailStore.lookup(key)?.size.width == CGFloat(width))
+    }
+    let alternateFile = output.appendingPathComponent("new.png")
+    try png.write(to: alternateFile)
+    var alternate = event
+    alternate["savedPath"] = alternateFile.path
+    let imageChat = Chat(.codex, Session(id: "demo", title: "image", cwd: root.path), root.path)
+    imageChat.running = true
+    imageChat.accept(snapshot(embedded(replacement), status: "inProgress"))
+    imageChat.event("item/completed", ["threadId": "demo", "turnId": "gen", "item": alternate], nil)
+    precondition(imageChat.lines[0].photos.isEmpty && imageChat.lines[0].activity?.paths == [alternateFile.path])
+    imageChat.running = false
+    for raw in [alternate, event] {
+      c.accept(snapshot(embedded(replacement)))
+      c.accept(snapshot(raw))
+      c.accept(snapshot(incomplete))
+      let source = ViewedImageSource.generated(c.lines[0], thread: "demo")!
+      precondition(c.lines[0].photos.isEmpty && source.path == raw.str("savedPath"))
+      precondition(source.key(output.path) == image.key(output.path) || source.path == alternateFile.path)
+    }
+    try await checkUpdate("generated/gen/exec-test")
+    try await Task.sleep(for: .milliseconds(100))
+    print("PASS same tool and path, file to embedded, corrected payload, file again")
     let outputRow = feed.documentView!.subviews.max { $0.frame.minY < $1.frame.minY }!
     click(outputRow, x: 120, y: 72)
     try await Task.sleep(for: .milliseconds(500))

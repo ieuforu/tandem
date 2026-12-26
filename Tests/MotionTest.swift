@@ -657,6 +657,7 @@ private final class ProbeWindow: NSWindow {
     let stages: (moved: UInt64, laidOut: UInt64)
     var layoutNS: UInt64 = 0, waitingNS: UInt64 = 0
     returning?.start(f)
+    let returnStart = f.probeCursor
     let toBottom = now()
     if click {
       clickToBottom()
@@ -696,6 +697,7 @@ private final class ProbeWindow: NSWindow {
     if flush { CATransaction.flush() }
     let returned = now()
     let cpuAfterFlush = clock()
+    let returnEnd = f.probeCursor
     if flush { afterJump.spans.append((.flush, flushStart..<returned)) }
     precondition(f.stamp == chat.revision && f.incrementalUpdates == updates + (idle ? 0 : 1))
     precondition(f.reading == nil && abs(f.maximum - f.y) < 2 && !f.visibleFrames.isEmpty)
@@ -725,6 +727,7 @@ private final class ProbeWindow: NSWindow {
       window.trace = nil
       ScrollProbe.onSubmit = nil
     }
+    var firstDraw: Range<UInt64>?
     var continuationMS: Double?, unmarkMS: Double?
     if !idle && expected.utf8.count >= 1024 {
       guard let row = f.visibleHost("a/t/live/0"), let text = find(SelectionView.self, in: row),
@@ -751,6 +754,7 @@ private final class ProbeWindow: NSWindow {
         let draw = text.firstDrawMS.map { String(format: "%.3f", $0) } ?? "not observed"
         print("return paragraph UTF16 prepared", text.preparedLength, "final", expected.utf16.count,
           "handoff ms", text.handoffMS, "measure total ms", text.measuredMS, "first draw ms", draw)
+        firstDraw = text.firstDrawSpan
       }
       if click {
         let more = "仍在输出🙂"
@@ -791,6 +795,14 @@ private final class ProbeWindow: NSWindow {
     if let continuationMS { print("continued output to layout elapsed ms", continuationMS) }
     if let unmarkMS { print("commit marked text sync ms", unmarkMS) }
     print("released after jump", released, "hosts; samples", followUpWait.count)
+    // Report only after the follow-up queue probe has finished.
+    f.reportReturnProbe(from: returnStart, to: returnEnd)
+    if let firstDraw {
+      print("return nested first draw ms", ScrollProbe.overlapMS(firstDraw, toBottom..<returned))
+      if flush {
+        print("return nested first draw within flush ms", ScrollProbe.overlapMS(firstDraw, flushStart..<returned))
+      }
+    }
     report("follow-up main queue wait", followUpWait)
     afterJump.report(returnInterval: toBottom..<returned)
     returning?.report()

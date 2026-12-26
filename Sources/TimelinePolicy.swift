@@ -4,6 +4,17 @@ import Foundation
 // A partially visible Markdown block can reflow above the insertion point;
 // freeze only when the entire mutable block is below the viewport.
 enum StreamViewport {
+  static func readableHeight(_ height: CGFloat, footer: CGFloat) -> CGFloat {
+    max(0, height - max(0, footer))
+  }
+
+  // Offsets are viewport top minus row top. A row starting at the
+  // composer's upper edge is fully covered, even in a tall scroll view.
+  static func neighborOffset(_ offset: CGFloat, height: CGFloat, footer: CGFloat) -> CGFloat {
+    let readable = readableHeight(height, footer: footer)
+    return offset <= -readable ? 0 : offset
+  }
+
   static func shouldDefer(distanceBelow: Double, following: Bool, deferred: Bool) -> Bool {
     // In the 80–160 pt band retain the previous state, so a stationary
     // reader doesn't trigger a catch-up every other batch.

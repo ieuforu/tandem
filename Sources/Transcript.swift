@@ -162,7 +162,11 @@ struct RichReply: View {
         for i in stride(from: 1, to: markdown.sections.count - 1, by: 2) {
           guard !Task.isCancelled else { return nil }
           let code = codeParts(markdown.sections[i]).body
-          if !code.isEmpty, code.utf8.count < 1200 { result.syntax[code] = colorize(code) }
+          // Swift dictionaries equate canonical spellings. Keep the first
+          // key and its own ranges together. Other spellings warm on demand.
+          if !code.isEmpty, code.utf8.count < 1200, result.syntax[code] == nil {
+            result.syntax[code] = colorize(code)
+          }
           if result.syntax.count >= 3 { break }
         }
         return result
@@ -564,28 +568,58 @@ struct RunGroup: Identifiable {
   var rows: [Line]
   var live = false
   var userIndex: Int? = nil
-  var question: Line? = nil
+  // The retry action resolves the current question on demand. Carry only
+  // its ID through every subsequent group, never its body or attachments.
+  var questionID: String? = nil
   var id: String { rows[0].id }
-  static func group(_ source: some Sequence<Line>, pending: Outgoing? = nil) -> [Self] {
+  static func group(_ source: some Sequence<Line>, pending: Outgoing? = nil,
+    currentPrompt: String? = nil) -> [Self] {
     var groups = [Self]()
     var users = 0
-    var question: Line?
+    var questionID: String?
     for item in source {
-      if item.kind == .user { question = item }
+      if item.kind == .user { questionID = item.id }
       if item.kind == .tool, let previous = groups.last?.rows.first, previous.kind == .tool,
         previous.activityKind == item.activityKind, previous.activityTurn == item.activityTurn
       {
         groups[groups.count - 1].rows.append(item)
       } else {
         groups.append(
-          Self(rows: [item], userIndex: item.kind == .user ? users : nil, question: question))
+          Self(rows: [item], userIndex: item.kind == .user ? users : nil, questionID: questionID))
         if item.kind == .user { users += 1 }
       }
     }
-    if let pending, users == pending.index {
+    if let pending {
+      // A page may arrive during thread/resume. Only rebase the preview
+      // that still belongs to this send, and never add a committed row twice.
+      if let currentPrompt {
+        guard SourceText.identical(currentPrompt, pending.row.id),
+          !groups.contains(where: { $0.userIndex != nil && $0.id == currentPrompt }) else { return groups }
+      } else if users != pending.index { return groups }
       groups.append(Self(rows: [pending.row], userIndex: users))
     }
     return groups
+  }
+}
+extension Line {
+  // Codex item IDs are scoped by turn. Local pending prompts and ACP
+  // chunks have standalone IDs until (or unless) the server assigns one.
+  func canRetry(_ questionID: String, pending: String) -> Bool {
+    guard kind == .agent, !questionID.isEmpty else { return false }
+    guard let turn = activityTurn else { return !questionID.contains("/") }
+    guard !turn.isEmpty else { return false }
+    guard let slash = questionID.firstIndex(of: "/") else { return questionID == pending }
+    return questionID[..<slash] == turn
+  }
+
+  // A mounted slice or an open menu may outlive either item. Resolve only
+  // when clicked, and require the current nearest user to still be its owner.
+  func retryQuestion(_ questionID: String, in lines: [Line], pending: String) -> Line? {
+    guard canRetry(questionID, pending: pending),
+      let i = lines.lastIndex(where: { $0.id == id }), lines[i].kind == .agent,
+      let source = lines[..<i].last(where: { $0.kind == .user }), source.id == questionID
+    else { return nil }
+    return source
   }
 }
 struct Outgoing {
@@ -611,7 +645,7 @@ struct OutgoingBubble: View {
 }
 @MainActor struct MessageTools: ViewModifier {
   let row: Line
-  let question: Line?
+  let questionID: String?
   let chat: Chat
   var finalBlock = true
   var sideCopy = false
@@ -629,14 +663,21 @@ struct OutgoingBubble: View {
     }
     return view.subviews.contains { focus($0) }
   }
-  private func insert(_ source: Line, quoted: Bool) {
+  static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat) {
     let prefix = chat.draft.isEmpty ? "" : "\n\n"
     let body =
       quoted
       ? source.text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") + "\n\n"
       : source.text
     chat.draft += prefix + body
-    chat.photos.append(contentsOf: source.photos)
+    if !source.photos.isEmpty {
+      // Each occurrence owns its thumbnail and removal ID. Keep the bytes
+      // and their order, including intentionally repeated images.
+      chat.photos.append(contentsOf: source.photos.map { Attachment(data: $0.data) })
+    }
+  }
+  private func insert(_ source: Line, quoted: Bool) {
+    Self.insertInDraft(source, quoted: quoted, chat: chat)
     DispatchQueue.main.async { _ = focus(NSApp.keyWindow?.contentView) }
   }
   private var current: Line {
@@ -665,9 +706,11 @@ struct OutgoingBubble: View {
       Label("引用到草稿", systemImage: "quote.opening")
     }
     .help("引用到草稿").accessibilityLabel("引用到草稿")
-    if let question {
+    if let questionID, row.canRetry(questionID, pending: chat.promptID) {
       Button {
-        insert(question, quoted: false)
+        guard let source = row.retryQuestion(questionID, in: chat.lines, pending: chat.promptID)
+        else { return }
+        insert(source, quoted: false)
       } label: {
         Label("编辑原问题再试", systemImage: "arrow.clockwise")
       }
@@ -773,13 +816,18 @@ struct Conversation: View {
       return
     }
     guard chat.canSend else { return }
-    let preview = Outgoing(
-      index: chat.lines.lazy.filter { $0.kind == .user }.count,
-      row: Line(
-        kind: .user, text: chat.draft.trimmingCharacters(in: .whitespacesAndNewlines),
-        photos: chat.photos))
+    let index = chat.lines.lazy.filter { $0.kind == .user }.count
+    #if LEGACY_PROMPT
+      let row = Line(kind: .user, text: chat.draft.trimmingCharacters(in: .whitespacesAndNewlines),
+        photos: chat.photos)
+    #endif
     ProjectMode.submit(chat)
     guard chat.running else { return }
+    #if !LEGACY_PROMPT
+      // Share the real local identity until the server assigns an item ID.
+      guard let row = chat.pendingUser else { return }
+    #endif
+    let preview = Outgoing(index: index, row: row)
     follow = true
     jump &+= 1
     outgoing = preview

@@ -68,6 +68,11 @@ enum HistorySearch {
     var next = ""
     enum Invalid: Error { case response, cursor }
     init() {}
+    static func nextCursor(in result: [String: Any]) throws -> String {
+      guard let value = result["nextCursor"], !(value is NSNull) else { return "" }
+      guard let cursor = value as? String else { throw Invalid.cursor }
+      return cursor
+    }
     init(_ result: [String: Any], query: String, archived: Bool, cursor: String) throws {
       guard let rows = result["data"] as? [[String: Any]], rows.count <= 50 else { throw Invalid.response }
       var seen = Set<String>()
@@ -78,7 +83,7 @@ enum HistorySearch {
         else { throw Invalid.response }
         if seen.insert(hit.id).inserted { hits.append(hit) }
       }
-      next = result["nextCursor"] as? String ?? ""
+      next = try Self.nextCursor(in: result)
       guard next.isEmpty || next != cursor else { throw Invalid.cursor }
     }
   }

@@ -258,8 +258,10 @@ struct ChatThumbnail: View {
       } else {
         ProgressView().controlSize(.small).frame(width: 72, height: 56)
           .task(id: key) {
-            image = await ThumbnailStore.decode(attachment.data, key: key, pixels: 560)
-            if !Task.isCancelled { failed = image == nil }
+            let decoded = await ThumbnailStore.decode(attachment.data, key: key, pixels: 560)
+            guard !Task.isCancelled else { return }
+            image = decoded
+            failed = decoded == nil
           }
       }
     }
@@ -327,8 +329,11 @@ struct Picture: View {
           }
           data = bytes
         }
-        image = await ThumbnailStore.decode(data, key: cacheKey, pixels: 1800)
-        if !Task.isCancelled { failure = image == nil }
+        guard !Task.isCancelled else { return }
+        let decoded = await ThumbnailStore.decode(data, key: cacheKey, pixels: 1800)
+        guard !Task.isCancelled else { return }
+        image = decoded
+        failure = decoded == nil
       } catch { if !Task.isCancelled { failure = true } }
     }
   }

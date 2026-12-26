@@ -71,13 +71,18 @@ import SwiftUI
       (first.hits + archived.hits).allSatisfy({ $0.snippet.contains(needle) && !$0.title.contains(needle) })
     else { throw Issue("Full-text or archived fixture results missing") }
     search.page(archived: false, forward: true)
+    guard search.busy, search.number(false) == 1, search.pages[false]?.hits.map(\.id) == first.hits.map(\.id)
+    else { throw Issue("Page advanced before search results arrived") }
     try await waitForSearch()
     guard let second = search.pages[false], second.next.isEmpty, second.hits.count == 2,
       Set((first.hits + second.hits).map(\.id)).count == 52, search.number(false) == 2
     else { throw Issue("Search did not reach threads beyond the first 50") }
     search.page(archived: false, forward: false)
+    guard search.busy, search.number(false) == 2, search.pages[false]?.hits.map(\.id) == second.hits.map(\.id)
+    else { throw Issue("Page retreated before search results arrived") }
     try await waitForSearch()
-    guard search.pages[false]?.hits.map(\.id) == first.hits.map(\.id) else { throw Issue("Search back failed") }
+    guard search.number(false) == 1, search.pages[false]?.hits.map(\.id) == first.hits.map(\.id)
+    else { throw Issue("Search back failed") }
     search.start(.init("hiddenprobe", includeArchived: true, generation: 3))
     try await waitForSearch()
     guard search.pages.count == 2, search.pages.values.allSatisfy({ $0.hits.isEmpty }) else {
@@ -215,7 +220,7 @@ import SwiftUI
     f.contentView.scroll(to: NSPoint(x: 0, y: f.maximum - 940))
     f.reflectScrolledClipView(f.contentView)
     draw()
-    let mark = f.reading
+    guard let mark = f.reading else { throw Issue("Missing pre-eviction anchor") }
     for c in chats.dropFirst() {
       model.focus(c)
       draw()
@@ -226,8 +231,9 @@ import SwiftUI
     draw()
     print("evicted", now() - t, mark as Any, feed(host)?.reading as Any)
     try await Task.sleep(for: .milliseconds(220))
-    let recovered = feed(host)?.reading
-    print("anchor", recovered?.id == mark?.id, abs((mark?.offset ?? 0) - (recovered?.offset ?? 0)))
+    guard let recovered = feed(host)?.reading, recovered.id == mark.id,
+      abs(mark.offset - recovered.offset) < 2 else { throw Issue("Lost reading anchor after eviction") }
+    print("anchor", recovered.id == mark.id, abs(mark.offset - recovered.offset))
     precondition(
       chats.allSatisfy {
         $0.draft == "中文草稿 " + $0.sessionID && $0.photos.count == 1 && $0.effort == "high"
@@ -242,7 +248,7 @@ import SwiftUI
     let decode = now() - before
     draw()
     print("index decode", decode, index.rows.count, "cached sidebar", now() - before)
-    precondition(index.rows.count == 50 && recovered?.id == mark?.id)
+    precondition(index.rows.count == 50)
     func click(_ x: CGFloat, _ y: CGFloat, _ count: Int = 1) async throws {
       let pt = NSPoint(x: x, y: host.bounds.height - y)
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
@@ -296,8 +302,8 @@ import SwiftUI
     draw()
     print(
       "marked", e.hasMarkedText(), e.string.hasSuffix("中文输入"), "anchor",
-      feed(host)?.reading?.id == mark?.id)
-    guard e.hasMarkedText(), e.string.hasSuffix("中文输入"), feed(host)?.reading?.id == mark?.id else {
+      feed(host)?.reading?.id == mark.id)
+    guard e.hasMarkedText(), e.string.hasSuffix("中文输入"), feed(host)?.reading?.id == mark.id else {
       exit(6)
     }
     e.unmarkText()
@@ -382,6 +388,7 @@ import SwiftUI
       print("missing search editor", w.isKeyWindow)
       exit(14)
     }
+    precondition(!MessageView.automaticFocusAllowed(in: w))
     let missing = "不存在的会话"
     field.insertText(missing, replacementRange: NSRange(location: 0, length: 0))
     try await Task.sleep(for: .milliseconds(90))

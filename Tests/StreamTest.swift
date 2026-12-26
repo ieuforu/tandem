@@ -57,12 +57,68 @@ import SwiftUI
     print("PASS partial paragraph handoff, prefix correction and changed style")
   }
 
+  @MainActor static func checkParagraphLimit() async throws {
+    let limit = 96 * 1024
+    let prefix = String(repeating: "a", count: limit)
+    let buffer = ParagraphBuffer(item: "t/live", width: 800)
+    var text = prefix
+    buffer.prepare(text)
+    for _ in 0..<64 {
+      text += String(repeating: "b", count: 1024)
+      buffer.prepare(text)
+    }
+    precondition(buffer.offers == 1 && !buffer.pendingOffer)
+    for _ in 0..<1000 {
+      if buffer.preparedLength == limit { break }
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    let view = buffer.take(ReplyTypography.plain(text), coordinator: .init())
+    precondition(view?.string == text && !buffer.pendingOffer)
+    let pending = ParagraphBuffer(item: "t/live", width: 800)
+    pending.prepare(String(prefix.dropLast(10)))
+    pending.prepare(prefix)
+    precondition(pending.pendingOffer)
+    pending.prepare(prefix + "。")
+    precondition(!pending.pendingOffer)
+    try await Task.sleep(for: .milliseconds(160))
+    precondition(pending.offers == 1)
+    let next = prefix + "。\r\n" + String(repeating: "图", count: 1023) + "ab"
+    pending.prepare(next)
+    precondition(pending.offers == 1 && !pending.pendingOffer)
+    pending.prepare(next + "c")
+    precondition(pending.offers == 2)
+    pending.stop()
+    print("PASS paragraph cap, retained prefix, cancelled suffix and LF reset")
+  }
+
+  static func checkRetryQuestion() {
+    let answer = Line(id: "t/r", kind: .agent, text: "已挂载的回答片段")
+    let old = Line(id: "t/q", kind: .user, text: "é", photos: [Attachment(data: Data([1]))])
+    let fresh = Line(id: "t/q", kind: .user, text: "e\u{301}", photos: [Attachment(data: Data([2]))])
+    let previous = Line(id: "other/q", kind: .user, text: "上一轮")
+    let source = answer.retryQuestion(old.id, in: [previous, fresh, answer], pending: "")
+    precondition(source?.text.utf8.elementsEqual(fresh.text.utf8) == true)
+    precondition(source?.photos.first?.id == fresh.photos.first?.id)
+    precondition(answer.retryQuestion(previous.id, in: [previous, answer], pending: "") == nil)
+    precondition(answer.retryQuestion(old.id, in: [previous, answer], pending: "") == nil)
+    precondition(answer.retryQuestion(old.id, in: [fresh], pending: "") == nil)
+    let renamed = Line(id: "t/new", kind: .user, text: "新问题")
+    precondition(answer.retryQuestion(old.id, in: [fresh, renamed, answer], pending: "") == nil)
+    precondition(answer.retryQuestion(renamed.id, in: [renamed, answer], pending: "")?.photos.isEmpty == true)
+    let pending = Line(kind: .user, text: "待确认")
+    precondition(answer.retryQuestion(pending.id, in: [pending, answer], pending: pending.id) != nil)
+    let acp = Line(kind: .agent, text: "其他引擎")
+    precondition(acp.retryQuestion(pending.id, in: [pending, acp], pending: "") != nil)
+  }
+
   @MainActor static func main() async throws {
     checkDeferral()
+    checkRetryQuestion()
     let app = NSApplication.shared
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
     try await checkPartialHandoff()
+    try await checkParagraphLimit()
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
     let chat = Chat(.codex, Session(id: "demo", title: "demo", cwd: root.path), root.path)
     chat.ready = true
@@ -227,9 +283,17 @@ import SwiftUI
     append(" change", id: "next")
     update()
     precondition(f.deferredThrough != nil)
+    let preparations = f.preparationRequests
+    append(String(repeating: "中文🙂", count: 400), id: "next")
+    update()
+    append("尾", id: "next")
+    update()
+    for _ in 0..<24 { update() }
+    precondition(f.preparationRequests == preparations + 2 && f.deferredThrough == chat.revision)
     chat.upsert(Line(id: "t/next", kind: .agent, text: "corrected"))
     update()
     precondition(f.deferredThrough == nil && f.renderedText(for: "t/next") == "corrected")
+    precondition(!f.hasPreparedParagraph)
     print("PASS nested transactions and correction during freeze")
     // Visit the same reading position twice, with and without a pending
     // append. Keep the tail 40 pt below the viewport on both returns.
@@ -320,9 +384,18 @@ import SwiftUI
     f.contentView.scroll(to: NSPoint(x: 0, y: f.maximum - 96))
     f.reflectScrolledClipView(f.contentView)
     guard let mark = f.reading else { preconditionFailure("lost reading position") }
-    chat.running = false
+    let tableRevision = chat.revision, settlements = f.settledReplies
+    chat.event("item/completed", ["threadId": "demo", "turnId": "t",
+      "item": ["type": "agentMessage", "id": "table", "text": table]], nil)
+    append("late", id: "table")
+    precondition(chat.revision == tableRevision && chat.lines.last?.text == table)
+    chat.event("turn/completed", ["threadId": "demo",
+      "turn": ["id": "t", "status": "completed"]], nil)
+    precondition(!chat.running && chat.lastStatus == "completed")
     f.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .done,
       jump: 0, footer: f.footer, follow: .constant(false))) { _ in }
+    precondition(f.settledReplies == settlements + 1 && f.tailTop == nil && f.deferredThrough == nil)
+    precondition(f.renderedText(for: liveID).utf8.elementsEqual(table.utf8))
     try await Task.sleep(for: .milliseconds(180))
     host.layoutSubtreeIfNeeded()
     precondition(f.reading?.id == mark.id && abs((f.reading?.offset ?? 0) - mark.offset) < 1)

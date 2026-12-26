@@ -297,7 +297,7 @@ private struct Recents: View {
       if history.busy {
         ProgressView("正在搜索历史会话…").controlSize(.small).padding()
       } else if history.failure {
-        Button(history.failureMessage) { history.start(query) }.buttonStyle(.link).padding(.vertical, 12)
+        Button(history.failureMessage) { history.retry(query) }.buttonStyle(.link).padding(.vertical, 12)
       } else if noLocal && history.pages.values.allSatisfy({ $0.hits.isEmpty }) {
         VStack(spacing: 8) {
           Text(store.cursor.isEmpty ? "没有匹配的会话" : "正文和已加载的标题、路径中没有匹配项").foregroundStyle(.secondary)

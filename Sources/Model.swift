@@ -67,6 +67,9 @@ import SwiftUI
   }
   let file: URL
   private var entries = [String: Position]()
+  // A user may scroll within a pending prompt while the server assigns
+  // its ID. Keep this intent separate from the durable bookmark file.
+  private var provisional = [String: Position]()
   private var loaded = false
   private var dirty = false
   private var deadline = ContinuousClock.now
@@ -90,15 +93,23 @@ import SwiftUI
     entries = saved.filter { $0.key.utf8.count <= 512 && $0.value.valid }
   }
 
-  func position(_ key: String) -> Position? {
+  func position(_ key: String, includingProvisional: Bool = false) -> Position? {
     guard enabled, !key.isEmpty else { return nil }
     load()
+    if includingProvisional, let local = provisional[key] { return local }
     return entries[key]
   }
 
-  func set(_ position: Position?, for key: String) {
-    guard enabled, !key.isEmpty, key.utf8.count <= 512, position?.valid != false else { return }
+  func set(_ mark: Position?, for key: String, provisional isLocal: Bool = false) {
+    guard enabled, !key.isEmpty, key.utf8.count <= 512, mark?.valid != false else { return }
     load()
+    if isLocal {
+      provisional[key] = mark
+      if provisional.count > Self.limit, let oldest = provisional.min(by: { $0.value.touched < $1.value.touched }) {
+        provisional[oldest.key] = nil
+      }
+    } else if !provisional.isEmpty { provisional[key] = nil }
+    let position = isLocal ? nil : mark
     guard entries[key]?.row != position?.row || entries[key]?.offset != position?.offset else { return }
     entries[key] = position
     if entries.count > Self.limit, let oldest = entries.min(by: { $0.value.touched < $1.value.touched }) {
@@ -140,6 +151,7 @@ import SwiftUI
     writer = nil
     loaded = true
     entries.removeAll()
+    provisional.removeAll()
     dirty = false
     try? FileManager.default.removeItem(at: file)
   }

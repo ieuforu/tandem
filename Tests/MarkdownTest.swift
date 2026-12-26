@@ -49,6 +49,13 @@ import SwiftUI
     RichReply.prefetch([String(repeating: "a", count: 17000), text])
     try await waitForWorker()
     precondition(RichReply.warmedCode("let result = 42"))
+    let spellings = ["let s = \"é\"", "let s = \"e\u{301}\""]
+    RichReply.prefetch([spellings.map { "```swift\n\($0)\n```" }.joined(separator: "\n\n")])
+    try await waitForWorker()
+    for code in spellings + spellings.reversed() {
+      let rendered = RichReply.highlight(code)
+      precondition(String(rendered.characters).utf8.elementsEqual(code.utf8))
+    }
     RichReply.prefetch(["```swift\nlet open = 42"])
     try await waitForWorker()
     precondition(!RichReply.warmedCode("let open = 42"))
@@ -96,6 +103,46 @@ import SwiftUI
     guard parts.count == 3, case .formula(let expression) = parts[1], expression == block,
       case .formula(let matrix) = parts[2], matrix == raw else { preconditionFailure() }
     precondition(ReplyMarkdown.cells("| $|x|$ | `a|b` |") == ["$|x|$", "`a|b`"])
+    for literal in ["`", "` ``a|b``", "``a|b`` `"] {
+      let row = "| \(literal) | $|x|$ |"
+      let table = ReplyMarkdown.parse(row + "\n|---|---|\n|甲|乙|")
+      guard table.count == 1, case .table(let rows, _) = table.first,
+        rows == [[literal, "$|x|$"], ["甲", "乙"]] else {
+        preconditionFailure("Literal backticks changed formula cells")
+      }
+    }
+    for indent in [" \t", " \u{3000}"] {
+      let value = start + indent + "$$\r\nx +\r\n\r\n2\r\n$$\r\n\r\n结束"
+      var slices = ReplySlices()
+      let rendered = slices.render(value).flatMap { ReplyMarkdown.parse($0) }
+      let formulas = rendered.compactMap { part -> String? in
+        if case .formula(let raw) = part { return raw }
+        return nil
+      }
+      precondition(formulas == ["$$\nx +\n\n2\n$$"])
+    }
+    // Compare bytes with the Foundation behavior on the current platform.
+    // CRCRLF and a combining mark after CRLF are not equivalent to a raw LF split.
+    for text in ["", "\n\n", "A\r\r\nB", "a\r\n\u{301}b", "A\n\u{301}B",
+      "\u{2028}e\u{301}\n\n👩🏽‍💻\r\n说明\u{85}", "源\r文本\n\n尾行"] {
+      let expected = text.replacingOccurrences(of: "\r\n", with: "\n")
+        .trimmingCharacters(in: .newlines).components(separatedBy: "\n")
+      let rendered = ReplyMarkdown.parse(text).map { part -> String in
+        guard case .line(let line) = part else { preconditionFailure() }
+        return line
+      }
+      precondition(rendered.map { Array($0.utf8) } == expected.map { Array($0.utf8) })
+    }
+    for marker in ["３.", "١)", "①.", "123456789)"] {
+      guard case .list(let item)? = ReplyMarkdown.parse("\t  " + marker + " 项目").first,
+        item.marker == marker, item.text == "项目", item.inset == 51 else { preconditionFailure() }
+    }
+    for (open, close) in [("$$", "$$"), ("\\[", "\\]")] {
+      let body = String(repeating: "x +\n", count: 62) + "y"
+      let input = open + "\n" + body + "\n" + close
+      guard case .formula(let raw)? = ReplyMarkdown.parse("  " + input + "\u{3000}").first,
+        raw.utf8.elementsEqual(input.utf8) else { preconditionFailure() }
+    }
     for literal in [#"$\unknown{a}$"#, #"\(\frac{2}"#, #"$$\sqrt{a$$"#, #"\[x^"#] {
       precondition(ReplyTypography.prose(literal, live: true).string == literal)
     }
@@ -135,6 +182,13 @@ import SwiftUI
   }
 
   static func checkParagraphs() {
+    for n in [0, 1, 255, 256, 257, 4351, 4352, 4353, 8447, 8448] {
+      let prefix = String(repeating: "文", count: n / 3) + String(repeating: "x", count: n % 3)
+      precondition(!ReplyTypography.needsInlineParsing(prefix + "\0🙂"))
+      for marker in "$*_`[~<&\\" {
+        precondition(ReplyTypography.needsInlineParsing(prefix + String(marker) + "🙂"))
+      }
+    }
     let paragraph = "正在回复。" + (0..<(functional ? 128 : 1600)).map { "继续\($0)🙂 " }.joined()
     for input in [paragraph, String(repeating: "正文🙂", count: functional ? 512 : 13_000), " 1234567890. text", "e\u{301}"] {
       for wrapped in [input, "\r\n" + input + "\u{2028}"] {
@@ -250,6 +304,13 @@ import SwiftUI
     try await wait(rewritten, sample)
     let replacement = "更" + sample.dropFirst()
     precondition(rewritten.take(ReplyTypography.plain(replacement), coordinator: .init()) == nil)
+    for suffix in ["", "继续"] {
+      let original = sample + "a\u{340}"
+      let correction = sample + "a\u{300}" + suffix
+      let exact = ParagraphBuffer(item: "combining", width: width)
+      try await wait(exact, original)
+      precondition(exact.take(ReplyTypography.plain(correction), coordinator: .init()) == nil)
+    }
     let resumed = ParagraphBuffer(item: "resumed", width: width)
     try await wait(resumed, sample)
     resumed.prepare(suffix)

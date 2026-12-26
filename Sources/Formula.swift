@@ -27,7 +27,7 @@ enum Formula {
 
   // Scan outside inline code. Treat a closing dollar followed by a digit
   // as the start of another price, e.g. "$5 to $10".
-  static func spans(_ text: String) -> [Span] {
+  static func spans(_ text: String, tableTicks: [Int: String.Index]? = nil) -> [Span] {
     guard text.utf8.count <= 65_536, possible(text) else { return [] }
     var result = [Span]()
     var cursor = text.startIndex
@@ -43,7 +43,14 @@ enum Formula {
           cursor = text.index(after: cursor)
         }
         if width == code { code = 0 }
-        else if code == 0 { code = width }
+        else if code == 0 {
+          // In tables an unmatched run is literal. Use the cell parser's
+          // existing index so a stray tick cannot hide math in later cells.
+          if let tableTicks {
+            guard let close = tableTicks[width], close > i else { continue }
+          }
+          code = width
+        }
         continue
       }
       if code != 0 { continue }
@@ -121,6 +128,8 @@ enum Formula {
     let line = lines[index]
     guard let first = line.utf8.first, first == 36 || first == 92 || first == 32,
       line.utf8.count <= 4096 else { return nil }
+    // Most indented lines are plain text. Avoid allocating a trimmed copy.
+    if first == 32 && !possible(line) { return nil }
     let trimmed = line.trimmingCharacters(in: .whitespaces)
     let end: String
     if trimmed.hasPrefix("$$") { end = "$$" }
@@ -131,11 +140,12 @@ enum Formula {
         hit.range == trimmed.startIndex..<trimmed.endIndex else { return nil }
       return (trimmed, index + 1)
     }
+    let marker = end == "$$" ? UInt8(ascii: "$") : UInt8(ascii: "]")
     var bytes = trimmed.utf8.count
     for i in (index + 1)..<min(index + 66, lines.count) {
       bytes += lines[i].utf8.count + 1
       if bytes > 4096 { break }
-      if lines[i].trimmingCharacters(in: .whitespaces).hasSuffix(end) {
+      if lines[i].utf8.contains(marker), lines[i].trimmingCharacters(in: .whitespaces).hasSuffix(end) {
         let raw = lines[index...i].joined(separator: "\n").trimmingCharacters(in: .whitespaces)
         guard let hit = spans(raw).first, hit.closed, hit.range == raw.startIndex..<raw.endIndex
         else { return nil }

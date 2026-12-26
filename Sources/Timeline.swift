@@ -5,21 +5,51 @@ import SwiftUI
 #endif
 
 @MainActor final class RenderMemo<Value> {
+  // Source spellings that look identical can have different UTF-16 ranges.
+  // Sample bounded bytes for lookup, then check the entire spelling on a
+  // hit. A shared prefix, middle and suffix must never count as equality.
+  private final class Key: NSObject {
+    let text: String
+    private let digest: Int
+    init(_ text: String) {
+      self.text = text
+      var hasher = Hasher()
+      var source = text
+      source.withUTF8 { contents in
+        let bytes = UnsafeRawBufferPointer(contents)
+        hasher.combine(bytes.count)
+        if bytes.count <= 384 {
+          hasher.combine(bytes: bytes)
+        } else {
+          let mid = bytes.count / 2
+          hasher.combine(bytes: .init(rebasing: bytes.prefix(128)))
+          hasher.combine(bytes: .init(rebasing: bytes[(mid - 64)..<(mid + 64)]))
+          hasher.combine(bytes: .init(rebasing: bytes.suffix(128)))
+        }
+      }
+      digest = hasher.finalize()
+    }
+    override var hash: Int { digest }
+    override func isEqual(_ object: Any?) -> Bool {
+      guard let other = object as? Key else { return false }
+      return self === other || SourceText.identical(text, other.text)
+    }
+  }
   private final class Entry: NSObject {
     let value: Value
     init(_ value: Value) { self.value = value }
   }
-  private let entries = NSCache<NSString, Entry>()
+  private let entries = NSCache<Key, Entry>()
   init(count: Int, bytes: Int) {
     entries.countLimit = count
     entries.totalCostLimit = bytes
   }
   subscript(_ key: String) -> Value? {
-    get { entries.object(forKey: key as NSString)?.value }
+    get { entries.object(forKey: Key(key))?.value }
     set {
       if let newValue {
         entries.setObject(
-          Entry(newValue), forKey: key as NSString, cost: max(128, key.utf8.count * 6))
+          Entry(newValue), forKey: Key(key), cost: max(128, key.utf8.count * 6))
       }
     }
   }
@@ -56,8 +86,8 @@ struct HistoryPlaceholder: View {
 private struct TimelineRow {
   enum Content {
     case earlier(Bool, String)
-    case group(RunGroup, Int?, Bool)
-    case reply(Line, Line?, String, Bool, Bool)
+    case group(RunGroup, String?, Bool)
+    case reply(Line, String?, String, Bool, Bool)
     case generated(ViewedImageSource, Attachment?)
     case browserCompletion(String)
     case badge(ReplyState)
@@ -65,6 +95,52 @@ private struct TimelineRow {
   let id: String
   let content: Content
   let estimate: CGFloat
+  // Absence from the full projection's deduplication set can rule a row
+  // out. Presence alone cannot prove its identity after regrouping.
+  var sourceID: String? {
+    switch content {
+    case .reply(let line, _, _, _, _): return line.id
+    case .group(let group, _, _): return group.id
+    case .generated: return id
+    default: return nil
+    }
+  }
+  var isToolSummary: Bool {
+    guard case .group(let group, _, false) = content else { return false }
+    return group.rows.first?.kind == .tool
+  }
+  func containsNestedTool(_ id: String) -> Bool {
+    guard case .group(let group, _, false) = content, group.rows.count > 1,
+      group.rows[0].kind == .tool else { return false }
+    return group.rows.dropFirst().contains { SourceText.identical($0.id, id) }
+  }
+  // Only at a history edge, where durable IDs may survive on just one side.
+  // Keep no message text in an evicted tab's position. Do not fingerprint
+  // temporary rows, attachments or unbounded text on the main thread.
+  func hashReadingEdge(into hash: inout Hasher) -> Bool {
+    let line: Line
+    var text: String
+    switch content {
+    case .group(let group, _, false) where group.rows.count == 1 && group.rows[0].kind == .user:
+      line = group.rows[0]
+      text = line.text
+    case .reply(let source, _, let piece, _, false):
+      line = source
+      text = piece
+    default: return false
+    }
+    guard !text.isEmpty, text.utf8.count <= 16_384, line.photos.isEmpty, line.id.utf8.count <= 1024,
+      let slash = line.id.firstIndex(of: "/"), slash != line.id.startIndex else { return false }
+    hash.combine(line.id[..<slash])
+    hash.combine(line.kind == .user)
+    // Require byte-identical content. Hashing String directly normalizes
+    // combining sequences and can stall a tab switch on a long row.
+    text.withUTF8 { bytes in
+      hash.combine(bytes.count)
+      hash.combine(bytes: UnsafeRawBufferPointer(bytes))
+    }
+    return true
+  }
   var copyMargin: CGFloat {
     if case .reply = content, id.hasSuffix("/0") { return 23 }
     if case .group(let group, _, _) = content, group.userIndex != nil { return 23 }
@@ -83,16 +159,18 @@ private struct TimelineRow {
   // view, text selection, disclosure state and parsed body.
   func matches(_ other: Self) -> Bool {
     switch (content, other.content) {
-    case (.earlier(let a, let b), .earlier(let c, let d)): return a == c && b == d
+    case (.earlier(let a, let b), .earlier(let c, let d)): return a == c && SourceText.identical(b, d)
     case (.browserCompletion(let a), .browserCompletion(let b)): return a == b
     case (.generated(let a, let b), .generated(let c, let d)): return a == c && b?.id == d?.id
     case (.badge(let a), .badge(let b)): return a == b
     case (.reply(let a, let q, let b, let c, let d), .reply(let x, let r, let y, let z, let w)):
-      return b == y && c == z && d == w && (!c || (a.text == x.text && q?.id == r?.id))
+      return c == z && d == w && q == r && SourceText.identical(b, y)
+        && (!c || SourceText.identical(a.text, x.text))
     case (.group(let a, let b, let c), .group(let x, let y, let z)):
       return b == y && c == z && a.live == x.live && a.rows.count == x.rows.count
         && zip(a.rows, x.rows).allSatisfy { l, r in
-          l.id == r.id && l.activity == r.activity && l.text == r.text && l.label == r.label
+          l.id == r.id && l.activity == r.activity && l.label == r.label
+            && SourceText.identical(l.text, r.text)
             && l.photos.map(\.id) == r.photos.map(\.id)
         }
     default: return false
@@ -123,13 +201,13 @@ private struct RowContent: View {
       #else
         EmptyView()
       #endif
-    case .group(let group, let duration, let arriving):
+    case .group(let group, let durationTurn, let arriving):
       if let first = group.rows.first, first.kind == .user {
         OutgoingBubble(row: first, arriving: arriving)
-          .modifier(MessageTools(row: first, question: nil, chat: chat, sideCopy: true))
+          .modifier(MessageTools(row: first, questionID: nil, chat: chat, sideCopy: true))
       } else {
         WorkSummary(
-          group: group, duration: duration, project: chat.cwd, memory: Timeline.memory(chat.id))
+          group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id))
       }
     case .reply(let line, let question, let text, let final, let streaming):
       RichReply(text: text, project: chat.cwd, streaming: streaming, columnWidth: width,
@@ -137,11 +215,12 @@ private struct RowContent: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(
           MessageTools(
-            row: line, question: question, chat: chat, finalBlock: final,
+            row: line, questionID: question, chat: chat, finalBlock: final,
             sideCopy: row.copyMargin > 0))
     case .generated(let source, let embedded):
-      ViewedImage(source: source, project: (source.path as NSString).deletingLastPathComponent,
-        outputWidth: min(width, 480), embedded: embedded).id(source)
+      let project = (source.path as NSString).deletingLastPathComponent
+      ViewedImage(source: source, project: project, outputWidth: min(width, 480), embedded: embedded)
+        .id(source.key(project, embeddedID: embedded?.id))
     case .browserCompletion(let title):
       HStack(spacing: 7) {
         Image(systemName: "macwindow").accessibilityHidden(true)
@@ -173,6 +252,35 @@ private final class PageCanvas: NSView {
   struct Anchor {
     let id: String
     let offset: CGFloat
+    // Row order usually survives remeasurement, streaming and tab eviction.
+    // Never persist this hint. A prepend or correction can invalidate it.
+    var indexHint: Int? = nil
+    // Paging older turns usually leaves the suffix unchanged.
+    var distanceFromEnd = 0
+    // A replacement can start or end at the reader, not just straddle it.
+    static let replacementLimit = 5
+    var edgeCount = 0
+    var opening: Int? = nil
+    var ending: Int? = nil
+    // In-memory hints belong to one tab. Never serialize adjacent messages.
+    struct Neighbor {
+      let id: String
+      let offset: CGFloat
+      let indexHint: Int
+      let distanceFromEnd: Int
+      let visible: Bool
+      let sourceID: String?
+    }
+    typealias Match = (index: Int, item: Neighbor)
+    var owner: UUID? = nil
+    // A clamped disk restore must revalidate its original store entry on
+    // another mount. Never treat it as an independent in-memory position.
+    var bookmarkKey: String? = nil
+    // Only populated for a potential replacement, eviction or clipped preview.
+    var sourceID: String? = nil
+    var wasTool = false
+    var promptID: String? = nil
+    var neighbors: [Neighbor] = []
   }
   private final class Mounted {
     var row: TimelineRow
@@ -188,7 +296,15 @@ private final class PageCanvas: NSView {
   }
   #if SCROLL_TEST
     private var probe = ScrollProbe()
+    private(set) var fullOffsetPasses = 0
+    var afterSearchScan: (@MainActor () -> Void)?
     var cachedSliceCount: Int { slices.count }
+    var cachedHeightIDs: Set<String> { Set(heights.keys) }
+    var hasQueuedOlder: Bool { queuedOlder != nil }
+    var projectedPager: (loading: Bool, error: String)? {
+      guard case .earlier(let loading, let error)? = rows.first?.content else { return nil }
+      return (loading, error)
+    }
     var boundReturnControl: ReturnControl? { latestState?.returnControl }
     var scrollMisses: Int { probe.scrollMisses }
     var scrollMounts: Int { probe.scrollMounts }
@@ -203,6 +319,10 @@ private final class PageCanvas: NSView {
       return host
     }
     func resetScrollProbe() { probe = ScrollProbe() }
+    var probeCursor: ScrollProbe.Cursor { probe.cursor }
+    func reportReturnProbe(from start: ScrollProbe.Cursor, to end: ScrollProbe.Cursor) {
+      probe.reportReturn(from: start, to: end)
+    }
     func reportScrollProbe() {
       probe.report()
       precondition(probe.discarded == 0, "prefetched a row outside the retained range")
@@ -220,27 +340,46 @@ private final class PageCanvas: NSView {
   #endif
   private let canvas = PageCanvas()
   private var rows = [TimelineRow]()
+  private var revealingTail = false
   private var tail: (index: Int, part: Int)?
   // Projection immediately before the final contiguous run of tools.
   private struct ToolPrefix {
-    let input: Int
+    var input: Int
     var output: Int
-    let live: Bool
+    var live: Bool
     let timed: Bool
     let turn: String
-    let question: Line?
+    let questionID: String?
   }
   private var toolPrefix: ToolPrefix?
+  private var projectedUsers: Int?
+  private var landingIndex: Int?
+  // If a command keeps producing output after the reply starts, retain
+  // the boundary *before* that run as well as the one after the reply.
+  private var toolsBeforeTail: ToolPrefix?
   private(set) var toolUpdates = 0
   private var firstResized = Int.max
   private var lastResized = -1
   private(set) var incrementalUpdates = 0
   #if STREAM_TEST
     private(set) var prependUpdates = 0
+    private(set) var settledReplies = 0
+    private(set) var insertedReplies = 0
+    private(set) var batchedPrompts = 0
+    private(set) var overlappingUpdates = 0
+    private(set) var revisedReplies = 0
+    private(set) var earlierOutputUpdates = 0
+    func mountedTime(_ id: String) -> (NSView, TurnTime)? {
+      guard let entry = mounted[id], case .group(_, let turn?, _) = entry.row.content else { return nil }
+      return (entry.view, TurnTime(chat: chat, turn: turn))
+    }
     func matchesProjection(_ other: FeedScroll) -> Bool {
       rows.count == other.rows.count && zip(rows, other.rows).allSatisfy { a, b in
         a.id == b.id && a.matches(b)
       }
+    }
+    func projectedOffset(for id: String) -> CGFloat? {
+      rows.firstIndex { $0.id == id }.map { offsets[$0] }
     }
     func renderedText(for id: String) -> String {
       rows.compactMap { row -> String? in
@@ -281,6 +420,8 @@ private final class PageCanvas: NSView {
   #if STREAM_TEST
     private(set) var layoutPasses = 0
     private(set) var mergesDuringCommit = 0
+    private(set) var preparationRequests = 0
+    var hasPreparedParagraph: Bool { paragraphBuffer != nil }
     var tailTop: CGFloat? { tail.map { offsets[$0.index] } }
   #endif
   private var preparing: Task<Void, Never>?
@@ -301,14 +442,21 @@ private final class PageCanvas: NSView {
   private var currentPhase: ReplyState = .idle
   private var preview: String?
   private var arriving: Int?
-  private var pageState = ""
-  private var pageCursor = ""
   private(set) var footer: CGFloat = 0
   private var jumping: Int?
   private var report: ((Bool) -> Void)?
   private var pinned = true
   private var saved: Anchor?
+  private var memoryPreview: Anchor?
+  // One lookup for the current projection, including a miss. Always
+  // reapply the current readable bounds to the original screen offset.
+  private var previewLookup: (id: String, owner: UUID?, index: Int?, matches: [Anchor.Match])?
+  fileprivate var remembered: Anchor? {
+    if let mark = restorePosition { return mark.owner == chat.id ? mark : nil }
+    return memoryPreview ?? preservingVisibleRows(reading, footer: footer)
+  }
   private var restorePosition: Anchor?
+  private var queuedOlder: (session: String, cursor: String)?
   private var seek: Task<Void, Never>?
   private var locateRequest: Timeline.FindRequest?
   private var scannedPages = Set<String>()
@@ -322,15 +470,45 @@ private final class PageCanvas: NSView {
   private func persistReading() {
     #if !LEGACY_BOOKMARKS
       guard let store = chat.readingStore, !chat.ended, let key = storageKey else { return }
-      store.set(reading.map { ReadingStore.Position(row: $0.id, offset: $0.offset) }, for: key)
+      let mark = reading
+      #if !LEGACY_PROMPT
+        if let mark, let user = mark.promptID {
+          let local = !user.contains("/") || chat.promptReceipt?.surrogate == user
+          store.set(.init(row: "m/" + user, offset: mark.offset), for: key, provisional: local)
+          return
+        }
+      #endif
+      store.set(mark.map { .init(row: $0.id, offset: $0.offset) }, for: key)
     #endif
   }
 
+  #if !LEGACY_BOOKMARKS
+    private func canRepair(_ mark: Anchor) -> Bool {
+      guard let key = storageKey, let store = chat.readingStore else { return false }
+      #if LEGACY_PROMPT
+        let old = store.position(key)
+        let row = mark.id
+      #else
+        let old = store.position(key, includingProvisional: true)
+        let row = mark.promptID.map { "m/" + $0 } ?? mark.id
+      #endif
+      return old?.row == row && old?.offset == mark.offset
+    }
+    private func currentBookmark(_ mark: Anchor) -> Bool {
+      guard let key = storageKey, mark.bookmarkKey == key, let stored = chat.readingStore?.position(key)
+      else { return false }
+      return stored.row == mark.id && stored.offset == mark.offset
+    }
+  #endif
+
   private func cancelSeek() {
+    queuedOlder = nil
     seek?.cancel()
     seek = nil
     scannedPages.removeAll()
     checkedPreview = nil
+    memoryPreview = nil
+    previewLookup = nil
     restorePosition = nil
     locateRequest = nil
   }
@@ -341,10 +519,21 @@ private final class PageCanvas: NSView {
     startSeek()
   }
 
+  // A preview or a transient connection state cannot establish that a
+  // bookmark is missing. Resume on the next presentation, without polling.
+  private var waitingForHistory: Bool {
+    #if LEGACY_CORE
+      return false
+    #else
+      return restorePosition != nil &&
+        (!chat.ready || !chat.historyReady || chat.loadingOlder || chat.running || !chat.olderError.isEmpty)
+    #endif
+  }
+
   // Load earlier pages only while the owning conversation is visible. A
   // scroll, explicit return, hidden page or newer request wins immediately.
   private func startSeek() {
-    guard (restorePosition != nil || locateRequest != nil), seek == nil, !chat.ended,
+    guard (restorePosition != nil || locateRequest != nil), !waitingForHistory, seek == nil, !chat.ended,
       window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil,
       viewport.width > 0, viewport.height > 0 else { return }
     // During connection, the preview can be projected before the canonical
@@ -366,38 +555,108 @@ private final class PageCanvas: NSView {
       !Task.isCancelled && !chat.ended && chat.sessionID == sid && window != nil
         && !isHiddenOrHasHiddenAncestor && latestState != nil
     }
-    var nearest: String?
-    var prior: (first: String, count: Int)?
+    var searchRevision: Int {
+      #if LEGACY_CORE
+        return stamp
+      #else
+        return chat.revision
+      #endif
+    }
+    var nearest: (id: String, byte: Int, hint: Int)?
+    var prior: (first: String, count: Int, revision: Int)?
+    var restarts = 0
+    var recheckLast = false
     while current() {
+      guard !waitingForHistory else { return }
       #if !LEGACY_BOOKMARKS
-        if let mark = restorePosition, let key = storageKey,
-          chat.readingStore?.position(key)?.row != mark.id { restorePosition = nil }
+        if let mark = restorePosition, !currentBookmark(mark) { restorePosition = nil }
       #endif
       guard restorePosition != nil || locateRequest != nil else { return }
       if let request = locateRequest {
         let locator = request.locator
         // Older pages prepend messages. Avoid a quadratic rescan of every
         // loaded page; on a replacement or changed boundary search it all.
+        let revision = searchRevision
         var lines = chat.lines[...]
-        if let prior, lines.count >= prior.count, lines[lines.count - prior.count].id == prior.first {
+        if recheckLast {
+          recheckLast = false
+          lines = lines.suffix(1)
+        } else if let prior, prior.revision == revision, lines.count >= prior.count,
+          lines[lines.count - prior.count].id == prior.first {
           lines = lines.prefix(lines.count - prior.count)
+        } else {
+          nearest = nil
         }
-        prior = chat.lines.first.map { ($0.id, chat.lines.count) }
-        let scan = Task.detached(priority: .userInitiated) { [lines] () -> (String?, Bool) in
-          var fallback: String?
-          for line in lines.reversed() where line.kind != .tool {
-            if Task.isCancelled { return (nil, false) }
-            guard let hit = locator.match(line.text) else { continue }
-            if hit.preferred { return (line.id, true) }
-            if fallback == nil { fallback = line.id }
+        prior = chat.lines.first.map { ($0.id, chat.lines.count, revision) }
+        let scan = Task.detached(priority: .userInitiated) { [lines] () -> (index: Int?, preferredRange: NSRange?, byte: Int) in
+          var fallback: (Int?, NSRange?, Int) = (nil, nil, 0)
+          for i in lines.indices.reversed() {
+            if Task.isCancelled { return (nil, nil, 0) }
+            guard lines[i].kind != .tool, let hit = locator.match(lines[i].text),
+              hit.preferred || fallback.0 == nil else { continue }
+            // The excerpt or the query can cross a Markdown boundary.
+            // Keep the position in the unsplit message, not just its ID.
+            let text = lines[i].text
+            let start = String.Index(utf16Offset: hit.range.location, in: text)
+            let offset = text.utf8.distance(from: text.startIndex, to: start)
+            if hit.preferred { return (i, hit.range, offset) }
+            fallback = (i, nil, offset)
           }
-          return (fallback, false)
+          return fallback
         }
         let match = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        #if SCROLL_TEST
+          let change = afterSearchScan
+          afterSearchScan = nil
+          change?()
+        #endif
         guard current() else { return }
-        if let id = match.0 {
-          if match.1, reveal(id, using: locator) { return }
-          if nearest == nil { nearest = id }
+        let id = match.index.map { lines[$0].id }
+        func show(_ id: String, at i: Int, appended: String? = nil) -> Bool {
+          let verified = match.preferredRange.map { (appended ?? lines[i].text, $0) }
+          return reveal(id, using: locator, byte: match.byte, hint: i, verified: verified)
+        }
+        if revision != searchRevision {
+          // A preview or a same-ID answer may have changed while scanning.
+          // Appends preserve earlier byte positions unless the previous
+          // end now falls inside a grapheme. Recheck that case off main.
+          #if !LEGACY_CORE && !LEGACY_STREAM
+            if let i = match.index, let id, match.preferredRange != nil || chat.running || chat.earlier.isEmpty,
+              let last = chat.lines.last, chat.textAppends.accepts(last.id, since: revision) {
+              let bytes = last.text.utf8
+              if last.id != id || bytes.index(bytes.startIndex, offsetBy: lines[i].text.utf8.count,
+                limitedBy: bytes.endIndex)?.samePosition(in: last.text) != nil {
+                // An append can complete a better excerpt. Give a fallback
+                // one fresh read, narrowing it to the changed answer if
+                // the earlier literal is known to survive in that answer.
+                if match.preferredRange == nil && restarts == 0 {
+                  recheckLast = last.id == id
+                  nearest = nil
+                  prior = nil
+                  restarts += 1
+                  continue
+                }
+                // This prefix survived the append. The mounted text may
+                // already include the suffix when we verify its runs.
+                if show(id, at: i, appended: last.id == id ? last.text : nil) { return }
+              }
+            }
+          #endif
+          // An unrelated tool can keep updating during every scan. Accept
+          // an unchanged live hit only after checking its source at the hint.
+          if chat.running, let i = match.index, let id, chat.lines.indices.contains(i),
+            chat.lines[i].kind == lines[i].kind, SourceText.identical(chat.lines[i].id, id),
+            SourceText.identical(chat.lines[i].text, lines[i].text),
+            show(id, at: i) { return }
+          nearest = nil
+          prior = nil
+          guard restarts < 2 else { break }
+          restarts += 1
+          continue
+        }
+        if let i = match.index, let id {
+          if match.preferredRange != nil, show(id, at: i) { return }
+          if nearest == nil { nearest = (id, match.byte, i) }
         }
       }
       #if !LEGACY_CORE
@@ -409,54 +668,121 @@ private final class PageCanvas: NSView {
         }
         let cursor = chat.earlier
         guard !cursor.isEmpty, chat.codex, chat.historyReady, !chat.running, chat.olderError.isEmpty,
-          scannedPages.count < 64, scannedPages.insert(cursor).inserted else { break }
-        await chat.older()
+          scannedPages.count < 64, !scannedPages.contains(cursor) else { break }
+        #if LEGACY_REPLY_BATCH
+          // Older live hosts returned Void. Keep an explicit Bool when
+          // available, otherwise require the cursor to have progressed.
+          let outcome = await chat.older() as Any
+          let accepted = outcome as? Bool ?? (chat.ready && chat.olderError.isEmpty && chat.earlier != cursor)
+        #else
+          let accepted = await chat.older()
+        #endif
         guard current() else { return }
-        guard chat.earlier != cursor else { break }
+        guard accepted else {
+          // Leave the cursor eligible for a later snapshot, never spin here.
+          if restorePosition != nil { return }
+          if let previous = prior, previous.revision != searchRevision {
+            nearest = nil
+            prior = nil
+            if restarts < 2 && chat.ready && chat.olderError.isEmpty {
+              restarts += 1
+              continue
+            }
+          }
+          break
+        }
+        // Only the page we just accepted may extend the already scanned
+        // suffix. A later edit, even with the same IDs, requires a new scan.
+        if let previous = prior, searchRevision == previous.revision &+ 1,
+          chat.lines.count > previous.count {
+          prior?.revision = searchRevision
+        }
+        scannedPages.insert(cursor)
         submit(.content)
+        guard chat.earlier != cursor else { break }
         await Task.yield()
       #else
         break
       #endif
     }
-    guard current() else { return }
-    if let nearest, let request = locateRequest, reveal(nearest, using: request.locator) { return }
+    guard current(), !waitingForHistory else { return }
+    if let nearest, let request = locateRequest,
+      reveal(nearest.id, using: request.locator, byte: nearest.byte, hint: nearest.hint) { return }
     let failed = locateRequest?.failed
     #if !LEGACY_BOOKMARKS && !LEGACY_CORE
-      if restorePosition != nil, chat.ready && chat.earlier.isEmpty, let key = storageKey {
+      if let mark = restorePosition, currentBookmark(mark), chat.ready && chat.earlier.isEmpty,
+        let key = storageKey {
         chat.readingStore?.set(nil, for: key)
       }
     #endif
     cancelSeek()
     failed?()
   }
-  private func reveal(_ match: String, using locator: TranscriptLocator) -> Bool {
+  private func reveal(_ match: String, using locator: TranscriptLocator, byte: Int, hint: Int,
+    verified: (text: String, range: NSRange)? = nil) -> Bool {
+    // A search can target a Markdown piece added while the reader was
+    // above the stream. Catch up only for a hit in that last message.
+    #if !LEGACY_CORE
+      let scanned = chat.revision
+    #endif
+    revealingTail = chat.lines.last?.id == match
     submit(.content)
-    var chosen: String?
-    for row in rows {
-      switch row.content {
-      case .reply(let line, _, let piece, _, _) where line.id == match:
-        guard let hit = locator.match(piece) else { continue }
-        if chosen == nil || hit.preferred { chosen = row.id }
-        if !hit.preferred { continue }
-      case .group(let group, _, _) where group.id == match: chosen = row.id
-      case .browserCompletion where row.id == "ui/" + match: chosen = row.id
-      default: continue
+    revealingTail = false
+    let parts = slices[match]?.pieces
+    var piece = 0, remaining = byte
+    if let parts, parts.count > 1 {
+      for part in parts.dropLast() {
+        if remaining < part.utf8.count { break }
+        remaining -= part.utf8.count
+        piece += 1
       }
-      break
     }
-    guard let id = chosen ?? rows.first(where: { $0.id == "a/" + match + "/0" })?.id else { return false }
+    let reply = "a/\(match)/\(piece)"
+    func matches(_ i: Int) -> Bool {
+      switch rows[i].content {
+      case .reply(let line, _, _, _, _): return line.id == match && rows[i].id == reply
+      case .group(let group, _, _): return group.id == match
+      case .browserCompletion: return rows[i].id == "ui/" + match
+      default: return false
+      }
+    }
+    // A raw index is only a hint. The pager, tool groups, generated
+    // images and preceding Markdown pieces can all move the projected row.
+    let fromEnd = rows.count - (chat.lines.count - hint)
+    let index: Int
+    if rows.indices.contains(hint), matches(hint) { index = hint }
+    else if rows.indices.contains(fromEnd), matches(fromEnd) { index = fromEnd }
+    else if let found = rows.indices.first(where: matches) { index = found }
+    else { return false }
+    let id = rows[index].id
+    // The detached hit was checked against this revision before reveal.
+    // Only translate within the same published projection. A synchronous
+    // layout callback can replace it before we reach the mounted view.
+    var projected = false
+    #if !LEGACY_CORE
+      if let parts, parts.count > 1, verified != nil, stamp == scanned, !committing,
+        case .reply(let line, _, _, _, _) = rows[index].content {
+        projected = SourceText.identical(line.id, match)
+      }
+    #endif
     locateRequest = nil
     scannedPages.removeAll()
     pinned = false
-    saved = Anchor(id: id, offset: -84)
+    saved = Anchor(id: id, offset: -84, indexHint: index)
     (superview as? FeedContainer)?.accessory.dismiss()
     submit(.viewport)
     // A single Markdown piece can be thousands of lines tall. Refine the
     // vertical offset from TextKit without changing selection or first responder.
     if let host = mounted[id]?.view, host.frame.height > viewport.height - footer - 84 {
       host.layoutSubtreeIfNeeded()
-      if let hit = glyphY(in: host, using: locator),
+      let local: (text: String, range: NSRange)?
+      if let verified, let parts, parts.count > 1 {
+        #if !LEGACY_CORE
+          projected = projected && stamp == scanned && chat.revision == scanned
+        #endif
+        local = projected ? pieceMatch(parts[piece], byte: remaining, length: verified.range.length) : nil
+      } else { local = verified }
+      if let hit = glyphY(in: host, using: locator, verified: local),
         hit > y + viewport.height - footer - 32 || hit < y + 62 {
         saved = Anchor(id: id, offset: hit - host.frame.minY - 100)
         submit(.viewport)
@@ -467,18 +793,173 @@ private final class PageCanvas: NSView {
     return true
   }
 
-  private func glyphY(in node: NSView, using locator: TranscriptLocator) -> CGFloat? {
-    if let text = node as? SelectionView, let manager = text.layoutManager,
-      let container = text.textContainer, let hit = locator.match(text.string) {
-      let glyphs = manager.glyphRange(forCharacterRange: hit.range, actualCharacterRange: nil)
+  private func glyphY(in node: NSView, using locator: TranscriptLocator,
+    verified: (text: String, range: NSRange)?) -> CGFloat? {
+    func position(_ text: SelectionView, _ range: NSRange) -> CGFloat? {
+      guard let manager = text.layoutManager, let container = text.textContainer else { return nil }
+      let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
       let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
         .offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
-      if !rect.isEmpty { return text.convert(rect, to: canvas).minY }
+      return rect.isEmpty ? nil : text.convert(rect, to: canvas).minY
     }
-    for child in node.subviews where !child.isHidden {
-      if let hit = glyphY(in: child, using: locator) { return hit }
+
+    // One piece can contain many independent paragraphs, lists and fences.
+    // Keep the first usable literal only until an excerpt actually matches.
+    var fallback: CGFloat?
+    var runs = 0
+    func visit(_ view: NSView) -> CGFloat? {
+      if let text = view as? SelectionView {
+        runs += 1
+        let value = text.string
+        if let verified, sameRun(value, as: verified.text) {
+          // The detached scan used this exact encoding. Never transfer
+          // offsets to stripped Markdown, slices or another spelling.
+          if let y = position(text, verified.range) { return y }
+        } else if text.isCode, let verified, let local = fencedRange(value, from: verified) {
+          if let y = position(text, local) { return y }
+        } else if let hit = locator.match(value) {
+          if hit.preferred {
+            if let y = position(text, hit.range) { return y }
+          } else if fallback == nil {
+            fallback = position(text, hit.range)
+          }
+        }
+      }
+      for child in view.subviews where !child.isHidden {
+        if let y = visit(child) { return y }
+      }
+      return nil
     }
-    return nil
+    if let y = visit(node) { return y }
+    guard runs > 1, fallback != nil, let verified else { return fallback }
+
+    // An excerpt can straddle two plain lines. Only use the original
+    // range when the entire visible run sequence matches, with just CR
+    // and LF separators removed. Any transformation keeps the fallback.
+    let raw = verified.text as NSString
+    var offset = 0
+    var target: (SelectionView, NSRange)?
+    func skipBreaks() {
+      while offset < raw.length {
+        let c = raw.character(at: offset)
+        if c != 10 && c != 13 { break }
+        offset += 1
+      }
+    }
+    func align(_ view: NSView) -> Bool {
+      if let text = view as? SelectionView {
+        let start = offset
+        skipBreaks()
+        let value = text.string
+        let length = (value as NSString).length
+        guard (start == 0 || start != offset), length <= raw.length - offset,
+          raw.compare(value, options: .literal, range: NSRange(location: offset, length: length))
+            == .orderedSame else { return false }
+        if verified.range.location >= offset, NSMaxRange(verified.range) <= offset + length {
+          target = (text, NSRange(location: verified.range.location - offset, length: verified.range.length))
+        }
+        offset += length
+      }
+      for child in view.subviews where !child.isHidden {
+        if !align(child) { return false }
+      }
+      return true
+    }
+    guard align(node), let (text, range) = target else { return fallback }
+    skipBreaks()
+    return offset == raw.length ? position(text, range) ?? fallback : fallback
+  }
+
+  // The scan covers the whole reply, but a tall host renders one piece.
+  // A query crossing the end of the piece cannot use its local range.
+  private func pieceMatch(_ part: String, byte: Int, length: Int) -> (text: String, range: NSRange)? {
+    let bytes = part.utf8
+    guard byte >= 0, byte < bytes.count, length > 0,
+      let hit = bytes.index(bytes.startIndex, offsetBy: byte).samePosition(in: part.unicodeScalars)
+    else { return nil }
+    let offset = hit.utf16Offset(in: part)
+    guard offset <= part.utf16.count - length else { return nil }
+    return (part, NSRange(location: offset, length: length))
+  }
+
+  private func sameRun(_ value: String, as raw: String) -> Bool {
+    if raw.isContiguousUTF8, value.isContiguousUTF8 {
+      return SourceText.identical(value, raw)
+    }
+    return value.utf16.count == raw.utf16.count && sameUnits(value, in: raw, at: 0)
+  }
+
+  // A bridged text storage may not expose contiguous UTF-8. Compare its
+  // original UTF-16 units in fixed space, without normalizing or copying a
+  // whole long reply to a second encoding on the main actor.
+  private func sameUnits(_ value: String, in source: String, at start: Int) -> Bool {
+    let raw = source as NSString, run = value as NSString
+    let length = run.length
+    guard start >= 0, length <= raw.length - start else { return false }
+    let capacity = 1024
+    return withUnsafeTemporaryAllocation(of: UInt16.self, capacity: capacity * 2) { buffer in
+      guard let a = buffer.baseAddress else { return false }
+      let b = a + capacity
+      // Stream corrections often change only the end of an otherwise
+      // identical reply. Check both ends before traversing the middle.
+      var first = 0, end = length, fromStart = true
+      while first < end {
+        let n = min(capacity, end - first)
+        let i = fromStart ? first : end - n
+        raw.getCharacters(a, range: NSRange(location: start + i, length: n))
+        run.getCharacters(b, range: NSRange(location: i, length: n))
+        if memcmp(a, b, n * MemoryLayout<UInt16>.stride) != 0 { return false }
+        if fromStart { first += n } else { end -= n }
+        fromStart.toggle()
+      }
+      return true
+    }
+  }
+
+  // Reuse a verified message range only for a single matching code body.
+  // Inspect a bounded opening and closing wrapper, never parse the entire
+  // Markdown document or search for another occurrence of the same code.
+  private func fencedRange(_ value: String, from verified: (text: String, range: NSRange)) -> NSRange? {
+    #if LEGACY_FENCE_BOUNDARY
+      return nil
+    #else
+      let source = verified.text
+      let length = value.utf16.count
+      let extra = source.utf16.count - length
+      guard length > 0, (4...1024).contains(extra) else { return nil }
+      let prefix = String(decoding: source.utf16.prefix(extra), as: UTF16.self)
+      guard let first = prefix.firstIndex(where: \.isNewline) else { return nil }
+      var fence = ReplyFence()
+      guard fence.consume(prefix[..<first]) != nil, fence.open else { return nil }
+      let header = prefix[...first]
+      let start = header.utf16.count
+      guard verified.range.location >= start, NSMaxRange(verified.range) <= start + length else { return nil }
+      let suffix = String(decoding: source.utf16.suffix(extra - start), as: UTF16.self)
+      if !suffix.isEmpty {
+        guard suffix.first?.isNewline == true else { return nil }
+        let rest = suffix.dropFirst()
+        if !rest.isEmpty {
+          let end = rest.firstIndex(where: \.isNewline) ?? rest.endIndex
+          guard fence.consume(rest[..<end]) != nil, !fence.open,
+            rest[end...].allSatisfy(\.isNewline) else { return nil }
+        }
+      }
+      if source.isContiguousUTF8, value.isContiguousUTF8 {
+        let skip = header.utf8.count
+        guard source.utf8.count == skip + value.utf8.count + suffix.utf8.count else { return nil }
+        var raw = source, body = value
+        let same = raw.withUTF8 { bytes in
+          body.withUTF8 { rendered in
+            guard let a = bytes.baseAddress, let b = rendered.baseAddress else { return false }
+            return memcmp(a + skip, b, rendered.count) == 0
+          }
+        }
+        guard same else { return nil }
+      } else if !sameUnits(value, in: source, at: start) {
+        return nil
+      }
+      return NSRange(location: verified.range.location - start, length: verified.range.length)
+    #endif
   }
 
   let chat: Chat
@@ -490,18 +971,23 @@ private final class PageCanvas: NSView {
   var y: CGFloat { contentView.bounds.minY }
   init(_ chat: Chat, saved: Anchor?) {
     self.chat = chat
-    self.saved = saved
+    self.saved = saved?.owner == chat.id && saved?.bookmarkKey == nil ? saved : nil
     let memo = Timeline.memory(chat.id)
     if memo.width > 0 {
       width = memo.width
       heights = memo.heights
     }
-    pinned = saved == nil
+    pinned = self.saved == nil
     super.init(frame: .zero)
     identifier = NSUserInterfaceItemIdentifier("Tandem.Transcript")
     #if !LEGACY_BOOKMARKS
-      if saved == nil, let key = storageKey, let position = chat.readingStore?.position(key) {
-        restorePosition = Anchor(id: position.row, offset: position.offset)
+      if self.saved == nil, let key = storageKey, let position = chat.readingStore?.position(key) {
+        if let saved, saved.owner == chat.id, saved.bookmarkKey == key,
+          saved.id == position.row, saved.offset == position.offset {
+          restorePosition = saved
+        } else {
+          restorePosition = Anchor(id: position.row, offset: position.offset, bookmarkKey: key)
+        }
       }
     #endif
     drawsBackground = false
@@ -556,11 +1042,12 @@ private final class PageCanvas: NSView {
     spares.updateValue(host, forKey: kind)?.removeFromSuperview()
   }
   private func releasePresentation() {
+    queuedOlder = nil
     returnMomentum = ReturnMomentum()
     seek?.cancel()
     seek = nil
     locateRequest = nil
-    scannedPages.removeAll()
+    if restorePosition == nil { scannedPages.removeAll() }
     discardParagraph()
     discardSpares()
     #if !LEGACY_FRAME
@@ -641,8 +1128,8 @@ private final class PageCanvas: NSView {
         guard
           stamp != chat.revision || currentPhase != phase || preview != pending?.row.id
             || jumping != state.jump || arriving != state.arriving
-            || footer != state.footer
-            || pageState != chat.earlier + (chat.loadingOlder ? "*" : "") + chat.olderError
+            || footer != state.footer || settlingPreview
+            || !samePager
         else {
           if ready.isEmpty && !rows.isEmpty { submit(.viewport) }
           return
@@ -723,10 +1210,33 @@ private final class PageCanvas: NSView {
   }
 
   private var shouldDeferTail: Bool {
-    guard let tail, offsets.indices.contains(tail.index), viewport.height > 0 else { return false }
+    guard !revealingTail, let tail, offsets.indices.contains(tail.index), viewport.height > 0 else { return false }
     return StreamViewport.shouldDefer(
       distanceBelow: offsets[tail.index] - (y + contentView.bounds.height),
       following: pinned, deferred: deferredThrough != nil)
+  }
+
+  // A canonical page can match the preview byte for byte. The caller
+  // then sets historyReady without publishing another line revision.
+  private var settlingPreview: Bool {
+    #if LEGACY_CORE
+      false
+    #else
+      (memoryPreview != nil || restorePosition?.indexHint != nil) && chat.historyReady
+    #endif
+  }
+
+  // The button requests the current cursor from Chat when clicked.
+  // An empty page can advance that opaque token without changing a row.
+  // Check what is actually displayed, including the retry tooltip.
+  private var samePager: Bool {
+    #if LEGACY_CORE
+      return true
+    #else
+      guard !rows.isEmpty, rows[0].id == "earlier" else { return chat.earlier.isEmpty }
+      guard !chat.earlier.isEmpty, case .earlier(let loading, let error) = rows[0].content else { return false }
+      return loading == chat.loadingOlder && SourceText.identical(error, chat.olderError)
+    #endif
   }
 
   private func project(_ state: Timeline) {
@@ -735,113 +1245,319 @@ private final class PageCanvas: NSView {
     jumping = state.jump
     if jump { pinToLatest() }
     if resuming || jump { self.notify() }
+    let previousFooter = footer
     let insetChanged = footer != state.footer
+    // Capture the old readable area before a simultaneous draft resize
+    // and transcript edit. A collapsing composer can expose new rows.
+    let beforeInset = insetChanged ? reading : nil
     if insetChanged {
       total += state.footer - footer
       footer = state.footer
     }
     #if LEGACY_CORE
       let version = stamp &+ 1
-      let page = ""
     #else
       let version = chat.revision
-      let page = chat.earlier + (chat.loadingOlder ? "*" : "") + chat.olderError
+    #endif
+    var pagerCurrent = samePager
+    #if !LEGACY_CORE
+      // A visible pager has the same ID and height in every state. Update
+      // it before deciding whether to defer or patch concurrent output.
+      // Adding or removing the row still requires structural projection.
+      if !pagerCurrent, !chat.earlier.isEmpty, !rows.isEmpty, rows[0].id == "earlier" {
+        invalidate(anchor: beforeInset ?? reading)
+        rows[0] = earlierRow()
+        ready = 0..<0
+        pagerCurrent = true
+      }
     #endif
     guard
       stamp != version || currentPhase != state.phase || preview != state.pending?.row.id
-        || arriving != state.arriving || pageState != page
+        || arriving != state.arriving || !pagerCurrent
     else {
-      if jump || resuming || insetChanged { invalidate(anchor: reading) }
+      if jump || resuming || insetChanged || settlingPreview { invalidate(anchor: beforeInset ?? reading) }
       return
     }
     #if !LEGACY_STREAM && !LEGACY_CORE
-      if let buffer = paragraphBuffer, buffer.item != chat.lines.last?.id { discardParagraph() }
+      // A server replacement can keep the item ID but shorten the text.
+      // Its new suffix must not inherit the previous byte watermark.
+      if let buffer = paragraphBuffer, buffer.item != chat.lines.last?.id ||
+        !chat.textAppends.accepts(buffer.item, since: stamp) {
+        discardParagraph()
+      }
       if stamp != version, currentPhase == state.phase, state.pending == nil, preview == nil,
-        arriving == state.arriving, pageState == page, chat.running, shouldDeferTail,
+        arriving == state.arriving, pagerCurrent, chat.running, shouldDeferTail,
         let line = chat.lines.last, chat.textAppends.accepts(line.id, since: stamp) {
         // Keep stamp at the last rendered version. A structural mutation
         // invalidates the append range even if several flushes were skipped.
+        // Re-presenting an unchanged revision must not postpone the
+        // pending suffix. A hidden or resized feed can lose its buffer.
+        let needsPreparation = deferredThrough != version || paragraphBuffer == nil
         deferredThrough = version
-        if width > 0, line.text.utf8.count >= ParagraphBuffer.minimum,
-          !line.text.utf8.suffix(ParagraphBuffer.minimum).contains(10) {
+        if needsPreparation, width > 0, line.text.utf8.count >= ParagraphBuffer.minimum,
+          paragraphBuffer != nil || !line.text.utf8.suffix(ParagraphBuffer.minimum).contains(10) {
           if paragraphBuffer == nil { paragraphBuffer = ParagraphBuffer(item: line.id, width: width) }
+          #if STREAM_TEST
+            preparationRequests += 1
+          #endif
           paragraphBuffer?.prepare(line.text)
         }
-        if insetChanged { invalidate(anchor: reading) }
+        if insetChanged { invalidate(anchor: beforeInset) }
         return
       }
     #endif
     deferredThrough = nil
-    let mark = reading
+    let mark = beforeInset ?? reading
+    #if !LEGACY_PROMPT && !LEGACY_CORE
+      if (state.pending != nil || preview != nil || arriving != nil || state.arriving != nil
+        || currentPhase != .working || chat.lines.last?.kind == .user
+        || (stamp < chat.insertedReplyRevision && stamp < chat.replyBarrier)),
+        pagerCurrent, mark?.id != "phase", patchPrompt(state, version: version) {
+        invalidate(anchor: mark)
+        return
+      }
+    #endif
+    invalidate(anchor: mark)
+    #if !LEGACY_STREAM && !LEGACY_CORE && !LEGACY_REPLY_BATCH
+      #if !LEGACY_TOOL_REPLY
+        #if LEGACY_REPLY_REVISIONS
+          let tailBarrier = chat.overlapBarrier
+        #else
+          let tailBarrier = chat.replyTailBarrier
+        #endif
+      #endif
+      if stamp < chat.insertedReplyRevision, chat.codex,
+        currentPhase == .working, pagerCurrent,
+        state.pending == nil, preview == nil, arriving == state.arriving, knownArrival,
+        memoryPreview == nil, restorePosition == nil, saved == nil, mark?.id != "phase",
+        let prefix = toolPrefix, let line = chat.lines.last, line.kind == .agent,
+        (chat.running && state.phase == .working && prefix.turn == chat.activeTurn)
+          || (!chat.running && state.phase == .done && chat.lastStatus == "completed"
+            && prefix.turn == chat.lastTurnID) {
+        let inserted = chat.insertedReplyRevision
+        let replyOnly = version == inserted || chat.textAppends.accepts(line.id, since: inserted)
+        #if LEGACY_TOOL_REPLY
+          let canInsert = replyOnly
+        #else
+          // Before this first frame, stdout or a terminal correction can
+          // still target the tools directly preceding the new answer.
+          let canInsert = replyOnly || tailBarrier == inserted
+        #endif
+        let needsTools = stamp &+ 1 != inserted || (!replyOnly && prefix.input < chat.lines.count - 1)
+        let regular = stamp >= chat.replyBarrier && canInsert
+          && insertReply(line, after: prefix, previousFooter: previousFooter,
+            changed: needsTools, catchUp: stamp < chat.toolsBeforeReply)
+        #if LEGACY_LIVE_INSERT
+          let alongside = false
+        #else
+          let alongside = !regular && prefix.live
+            && stamp >= chat.liveInsertion.base
+            && insertWhileLive(line, after: prefix, first: chat.liveInsertion.first)
+        #endif
+        if regular || alongside {
+          stamp = version
+          currentPhase = state.phase
+          lastPrefetch = nil
+          ready = 0..<0
+          #if STREAM_TEST
+            insertedReplies += 1
+          #endif
+          return
+        }
+      }
+    #endif
     #if !LEGACY_STREAM && !LEGACY_CORE
+      // A completed turn removes the working badge and settles the last
+      // reply. Only reuse the prefix if no tool, image or pending user row
+      // can move, and every unseen edit belongs to this same reply.
+      if currentPhase == .working, state.phase == .done, !chat.running,
+        state.pending == nil, preview == nil, arriving == state.arriving, knownArrival,
+        pagerCurrent, memoryPreview == nil, restorePosition == nil, saved == nil,
+        mark?.id != "phase", let tail, let prefix = toolPrefix, !prefix.live,
+        prefix.input == chat.lines.count, prefix.output == tail.index + 1,
+        rows.count == prefix.output + 1, case .badge(.working) = rows[prefix.output].content,
+        let line = chat.lines.last, line.kind == .agent,
+        stamp == version || chat.textAppends.accepts(line.id, since: stamp),
+        patchReply(line, at: tail.index, part: tail.part, finishing: true) {
+        stamp = version
+        currentPhase = state.phase
+        lastPrefetch = nil
+        ready = 0..<0
+        #if STREAM_TEST
+          settledReplies += 1
+        #endif
+        return
+      }
       if stamp != version, currentPhase == state.phase, state.pending == nil, preview == nil,
-        arriving == state.arriving, pageState == page, chat.running,
+        arriving == state.arriving, pagerCurrent, chat.running,
         let tail, let line = chat.lines.last,
         chat.textAppends.accepts(line.id, since: stamp),
         patchReply(line, at: tail.index, part: tail.part) {
         stamp = version
         incrementalUpdates += 1
         ready = 0..<0
-        invalidate(anchor: mark)
         return
       }
+    #endif
+    #if !LEGACY_STREAM && !LEGACY_CORE && !LEGACY_REPLY_BATCH && !LEGACY_TOOL_REPLY
+      if stamp >= tailBarrier, chat.codex, currentPhase == .working, pagerCurrent,
+        state.pending == nil, preview == nil, arriving == nil, state.arriving == nil,
+        memoryPreview == nil, restorePosition == nil, saved == nil, mark?.id != "phase",
+        let prefix = toolPrefix, !prefix.turn.isEmpty, prefix.turn != "generated",
+        (chat.running && state.phase == .working && prefix.turn == chat.activeTurn)
+          || (!chat.running && state.phase == .done && chat.lastStatus == "completed"
+            && prefix.turn == chat.lastTurnID),
+        let tail, prefix.input == chat.lines.count, prefix.output == tail.index + 1,
+        rows.count == prefix.output + (prefix.live ? 0 : 1), prefix.live || rows.last?.id == "phase",
+        let line = chat.lines.last, line.kind == .agent, line.activityTurn == prefix.turn[...],
+        line.browserCompletionTitle == nil,
+        refreshTail(line, prefix: prefix, previousFooter: previousFooter, revised: stamp < chat.overlapBarrier) {
+        #if STREAM_TEST
+          if stamp < chat.overlapBarrier { revisedReplies += 1 }
+          else { overlappingUpdates += 1 }
+        #endif
+        stamp = version
+        currentPhase = state.phase
+        lastPrefetch = nil
+        ready = 0..<0
+        return
+      }
+      #if !LEGACY_EARLIER_OUTPUT
+        // If the entire change fits the usual suffix and that splice was
+        // rejected, respect its validation unless a prior command is live.
+        if stamp != version, stamp < chat.toolBarrier, stamp >= chat.earlierOutput.base,
+          stamp < tailBarrier || toolsBeforeTail?.live == true,
+          chat.earlierOutput.first < chat.lines.count, chat.codex,
+          currentPhase == .working, pagerCurrent,
+          state.pending == nil, preview == nil, arriving == nil, state.arriving == nil,
+          memoryPreview == nil, restorePosition == nil, saved == nil, mark?.id != "phase",
+          let prefix = toolPrefix, !prefix.turn.isEmpty, prefix.turn != "generated",
+          (chat.running && state.phase == .working && prefix.turn == chat.activeTurn)
+            || (!chat.running && state.phase == .done && chat.lastStatus == "completed"
+              && prefix.turn == chat.lastTurnID),
+          patchEarlierOutput(from: chat.earlierOutput.first, previousFooter: previousFooter) {
+          stamp = version
+          currentPhase = state.phase
+          if !chat.running { lastPrefetch = nil }
+          ready = 0..<0
+          #if STREAM_TEST
+            earlierOutputUpdates += 1
+          #endif
+          return
+        }
+      #endif
     #endif
     #if !LEGACY_TOOLS && !LEGACY_CORE
       if stamp != version, stamp >= chat.toolBarrier, currentPhase == .working,
         state.phase == .working, state.pending == nil, preview == nil,
-        arriving == state.arriving, pageState == page, chat.running,
-        let toolPrefix, patchTools(after: toolPrefix) {
+        arriving == state.arriving, pagerCurrent, chat.running,
+        let toolPrefix, patchTools(after: toolPrefix, previousFooter: previousFooter) {
         stamp = version
         toolUpdates += 1
         ready = 0..<0
-        invalidate(anchor: mark)
         return
       }
     #endif
     var prepend = 0
+    var tailRevision: Bool?
     #if !LEGACY_CORE && !LEGACY_PREPEND
-      // A spinner or retry only changes the pager, not the rest of the page.
-      if stamp == version, currentPhase == state.phase, preview == nil, state.pending == nil,
-        arriving == state.arriving, pageCursor == chat.earlier, rows.first?.id == "earlier" {
-        rows[0] = earlierRow()
-        pageState = page
-        ready = 0..<0
-        invalidate(anchor: mark)
-        return
-      }
-      // Project the new turns through the same code as a full rebuild. Only
-      // splice across a verified boundary with an unchanged, settled suffix.
-      if chat.codex, !chat.running, state.phase == .idle || state.phase == .done,
-        currentPhase == state.phase, state.pending == nil, preview == nil,
-        arriving == nil, state.arriving == nil, tail == nil, stamp &+ 1 == version,
-        chat.prependedCount > 0, rows.first?.id == "earlier",
-        rows.dropFirst().first?.id == "m/" + chat.lines[chat.prependedCount].id {
-        prepend = chat.prependedCount
+      // Chat checked the inserted turns against the old head. A working
+      // reply must also prove every intervening edit on both sides.
+      let completing = !chat.running && currentPhase == .working && state.phase == .done
+      if chat.codex, currentPhase == state.phase || completing, preview == nil, state.pending == nil,
+        arriving == nil, state.arriving == nil, rows.first?.id == "earlier" {
+        if !chat.running, !completing, state.phase == .idle || state.phase == .done,
+          tail == nil, stamp &+ 1 == version {
+          prepend = chat.prependedCount
+        }
+        #if !LEGACY_ACTIVE_PAGE
+          if chat.running && state.phase == .working || completing {
+            if tail != nil {
+              prepend = chat.prependedForReply(since: stamp)
+              #if !LEGACY_TAIL_PAGE
+                if prepend == 0, let page = chat.prependedForTail(since: stamp) {
+                  prepend = page.count
+                  tailRevision = page.revised
+                }
+              #endif
+            } else {
+              #if !LEGACY_TOOL_PAGE
+                prepend = chat.prependedForTools(since: stamp)
+              #endif
+            }
+          }
+        #endif
+        if prepend > 0 {
+          if chat.lines.indices.contains(prepend), let head = rows.dropFirst().first {
+            let retained = chat.lines[prepend]
+            let expected = retained.kind == .agent ? "a/" + retained.id + "/0" : "m/" + retained.id
+            if !SourceText.identical(head.id, expected)
+              || ((chat.running || completing) && !prepareLivePrepend(prepend, version: version,
+                previousFooter: previousFooter, tailRevision: tailRevision)) {
+              prepend = 0
+            }
+          } else { prepend = 0 }
+        }
       }
     #endif
-    toolPrefix = nil
+    if prepend == 0 || !chat.running {
+      toolPrefix = nil
+      toolsBeforeTail = nil
+      tail = nil
+    }
     lastPrefetch = nil
-    tail = nil
     stamp = version
-    pageState = page
     currentPhase = state.phase
     preview = state.pending?.row.id
     arriving = state.arriving
     var next = [TimelineRow]()
     #if !LEGACY_CORE
-      pageCursor = chat.earlier
-      if !pageCursor.isEmpty { next.append(earlierRow()) }
+      if !chat.earlier.isEmpty { next.append(earlierRow()) }
     #endif
     var seen = Set<String>()
     var timed = Set<String>()
     var liveTool = false
+    var ambiguousReply = false
     let count = prepend > 0 ? prepend : chat.lines.count
-    let activeReply = chat.running ? chat.lines.last?.id : nil
-    let groups = RunGroup.group(chat.lines.prefix(count), pending: state.pending)
-    let firstTool = (groups.lastIndex { $0.rows[0].kind != .tool } ?? -1) + 1
+    var scannerCount = 0
+    #if !LEGACY_PROMPT && !LEGACY_CORE
+      let prompt = state.pending != nil || arriving != nil ? chat.pendingUser?.id : nil
+    #else
+      let prompt: String? = nil
+    #endif
+    let groups = RunGroup.group(chat.lines.prefix(count), pending: state.pending, currentPrompt: prompt)
+    // A pending prompt belongs to a new turn. Keep the previous answer settled.
+    let showingPrompt = state.pending != nil && groups.last?.userIndex != nil && groups.last?.questionID == nil
+    let activeReply = chat.running && !showingPrompt ? chat.lines.last?.id : nil
+    landingIndex = nil
+    // Leave room for one-to-many Markdown slices and the next send.
+    // Reserving the exact group count can immediately double the buffer.
+    if groups.count >= 256 {
+      let count = min(groups.count, 65_536)
+      var capacity = 256
+      while capacity < count { capacity *= 2 }
+      next.reserveCapacity(capacity)
+      seen.reserveCapacity(count)
+    }
+    let beforeReply = chat.codex && chat.running && state.phase == .working && state.pending == nil
+      && groups.count >= 2 && groups.last?.rows[0].kind == .agent
+      && groups[groups.count - 2].rows[0].kind == .tool
+    let toolEnd = groups.count - (beforeReply ? 1 : 0)
+    let firstTool = (groups[..<toolEnd].lastIndex { $0.rows[0].kind != .tool } ?? -1) + 1
     let lastUser = groups.lastIndex { $0.userIndex != nil } ?? -1
+    var landingUser = arriving
+    #if !LEGACY_PROMPT && !LEGACY_CORE
+      if arriving != nil, prompt != nil || chat.promptReceipt != nil {
+        let receipt = chat.promptReceipt
+        let current = prompt ?? receipt?.local
+        let target = current == receipt?.local ? (receipt?.echo?.id ?? current) : current
+        // Never let a newly loaded older question inherit the animation.
+        landingUser = lastUser >= 0 && groups[lastUser].id == target ? groups[lastUser].userIndex : nil
+      }
+    #endif
     // Keep generated assets outside collapsible tool details, after the
     // response in their own turn. Never associate by file date or title.
+    var completion = Line.BrowserCompletion()
     var outputs = [TimelineRow]()
     func flushOutputs() {
       next.append(contentsOf: outputs)
@@ -854,10 +1570,23 @@ private final class PageCanvas: NSView {
         flushOutputs()
       }
       if prepend == 0 && index == firstTool && outputs.isEmpty {
-        let count = groups[index...].reduce(0) { $0 + $1.rows.count }
-        toolPrefix = ToolPrefix(input: chat.lines.count - count, output: next.count,
-          live: liveTool, timed: timed.contains(chat.activeTurn), turn: chat.activeTurn,
-          question: group.question)
+        // A later tool correction can turn any member into a group
+        // leader. Don't splice a suffix that may reuse a prefix ID.
+        var count = 0
+        for trailing in groups[index..<toolEnd] {
+          if chat.running && trailing.rows.contains(where: { seen.contains($0.id) }) {
+            count = 0
+            break
+          }
+          count += trailing.rows.count
+        }
+        if count > 0 {
+          let prefix = ToolPrefix(input: chat.lines.count - count - (beforeReply ? 1 : 0), output: next.count,
+            live: liveTool, timed: timed.contains(chat.activeTurn), turn: chat.activeTurn,
+            questionID: group.questionID)
+          if beforeReply { toolsBeforeTail = prefix }
+          else { toolPrefix = prefix }
+        }
       }
       if chat.codex && first.kind == .tool {
         group.rows.removeAll { item in
@@ -872,8 +1601,12 @@ private final class PageCanvas: NSView {
       let line = group.rows[0]
       // Malformed/replayed events can repeat IDs. Never let two rows compete
       // for one host in the layout convergence loop.
-      guard seen.insert(line.id).inserted else { continue }
-      if chat.codex, let title = line.browserCompletionTitle {
+      guard seen.insert(line.id).inserted else {
+        // A missing group makes the raw-to-projected suffix ambiguous.
+        ambiguousReply = true
+        continue
+      }
+      if chat.codex, let title = completion.title(of: line) {
         next.append(
           TimelineRow(id: "ui/" + line.id, content: .browserCompletion(title), estimate: 18))
       } else if line.kind == .agent {
@@ -883,23 +1616,27 @@ private final class PageCanvas: NSView {
         let active = line.id == activeReply
         if !active && StreamViewport.isSinglePlainPiece(line.text) {
           if !slices.isEmpty { slices[line.id] = nil }
-          next.append(replyRow(line, group.question, line.text, 0, true, false))
+          next.append(replyRow(line, group.questionID, line.text, 0, true, false))
           continue
         }
+        scannerCount += 1
         let pieces = slices[line.id, default: ReplySlices()].render(line.text)
         for (i, piece) in pieces.enumerated() {
           let final = i == pieces.count - 1
           let streaming = final && active
-          if streaming { tail = (next.count, i) }
-          next.append(replyRow(line, group.question, piece, i, final, streaming))
+          if streaming {
+            if index == groups.count - 1 { tail = (next.count, i) }
+            else { ambiguousReply = true }
+          }
+          next.append(replyRow(line, group.questionID, piece, i, final, streaming))
         }
       } else {
-        var duration: Int?
+        var durationTurn: String?
         #if !LEGACY_CORE
           if line.kind == .tool, let key = line.activityTurn.map(String.init),
             timed.insert(key).inserted
           {
-            duration = chat.durations[key]
+            durationTurn = key
           }
         #endif
         if state.phase == .working, line.kind == .tool, index > lastUser,
@@ -908,43 +1645,195 @@ private final class PageCanvas: NSView {
           group.live = group.rows.contains { $0.activity?.state == .active }
           if group.live { liveTool = true }
         }
-        let landing = group.userIndex != nil && group.userIndex == arriving
+        let landing = group.userIndex != nil && group.userIndex == landingUser
+        if landing { landingIndex = next.count }
         next.append(
           TimelineRow(
-            id: landing ? "landing" : "m/" + line.id, content: .group(group, duration, landing),
+            id: landing ? "landing" : "m/" + line.id, content: .group(group, durationTurn, landing),
             estimate: line.kind == .tool ? 20 : 60))
       }
     }
-    if prepend == 0 && firstTool == groups.count && outputs.isEmpty {
+    if prepend == 0 && (firstTool == groups.count || beforeReply) && outputs.isEmpty {
       toolPrefix = ToolPrefix(input: chat.lines.count, output: next.count,
         live: liveTool, timed: timed.contains(chat.activeTurn), turn: chat.activeTurn,
-        question: groups.last?.question)
+        questionID: groups.last?.questionID)
     }
+    // A replayed tool ID can also match an earlier answer outside the
+    // suffix. Only a full projection can settle that answer safely.
+    if ambiguousReply {
+      toolPrefix = nil
+      toolsBeforeTail = nil
+    }
+    projectedUsers = prepend == 0 && !ambiguousReply
+      ? (lastUser < 0 ? 0 : (groups[lastUser].userIndex ?? -1) + 1) : nil
     flushOutputs()
-    if state.phase != .idle && state.phase != .done && !liveTool {
+    if prepend == 0 && state.phase != .idle && state.phase != .done && !liveTool {
       next.append(TimelineRow(id: "phase", content: .badge(state.phase), estimate: 20))
     }
+    previewLookup = nil
     ready = 0..<0
     if prepend > 0 {
+      // Shifting both ends can invalidate the distance from the end as
+      // well as the old index. Translate only a confirmed retained row.
+      let shift = next.count - 1
+      if let mark = layoutAnchor, mark.owner == chat.id, let i = mark.indexHint,
+        i > 0, rows.indices.contains(i), SourceText.identical(rows[i].id, mark.id) {
+        layoutAnchor?.indexHint = i + shift
+      }
       rows.replaceSubrange(0..<1, with: next)
+      if chat.running {
+        // Input counts raw messages. Output counts rendered rows including
+        // Markdown pieces and the optional replacement for the old pager.
+        tail?.index += shift
+        // appendReply creates current input boundaries. A retained tail
+        // or tool group still points into the input before the prepend.
+        if toolPrefix?.input != chat.lines.count {
+          toolPrefix?.input += prepend
+          toolsBeforeTail?.input += prepend
+        }
+        toolPrefix?.output += shift
+        toolsBeforeTail?.output += shift
+      }
       #if STREAM_TEST
         prependUpdates += 1
       #endif
     } else {
+      preserveReading(replacingFrom: 0, with: next, footer: previousFooter, seen: seen)
       rows = next
-      if slices.count > seen.count {
-        slices = slices.filter { seen.contains($0.key) }
-      }
+      // Only a full projection accounts for the whole cache. Most rows
+      // never own a scanner, so seen.count can hide many removed replies.
+      if slices.count > scannerCount { trimSlices(to: scannerCount, seen: seen) }
     }
-    rebuildOffsets()
-    invalidate(anchor: mark)
+    if prepend == 0 || !prependOffsets(next.count) { rebuildOffsets(pruning: prepend == 0) }
+    if prepend == 0 { resolvePreview(using: seen) }
+  }
+  #if !LEGACY_CORE && !LEGACY_PREPEND
+    private func prepareLivePrepend(_ count: Int, version: Int, previousFooter: CGFloat,
+      tailRevision: Bool?) -> Bool {
+      let turn = chat.running ? chat.activeTurn : chat.lastTurnID
+      guard restorePosition == nil, memoryPreview == nil, landingIndex == nil,
+        var boundary = toolPrefix, !turn.isEmpty, boundary.turn == turn,
+        let line = chat.lines.last, line.activityTurn == turn[...]
+      else { return false }
+      // A tail rebuild resets the dirty height range. Commit any earlier
+      // measurements against the still unshifted rows before touching it.
+      updateOffsets()
+      if tail == nil {
+        guard toolsBeforeTail == nil, boundary.turn != "generated",
+          boundary.input <= chat.lines.count - count, boundary.output <= rows.count
+        else { return false }
+        if line.kind == .user {
+          return stamp &+ 1 == version && boundary.input == chat.lines.count - count
+            && boundary.output + 1 == rows.count && rows.last?.id == "phase"
+            && boundary.output > 0 && SourceText.identical(rows[boundary.output - 1].id, "m/" + line.id)
+        }
+        // The raw input has already moved. Output offsets still refer to the
+        // old view until the pager is replaced. Validate and regroup only the
+        // same-turn suffix, including any change to the working badge.
+        boundary.input += count
+        if line.kind == .agent {
+          let end = chat.lines.count - 1
+          guard boundary.input <= end, saved == nil, layoutAnchor?.id != "phase" else { return false }
+          return insertReply(line, after: boundary, previousFooter: previousFooter,
+            changed: boundary.input < end, catchUp: false)
+        }
+        return patchTools(after: boundary, previousFooter: previousFooter)
+      }
+      guard line.kind == .agent, let tail, rows.indices.contains(tail.index),
+        boundary.input == chat.lines.count - count,
+        boundary.output == tail.index + 1, rows.count == boundary.output + (boundary.live ? 0 : 1),
+        boundary.live || rows.last?.id == "phase",
+        case .reply(let old, _, _, true, true) = rows[tail.index].content, SourceText.identical(old.id, line.id)
+      else { return false }
+      if let revised = tailRevision {
+        guard boundary.turn != "generated", saved == nil, layoutAnchor?.id != "phase",
+          line.browserCompletionTitle == nil else { return false }
+        // The old row offsets still apply until the head is spliced. Only
+        // raw input indices have moved. Rebuild the tools too, even when
+        // the answer is unchanged, to settle their live flags and badge.
+        boundary.input += count
+        return refreshTail(line, prefix: boundary, previousFooter: previousFooter,
+          revised: revised, prepended: count)
+      }
+      if stamp &+ 1 == version { return true }
+      // The verified appends may have been deferred while reading. Apply
+      // them to the existing tail before shifting its row and input indices.
+      return patchReply(line, at: tail.index, part: tail.part)
+    }
+  #endif
+
+  private func trimSlices(to count: Int, seen: Set<String>) {
+    guard count > 0 else {
+      slices.removeAll()
+      return
+    }
+    // Collect only obsolete keys before mutating the dictionary.
+    let removed = slices.keys.filter { !seen.contains($0) }
+    for id in removed { slices[id] = nil }
+    // A correction can retain the raw ID but turn a reply into a tool,
+    // user row or completion. Only that rare case needs a second look.
+    guard slices.count > count else { return }
+    var keep = [String: ReplySlices](minimumCapacity: count)
+    for row in rows {
+      guard case .reply(let source, _, _, true, _) = row.content,
+        let scanner = slices[source.id] else { continue }
+      keep[source.id] = scanner
+      if keep.count == count { break }
+    }
+    slices = keep
+  }
+  // A settled plain reply may not own a scanner. Its first piece still exists.
+  private func removedPiece(_ id: String, of source: String) -> (part: Int, last: Int)? {
+    guard id.hasPrefix("a/"), !id.hasSuffix("/0"), let slash = id.lastIndex(of: "/"),
+      let part = Int(id[id.index(after: slash)...]) else { return nil }
+    let last = max(1, slices[source]?.pieces.count ?? 1) - 1
+    return part > last ? (part, last) : nil
+  }
+  private func resolvePreview(using seen: Set<String>?, tailGrowth: Int = 0) {
+    let pending = memoryPreview ?? saved ?? restorePosition
+    guard var mark = pending ?? layoutAnchor, mark.owner == chat.id,
+      mark.sourceID != nil || !mark.neighbors.isEmpty,
+      hintedIndex(mark.id, offset: mark.offset, index: mark.indexHint, distance: mark.distanceFromEnd) == nil
+    else { return }
+    // If both ends of the suffix changed, the old distance misses by
+    // exactly the number of new trailing pieces. Still verify the ID.
+    if tailGrowth > 0, mark.distanceFromEnd > 0, mark.distanceFromEnd <= rows.count,
+      let i = hintedIndex(mark.id, offset: mark.offset, index: mark.indexHint,
+        distance: mark.distanceFromEnd + tailGrowth) {
+      previewLookup = (mark.id, mark.owner, i, [])
+      return
+    }
+    // Only a complete projection proves a message disappeared. A local
+    // correction can remove its trailing pieces without removing the ID.
+    // Plain replies can bypass the slice cache, so always allow piece zero.
+    func absent(_ id: String, source: String?) -> Bool {
+      guard let source else { return false }
+      return seen?.contains(source) == false || removedPiece(id, of: source) != nil
+    }
+    let missing = absent(mark.id, source: mark.sourceID)
+    guard missing || pending != nil else { return }
+    // Filter a copy for this projection, retaining the snapshot for later pages.
+    mark.neighbors.removeAll { absent($0.id, source: $0.sourceID) }
+    if missing {
+      previewLookup = (mark.id, mark.owner, nil, matchedNeighbors(mark, tailGrowth: tailGrowth))
+    } else {
+      _ = locateAnchor(mark, preview: true)
+    }
+  }
+  private func preserveReading(replacingFrom start: Int, with next: [TimelineRow], footer: CGFloat,
+    seen: Set<String>? = nil) {
+    // Use the first invalidation's mark if scrolling and content coalesced.
+    guard let mark = layoutAnchor, let i = mark.indexHint, i >= start else { return }
+    if next.indices.contains(i - start), next[i - start].id == mark.id,
+      mark.promptID == nil || next[i - start].sourceID == mark.promptID { return }
+    layoutAnchor = preservingVisibleRows(mark, footer: footer, seen: seen)
   }
   #if !LEGACY_CORE
     private func earlierRow() -> TimelineRow {
       TimelineRow(id: "earlier", content: .earlier(chat.loadingOlder, chat.olderError), estimate: 24)
     }
   #endif
-  private func replyRow(_ line: Line, _ question: Line?, _ piece: String, _ i: Int,
+  private func replyRow(_ line: Line, _ question: String?, _ piece: String, _ i: Int,
     _ final: Bool, _ streaming: Bool) -> TimelineRow {
     // A frozen slice needs the ID for actions, not a snapshot of every
     // growing prefix. MessageTools resolves its full text on demand.
@@ -955,10 +1844,482 @@ private final class PageCanvas: NSView {
       estimate: CGFloat(42 + min(32, piece.utf8.count / 90) * 22))
   }
 
-  private func patchTools(after prefix: ToolPrefix) -> Bool {
-    guard prefix.turn == chat.activeTurn, prefix.input < chat.lines.count,
+  private var knownArrival: Bool {
+    guard arriving != nil else { return true }
+    #if !LEGACY_PROMPT && !LEGACY_CORE
+      guard let receipt = chat.promptReceipt, let i = landingIndex, rows.indices.contains(i),
+        case .group(let group, nil, true) = rows[i].content, group.userIndex != nil,
+        group.rows.count == 1, group.rows[0].kind == .user else { return false }
+      return SourceText.identical(group.id, receipt.echo?.id ?? receipt.local)
+    #else
+      return false
+    #endif
+  }
+
+  #if !LEGACY_PROMPT && !LEGACY_CORE
+    // A pending user row, its local append and the echo may each arrive
+    // on a separate frame. Only the exact append and echo revisions prove
+    // the rest of the conversation has not changed.
+    private func patchPrompt(_ state: Timeline, version: Int) -> Bool {
+      let finished = !chat.running && state.phase == .done && chat.lastStatus == "completed"
+      guard chat.codex, (chat.running && state.phase == .working) || finished, chat.historyReady,
+        let users = projectedUsers, stamp >= 0, restorePosition == nil,
+        saved == nil, memoryPreview == nil else { return false }
+      // Retire an existing animation host independently of this frame's
+      // suffix edit. Keep the old stamp until the edit is verified below
+      // or handled by the ordinary insertion, append or full projection.
+      if arriving != nil, state.arriving == nil, preview == state.pending?.row.id,
+        (stamp == version && currentPhase == state.phase) || (preview == nil && knownArrival),
+        let i = landingIndex, rows.indices.contains(i), rows.count - i <= 64,
+        case .group(let group, nil, true) = rows[i].content,
+        group.userIndex != nil, group.rows.count == 1, group.rows[0].kind == .user {
+        rows[i] = TimelineRow(id: "m/" + group.id, content: .group(group, nil, false), estimate: 60)
+        self.arriving = nil
+        landingIndex = nil
+        previewLookup = nil
+        ready = 0..<0
+        rebuildOffsets(from: i)
+        if stamp == version && currentPhase == state.phase { return true }
+      }
+      guard tail == nil else { return false }
+      let replace = currentPhase == .working
+      let turn = finished ? chat.lastTurnID : chat.activeTurn
+      let question: Line
+      let rawCount: Int
+      var answer: Line?
+      if let pending = state.pending {
+        guard !finished, !replace, turn.isEmpty, pending.index == users, stamp == version,
+          pending.row.kind == .user, !pending.row.id.isEmpty,
+          !pending.row.id.contains("/"), chat.pendingUser == nil || chat.pendingUser?.id == pending.row.id
+        else { return false }
+        question = pending.row
+        rawCount = chat.lines.count
+      } else {
+        guard let receipt = chat.promptReceipt, !receipt.local.isEmpty,
+          chat.lines.indices.contains(receipt.index) else { return false }
+        question = chat.lines[receipt.index]
+        guard question.kind == .user else { return false }
+        let local = receipt.base &+ 1
+        let posted = receipt.echo?.revision ?? local
+        if let echo = receipt.echo {
+          guard posted == local &+ 1, SourceText.identical(question.id, echo.id),
+            !turn.isEmpty, question.activityTurn == turn[...] else { return false }
+        } else if !SourceText.identical(question.id, receipt.local) { return false }
+        if chat.lines.count == receipt.index + 2 {
+          // Exactly one new reply, followed only by its verified appends.
+          // The upsert miss proves this reply ID did not exist in history.
+          let inserted = chat.insertedReplyRevision
+          guard inserted == posted &+ 1, let last = chat.lines.last, last.kind == .agent,
+            !turn.isEmpty, last.activityTurn == turn[...], last.browserCompletionTitle == nil,
+            slices[last.id] == nil, version == inserted || chat.textAppends.accepts(last.id, since: inserted)
+          else { return false }
+          answer = last
+        } else if chat.lines.count != receipt.index + 1 || version != posted { return false }
+        if replace {
+          guard stamp == (preview == nil ? local : receipt.base), stamp != version,
+            rows.count >= 2, case .badge(.working) = rows.last?.content,
+            case .group(let old, nil, _) = rows[rows.count - 2].content,
+            old.userIndex == users - 1, old.rows.count == 1, old.rows[0].kind == .user,
+            SourceText.identical(old.id, receipt.local),
+            preview == nil || preview == receipt.local else { return false }
+        } else if stamp != receipt.base { return false }
+        rawCount = receipt.index
+      }
+      let user = replace ? users - 1 : users
+      guard turn != "generated", (replace || ((currentPhase == .idle || currentPhase == .done)
+        && preview == nil && arriving == nil)), user >= 0,
+        state.arriving == nil || state.arriving == user,
+        // A prior tool for the same turn owns its clock. Match the
+        // byte-fast, Character-aware turn key once per historical tool.
+        !chat.lines.prefix(rawCount).contains(where: {
+          $0.id == question.id || ($0.kind == .tool && !turn.isEmpty && $0.turnKey == turn[...])
+        }) else { return false }
+      let start = rows.count - (replace ? 2 : 0)
+      let landing = state.arriving != nil
+      let group = RunGroup(rows: [question], userIndex: user, questionID: state.pending == nil ? question.id : nil)
+      if replace { rows.removeLast(2) }
+      rows.append(TimelineRow(id: landing ? "landing" : "m/" + question.id,
+        content: .group(group, nil, landing), estimate: 60))
+      landingIndex = landing ? start : nil
+      toolsBeforeTail = nil
+      let prefix = ToolPrefix(input: rawCount + (state.pending == nil ? 1 : 0), output: rows.count,
+        live: false, timed: false, turn: turn, questionID: group.questionID)
+      if let answer {
+        appendReply(answer, after: prefix, timed: false)
+        #if STREAM_TEST
+          batchedPrompts += 1
+        #endif
+      } else {
+        toolPrefix = prefix
+        if !finished { rows.append(TimelineRow(id: "phase", content: .badge(.working), estimate: 20)) }
+      }
+      stamp = version
+      projectedUsers = user + 1
+      currentPhase = state.phase
+      preview = state.pending?.row.id
+      arriving = state.arriving
+      previewLookup = nil
+      lastPrefetch = nil
+      ready = 0..<0
+      // An append begins just beyond the old offsets array.
+      rebuildOffsets(from: replace ? start : max(0, start - 1))
+      return true
+    }
+  #endif
+
+  // With no unseen tool updates the working badge proves no active tool
+  // is hidden. Otherwise verify and reproject the complete tool suffix.
+  private func insertReply(_ line: Line, after prefix: ToolPrefix, previousFooter: CGFloat,
+    changed: Bool, catchUp: Bool) -> Bool {
+    let end = chat.lines.count - 1, badge = rows.count - 1
+    guard end > 0, !prefix.live,
+      !prefix.turn.isEmpty, prefix.turn != "generated", line.activityTurn == prefix.turn[...],
+      line.browserCompletionTitle == nil, slices[line.id] == nil else { return false }
+    if changed || (prefix.input < end && rows.last?.id != "phase") {
+      return patchTools(after: prefix, previousFooter: previousFooter, then: line,
+        mode: catchUp ? .catchUp : .insert)
+    }
+    guard badge > 0, case .badge(.working) = rows[badge].content else { return false }
+    let previous = chat.lines[end - 1]
+    var timed = prefix.timed
+    switch rows[badge - 1].content {
+    case .group(let group, _, let landing):
+      guard !landing || (group.userIndex != nil && badge - 1 == landingIndex),
+        tail == nil, let last = group.rows.last, last.id == previous.id,
+        last.kind == previous.kind else { return false }
+      if last.kind == .tool {
+        guard prefix.input < end, prefix.output < badge,
+          last.activityTurn == prefix.turn[...], !group.live else { return false }
+        timed = true
+      } else {
+        guard last.kind == .user, prefix.input == end, prefix.output == badge else { return false }
+      }
+    case .reply(let old, _, _, true, true):
+      guard tail?.index == badge - 1, old.id == previous.id,
+        prefix.input == end, prefix.output == badge else { return false }
+    default: return false
+    }
+    let first = tail?.index ?? badge
+    settlePreviousReply()
+    rows.removeLast()
+    appendReply(line, after: prefix, timed: timed)
+    previewLookup = nil
+    rebuildOffsets(from: first)
+    return true
+  }
+
+  private func appendReply(_ line: Line, after prefix: ToolPrefix, timed: Bool, live: Bool = false) {
+    // A whole reply can arrive between frames or while this tab is hidden.
+    // Match the full projection's scanner ownership even on its first frame.
+    if !chat.running && StreamViewport.isSinglePlainPiece(line.text) {
+      if !slices.isEmpty { slices[line.id] = nil }
+      rows.append(replyRow(line, prefix.questionID, line.text, 0, true, false))
+    } else {
+      let pieces = slices[line.id, default: ReplySlices()].render(line.text)
+      for (i, piece) in pieces.enumerated() {
+        let last = i == pieces.count - 1
+        let streaming = last && chat.running
+        if streaming { tail = (rows.count, i) }
+        rows.append(replyRow(line, prefix.questionID, piece, i, last, streaming))
+      }
+    }
+    guard chat.running else {
+      toolPrefix = nil
+      toolsBeforeTail = nil
+      return
+    }
+    toolsBeforeTail = prefix.input < chat.lines.count - 1 ? prefix : nil
+    toolPrefix = ToolPrefix(input: chat.lines.count, output: rows.count, live: live,
+      timed: timed, turn: prefix.turn, questionID: prefix.questionID)
+    if !live { rows.append(TimelineRow(id: "phase", content: .badge(.working), estimate: 20)) }
+  }
+
+  private func settlePreviousReply() {
+    toolsBeforeTail = nil
+    if let tail, case .reply(let line, let question, let piece, _, _) = rows[tail.index].content {
+      rows[tail.index] = replyRow(line, question, piece, tail.part, true, false)
+      if StreamViewport.isSinglePlainPiece(line.text) { slices[line.id] = nil }
+      self.tail = nil
+    }
+  }
+
+  // A previous command, before the final tool run, already hides the
+  // working badge. Verify the displayed suffix and catch up the old
+  // answer before settling it.
+  private func insertWhileLive(_ line: Line, after prefix: ToolPrefix, first: Int) -> Bool {
+    let end = chat.lines.count - 1
+    guard end > 0, !rows.isEmpty, rows.last?.id != "phase", prefix.timed,
+      !prefix.turn.isEmpty, prefix.turn != "generated", line.activityTurn == prefix.turn[...],
+      line.photos.isEmpty, line.label.isEmpty, line.activity == nil,
+      line.browserCompletionTitle == nil, slices[line.id] == nil else { return false }
+    let previousAnswer = chat.lines[end - 1].kind == .agent
+    if previousAnswer {
+      guard prefix.input == end, prefix.output == rows.count,
+        tail?.index == rows.count - 1 else { return false }
+    } else {
+      guard prefix.input < end, prefix.output < rows.count, tail == nil else { return false }
+    }
+    let start = min(first, previousAnswer ? end - 1 : prefix.input)
+    return patchEarlierOutput(from: start, inserting: line)
+  }
+
+  // A finished command can expose the working badge or leave an earlier
+  // group live. Recompute both answers only if we can see the whole active
+  // turn within the same bound. A prior user row excludes older tools.
+  private func remainingTools(end: Int, first: Int, boundary: Int, turn: String,
+    limit: Int) -> (live: Bool, earlier: Bool)? {
+    var live = false, earlier = false
+    for i in chat.lines[..<end].indices.reversed() {
+      let line = chat.lines[i]
+      if line.kind == .user { return i < first ? (live, earlier) : nil }
+      guard end - i <= limit, line.activityTurn == turn[...], line.label != "imageGeneration"
+      else { return nil }
+      if line.kind == .tool && line.activity?.state == .active {
+        live = true
+        if i < boundary { earlier = true }
+      }
+    }
+    return (live, earlier)
+  }
+
+  // Stage changes until every ID and group in the suffix has matched.
+  private struct OutputPatch {
+    var rows = [(Int, TimelineRow)]()
+    var splice: (range: Range<Int>, rows: [TimelineRow])?
+    var scanners = [(String, ReplySlices?)]()
+    var resize = Int.max
+    var pieces = 0
+    var bytes = 0
+  }
+
+  private func prepareCorrection(_ line: Line, question: String?, end: Int, parts: Int,
+    limit: Int, patch: inout OutputPatch) -> Bool {
+    // Bound both the changed text and the affected display rows, even
+    // for a batch of corrections or a single deeply split response.
+    let length = line.text.utf8.count
+    guard patch.splice == nil, length <= 16_384 - patch.bytes, parts <= limit - patch.pieces,
+      line.photos.isEmpty, line.label.isEmpty, line.activity == nil,
+      line.browserCompletionTitle == nil else { return false }
+    let pieces: [String]
+    if StreamViewport.isSinglePlainPiece(line.text) {
+      pieces = [line.text]
+      if slices[line.id] != nil { patch.scanners.append((line.id, nil)) }
+    } else {
+      var scanner = slices[line.id] ?? ReplySlices()
+      pieces = scanner.render(line.text)
+      patch.scanners.append((line.id, scanner))
+    }
+    if pieces.count != parts {
+      // Changing the piece count moves every later row. Admit just one
+      // settled replacement and bound both the original and new suffix.
+      let start = end - parts
+      guard patch.rows.isEmpty, !pieces.isEmpty, rows.count - start <= limit,
+        pieces.count <= limit - (rows.count - end),
+        case .reply(let old, _, _, true, false) = rows[end - 1].content,
+        old.text.utf8.count <= 16_384 else { return false }
+      for i in 0..<parts {
+        let row = rows[start + i]
+        guard SourceText.identical(row.id, "a/\(line.id)/\(i)"),
+          case .reply(let source, let q, _, let final, false) = row.content,
+          SourceText.identical(source.id, line.id), q == question, final == (i == parts - 1)
+        else { return false }
+      }
+      patch.splice = (start..<end, pieces.indices.map {
+        replyRow(line, question, pieces[$0], $0, $0 == pieces.count - 1, false)
+      })
+      patch.resize = start
+      patch.pieces = pieces.count
+      patch.bytes = max(length, old.text.utf8.count)
+      return true
+    }
+    for i in pieces.indices {
+      let index = end - parts + i
+      let row = replyRow(line, question, pieces[i], i, i == parts - 1, false)
+      guard SourceText.identical(rows[index].id, row.id) else { return false }
+      if rows[index].estimate != row.estimate && heights[row.id] == nil {
+        guard rows.count - index <= limit else { return false }
+        patch.resize = min(patch.resize, index)
+      }
+      patch.rows.append((index, row))
+    }
+    patch.pieces += parts
+    patch.bytes += length
+    return true
+  }
+
+  // Shell output doesn't change grouping, estimates or duration.
+  // Match a bounded suffix backwards, skipping even long Markdown replies
+  // by piece count. Don't mutate anything until all identities are proven.
+  private func patchEarlierOutput(from first: Int, inserting reply: Line? = nil,
+    previousFooter: CGFloat? = nil) -> Bool {
+    let count = chat.lines.count - (reply == nil ? 0 : 1), limit = 64
+    guard count - first <= limit, let prefix = toolPrefix else { return false }
+    var input = count, output = rows.count
+    if rows.last?.id == "phase" { output -= 1 }
+    var patch = OutputPatch()
+    var appended: Line?
+    var finished = false
+    while input > first {
+      guard output > 0 else { return false }
+      let row = rows[output - 1]
+      switch row.content {
+      case .reply(let old, let question, _, true, let streaming):
+        let line = chat.lines[input - 1]
+        let parts = slices[old.id]?.pieces.count ?? 1
+        guard line.kind == .agent, line.activityTurn == prefix.turn[...],
+          SourceText.identical(old.id, line.id), parts > 0, parts <= output,
+          rows[output - parts].id == "a/" + line.id + "/0",
+          streaming == (input == count) else { return false }
+        if streaming {
+          // With an unseen insertion the previously streaming reply may
+          // have been corrected afterwards. Prove append-only reuse.
+          if reply != nil && !SourceText.starts(line.text, with: old.text) { return false }
+          if old.text.utf8.count != line.text.utf8.count {
+            guard tail?.index == output - 1, tail?.part == parts - 1 else { return false }
+            appended = line
+          }
+        } else if !SourceText.identical(old.text, line.text) {
+          guard prepareCorrection(line, question: question, end: output, parts: parts,
+            limit: limit, patch: &patch) else { return false }
+        }
+        output -= parts
+        input -= 1
+      case .group(var group, let timed, false):
+        let start = input - group.rows.count
+        guard start >= 0, count - start <= limit, !group.rows.isEmpty else { return false }
+        var changed = false
+        for (i, old) in group.rows.enumerated() {
+          let line = chat.lines[start + i]
+          guard line.kind == .tool, line.activityTurn == prefix.turn[...],
+            line.label != "imageGeneration", SourceText.identical(old.id, line.id)
+          else { return false }
+          if old.activity?.state != line.activity?.state {
+            guard group.live, old.activity?.state == .active, line.activityKind == .shell,
+              let state = line.activity?.state, state == .done || state == .failed || state == .declined
+            else { return false }
+            finished = true
+            changed = true
+          } else if old.text.utf8.count != line.text.utf8.count { changed = true }
+        }
+        if changed {
+          group.rows = Array(chat.lines[start..<input])
+          if group.live { group.live = group.rows.contains { $0.activity?.state == .active } }
+          patch.rows.append((output - 1, TimelineRow(id: row.id,
+            content: .group(group, timed, false), estimate: row.estimate)))
+        }
+        output -= 1
+        input = start
+      default: return false
+      }
+    }
+    guard reply != nil || !patch.rows.isEmpty || patch.splice != nil else { return false }
+    var visibility: (live: Bool, earlier: Bool)?
+    if finished {
+      guard rows.last?.id != "phase", let current = remainingTools(end: count, first: first,
+        boundary: toolsBeforeTail?.input ?? prefix.input, turn: prefix.turn, limit: limit),
+        chat.running || !current.live else { return false }
+      visibility = current
+    } else if !chat.running && (patch.pieces == 0 || rows.last?.id != "phase") { return false }
+    var tailGrowth = 0
+    if var splice = patch.splice {
+      let end = splice.range.upperBound
+      guard reply == nil, patch.rows.isEmpty, !finished,
+        prefix.output >= end, (tail?.index ?? end) >= end,
+        (toolsBeforeTail?.output ?? end) >= end else { return false }
+      let shift = splice.rows.count - splice.range.count
+      if let line = appended {
+        // A flush can also extend the streaming answer. Prove the prefix
+        // and stage its mutable end before writing either changed reply.
+        guard let tail, prefix.output == tail.index + 1,
+          case .reply(let old, let q, _, true, true) = rows[tail.index].content,
+          SourceText.identical(rows[tail.index].id, "a/\(line.id)/\(tail.part)"),
+          line.photos.isEmpty, line.label.isEmpty, line.activity == nil,
+          line.text.utf8.count <= 16_384 - patch.bytes, line.browserCompletionTitle == nil,
+          SourceText.starts(line.text, with: old.text),
+          var scanner = slices[line.id], scanner.pieces.count == tail.part + 1
+        else { return false }
+        scanner.appendVerified(line.text)
+        tailGrowth = scanner.pieces.count - tail.part - 1
+        guard tailGrowth >= 0, rows.count - splice.range.lowerBound + shift + tailGrowth <= limit
+        else { return false }
+        patch.scanners.append((line.id, scanner))
+        splice.rows.append(contentsOf: rows[end..<tail.index])
+        for i in tail.part..<scanner.pieces.count {
+          let last = i == scanner.pieces.count - 1
+          splice.rows.append(replyRow(line, q, scanner.pieces[i], i, last, last))
+        }
+        splice.range = splice.range.lowerBound..<(tail.index + 1)
+      }
+      preserveReading(replacingFrom: splice.range.lowerBound, with: splice.rows,
+        footer: previousFooter ?? footer)
+      rows.replaceSubrange(splice.range, with: splice.rows)
+      tail?.index += shift + tailGrowth
+      tail?.part += tailGrowth
+      toolPrefix?.output += shift + tailGrowth
+      toolsBeforeTail?.output += shift
+      lastPrefetch = nil
+    } else if let appended {
+      guard let tail, patchReply(appended, at: tail.index, part: tail.part) else { return false }
+    }
+    for (id, scanner) in patch.scanners { slices[id] = scanner }
+    for (i, row) in patch.rows { rows[i] = row }
+    if let visibility {
+      toolPrefix?.live = tail == nil ? visibility.earlier : visibility.live
+      toolsBeforeTail?.live = visibility.earlier
+    }
+    let last = min(patch.resize, rows.count - 1)
+    if let reply, let boundary = toolPrefix {
+      settlePreviousReply()
+      appendReply(reply, after: boundary, timed: true, live: visibility?.live ?? true)
+    } else if !chat.running {
+      settlePreviousReply()
+      toolPrefix = nil
+      if rows.last?.id == "phase" { rows.removeLast() }
+    } else if visibility?.live == false {
+      rows.append(TimelineRow(id: "phase", content: .badge(.working), estimate: 20))
+    } else if patch.resize == .max { return true }
+    previewLookup = nil
+    rebuildOffsets(from: last)
+    if patch.splice != nil { resolvePreview(using: nil, tailGrowth: tailGrowth) }
+    return true
+  }
+
+  private func refreshTail(_ line: Line, prefix: ToolPrefix, previousFooter: CGFloat,
+    revised: Bool, prepended: Int = 0) -> Bool {
+    guard let tail, case .reply(let old, _, _, true, true) = rows[tail.index].content,
+      SourceText.identical(old.id, line.id) else { return false }
+    let start = tail.index - tail.part
+    if var before = toolsBeforeTail {
+      guard !before.live, before.turn == prefix.turn, start > before.output,
+        rows[before.output].isToolSummary else { return false }
+      before.input += prepended
+      return patchTools(after: before, previousFooter: previousFooter, then: line,
+        mode: revised ? .replace : .append)
+    }
+    // A missing boundary before actual tools can indicate a generated
+    // image or ambiguous IDs. Never discard those rows to patch the answer.
+    guard !prefix.live, chat.lines.dropLast().last?.kind != .tool else { return false }
+    if !revised {
+      guard prepended > 0, !chat.running else { return false }
+      return patchReply(line, at: tail.index, part: tail.part, finishing: true)
+    }
+    preserveReading(replacingFrom: start, with: [], footer: previousFooter)
+    previewLookup = nil
+    self.tail = nil
+    rows.removeSubrange(start...)
+    appendReply(line, after: prefix, timed: prefix.timed)
+    rebuildOffsets(from: start)
+    return true
+  }
+
+  private enum ToolProjection { case insert, catchUp, append, replace }
+
+  private func patchTools(after prefix: ToolPrefix, previousFooter: CGFloat,
+    then reply: Line? = nil, mode: ToolProjection = .insert) -> Bool {
+    let end = chat.lines.count - (reply == nil ? 0 : 1)
+    guard reply != nil || prefix.turn == chat.activeTurn, prefix.input < end,
       prefix.output <= rows.count else { return false }
-    let suffix = chat.lines[prefix.input...]
+    let suffix = chat.lines[prefix.input..<end]
     // Generated images float past the answer and may cross this boundary.
     // Cross-turn updates and malformed/replayed IDs use the full reconciler.
     var ids = Set<String>()
@@ -967,55 +2328,123 @@ private final class PageCanvas: NSView {
         chat.codex ? line.activityTurn == prefix.turn[...] : line.activityTurn == nil,
         ids.insert(line.id).inserted else { return false }
     }
+    // A newly exposed tool group leader can shadow the following reply
+    // in the full projection, even if it was previously hidden in a group.
+    if let reply, ids.contains(reply.id) { return false }
     var replacement = [TimelineRow]()
     var live = prefix.live
     var timed = prefix.timed
     for var group in RunGroup.group(suffix) {
-      group.question = prefix.question
-      group.live = group.rows.contains { $0.activity?.state == .active }
+      group.questionID = prefix.questionID
+      group.live = chat.running && group.rows.contains { $0.activity?.state == .active }
       live = live || group.live
-      var duration: Int?
+      var durationTurn: String?
       #if !LEGACY_CORE
-        if !timed && chat.codex { duration = chat.durations[prefix.turn] }
+        if !timed && chat.codex { durationTurn = prefix.turn }
       #endif
       timed = true
       replacement.append(TimelineRow(id: "m/" + group.id,
-        content: .group(group, duration, false), estimate: 20))
+        content: .group(group, durationTurn, false), estimate: 20))
     }
-    if !live { replacement.append(TimelineRow(id: "phase", content: .badge(.working), estimate: 20)) }
-    // First tool after a live reply also settles the final Markdown slice.
-    if let tail, case .reply(let line, let question, let piece, _, _) = rows[tail.index].content {
-      rows[tail.index] = replyRow(line, question, piece, tail.part, true, false)
+    if reply == nil && !live {
+      replacement.append(TimelineRow(id: "phase", content: .badge(.working), estimate: 20))
+    }
+    var start = prefix.output
+    switch mode {
+    case .append, .replace:
+      guard let reply, let tail, let prior = toolPrefix,
+        case .reply(let old, _, _, true, true) = rows[tail.index].content else { return false }
+      let end = tail.index - tail.part
+      // Stable tool identities keep their estimates and measured heights.
+      // Refresh their snapshots without recreating the frozen Markdown rows.
+      if mode == .append, start + replacement.count == end,
+        zip(rows[start..<end], replacement).allSatisfy({ $0.isToolSummary && $0.id == $1.id }) {
+        if !chat.running || old.text.utf8.count != reply.text.utf8.count {
+          guard patchReply(reply, at: tail.index, part: tail.part, finishing: !chat.running)
+          else { return false }
+        }
+        rows.replaceSubrange(start..<end, with: replacement)
+        if chat.running && live != prior.live {
+          if live { rows.removeLast() }
+          else { rows.append(TimelineRow(id: "phase", content: .badge(.working), estimate: 20)) }
+          toolPrefix?.live = live
+          rebuildOffsets(from: tail.index)
+        }
+        return true
+      }
       self.tail = nil
+    case .catchUp:
+      // Only an append to the last agent row can precede these tools.
+      // Validate everything before settling it, as it may grow new slices.
+      guard let tail, prefix.input > 0, prefix.output == tail.index + 1,
+        rows.count == prefix.output + 1, case .badge(.working) = rows[prefix.output].content,
+        chat.lines[prefix.input - 1].kind == .agent,
+        patchReply(chat.lines[prefix.input - 1], at: tail.index, part: tail.part, finishing: true)
+      else { return false }
+      start = rows.count
+    case .insert:
+      settlePreviousReply()
     }
-    rows.replaceSubrange(prefix.output..., with: replacement)
+    preserveReading(replacingFrom: start, with: replacement, footer: previousFooter)
+    previewLookup = nil
+    rows.replaceSubrange(start..., with: replacement)
+    if let reply {
+      // Settling the preceding answer can have added slices before these tools.
+      var boundary = prefix
+      boundary.output = start
+      appendReply(reply, after: boundary, timed: timed, live: live)
+    }
     // The preceding reply may have lost its streaming style. Also cover
     // an append past the previous end when another tool already hid the badge.
-    rebuildOffsets(from: max(0, prefix.output - 1))
+    rebuildOffsets(from: max(0, start - 1))
     return true
   }
 
-  private func patchReply(_ line: Line, at index: Int, part: Int) -> Bool {
+  private func patchReply(_ line: Line, at index: Int, part: Int, finishing: Bool = false) -> Bool {
     guard case .reply(let old, let question, _, true, true) = rows[index].content,
       old.id == line.id, !chat.codex || line.browserCompletionTitle == nil,
       slices[line.id]?.pieces.count == part + 1 else { return false }
-    slices[line.id]?.appendVerified(line.text)
+    if !finishing || stamp != chat.revision { slices[line.id]?.appendVerified(line.text) }
     guard let pieces = slices[line.id]?.pieces else { return false }
+    if pieces.count > part + 1 { previewLookup = nil }
     for i in part..<pieces.count {
       let last = i == pieces.count - 1
-      let row = replyRow(line, question, pieces[i], i, last, last)
+      let row = replyRow(line, question, pieces[i], i, last, last && !finishing)
       if i == part { rows[index] = row }
       else { rows.insert(row, at: index + i - part) }
     }
-    let added = pieces.count - part - 1
-    tail = (index + added, pieces.count - 1)
-    toolPrefix?.output += added
+    if finishing {
+      if toolPrefix?.live != true { rows.removeLast() } // active tools already hid the badge
+      tail = nil
+      toolPrefix = nil
+      toolsBeforeTail = nil
+      previewLookup = nil
+      if StreamViewport.isSinglePlainPiece(line.text) { slices[line.id] = nil }
+    } else {
+      let added = pieces.count - part - 1
+      tail = (index + added, pieces.count - 1)
+      toolPrefix?.output += added
+    }
     rebuildOffsets(from: index)
     return true
   }
 
-  private func rebuildOffsets(from start: Int = 0) {
+  // The old pager occupies one row. Its successor is the same settled
+  // row after the splice. Recompute only the new prefix, then translate
+  // the already measured suffix using the existing height-change path.
+  private func prependOffsets(_ count: Int) -> Bool {
+    guard count > 0, offsets.count > 1, offsets.count - 1 + count == rows.count,
+      firstResized > lastResized else { return false }
+    offsets.replaceSubrange(0..<1, with: repeatElement(offsets[0], count: count))
+    firstResized = 0
+    lastResized = count - 1
+    updateOffsets()
+    return true
+  }
+
+  private func rebuildOffsets(from start: Int = 0, pruning: Bool = false) {
     #if SCROLL_TEST
+      if start == 0 && !rows.isEmpty { fullOffsetPasses += 1 }
       let began = ScrollProbe.now()
       defer { probe.offsets.append(ScrollProbe.ms(began)) }
     #endif
@@ -1023,12 +2452,44 @@ private final class PageCanvas: NSView {
     lastResized = -1
     total = start == 0 ? 62 : offsets[start]
     offsets.removeSubrange(start...)
-    for row in rows[start...] {
+    // Only a full pass over loaded history can identify obsolete keys.
+    // Short previews and incremental suffixes do not cover the whole chat.
+    #if LEGACY_CORE
+      let collect = false
+    #else
+      let collect = pruning && start == 0 && !heights.isEmpty && (!chat.codex || chat.historyReady)
+    #endif
+    var measured = [Int]()
+    if collect { measured.reserveCapacity(min(heights.count, rows.count)) }
+    // Read fields in place. Remember the hits from this pass so clearing
+    // a sparse cache doesn't need another scan of every unmeasured row.
+    for i in start..<rows.count {
       offsets.append(total)
-      total += (heights[row.id] ?? row.estimate) + gap(row)
+      let cached = heights[rows[i].id]
+      if cached != nil && collect { measured.append(i) }
+      total += (cached ?? rows[i].estimate) + gap(rows[i])
     }
     total += footer
+    if collect && measured.count < heights.count { trimHeights(keeping: measured) }
   }
+
+  private func trimHeights(keeping indices: [Int]) {
+    guard !indices.isEmpty else {
+      heights.removeAll()
+      return
+    }
+    // Amortize a sweep over many replacements. Keep every live key and
+    // release the backing storage as well as the obsolete row IDs.
+    let count = indices.count
+    guard heights.count - count > max(64, count / 4) else { return }
+    var keep = [String: CGFloat](minimumCapacity: count)
+    for i in indices {
+      let id = rows[i].id
+      keep[id] = heights[id]
+    }
+    heights = keep
+  }
+
   // A measurement changes only the heights. Recompute the measured span
   // and translate the remaining positions without looking up any old rows.
   @discardableResult private func measure(_ height: CGFloat, at index: Int) -> Bool {
@@ -1084,7 +2545,302 @@ private final class PageCanvas: NSView {
     if i + 1 < rows.count && (offsets[i + 1] - gap(rows[i]) <= y || rows[i].id == "earlier") {
       i += 1
     }
-    return Anchor(id: rows[i].id, offset: y - offsets[i])
+    return readingAnchor(at: i)
+  }
+  private func readingAnchor(at i: Int) -> Anchor {
+    var mark = Anchor(id: rows[i].id, offset: y - offsets[i], indexHint: i, distanceFromEnd: rows.count - i,
+      owner: chat.id)
+    if case .group(let group, _, let landing) = rows[i].content,
+      group.userIndex != nil, let user = group.rows.first, user.kind == .user {
+      #if !LEGACY_PROMPT && !LEGACY_CORE
+        let receipt = chat.promptReceipt
+        if landing || preview == user.id || receipt?.local == user.id || receipt?.surrogate == user.id {
+          mark.promptID = user.id
+        }
+      #else
+        if landing { mark.promptID = user.id }
+      #endif
+    }
+    return mark
+  }
+  private func edgeFingerprint(at start: Int, count: Int, trailing: Bool) -> Int? {
+    // Leave room for two independent witnesses on the inside of the edge.
+    guard count > 0, count <= Anchor.replacementLimit, start >= (trailing ? 2 : 0),
+      rows.count - start >= count + (trailing ? 0 : 2) else { return nil }
+    var hash = Hasher()
+    for i in start..<(start + count) {
+      guard rows[i].hashReadingEdge(into: &hash) else { return nil }
+    }
+    return hash.finalize()
+  }
+  private func preservingVisibleRows(_ source: Anchor?, footer: CGFloat,
+    seen: Set<String>? = nil) -> Anchor? {
+    guard var mark = source, mark.owner == chat.id, mark.neighbors.isEmpty,
+      let i = mark.indexHint, rows.indices.contains(i), rows[i].id == mark.id
+    else { return source }
+    let top = offsets[i] + mark.offset
+    // A partial row can be much shorter than its recorded disk offset.
+    // Don't use subsequent, unrelated pages as its visible neighborhood.
+    if mark.bookmarkKey != nil, i + 1 < offsets.count, top >= offsets[i + 1] - gap(rows[i]) {
+      return source
+    }
+    if mark.id != "landing" { mark.sourceID = rows[i].sourceID }
+    mark.wasTool = rows[i].isToolSummary
+    // A short chat may contain just one replaced row and two stable IDs.
+    // Keep the original span even if more history arrives before resolution.
+    let count = max(0, min(Anchor.replacementLimit, rows.count - 2))
+    mark.edgeCount = count
+    mark.opening = i < count ? edgeFingerprint(at: 0, count: count, trailing: false) : nil
+    mark.ending = rows.count - i <= count
+      ? edgeFingerprint(at: rows.count - count, count: count, trailing: true) : nil
+    let bottom = top + StreamViewport.readableHeight(viewport.height, footer: footer)
+    func capture(_ j: Int, visible: Bool = true) {
+      let id = rows[j].id
+      guard id != "earlier", id != "landing", id != "phase" else { return }
+      let sourceID = rows[j].sourceID
+      if let seen, let sourceID, !seen.contains(sourceID) { return }
+      let offset = StreamViewport.neighborOffset(top - offsets[j], height: viewport.height, footer: footer)
+      mark.neighbors.append(.init(id: id, offset: offset, indexHint: j,
+        distanceFromEnd: rows.count - j, visible: visible, sourceID: sourceID))
+    }
+    var j = i + 1
+    while j < rows.count && offsets[j] < bottom {
+      capture(j)
+      j += 1
+    }
+    // A coalesced upward scroll can anchor the first measured row midway
+    // down the viewport. Earlier visible rows can survive the same edit.
+    var k = i - 1
+    while k >= 0 && offsets[k + 1] - gap(rows[k]) > top {
+      capture(k)
+      k -= 1
+    }
+    // Count from the anchor, not the viewport edges. A run of five may
+    // need the fifth ID on either side. Offscreen IDs are evidence only.
+    while j < rows.count && j - i <= Anchor.replacementLimit {
+      capture(j, visible: false)
+      j += 1
+    }
+    // A five-row edit at index zero needs a second independent ID on
+    // the right. It can confirm an edge, never extend the editable span.
+    if mark.opening != nil, j == count + 1, j < rows.count {
+      capture(j, visible: false)
+    }
+    while k >= 0 && i - k <= Anchor.replacementLimit {
+      capture(k, visible: false)
+      k -= 1
+    }
+    if mark.ending != nil, k == rows.count - count - 2, k >= 0 {
+      capture(k, visible: false)
+    }
+    return mark
+  }
+  private func hintedIndex(_ id: String, offset: CGFloat, index: Int?, distance: Int) -> Int? {
+    if let i = index, rows.indices.contains(i), rows[i].id == id { return i }
+    if distance > 0, distance <= rows.count, rows[rows.count - distance].id == id {
+      return rows.count - distance
+    }
+    // A turn can close in the same projection, removing its trailing badge.
+    if distance > 1, distance - 1 <= rows.count, rows[rows.count - (distance - 1)].id == id {
+      return rows.count - (distance - 1)
+    }
+    let local = self.index(at: y - offset)
+    if rows.indices.contains(local), rows[local].id == id { return local }
+    return nil
+  }
+  private func findIndex(_ mark: Anchor) -> Int? {
+    if let i = hintedIndex(mark.id, offset: mark.offset, index: mark.indexHint,
+      distance: mark.distanceFromEnd) { return i }
+    return rows.firstIndex { $0.id == mark.id }
+  }
+  private func matchedNeighbors(_ mark: Anchor, tailGrowth: Int = 0) -> [Anchor.Match] {
+    let candidates = mark.neighbors
+    guard !candidates.isEmpty || mark.wasTool else { return [] }
+    var positions = [Int?]()
+    positions.reserveCapacity(candidates.count)
+    var rank = [String: Int]()
+    var shift: Int?
+    for (j, item) in candidates.enumerated() {
+      let distance = item.distanceFromEnd
+      var i = hintedIndex(item.id, offset: item.offset, index: item.indexHint,
+        distance: distance > 0 && distance <= rows.count ? distance + tailGrowth : distance)
+      // Moving or splitting a block often shifts its neighbors together.
+      // Probe one small window per snapshot, then verify each shifted ID.
+      let old = item.indexHint
+      if i == nil, rows.indices.contains(old) {
+        if shift == nil {
+          let nearby = max(0, old - 32)..<min(rows.count, old + 33)
+          let found = nearby.first { rows[$0].id == item.id }
+          shift = (found ?? old) - old
+        }
+        if let shift, shift != 0, rows.indices.contains(old + shift), rows[old + shift].id == item.id {
+          i = old + shift
+        }
+      }
+      positions.append(i)
+      if i == nil { rank[item.id] = j }
+    }
+    // At most one additional pass, even if every old slot is stale.
+    if !rank.isEmpty {
+      var unresolved = rank.count
+      for i in rows.indices {
+        guard let j = rank[rows[i].id], positions[j] == nil else { continue }
+        positions[j] = i
+        unresolved -= 1
+        if unresolved == 0 { break }
+      }
+    }
+    var result: [Anchor.Match] = positions.indices.compactMap { j in positions[j].map { ($0, candidates[j]) } }
+    // A tool can cease to be a group leader without being deleted. Keep
+    // surviving visible rows first, then prefer the same tool in its new
+    // summary to a guessed boundary. Never persist a list of tool IDs.
+    guard mark.wasTool, mark.owner == chat.id, let id = mark.sourceID else { return result }
+    let readable = StreamViewport.readableHeight(viewport.height, footer: footer)
+    if result.contains(where: { $0.item.visible && $0.item.offset > -readable }) { return result }
+    if let i = result.first(where: { rows[$0.index].containsNestedTool(id) })?.index
+      ?? rows.indices.reversed().first(where: { rows[$0].containsNestedTool(id) }) {
+      result.append((i, .init(id: rows[i].id, offset: mark.offset, indexHint: i,
+        distanceFromEnd: rows.count - i, visible: true, sourceID: rows[i].sourceID)))
+    }
+    return result
+  }
+  private func survivingNeighbor(_ mark: Anchor, among matches: [Anchor.Match]) -> Anchor.Match? {
+    let readable = StreamViewport.readableHeight(viewport.height, footer: footer)
+    var left: Anchor.Match?, right: Anchor.Match?, fallback: Anchor.Match?
+    for (i, item) in matches {
+      guard rows.indices.contains(i), rows[i].id == item.id else { continue }
+      // The composer may have grown since capture or while the preview was
+      // on screen. Use a covered row only as boundary evidence.
+      if item.visible && item.offset > -readable { return (i, item) }
+      guard let old = mark.indexHint, old >= 0, mark.distanceFromEnd > 0,
+        item.indexHint - old == mark.distanceFromEnd - item.distanceFromEnd else { continue }
+      let delta = item.distanceFromEnd - mark.distanceFromEnd
+      if delta > 0 && left == nil { left = (i, item) }
+      if delta < 0 && right == nil { right = (i, item) }
+      if (item.visible || delta == 1 || delta == -1) && fallback == nil { fallback = (i, item) }
+    }
+    func consecutive(_ edge: Anchor.Match, step: Int) -> Bool {
+      let next = edge.index + step
+      guard rows.indices.contains(next) else { return false }
+      return matches.contains { index, item in
+        index == next && item.indexHint == edge.item.indexHint + step
+          && item.distanceFromEnd == edge.item.distanceFromEnd - step && rows[next].id == item.id
+      }
+    }
+    // Both surviving IDs must agree on the displacement. A prepend or
+    // a moved block is fine. Reversed or differently spaced edges are not.
+    var replacement: Int?
+    if let left, let right,
+      right.index - left.index <= Anchor.replacementLimit + 1,
+      right.index - left.index == left.item.distanceFromEnd - right.item.distanceFromEnd {
+      replacement = left.index + (left.item.distanceFromEnd - mark.distanceFromEnd)
+    } else if left == nil, let right, let opening = mark.opening, let old = mark.indexHint,
+      old < mark.edgeCount, right.item.indexHint <= mark.edgeCount,
+      consecutive(right, step: 1) {
+      // Two consecutive right IDs and the same opening turns, roles and
+      // content can establish the offset even after an earlier page arrived.
+      let shift = right.index - right.item.indexHint
+      if edgeFingerprint(at: shift, count: mark.edgeCount, trailing: false) == opening {
+        replacement = shift + old
+      }
+    } else if right == nil, let left, let ending = mark.ending,
+      mark.distanceFromEnd > 0, mark.distanceFromEnd <= mark.edgeCount,
+      left.item.distanceFromEnd <= mark.edgeCount + 1, consecutive(left, step: -1) {
+      // Use the two surviving left IDs to reconstruct the old end. New
+      // messages may already follow it, so the current count is not a hint.
+      let end = left.index + left.item.distanceFromEnd
+      if edgeFingerprint(at: end - mark.edgeCount, count: mark.edgeCount, trailing: true) == ending {
+        replacement = end - mark.distanceFromEnd
+      }
+    }
+    if let i = replacement, rows.indices.contains(i) {
+      let id = rows[i].id
+      if id != "earlier", id != "landing", id != "phase" {
+        return (i, .init(id: id, offset: mark.offset, indexHint: i,
+          distanceFromEnd: rows.count - i, visible: true, sourceID: rows[i].sourceID))
+      }
+    }
+    if let fallback { return fallback }
+    // A deletion can bring the two confirmed edges together. Keep the
+    // join in view using the preceding row's usual height clamp.
+    if let left, let right, right.index == left.index + 1 { return left }
+    return nil
+  }
+  private func promptIndex(_ id: String, mark: Anchor) -> Int? {
+    var target = id
+    #if !LEGACY_PROMPT && !LEGACY_CORE
+      if let receipt = chat.promptReceipt, SourceText.identical(receipt.local, id),
+        let echo = receipt.echo, stamp >= echo.revision {
+        // A malformed replay can suppress the echoed group because a
+        // different user row already owns the same ID. Never jump to it.
+        if projectedUsers == nil, let last = chat.lines.lastIndex(where: { $0.id == echo.id }),
+          chat.lines[..<last].contains(where: { $0.id == echo.id }) { return nil }
+        target = echo.id
+      }
+    #endif
+    func matches(_ i: Int) -> Bool {
+      guard rows.indices.contains(i), case .group(let group, _, _) = rows[i].content,
+        group.userIndex != nil, group.rows.count == 1, group.rows[0].kind == .user else { return false }
+      return SourceText.identical(group.id, target)
+    }
+    if let i = mark.indexHint, matches(i) { return i }
+    if let i = landingIndex, matches(i) { return i }
+    if mark.distanceFromEnd > 0, mark.distanceFromEnd <= rows.count {
+      let i = rows.count - mark.distanceFromEnd
+      if matches(i) { return i }
+    }
+    return rows.indices.reversed().first { matches($0) }
+  }
+
+  private func locateAnchor(_ mark: Anchor, preview: Bool) -> (index: Int?, neighbor: Anchor.Neighbor?) {
+    guard !rows.isEmpty else { return (nil, nil) }
+    if let prompt = mark.promptID, mark.owner == chat.id {
+      if let i = promptIndex(prompt, mark: mark) {
+        if rows[i].id == mark.id, rows[i].sourceID == prompt { return (i, nil) }
+        return (i, .init(id: rows[i].id, offset: mark.offset, indexHint: i,
+          distanceFromEnd: rows.count - i, visible: true, sourceID: rows[i].sourceID))
+      }
+      // A later turn can reuse the animation host, never its reading anchor.
+      let match = survivingNeighbor(mark, among: matchedNeighbors(mark))
+      return (match?.index, match?.item)
+    }
+    // A shortening can erase every visible slice. Clamp to the same
+    // reply's remaining end without opting the reader back into following.
+    // An earlier visible piece or a different row gets the usual ID search.
+    if let source = mark.sourceID, mark.owner == chat.id, let old = mark.indexHint,
+      let (part, last) = removedPiece(mark.id, of: source) {
+      let readable = StreamViewport.readableHeight(viewport.height, footer: footer)
+      if mark.neighbors.allSatisfy({
+        !$0.visible || $0.offset <= -readable || ($0.indexHint > old && $0.sourceID == source)
+      }) {
+        // A progress reply can shrink *before* another reply. Its old
+        // starting position is only a hint. Verify the final ID and source.
+        let tip = rows.count - (rows.last?.id == "phase" ? 2 : 1)
+        for end in [old >= part ? old - (part - last) : tip, tip] {
+          guard rows.indices.contains(end),
+            case .reply(let line, _, _, true, _) = rows[end].content,
+            SourceText.identical(line.id, source),
+            SourceText.identical(rows[end].id, "a/\(source)/\(last)") else { continue }
+          return (end, .init(id: rows[end].id, offset: mark.offset, indexHint: end,
+            distanceFromEnd: rows.count - end, visible: true, sourceID: source))
+        }
+      }
+    }
+    let matches: [Anchor.Match]
+    if preview, let hit = previewLookup, hit.id == mark.id, hit.owner == mark.owner,
+      hit.index.map({ rows.indices.contains($0) && rows[$0].id == mark.id }) ?? true {
+      if let i = hit.index { return (i, nil) }
+      matches = hit.matches
+    } else {
+      if let i = findIndex(mark) {
+        if preview { previewLookup = (mark.id, mark.owner, i, []) }
+        return (i, nil)
+      }
+      matches = mark.owner == chat.id ? matchedNeighbors(mark) : []
+      if preview { previewLookup = (mark.id, mark.owner, nil, matches) }
+    }
+    let match = survivingNeighbor(mark, among: matches)
+    return (match?.index, match?.item)
   }
   // Geometry notifications can arrive out of order when a running tool
   // finishes. Treat them as invalidations, never as authoritative heights.
@@ -1202,28 +2958,47 @@ private final class PageCanvas: NSView {
       discardSpares()
       ready = 0..<0
       width = column
+      // A projection can arrive before the first usable viewport. Its
+      // estimates and row gaps are independent of the column width.
+      let measured = !heights.isEmpty
       heights.removeAll()
       pendingSizes.removeAll()
-      rebuildOffsets()
+      if measured || rows.isEmpty || offsets.count != rows.count { rebuildOffsets() }
     }
-    var anchor = initial
+    var anchor = memoryPreview ?? initial
+    var previewMark: Anchor?
     // Restore synchronously on the first projection containing the target.
     // Until then show the newest available page, never an estimated gap.
-    if ahead == nil, let mark = restorePosition, rows.contains(where: { $0.id == mark.id }) {
+    if ahead == nil, var mark = restorePosition, let i = locateAnchor(mark, preview: true).index,
+      rows[i].id == mark.id || settlingPreview {
       restorePosition = nil
       scannedPages.removeAll()
       #if !LEGACY_BOOKMARKS
-        if let key = storageKey, chat.readingStore?.position(key)?.row == mark.id {
+        if currentBookmark(mark) {
           pinned = false
+          if mark.neighbors.isEmpty { mark.indexHint = i }
           anchor = mark
+          #if !LEGACY_CORE
+            if !chat.historyReady { previewMark = mark }
+          #endif
           notify()
         }
       #endif
     }
-    let target = anchor.flatMap { mark in
-      let local = index(at: y - mark.offset)
-      if rows.indices.contains(local), rows[local].id == mark.id { return local }
-      return rows.firstIndex { $0.id == mark.id }
+    let match = anchor.map {
+      locateAnchor($0, preview: $0.sourceID != nil || $0.bookmarkKey != nil || memoryPreview != nil || saved != nil)
+    }
+    let target = match?.index
+    #if !LEGACY_CORE && !LEGACY_BOOKMARKS
+      let replaced = match?.neighbor == nil ? nil : anchor
+    #endif
+    if let neighbor = match?.neighbor {
+      let offset = StreamViewport.neighborOffset(neighbor.offset, height: viewH, footer: footer)
+      anchor = Anchor(id: neighbor.id, offset: offset, indexHint: target, owner: chat.id)
+    }
+    if target != nil && pinned && memoryPreview != nil {
+      pinned = false
+      notify()
     }
     if anchor != nil && target == nil && !rows.isEmpty && !pinned {
       pinned = true
@@ -1347,11 +3122,42 @@ private final class PageCanvas: NSView {
     if largeJump && !retiring.isEmpty { releaseAfterJump() }
     if abs(top - y) > 0.5 { contentView.scroll(to: NSPoint(x: 0, y: top)) }
     lastY = y
-    if !rows.isEmpty { saved = nil }
+    // Keep the in-memory and disk intentions separate. A nonempty preview
+    // may omit a row, or show it but clamp its requested scroll position.
+    if !rows.isEmpty {
+      #if !LEGACY_CORE
+        if chat.codex && !chat.historyReady {
+          if let saved, saved.owner == chat.id { memoryPreview = saved }
+          if var previewMark, let target,
+            maximum == 0 || abs(y - offsets[target] - previewMark.offset) > 0.5 {
+            // Only a verified preview can lend row identities to a disk
+            // bookmark. Capture the requested origin, not the clamped y.
+            if previewMark.neighbors.isEmpty {
+              previewMark.owner = chat.id
+              previewMark.indexHint = target
+              previewMark.distanceFromEnd = rows.count - target
+            }
+            restorePosition = preservingVisibleRows(previewMark, footer: footer)
+          }
+        } else {
+          memoryPreview = nil
+        }
+      #endif
+      saved = nil
+    }
     if !rows.isEmpty && !pinned && maximum == 0 {
       pinned = true
       notify()
     }
+    #if !LEGACY_CORE && !LEGACY_BOOKMARKS
+      // Replacement can move the viewport without a scroll event. Retire
+      // only the exact bookmark we just repaired, never a cleared or newer
+      // one. Save the actual top after layout, not the fallback's offset.
+      if let replaced, !pinned, chat.historyReady, restorePosition == nil,
+        canRepair(replaced) {
+        persistReading()
+      }
+    #endif
     onMetrics?(y, maximum, viewH)
     prepareNearby()
   }
@@ -1477,7 +3283,7 @@ private final class PageCanvas: NSView {
   }
   private func applyScroll() {
     guard !rows.isEmpty else { return }
-    if restorePosition != nil || locateRequest != nil { cancelSeek() }
+    if restorePosition != nil || memoryPreview != nil || locateRequest != nil { cancelSeek() }
     (superview as? FeedContainer)?.accessory.dismiss()
     lastScroll = CACurrentMediaTime()
     scrollStep = abs(y - lastY)
@@ -1501,20 +3307,47 @@ private final class PageCanvas: NSView {
       // already measured row fixed to the finger, not an estimated origin.
       if towardsTop, !ready.isEmpty, !pinned, y > 0 {
         let i = ready.lowerBound
-        if y < offsets[i], offsets[i] < y + viewport.height {
-          mark = Anchor(id: rows[i].id, offset: y - offsets[i])
+        let readable = StreamViewport.readableHeight(viewport.height, footer: footer)
+        if y < offsets[i], offsets[i] < y + readable {
+          mark = readingAnchor(at: i)
         }
       }
       invalidate(anchor: mark)
     }
     #if !LEGACY_CORE
       if towardsTop && y < 260 && !pinned && !chat.earlier.isEmpty && chat.olderError.isEmpty
-        && !chat.loadingOlder
+        && !chat.loadingOlder && chat.ready && chat.historyReady
       {
-        Task { [weak chat] in await chat?.older() }
+        // A scroll burst may enqueue several callbacks before the first
+        // page starts. Keep just the most recent intent for this feed.
+        let scheduled = queuedOlder != nil
+        queuedOlder = (chat.sessionID, chat.earlier)
+        if !scheduled {
+          Task { [weak self] in
+            guard let owner = self?.takeOlderRequest() else { return }
+            _ = await owner.older()
+          }
+        }
+      } else if pinned || y >= 260 {
+        queuedOlder = nil
       }
     #endif
   }
+
+  #if !LEGACY_CORE
+    // A jump, a search or a tab switch wins until the request starts.
+    // Do not retain the view or cancel a page already accepted by Chat.
+    private func takeOlderRequest() -> Chat? {
+      guard let request = queuedOlder else { return nil }
+      queuedOlder = nil
+      guard window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil,
+        !pinned, y < 260, locateRequest == nil, restorePosition == nil,
+        chat.olderError.isEmpty, !chat.loadingOlder,
+        SourceText.identical(request.session, chat.sessionID),
+        SourceText.identical(request.cursor, chat.earlier) else { return nil }
+      return chat
+    }
+  #endif
 }
 
 private final class Thumb: NSView {
@@ -1664,7 +3497,7 @@ struct Timeline: NSViewRepresentable {
   }
   private static var positions = [UUID: FeedScroll.Anchor]()
   static func remember(_ view: FeedScroll) {
-    positions[view.chat.id] = view.chat.ended ? nil : view.reading
+    positions[view.chat.id] = view.chat.ended ? nil : view.remembered
   }
   static func trim(_ ids: Set<UUID>) {
     states = states.filter { ids.contains($0.key) }
@@ -1793,16 +3626,14 @@ struct ConversationShelf: NSViewRepresentable {
         // An ancestor hiding a hosting view does not always deliver
         // viewDidUnhide to the nested AppKit scroll view.
         page.resume()
-        DispatchQueue.main.async { [weak page] in
-          guard let page, !page.isHidden, let w = page.window else { return }
+        DispatchQueue.main.async { [weak self, weak page] in
+          guard let self, let page, self.pages.last === page, self.currentModel?.chat === chat,
+            !chat.ended, !page.isHiddenOrHasHiddenAncestor, let w = page.window else { return }
           if let input = w.firstResponder as? NSTextView, input.hasMarkedText() { return }
           ProjectMode.restore(chat)
-          @MainActor func editor(_ v: NSView) -> MessageView? {
-            if let e = v as? MessageView { return e }
-            for child in v.subviews { if let e = editor(child) { return e } }
-            return nil
+          if MessageView.automaticFocusAllowed(in: w) {
+            _ = MessageView.focus(chat, in: page)
           }
-          if let e = editor(page) { w.makeFirstResponder(e) }
         }
       }
     }

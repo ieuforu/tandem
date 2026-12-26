@@ -75,7 +75,8 @@ private struct CommentPill: View {
     var preparedLength = 0
     var handoffMS = 0.0
     var measuredMS = 0.0
-    var firstDrawMS: Double?
+    private(set) var firstDrawSpan: Range<UInt64>?
+    var firstDrawMS: Double? { firstDrawSpan.map { Double($0.upperBound - $0.lowerBound) / 1e6 } }
   #endif
   private weak var activeContainer: FeedContainer?
   var project: String?
@@ -178,10 +179,10 @@ private struct CommentPill: View {
       }
     }
     #if SCROLL_TEST
-      if usedPreparedStorage && firstDrawMS == nil {
+      if usedPreparedStorage && firstDrawSpan == nil {
         let start = ScrollProbe.now()
         super.draw(dirtyRect)
-        firstDrawMS = ScrollProbe.ms(start)
+        firstDrawSpan = start..<ScrollProbe.now()
         return
       }
     #endif
@@ -366,21 +367,35 @@ private struct CommentPill: View {
 
 private extension NSAttributedString {
   func hasSamePrefix(_ previous: NSAttributedString) -> Bool {
+    if self === previous { return true }
+    // Attributed equality can equate different Unicode spellings. Keep
+    // exact text and UTF-16 offsets together on both replay and append.
+    guard length >= previous.length, SourceText.starts(string, with: previous.string) else { return false }
     if length == previous.length { return previous.isEqual(to: self) }
-    guard length > previous.length else { return false }
-    // The plain paragraphs prepared offscreen have one style. Compare that
-    // style and the literal text without copying the entire growing prefix.
-    // A Markdown closure can split an old run, so retain the full comparison
-    // whenever either prefix contains multiple runs.
+    // Avoid copying a long prefix just to compare its few styles. Markdown
+    // can split an existing run, so walk to the earlier of the two ends.
+    // Leave heavily styled prefixes to Foundation.
     if previous.length >= 1024 {
-      var span = NSRange()
-      let old = previous.attributes(at: 0, effectiveRange: &span)
-      if span.length == previous.length {
-        let current = attributes(at: 0, effectiveRange: &span)
-        if span.length >= previous.length {
-          return (old as NSDictionary).isEqual(current as NSDictionary)
-            && string.utf8.starts(with: previous.string.utf8)
-        }
+      var start = 0
+      for _ in 0..<min(64, previous.length / 64) {
+        var left = NSRange(), right = NSRange()
+        let old = previous.attributes(at: start, effectiveRange: &left)
+        let current = attributes(at: start, effectiveRange: &right)
+        guard old.count == current.count, old.allSatisfy({ key, value in
+          guard let other = current[key] else { return false }
+          return (value as? NSObject)?.isEqual(other) == true
+        }) else { return false }
+        start = min(NSMaxRange(left), NSMaxRange(right))
+        if start >= previous.length { return true }
+      }
+      // For a small append to a densely styled paragraph, compare the
+      // projected result of applying just the delta to a private copy.
+      // A combining scalar may extend the last character of the prefix.
+      let added = length - previous.length
+      if added <= 1024 {
+        let candidate = NSMutableAttributedString(attributedString: previous)
+        candidate.append(attributedSubstring(from: NSRange(location: previous.length, length: added)))
+        return candidate.isEqual(to: self)
       }
     }
     return previous.isEqual(to: attributedSubstring(from: NSRange(location: 0, length: previous.length)))
@@ -450,6 +465,14 @@ private extension NSAttributedString {
 
   let item: String
   private var offeredBytes = 0
+  nonisolated private static let limit = 96 * 1024
+  private var checkedBytes = 0
+  private var paragraphBytes = 0
+  #if STREAM_TEST
+    private(set) var offers = 0
+    var pendingOffer: Bool { trailing != nil }
+  #endif
+  private var pending: (text: String, deadline: ContinuousClock.Instant)?
   private var trailing: Task<Void, Never>?
   private let input: AsyncStream<String>.Continuation
   private let worker: Task<Void, Never>
@@ -468,7 +491,7 @@ private extension NSAttributedString {
       var spare: Document?
       for await text in stream {
         guard !Task.isCancelled else { return }
-        let limit = 96 * 1024
+        let limit = Self.limit
         let bytes = text.utf8.suffix(limit + 1)
         let start = bytes.lastIndex(of: 10).map { bytes.index(after: $0) } ?? bytes.startIndex
         guard (Self.minimum...limit).contains(bytes[start...].count) else { continue }
@@ -487,29 +510,65 @@ private extension NSAttributedString {
   deinit { trailing?.cancel(); worker.cancel(); input.finish() }
   func prepare(_ text: String) {
     let bytes = text.utf8.count
-    guard !worker.isCancelled, bytes >= Self.minimum, bytes > offeredBytes else { return }
-    trailing?.cancel()
-    trailing = nil
+    guard !worker.isCancelled, bytes >= Self.minimum, bytes > checkedBytes else { return }
+    // FeedScroll verifies the append range and discards this buffer on a
+    // correction. Only scan the added bytes, even when an oversized line
+    // spans many frames. A new LF can make its tail useful.
+    let added = min(bytes - checkedBytes, Self.limit + 1)
+    checkedBytes = bytes
+    let grown = min(Self.limit + 1, paragraphBytes + added)
+    paragraphBytes = text.utf8.withContiguousStorageIfAvailable { buffer in
+      let start = buffer.count - added
+      guard let base = buffer.baseAddress, memchr(base + start, 10, added) != nil,
+        let lf = buffer[start...].lastIndex(of: 10) else { return grown }
+      return buffer.count - lf - 1
+    } ?? {
+      let suffix = text.utf8.suffix(added)
+      guard let lf = suffix.lastIndex(of: 10) else { return grown }
+      return suffix.distance(from: lf, to: suffix.endIndex) - 1
+    }()
+    guard (Self.minimum...Self.limit).contains(paragraphBytes) else {
+      // Keep the last useful document for a partial handoff.
+      cancelPending()
+      return
+    }
     if bytes - offeredBytes >= 1024 {
+      cancelPending()
       offer(text)
       return
     }
     // A tool or server pause can leave a short suffix below the next
     // batch boundary. Prepare it while the reader is still in history.
+    // Small deltas move one deadline. Keep only the newest text and avoid
+    // creating and cancelling a sleeping task for every display interval.
+    pending = (text, .now.advanced(by: .milliseconds(120)))
+    guard trailing == nil else { return }
     trailing = Task { [weak self] in
-      do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-      guard !Task.isCancelled, let self else { return }
-      self.trailing = nil
-      self.offer(text)
+      while let due = self?.pending?.deadline {
+        do { try await Task.sleep(until: due, clock: .continuous) } catch { return }
+        guard !Task.isCancelled, let self, let latest = self.pending else { return }
+        if latest.deadline > .now { continue }
+        self.trailing = nil
+        self.pending = nil
+        self.offer(latest.text)
+        return
+      }
     }
   }
   private func offer(_ text: String) {
     offeredBytes = text.utf8.count
+    #if STREAM_TEST
+      offers += 1
+    #endif
     input.yield(text)
   }
-  func stop() {
+  private func cancelPending() {
     trailing?.cancel()
     trailing = nil
+    pending = nil
+  }
+  func stop() {
+    cancelPending()
     worker.cancel()
     input.finish()
   }
@@ -662,7 +721,7 @@ struct SelectableRun: NSViewRepresentable {
     }
     guard let store = view.textStorage else { return }
     let previous = context.coordinator.source
-    if let previous, previous === value || previous.isEqual(to: value) { return }
+    if let previous, previous.length == value.length, value.hasSamePrefix(previous) { return }
     context.coordinator.source = value
     value.apply(to: store, appendingTo: appending ? previous : nil)
   }
@@ -711,17 +770,6 @@ struct CodeDocument: NSViewRepresentable {
     private var sealedLines = 0
     private var numbered = false
 
-    private func extendsSnapshot(_ text: String) -> Bool {
-      if snapshot.isEmpty { return true }
-      guard text.utf8.count >= snapshot.utf8.count else { return false }
-      var incoming = text
-      return incoming.withUTF8 { current in
-        snapshot.withUTF8 { previous in
-          guard let a = current.baseAddress, let b = previous.baseAddress else { return false }
-          return memcmp(a, b, previous.count) == 0
-        }
-      }
-    }
     func update(_ text: String, closed: Bool, view: SelectionView, showNumbers: Bool = false) {
       if numbered != showNumbers {
         numbered = showNumbers
@@ -734,14 +782,14 @@ struct CodeDocument: NSViewRepresentable {
       let bytes = text.utf8
       // Replayed items and corrections can have the same ID. Compare actual
       // bytes so a canonically equivalent spelling can't shift UTF-16 ranges.
-      let samePrefix = extendsSnapshot(text)
+      let samePrefix = SourceText.starts(text, with: snapshot)
       let changed = !samePrefix || bytes.count != oldCount
       if prepared && closed && !changed { return }
       // Short blocks loaded from history can use already prepared attributes.
       // Never replace a live document just because its closing fence arrived.
       if (snapshot.isEmpty || prepared) && closed && !text.isEmpty && bytes.count < 1200 {
         let value = ReplyTypography.code(text, RichReply.highlight(text))
-        if value.string.utf8.elementsEqual(bytes) {
+        if SourceText.identical(value.string, text) {
           storage.setAttributedString(value)
           snapshot = text
           measured = nil
@@ -1087,7 +1135,19 @@ struct CodeDocument: NSViewRepresentable {
     return cleaned
   }
   nonisolated static func needsInlineParsing(_ value: String) -> Bool {
-    value.utf8.contains { "$*_`[~<&\\".utf8.contains($0) }
+    let markers = "$*_`[~<&\\".utf8
+    // Test the beginning first, then bounded blocks. An early link or
+    // escape should not require scanning a long paragraph for every marker.
+    return value.utf8.withContiguousStorageIfAvailable { bytes in
+      guard let base = bytes.baseAddress else { return false }
+      var start = 0
+      while start < bytes.count {
+        let n = min(start == 0 ? 256 : 4096, bytes.count - start)
+        for token in markers where memchr(base + start, Int32(token), n) != nil { return true }
+        start += n
+      }
+      return false
+    } ?? value.utf8.contains { markers.contains($0) }
   }
   // TextKit lays out text blocks eagerly, including empty cells. Larger
   // tables use one paragraph per actual row and share aligned tab stops.

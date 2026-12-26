@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 // Transport state is independent of the outcome of a prompt.
 enum AgentLink: Equatable {
@@ -61,58 +62,256 @@ struct TurnResult: Sendable, Equatable {
 
 enum AgentEvent {
   case item(Line, final: Bool)
-  case delta(id: String, kind: Line.Kind, text: String)
+  case delta(id: String, kind: Line.Kind, text: String, command: Bool = false)
   case finished(TurnResult)
   case disconnected(String)
 }
 
 extension Line {
-  var turnID: String { String(id.prefix { $0 != "/" }) }
+  // The normal separator is surrounded by ASCII. With Unicode neighbors,
+  // a slash can belong to a larger Character. Keep the original split there.
+  var turnKey: Substring {
+    let bytes = id.utf8
+    guard let index = bytes.firstIndex(of: UInt8(ascii: "/")) else { return id[...] }
+    let after = bytes.index(after: index)
+    if (index == id.startIndex || bytes[bytes.index(before: index)] < 128)
+      && (after == id.endIndex || bytes[after] < 128) { return id[..<index] }
+    return id.prefix { $0 != "/" }
+  }
+  var turnID: String { String(turnKey) }
+  // The prefix includes a slash already verified by Line.turnKey. A
+  // non-ASCII suffix could combine with that slash. Always run the full
+  // Character-aware split then, and for non-contiguous or different bytes.
+  static func hasTurnPrefix(_ id: String, _ prefix: Substring) -> Bool {
+    id.utf8.withContiguousStorageIfAvailable { bytes in
+      let n = prefix.utf8.count
+      guard n <= bytes.count, n == bytes.count || bytes[n] < 128,
+        let start = bytes.baseAddress else { return false }
+      return prefix.utf8.withContiguousStorageIfAvailable { key in
+        guard let source = key.baseAddress else { return false }
+        return memcmp(start, source, n) == 0
+      } == true
+    } == true
+  }
+  func sameCommand(as other: Line) -> Bool {
+    let n = Int(commandHeaderBytes)
+    return n > 0 && commandHeaderBytes == other.commandHeaderBytes
+      && SourceText.identical(id, other.id)
+      && text.utf8.prefix(n).elementsEqual(other.text.utf8.prefix(n))
+  }
+  mutating func reconcileText(with old: Line, final: Bool) {
+    guard commandOutput != .none else {
+      if old.commandOutput == .none,
+        text.isEmpty || (!final && SourceText.replaysPrefix(text, of: old.text))
+      {
+        text = old.text
+      }
+      return
+    }
+    guard commandHeaderBytes > 0 else { return }
+    // A terminal turn can still carry an older, explicitly active command,
+    // especially after interruption. Preserve the confirmed item, while
+    // allowing the turn itself to settle and report its actual outcome.
+    if !commandOutput.finished, old.commandOutput.finished,
+      !final || activity?.state == .active, sameCommand(as: old)
+    {
+      self = old
+      return
+    }
+    // A supplied final aggregate is authoritative, including an empty
+    // string, a shorter prefix ending in LF, or an equivalent spelling.
+    if commandOutput == .complete || (final && commandOutput == .partial) {
+      if SourceText.identical(text, old.text) { text = old.text }
+      return
+    }
+    let n = Int(commandHeaderBytes)
+    if old.commandOutput == .fragment {
+      // Only stdout identified by the transport can precede its command.
+      if commandOutput == .omitted || commandOutput == .completeOmitted {
+        text += old.text
+      } else if SourceText.replaysPrefix(String(decoding: text.utf8.dropFirst(n), as: UTF8.self),
+        of: old.text)
+      {
+        text = String(decoding: text.utf8.prefix(n), as: UTF8.self) + old.text
+      }
+      return
+    }
+    guard old.commandHeaderBytes == commandHeaderBytes else { return }
+    if SourceText.starts(old.text, with: text)
+      || (commandOutput == .partial && old.text.hasPrefix(text)
+        && old.text.utf8.prefix(n).elementsEqual(text.utf8.prefix(n))) {
+      text = old.text
+    }
+  }
+  mutating func inheritMissingImages(from old: Line) {
+    guard photos.isEmpty else { return }
+    if kind == .tool, label == "imageGeneration" {
+      // An explicit savedPath replaces the embedded payload. Only an
+      // incomplete replay inherits the previous source for this item.
+      guard activity?.paths.isEmpty == true, old.kind == .tool, old.label == label else { return }
+      if let paths = old.activity?.paths, !paths.isEmpty {
+        activity?.paths = paths
+        return
+      }
+    }
+    photos = old.photos
+  }
   func sameContent(as other: Line) -> Bool {
-    id == other.id && kind == other.kind && label == other.label && text == other.text
+    id == other.id && kind == other.kind && label == other.label
+      && commandHeaderBytes == other.commandHeaderBytes
+      && commandOutput.finished == other.commandOutput.finished
+      && SourceText.identical(text, other.text)
       && activity == other.activity
       && photos.elementsEqual(other.photos) { $0.data == $1.data }
   }
 }
 
 extension HistoryPage {
+  typealias Tail = (start: Int, lines: [Line], initial: Set<Substring>?, unique: Bool)
+
+  // A nil tail is itself a result. Do not repeat a verified no-op on
+  // the main actor, or keep the old rows alive through publication.
+  struct Prepared: Sendable {
+    let revision: Int
+    let tail: Tail?
+  }
+  #if compiler(>=6.2)
+    @concurrent
+  #endif
+  nonisolated func preparing(_ old: [Line], unique: Bool, revision: Int) async -> Prepared? {
+    guard !Task.isCancelled else { return nil }
+    let tail = reconciledTail(with: old, unique: unique)
+    return Prepared(revision: revision, tail: tail)
+  }
+
+  // No requested turn may start in the retained prefix, even when its
+  // last few IDs match. Verify that prefix before trying the aligned case.
+  private func firstAffected(_ old: [Line], _ requested: Set<Substring>) -> Int {
+    var previous: Substring?
+    for i in old.indices {
+      let id = old[i].id
+      if let previous, Line.hasTurnPrefix(id, previous) { continue }
+      let key = old[i].turnKey
+      if requested.contains(key) { return i }
+      previous = key.endIndex == id.endIndex ? nil : id[...key.endIndex]
+    }
+    return old.endIndex
+  }
+
+  // nil needs the full join. An empty replacement is a verified replay.
+  // Otherwise keep the original rows up to the first differing item.
+  private func orderedTail(_ old: [Line], from start: Int) -> [Line]? {
+    var previous: Substring?
+    var cursor = 0, terminal = false, changed = false
+    var edits = [Line]()
+    for i in lines.indices {
+      let id = lines[i].id
+      if previous.map({ Line.hasTurnPrefix(id, $0) }) != true {
+        let key = lines[i].turnKey
+        while cursor < turnIDs.count && turnIDs[cursor] != key { cursor += 1 }
+        guard cursor < turnIDs.count else { return nil }
+        terminal = results[turnIDs[cursor]]?.terminal == true
+        previous = key.endIndex == id.endIndex ? nil : id[...key.endIndex]
+      }
+      if old[start + i].sameContent(as: lines[i]) {
+        if !edits.isEmpty { edits.append(old[start + i]) }
+      } else {
+        let live = old[start + i]
+        var row = lines[i]
+        if edits.isEmpty { edits.reserveCapacity(lines.count - i) }
+        row.inheritMissingImages(from: live)
+        row.reconcileText(with: live, final: terminal)
+        if !changed { changed = !live.sameContent(as: row) }
+        edits.append(row)
+      }
+    }
+    return changed ? edits : []
+  }
+
   // Persisted items can be renumbered by Codex after the live process exits.
   // Join by turn first. Inside an unfinished turn protect streamed content.
-  func reconciled(with old: [Line]) -> [Line] {
-    var grouped = Dictionary(grouping: old, by: \.turnID)
+  // A nil tail leaves the transcript revision untouched. Page metadata
+  // still advances even if every line is already current.
+  func reconciledTail(with old: [Line], unique: Bool = false) -> Tail? {
+    let requested = Set(turnIDs.map { $0[...] })
+    let start = firstAffected(old, requested)
+    // Check all row IDs before examining any payload. Without a uniqueness
+    // proof, retain the original first-occurrence positions for a failed join.
+    let aligned = requested.count == turnIDs.count && !lines.isEmpty
+      && lines.count == old.count - start && lines.last?.id == old.last?.id
+      && lines.indices.allSatisfy { SourceText.identical(lines[$0].id, old[start + $0].id) }
     var seen = Set<String>()
-    let incoming = Dictionary(grouping: lines.filter { seen.insert($0.id).inserted }, by: \.turnID)
+    var selected: [Int]?
+    if aligned && !unique {
+      seen.reserveCapacity(lines.count)
+      selected = lines.indices.filter { seen.insert(lines[$0].id).inserted }
+    }
+    if aligned, unique || selected?.count == lines.count, let edits = orderedTail(old, from: start) {
+      return edits.isEmpty ? nil : (old.count - edits.count, edits, nil, unique)
+    }
+    var grouped = [Substring: [Int]]()
     var merged = [Line]()
+    // Turns can be interleaved. Leave the untouched prefix in place,
+    // and keep later unrelated rows in order before the refreshed turns.
+    for i in start..<old.endIndex {
+      let key = old[i].turnKey
+      if requested.contains(key) {
+        grouped[key, default: []].append(i)
+      } else {
+        merged.append(old[i])
+      }
+    }
+    var incoming = [Substring: [Int]]()
+    if let selected {
+      for i in selected { incoming[lines[i].turnKey, default: []].append(i) }
+    } else {
+      seen.reserveCapacity(lines.count)
+      for i in lines.indices where seen.insert(lines[i].id).inserted {
+        incoming[lines[i].turnKey, default: []].append(i)
+      }
+    }
+    merged.reserveCapacity(merged.count + seen.count)
     for id in turnIDs {
-      guard var fresh = incoming[id] else {
-        merged += grouped.removeValue(forKey: id) ?? []
+      let key = id[...]
+      guard let fresh = incoming[key] else {
+        for i in grouped.removeValue(forKey: key) ?? [] { merged.append(old[i]) }
         continue
       }
-      guard let previous = grouped.removeValue(forKey: id) else {
-        merged += fresh
+      guard let previous = grouped.removeValue(forKey: key) else {
+        for i in fresh { merged.append(lines[i]) }
         continue
       }
-      let byID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-      for i in fresh.indices {
-        guard let live = byID[fresh[i].id] else { continue }
-        if live.sameContent(as: fresh[i]) {
-          fresh[i] = live
-        } else {
-          if fresh[i].photos.isEmpty { fresh[i].photos = live.photos }
-          if fresh[i].text.isEmpty
-            || (results[id]?.terminal != true && live.text.hasPrefix(fresh[i].text))
-          {
-            fresh[i].text = live.text
+      // Incoming IDs are unique. Use positions only after proving
+      // one-to-one identity; a reorder or duplicate needs the ID map.
+      let aligned = previous.elementsEqual(fresh, by: { old[$0].id == lines[$1].id })
+      let byID = aligned ? [:] : Dictionary(
+        previous.map { (old[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
+      let terminal = results[id]?.terminal == true
+      for (offset, current) in fresh.enumerated() {
+        var row = lines[current]
+        if let index = aligned ? previous[offset] : byID[row.id] {
+          let live = old[index]
+          if live.sameContent(as: row) {
+            row = live
+          } else {
+            row.inheritMissingImages(from: live)
+            row.reconcileText(with: live, final: terminal)
           }
         }
+        merged.append(row)
       }
-      merged += fresh
-      if results[id]?.terminal != true {
-        merged += previous.filter { !seen.contains($0.id) }
+      if !aligned && !terminal {
+        for i in previous where !seen.contains(old[i].id) { merged.append(old[i]) }
       }
     }
     // The read is the tail. Preserve everything previously paged in before it.
-    return old.filter { grouped[$0.turnID] != nil } + merged
+    if old[start...].elementsEqual(merged, by: { $0.sameContent(as: $1) }) { return nil }
+    // From an empty transcript, every output ID came from the unique
+    // incoming set and each turn was visited at most once. Empty turns
+    // may overstate coverage, so only a negative lookup is conclusive.
+    let initial = old.isEmpty && requested.count == turnIDs.count && requested.count <= merged.count
+      ? requested : nil
+    return (start, merged, initial, initial != nil)
   }
 
   mutating func prepend(_ page: Self) {
@@ -122,5 +321,43 @@ extension HistoryPage {
     durations.merge(page.durations) { current, _ in current }
     results.merge(page.results) { current, _ in current }
     next = page.next
+  }
+}
+
+// Only the duration label reads this store. A timing correction should
+// neither republish Chat nor replace any mounted transcript rows.
+final class TurnDurations: Observable {
+  private var seconds = [String: Int]()
+  private var changes: ObservationRegistrar?
+
+  subscript(turn: String) -> Int? {
+    get {
+      // Track even a missing value, so a late duration appears on the
+      // first eligible group without waking summaries for other turns.
+      if changes == nil { changes = ObservationRegistrar() }
+      changes?.access(self, keyPath: \.[turn])
+      return seconds[turn]
+    }
+    set {
+      guard seconds[turn] != newValue else { return }
+      if let changes {
+        changes.withMutation(of: self, keyPath: \.[turn]) { seconds[turn] = newValue }
+      } else {
+        seconds[turn] = newValue
+      }
+    }
+  }
+
+  func merge(_ values: [String: Int], uniquingKeysWith choose: (Int, Int) -> Int) {
+    // No label has read this store yet. The initial snapshot can share
+    // its dictionary, even when the full thread arrived in one read.
+    if changes == nil {
+      if seconds.isEmpty { seconds = values }
+      else { seconds.merge(values, uniquingKeysWith: choose) }
+      return
+    }
+    for (turn, incoming) in values {
+      self[turn] = seconds[turn].map { choose($0, incoming) } ?? incoming
+    }
   }
 }

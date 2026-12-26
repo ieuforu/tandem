@@ -11,6 +11,18 @@ import Foundation
     precondition(slices.render("修正\r") == ["修正\r"])
     precondition(slices.render("修正\r\n正文") == ["修正\r\n正文"])
     precondition(slices.render("") == [""])
+    // Swift equality alone also accepts canonically equivalent source edits.
+    for (a, b) in [("é", "e\u{301}"), ("a\u{340}", "a\u{300}"), ("가", "가")] {
+      precondition(a == b && !SourceText.identical(a, b))
+      precondition(!SourceText.starts(a + "后", with: b))
+      precondition(!SourceText.starts(b + "后", with: a))
+      for text in [a, b, b + "\0", b + "\0🙂", a, ""] {
+        precondition(slices.render(text).joined().utf8.elementsEqual(text.utf8))
+      }
+    }
+    precondition(SourceText.starts("e\u{301}", with: "e"))
+    precondition(SourceText.starts("\r\n", with: "\r"))
+    precondition(!SourceText.identical("x\0a", "x\0b"))
 
     for nl in ["\n", "\r", "\r\n", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}"] {
       let intro = "中文©…👩🏽‍💻e\u{301}" + nl + nl
@@ -21,6 +33,27 @@ import Foundation
     check(["foo\n\n", "|\u{301}foo|"])
     check(["```swift\n" + String(repeating: "长🙂", count: 100) + "\n```\r\n", "done"])
     check([String(repeating: "无换行🙂", count: 100)])
+    // Exercise both UTF-8 scans across partial lines. Four leading spaces
+    // keep the first marker inside code. Three close the original fence.
+    let ticks = String(repeating: "`", count: 3)
+    let indented = ticks + "swift\n    x\r\n    " + ticks + "\n\n\n\n\n   " + ticks + "\t\n"
+    check([indented, "![图片](a.png)"])
+    let prose = String(repeating: "本", count: 161) + "©…\n\n  $$\n\n\n\n\na+b$$\r\n\n"
+    check([prose, "继续🙂"])
+    let lead = String(repeating: "文", count: 161) + "\n1\n2\n3\n"
+    for indent in [" \t", " \u{3000}"] {
+      check([lead + indent + "$$\r\nx +\r\n\r\n2\r\n$$\r\n\r\n", "后续"])
+      check([lead + indent + "\\[\nx +\n\n2\n\\]\n\n", "后续"])
+    }
+    let nearLimit = ["   $$", String(repeating: " ", count: 4080) + "x", "", "", "", "", "", "",
+      "3", "$$", "", ""].joined(separator: "\r\n")
+    check([lead + nearLimit, "继续"])
+    for (open, close) in [("$$", "$$"), ("\\[", "\\]")] {
+      let display = open + "\r\n" + String(repeating: "x +\r\n", count: 61)
+        + "\r\n2\r\n" + close + "\u{3000}\r\n\r\n"
+      check([lead + display, "继续"])
+    }
+    check(["\u{600}e\u{301}\n\n", ticks + "x\n\n\n\n\n" + ticks + "\n", "继续"])
     let intro = "说明\n\n", end = "结束"
     let embedded = "swift\nlet x = \"```\"\n\n\n\nprint(x)\n"
     let nested = "markdown\r\n```swift\r\n\r\n\r\nprint(1)\r\n```\r\n"
@@ -61,6 +94,19 @@ import Foundation
     precondition(!StreamViewport.shouldDefer(distanceBelow: 160, following: false, deferred: false))
     precondition(!StreamViewport.shouldDefer(distanceBelow: 999, following: true, deferred: true))
     print("PASS revision barriers and viewport thresholds")
+
+    for old: CGFloat in [0, 88, 180] {
+      for new: CGFloat in [0, 88, 180] {
+        let edge = 720 - max(old, new)
+        for y: CGFloat in [51, edge - 0.5, edge, edge + 0.5, 700, 719, 720, 50_011] {
+          let mark = StreamViewport.neighborOffset(-y, height: 720, footer: old)
+          let offset = StreamViewport.neighborOffset(mark, height: 720, footer: new)
+          precondition(offset == (y < edge ? -y : 0))
+        }
+      }
+    }
+    precondition(StreamViewport.neighborOffset(69, height: 720, footer: 88) == 69)
+    print("PASS neighbor fallback across composer occlusion, collapse and growth")
 
     var momentum = ReturnMomentum()
     precondition(!momentum.consume(.momentum, at: 0))
@@ -113,6 +159,17 @@ import Foundation
         $0.threadID == "demo" && $0.turnID == "t" && $0.itemID == "live" && $0.text == "继续🙂\n"
       })
       precondition(wire.decode(data.dropLast()) == nil)
+      let mark = "\u{feff}"
+      for encoded in [mark, "\\uFEFF", "\\ufEff"] {
+        let params = #"{"threadId":"\#(encoded)a","turnId":"\#(encoded)b","itemId":"\#(encoded)c","delta":"\#(encoded)"}"#
+        let record = #"{"method":"item/agentMessage/delta","params":\#(params)}"# + "\n"
+        guard let batch = wire.decode(Data(record.utf8)), case .deltas(let chunk) = batch.first,
+          chunk.count == 1 else { preconditionFailure("missing UTF-8 delta") }
+        let first = chunk[0]
+        precondition(first.threadID == mark + "a" && first.turnID == mark + "b" && first.itemID == mark + "c")
+        precondition(first.text.utf8.elementsEqual(mark.utf8))
+      }
+      print("PASS field markers in Rust UTF-8 slices and escaped input")
       print("PASS Swift/Rust batch boundary, fallback, nonzero Data index and incomplete input")
     }
   #endif

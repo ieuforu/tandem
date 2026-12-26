@@ -13,6 +13,27 @@
     var scrollMounts = 0
     var discarded = 0
 
+    // Save only indices during the replay. Retaining a copy of the arrays
+    // would force copy-on-write on the next mount in the measured interval.
+    struct Cursor {
+      fileprivate let mounts: Int
+      fileprivate let offsets: Int
+    }
+    var cursor: Cursor { Cursor(mounts: mounts.count, offsets: offsets.count) }
+    func reportReturn(from start: Cursor, to end: Cursor) {
+      func show(_ label: String, _ samples: ArraySlice<Double>) {
+        print("return nested", label, "count", samples.count, "sum ms", samples.reduce(0, +),
+          "max ms", samples.max() ?? 0)
+      }
+      show("mount", mounts[start.mounts..<end.mounts])
+      show("offsets", offsets[start.offsets..<end.offsets])
+    }
+
+    static func overlapMS(_ span: Range<UInt64>, _ window: Range<UInt64>) -> Double {
+      let overlap = span.clamped(to: window)
+      return Double(overlap.upperBound - overlap.lowerBound) / 1e6
+    }
+
     static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
     static func ms(_ start: UInt64) -> Double { Double(now() - start) / 1e6 }
     @MainActor static var onSubmit: ((TimelineWork, Range<UInt64>) -> Void)?

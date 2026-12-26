@@ -20,23 +20,37 @@ final class MessageView: NSTextView {
   // An undo group can restore the backing store without going through the
   // normal typing path. Publish only after the entire group has been applied.
   @objc private func historyChanged(_ note: Notification) {
-    if chat?.draft != string { chat?.draft = string }
+    publishDraft()
+  }
+  // Canonically equivalent source code can still have different bytes.
+  // Use the same comparison for typing, history and external replacements.
+  private func publishDraft() {
+    guard let chat else { return }
+    let value = string
+    if !SourceText.identical(chat.draft, value) { chat.draft = value }
   }
   override var undoManager: UndoManager? { edits }
   func syncDraft(_ draft: String) {
-    guard !hasMarkedText(), string != draft else { return }
+    guard !hasMarkedText(), !SourceText.identical(string, draft) else { return }
     breakUndoCoalescing()
     string = draft
     edits.removeAllActions()
   }
   override func didChangeText() {
     super.didChangeText()
-    if chat?.draft != string { chat?.draft = string }
+    publishDraft()
   }
   func finishComposition() {
     guard hasMarkedText() else { return }
     unmarkText()
     didChangeText()
+  }
+  // A deferred mount or page activation can run after the user starts
+  // composing in another editor. Explicit search dismissal is separate.
+  static func automaticFocusAllowed(in window: NSWindow) -> Bool {
+    guard window.attachedSheet == nil else { return false }
+    guard let editor = window.firstResponder as? NSTextView else { return true }
+    return !editor.isFieldEditor && !editor.hasMarkedText()
   }
   // Returning from sidebar search doesn't activate the shelf again when
   // the selected chat hasn't changed. Skip any cached, hidden pages.
@@ -118,13 +132,18 @@ final class MessageView: NSTextView {
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     if let outsideClick { NSEvent.removeMonitor(outsideClick); self.outsideClick = nil }
-    if window != nil {
+    if let window {
       outsideClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
         [weak self] event in
         if let self, event.window === self.window { self.releaseFocus(at: event.locationInWindow) }
         return event
       }
-      DispatchQueue.main.async { [weak self] in if let self, !self.isHiddenOrHasHiddenAncestor { self.window?.makeFirstResponder(self) } }
+      DispatchQueue.main.async { [weak self, weak window] in
+        guard let self, let window, self.window === window, self.chat?.ended == false,
+          !self.isHiddenOrHasHiddenAncestor, Self.automaticFocusAllowed(in: window)
+        else { return }
+        window.makeFirstResponder(self)
+      }
     }
   }
 }

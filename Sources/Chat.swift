@@ -119,13 +119,37 @@ enum StreamRate {
 
 struct Line: Identifiable, Sendable {
   enum Kind: Sendable { case user, agent, tool }
+  // Keep the protocol boundary, since the command itself may contain LF.
+  enum CommandOutput: Sendable {
+    case none, fragment, omitted, partial, complete, completeOmitted
+    var finished: Bool { self == .complete || self == .completeOmitted }
+  }
   var id: String = UUID().uuidString
   let kind: Kind
+  var commandOutput: CommandOutput = .none
+  var commandHeaderBytes: UInt32 = 0
   var text: String
   var label: String = ""
   var photos: [Attachment] = []
   var activity: ToolActivity?
 }
+// One local send can be displayed before turn/start and acquire a server
+// ID later. Keep only IDs and revisions, never the question or its photos.
+struct PromptReceipt {
+  let local: String
+  let index: Int
+  let base: Int
+  var echo: (id: String, revision: Int, synthetic: Bool)?
+  // The turn can finish or disconnect without a userMessage event.
+  // Its local "pending" alias cannot be sought in server history.
+  var surrogate: String? { echo?.synthetic == true ? echo?.id : nil }
+
+  mutating func confirm(_ pending: String, as id: String, revision: Int, synthetic: Bool = false) {
+    guard !pending.isEmpty, SourceText.identical(pending, local), echo == nil else { return }
+    echo = (id, revision, synthetic)
+  }
+}
+
 struct Consent: Identifiable {
   var id = UUID()
   var key: Any
@@ -188,9 +212,11 @@ struct HistoryPage: Sendable {
       let key = turn.str("id")
       guard !key.isEmpty, results[key] == nil else { continue }
       turnIDs.append(key)
-      results[key] = .codex(turn)
+      let result = TurnResult.codex(turn)
+      results[key] = result
       if let ms = turn["durationMs"] as? Int, ms >= 0 { durations[key] = max(1, ms / 1000) }
-      lines += turn.rows("items").compactMap { Chat.line($0, turn: key) }
+      let terminal = result.terminal
+      lines += turn.rows("items").compactMap { Chat.line($0, turn: key, completed: terminal) }
     }
   }
   @MainActor static func read(_ rpc: RPC, id: String, before: String = "") async throws -> Self {
@@ -231,27 +257,166 @@ struct HistoryPage: Sendable {
   // Only Activity needs the contents of a running command outside the timeline.
   let commandOutput = TranscriptRevision()
   private enum LineEdit {
-    case structural, reply(String), toolSuffix, commandOutput
+    case structural, newReply, reply(String), toolSuffix, commandOutput, toolsAndReply, revisedReply
   }
   private var nextEdit = LineEdit.structural
+  // A superset of loaded turns, only while row IDs are known unique.
+  // Disjoint pages cannot repeat an old ID. A hit proves nothing.
+  // Reuse it only when the next edit also proves unique IDs and coverage.
+  private var loadedTurns: Set<Substring>?
+  // Releasing the set doesn't change row identity. Keep only the fact that
+  // IDs were checked, so reattaching needn't also build a set of all rows.
+  private var verifiedUniqueRows = false
+  // Set immediately before a verified mutation. Consume before publishing,
+  // so a synchronous observer can never borrow the previous edit's proof.
+  private var identifiedEdit = false
+  private func includeRowID(_ row: Line, checked: Bool) {
+    guard verifiedUniqueRows else { return }
+    // A miss in upsert already proved this full ID is new. An unsearched
+    // prompt (local or echoed) needs a whole turn absent from the index.
+    let fresh = loadedTurns?.insert(row.turnKey).inserted == true
+    identifiedEdit = checked || fresh
+  }
+  // Loading may precede the first window. Once presented, only retain
+  // the index for the current owner, even if a pending read completes later.
+  private var awaitingFirstView = true
+  private var canKeepTurnIndex: Bool {
+    !ended && (awaitingFirstView || flushClock.view != nil)
+  }
+  #if STREAM_TEST
+    var indexedTurnCount: Int? { loadedTurns?.count }
+  #endif
   // Valid for one exact revision only. Every other edit invalidates it.
   private(set) var prependedCount = 0
+  // One earlier page may arrive while tools are running or while their
+  // answer is streaming. Save the bounds preceding it, never the old rows.
+  private var activePage: (version: Int, count: Int, before: TextAppendRange, tools: Int,
+    reply: Int, overlap: Int)?
+  func prependedForReply(since stamp: Int) -> Int {
+    guard let page = activePage, running, !ended, stamp < page.version,
+      lines.last?.kind == .agent, let id = lines.last?.id,
+      stamp &+ 1 == page.version || page.before.accepts(id, since: stamp),
+      page.version == revision || textAppends.accepts(id, since: page.version)
+    else { return 0 }
+    return page.count
+  }
+  // A tail already on screen can be replaced, but only if the edits
+  // before and after this page were confined to that answer and its tools.
+  func prependedForTail(since stamp: Int) -> (count: Int, revised: Bool)? {
+    guard let page = activePage, !ended, verifiedUniqueRows, lines.last?.kind == .agent,
+      running || (lastStatus == "completed" && !lastTurnID.isEmpty),
+      stamp >= page.reply, stamp < page.version, replyTailBarrier == page.version
+    else { return nil }
+    // The page itself resets both bounds. A correction can occur on
+    // either side of it. Do not assume equal byte counts mean equal text.
+    return (page.count, stamp < page.overlap || overlapBarrier != page.version)
+  }
+  func prependedForTools(since stamp: Int) -> Int {
+    guard let page = activePage, !ended, verifiedUniqueRows, stamp < page.version,
+      let last = lines.last else { return 0 }
+    if last.kind != .agent {
+      return running && stamp >= page.tools && toolBarrier == page.version ? page.count : 0
+    }
+    // At most one first reply may follow the already displayed tool prefix.
+    // The tools can change until that insertion. Only edits to this reply
+    // and its immediately preceding tools can cross the remaining interval.
+    let inserted = insertedReplyRevision
+    guard stamp < inserted, running || (lastStatus == "completed" && !lastTurnID.isEmpty)
+    else { return 0 }
+    if inserted < page.version {
+      guard stamp >= toolsBeforeReply, page.reply == inserted, replyTailBarrier == page.version
+      else { return 0 }
+    } else {
+      guard inserted > page.version, stamp >= page.tools, toolsBeforeReply == page.version,
+        replyTailBarrier == inserted else { return 0 }
+    }
+    return page.count
+  }
+
+  private(set) var promptReceipt: PromptReceipt?
+  // Only upsert's verified miss can introduce this revision.
+  private(set) var insertedReplyRevision = -1
+  // Before that insertion, distinguish a pending append to the previous
+  // reply from changes confined to the trailing tools. Neither interval
+  // can extend across a replacement or a second reply insertion.
+  private(set) var replyBarrier = 0
+  private(set) var toolsBeforeReply = 0
+  private var lastTailEdit = 0
+  // Since this revision only the tools immediately preceding the final
+  // answer and appends to that same answer may have changed.
+  private(set) var overlapBarrier = 0
+  // Same tail, but allow replacement of the final answer's text. Anything
+  // older than overlapBarrier must recheck the full answer, not append.
+  private(set) var replyTailBarrier = 0
+  // An output edit has two independent properties: who needs notifying,
+  // and which rows are safe to patch after skipped frames. A command can
+  // finish here but cannot change identity, type or grouping.
+  private var firstOutput: Int?
+  private(set) var earlierOutput = (base: 0, first: Int.max)
+  // May cross one insertion and corrections of that still unseen answer.
+  // The ordinary output range must never cross such a correction.
+  private(set) var liveInsertion = (base: 0, first: Int.max)
   var lines: [Line] = [] {
     didSet {
       prependedCount = 0
+      let keepIndex = identifiedEdit
+      identifiedEdit = false
       let edit = nextEdit
       nextEdit = .structural
       let next = revision &+ 1
+      if let first = firstOutput {
+        earlierOutput.first = min(earlierOutput.first, first)
+        liveInsertion.first = min(liveInsertion.first, first)
+        firstOutput = nil
+      } else {
+        switch edit {
+        case .reply: break
+        case .newReply, .revisedReply:
+          if case .newReply = edit { liveInsertion = earlierOutput }
+          earlierOutput = (next, .max)
+        default:
+          earlierOutput = (next, .max)
+          liveInsertion = earlierOutput
+        }
+      }
       switch edit {
       case .reply(let id):
         textAppends.record(revision: next, appending: id)
         toolBarrier = next
       case .commandOutput:
+        overlapBarrier = next
+        replyTailBarrier = next
         textAppends.record(revision: next, appending: nil)
         commandOutput.value &+= 1
-      case .structural, .toolSuffix:
+      case .structural, .newReply, .toolSuffix, .toolsAndReply, .revisedReply:
+        if !keepIndex {
+          loadedTurns = nil
+          verifiedUniqueRows = false
+        } else if loadedTurns != nil, !canKeepTurnIndex {
+          loadedTurns = nil
+        }
         textAppends.record(revision: next, appending: nil)
-        if case .structural = edit { toolBarrier = next }
+        switch edit {
+        case .toolsAndReply, .revisedReply:
+          // Changes to this answer and its tools cannot be carried across
+          // another insertion. A correction also invalidates append-only reuse.
+          if case .revisedReply = edit { overlapBarrier = next }
+          lastTailEdit = next
+          toolBarrier = next
+        default:
+          overlapBarrier = next
+          replyTailBarrier = next
+          if case .structural = edit {
+            activePage = nil
+            replyBarrier = next
+            toolBarrier = next
+          } else if case .newReply = edit {
+            replyBarrier = max(replyBarrier, insertedReplyRevision, lastTailEdit)
+            toolsBeforeReply = toolBarrier
+            insertedReplyRevision = next
+            toolBarrier = next
+          }
+        }
         objectWillChange.send()
       }
       transcript.value &+= 1
@@ -262,7 +427,7 @@ struct HistoryPage: Sendable {
   @Published var olderError = ""
   @Published var historyReady = false
   @Published var lastStatus = ""
-  var durations = [String: Int]()
+  let durations = TurnDurations()
   private var pendingText = [String: String]()
   private let flushClock = DeltaClock()
   private var usageTask: Task<Void, Never>?
@@ -272,21 +437,23 @@ struct HistoryPage: Sendable {
   private var recovery: Task<Void, Never>?
   private var syncing: Task<Void, Never>?
   private var lastChecked: Date?
-  private var lastTurnID = ""
+  private(set) var lastTurnID = ""
   private var submission = 0
   private var finalized = Set<String>()
   private var settled = Set<String>()
   // nil = no interruption. An empty ID means the start was never acknowledged.
   private var uncertainTurn: String?
-  private var pendingUser: Line?
+  private(set) var pendingUser: Line?
   private var sent = false
   func setStreamingView(_ view: NSView?) {
     guard !ended else { return }
+    awaitingFirstView = false
+    if view == nil { loadedTurns = nil }
     flushClock.bind(view)
-    if running { flushClock.prepare() }
+    if running && view != nil { flushClock.prepare() }
   }
   func clearStreamingView(_ view: NSView) {
-    if flushClock.view === view { flushClock.bind(nil) }
+    if flushClock.view === view { setStreamingView(nil) }
   }
   private func enqueue(_ text: String, for key: String) {
     pendingText[key, default: ""] += text
@@ -302,84 +469,196 @@ struct HistoryPage: Sendable {
       lines[last].text.append(text)
       return
     }
-    // A single inout modification publishes even interleaved stdout chunks
-    // once. Only admit keys resolved within the trailing tool run.
-    if lines.last?.kind == .tool {
+    // Admit a trailing tool run with at most one answer after it. Every
+    // key must resolve within this suffix before modifying anything.
+    if let last = lines.indices.last, lines[last].kind == .tool || lines[last].kind == .agent {
+      let answer = lines[last].kind == .agent
       var changes = [(Int, String)]()
       var missing = pendingText
-      for i in lines.indices.reversed() {
+      if answer, let text = missing.removeValue(forKey: lines[last].id) { changes.append((last, text)) }
+      for i in lines.indices.reversed().dropFirst(answer ? 1 : 0) {
         guard lines[i].kind == .tool else { break }
         if let text = missing.removeValue(forKey: lines[i].id) { changes.append((i, text)) }
         if missing.isEmpty {
-          pendingText.removeAll(keepingCapacity: true)
           // Starting or completing a tool still broadcasts the structural
           // change. Only a batch of existing shell output can stay local.
-          nextEdit = changes.allSatisfy { lines[$0.0].activity?.kind == .shell }
-            ? .commandOutput : .toolSuffix
-          Self.applyOutput(changes, to: &lines)
+          if answer {
+            nextEdit = .toolsAndReply
+          } else {
+            nextEdit = changes.allSatisfy { lines[$0.0].activity?.kind == .shell }
+              ? .commandOutput : .toolSuffix
+          }
+          applyPendingOutput(changes)
           return
         }
       }
     }
-    var next = lines
+    // Resolve all keys against the same snapshot. Editing in place after
+    // lookup avoids copying an entire long transcript for each flush.
+    var changes = [(Int, String)]()
     for (key, text) in pendingText {
-      if let i = next.lastIndex(where: { $0.id == key }) { next[i].text += text }
+      if let i = lines.lastIndex(where: { $0.id == key }) { changes.append((i, text)) }
+    }
+    applyPendingOutput(changes)
+  }
+  private func applyPendingOutput(_ changes: [(Int, String)]) {
+    if changes.count == pendingText.count, changes.allSatisfy({ i, _ in
+      lines[i].kind == .agent
+        || (lines[i].kind == .tool && lines[i].activity?.kind == .shell
+          && lines[i].activity?.state == .active)
+    }) {
+      firstOutput = changes.lazy.map { $0.0 }.min()
     }
     pendingText.removeAll(keepingCapacity: true)
-    lines = next
+    identifiedEdit = true  // Mutates only text at already resolved positions.
+    Self.applyOutput(changes, to: &lines)
   }
   private static func applyOutput(_ changes: [(Int, String)], to lines: inout [Line]) {
     for (index, text) in changes { lines[index].text += text }
   }
   @discardableResult
   func accept(_ page: HistoryPage) -> Bool {
+    applyHistory(page, prepared: nil)
+  }
+  private func prepareHistory(_ page: HistoryPage) async -> HistoryPage.Prepared? {
+    guard !page.lines.isEmpty, lines.count >= 4096 || page.lines.count >= 512 else { return nil }
+    return await page.preparing(lines, unique: verifiedUniqueRows, revision: revision)
+  }
+  private func applyHistory(_ page: HistoryPage, prepared: HistoryPage.Prepared?) -> Bool {
     guard !page.lines.isEmpty || lines.isEmpty else { return false }
     // Do not move the cursor forward past pages that were already read.
     let keepCursor =
       !lines.isEmpty && !page.next.isEmpty
       && lines.first.map { !page.turnIDs.contains($0.turnID) } == true
-    let old = lines
-    let merged = page.reconciled(with: old)
     generation &+= 1
-    if !keepCursor { earlier = page.next }
-    olderError = ""
+    if !keepCursor && !SourceText.identical(earlier, page.next) { earlier = page.next }
+    if !olderError.isEmpty { olderError = "" }
     durations.merge(page.durations) { _, fresh in fresh }
     lastTurnID = page.turnIDs.last ?? ""
     settled.formUnion(page.turnIDs.filter { page.results[$0]?.terminal == true })
-    lastStatus = uncertainTurn == nil ? page.status : "unknown"
-    if !old.elementsEqual(merged, by: { $0.sameContent(as: $1) }) { lines = merged }
+    let status = uncertainTurn == nil ? page.status : "unknown"
+    if !SourceText.identical(lastStatus, status) { lastStatus = status }
+    let change: HistoryPage.Tail?
+    if let prepared, prepared.revision == revision {
+      change = prepared.tail
+    } else {
+      // Direct previews are synchronous. A metadata observer may also
+      // have replaced the rows since the caller's last revision check.
+      change = page.reconciledTail(with: lines, unique: verifiedUniqueRows)
+    }
+    if let tail = change {
+      let prior = revision
+      if tail.start == 0 {
+        lines = tail.lines
+      } else {
+        lines.replaceSubrange(tail.start..., with: tail.lines)
+      }
+      if revision == prior &+ 1 {
+        verifiedUniqueRows = tail.unique
+        if !earlier.isEmpty && canKeepTurnIndex { loadedTurns = tail.initial }
+      }
+    }
+    if earlier.isEmpty || !canKeepTurnIndex { loadedTurns = nil }
     return true
   }
-  func older() async {
-    guard codex, !ended, !earlier.isEmpty, !loadingOlder, historyReady, ready else { return }
+  // A reconnect can replace the snapshot while the old page is in flight.
+  // Callers tracking cursor progress must only count pages we accepted.
+  @discardableResult
+  func older() async -> Bool {
+    guard codex, !ended, !earlier.isEmpty, !loadingOlder, historyReady, ready else { return false }
     let stamp = generation
     loadingOlder = true
-    olderError = ""
+    if !olderError.isEmpty { olderError = "" }
     defer { loadingOlder = false }
     do {
       let page = try await HistoryPage.read(rpc, id: sessionID, before: earlier)
-      guard !ended, stamp == generation else { return }
+      guard !ended, stamp == generation else { return false }
       prepend(page)
-    } catch { if !ended && stamp == generation { olderError = error.localizedDescription } }
+      return true
+    } catch {
+      if !ended && stamp == generation { olderError = error.localizedDescription }
+      return false
+    }
   }
 
   func prepend(_ page: HistoryPage) {
-    var ids = Set(lines.map(\.id))
-    let unique = ids.count == lines.count
-    let prefix = page.lines.filter { ids.insert($0.id).inserted }
     durations.merge(page.durations) { current, _ in current }
-    earlier = page.next
+    if !SourceText.identical(earlier, page.next) { earlier = page.next }
+    defer { if earlier.isEmpty || !canKeepTurnIndex { loadedTurns = nil } }
+    guard !page.lines.isEmpty else { return }
+
+    let turns = Set(page.lines.map(\.turnKey))
+    let affected = turns.union(page.durations.keys.map { $0[...] })
+    func separate() -> Bool {
+      guard let loadedTurns, !loadedTurns.contains("generated") else { return false }
+      return loadedTurns.isDisjoint(with: affected)
+    }
+    // After a release, visit the current rows without storing any keys.
+    // On rebind, the same scan can reconstruct the index for the next page.
+    func scanTurns(retain: Bool) -> Bool {
+      var keys = Set<Substring>()
+      var previous: Substring?
+      for i in lines.indices {
+        let id = lines[i].id
+        if let previous, Line.hasTurnPrefix(id, previous) { continue }
+        let key = lines[i].turnKey
+        if retain { keys.insert(key) }
+        else if key == "generated" || affected.contains(key) { return false }
+        previous = key.endIndex == id.endIndex ? nil : id[...key.endIndex]
+      }
+      if retain {
+        loadedTurns = keys
+        return separate()
+      }
+      return true
+    }
+
+    let mayRebuild = loadedTurns == nil && !earlier.isEmpty && canKeepTurnIndex
+    // A page of replies cannot supply a missing question or extend a
+    // tool group at a settled reply boundary. Require a terminal result
+    // for every declared reply turn as well as turn separation.
+    let startsWithUser = lines.first?.kind == .user
+    let independentStart = startsWithUser || (
+      codex && (verifiedUniqueRows || running) && lines.first?.kind == .agent
+        && page.lines.allSatisfy { $0.kind == .agent }
+        && turns.allSatisfy { page.results[String($0)]?.terminal == true })
+    let disjoint = loadedTurns == nil && verifiedUniqueRows && independentStart
+      ? scanTurns(retain: mayRebuild) : separate()
+    var ids = disjoint ? Set<String>() : Set(lines.map(\.id))
+    let unique = disjoint || ids.count == lines.count
+    // Check even a disjoint page for repeated IDs within the page.
+    let prefix = page.lines.filter { ids.insert($0.id).inserted }
     guard !prefix.isEmpty else { return }
 
-    // A user message resets the question and ends the previous tool group.
-    // Shared turns may also change duration labels and generated-image placement.
-    let newTurns = Set(prefix.map(\.turnID)).union(page.durations.keys)
-    let independent = unique && prefix.count == page.lines.count && lines.first?.kind == .user
-      && !newTurns.contains("generated") && !newTurns.contains("")
-      && !lines.contains { newTurns.contains($0.turnID) || $0.id.hasPrefix("generated/") }
+    // Project the prefix alone only when the old question, tools, duration
+    // labels and generated images cannot depend on the new page.
+    var independent = unique && prefix.count == page.lines.count && independentStart
+      && !affected.contains("generated") && !affected.contains("")
+    if independent && !disjoint {
+      let rebuilt = mayRebuild && loadedTurns == nil && scanTurns(retain: true)
+      independent = rebuilt || !lines.contains {
+        affected.contains($0.turnKey) || $0.id.hasPrefix("generated/")
+      }
+    }
+    if !earlier.isEmpty { loadedTurns?.formUnion(turns) }
+    let prior = revision, covered = loadedTurns, before = textAppends, active = running
+    let beforeTools = toolBarrier, beforeReply = replyTailBarrier, beforeOverlap = overlapBarrier
     lines.insert(contentsOf: prefix, at: 0)
-    if independent { prependedCount = prefix.count }
+    if revision == prior &+ 1 {
+      verifiedUniqueRows = unique
+      loadedTurns = covered
+      if independent {
+        // Keep the original single-revision contract for settled pages.
+        if !active || startsWithUser { prependedCount = prefix.count }
+        // A resumed answer may already have been present in history.
+        if codex, active || (lastStatus == "completed" && !lastTurnID.isEmpty
+          && lines.last?.kind == .agent) {
+          activePage = (revision, prefix.count, before, beforeTools, beforeReply, beforeOverlap)
+        }
+      }
+    }
   }
+
   @Published var draft = ""
   @Published var ready = false
   var opened = false
@@ -389,7 +668,14 @@ struct HistoryPage: Sendable {
   @Published var contextMax: Int?
   @Published var tokenTotal: Int?
   @Published var running = false {
-    didSet { if running && !oldValue { flushClock.prepare() } }
+    didSet {
+      if running && !oldValue {
+        activePage = nil
+        flushClock.prepare()
+      } else if !running && lastStatus != "completed" {
+        activePage = nil
+      }
+    }
   }
   var sandbox: String { mode.sandbox }
   func usage(_ p: JSON) {
@@ -436,11 +722,11 @@ struct HistoryPage: Sendable {
     let level =
       reply.str("reasoningEffort").isEmpty
       ? thread.str("reasoningEffort") : reply.str("reasoningEffort")
-    if !manualModel { selected = name }
+    if !manualModel && !SourceText.identical(selected, name) { selected = name }
     if !manualEffort {
-      effort =
-        manualModel && selected != name && choice?.levels.contains(level) != true ? "" : level
-      origin = "会话"
+      let next = manualModel && selected != name && choice?.levels.contains(level) != true ? "" : level
+      if !SourceText.identical(effort, next) { effort = next }
+      if origin != "会话" { origin = "会话" }
     }
   }
   func overrides() -> JSON {
@@ -540,6 +826,7 @@ struct HistoryPage: Sendable {
     let ticket = submission
     let rev = revision
     let source = rpc
+    let sid = sessionID
     link = .refreshing
     syncing = Task { [weak self] in
       guard let self else { return }
@@ -550,7 +837,7 @@ struct HistoryPage: Sendable {
       @MainActor func valid() -> Bool {
         !Task.isCancelled && !self.ended && self.ready && !self.running && !self.loadingOlder
           && source === self.rpc && self.generation == stamp && self.submission == ticket
-          && self.revision == rev
+          && self.revision == rev && self.sessionID == sid
       }
       guard valid() else { return }
       do {
@@ -565,7 +852,9 @@ struct HistoryPage: Sendable {
           self.link = .stale
           return
         }
-        guard self.accept(page) else {
+        let prepared = await self.prepareHistory(page)
+        guard valid() else { return }
+        guard self.applyHistory(page, prepared: prepared) else {
           self.link = .stale
           return
         }
@@ -577,6 +866,9 @@ struct HistoryPage: Sendable {
           self.error = "会话仍在执行，请完成后重新连接。"
           return
         }
+        // A locally started thread can receive its first authoritative
+        // history here without ever opening a saved session.
+        if !self.historyReady { self.historyReady = true }
         self.resolveInterruption(page)
       } catch {
         if valid() { self.link = .stale }
@@ -587,7 +879,34 @@ struct HistoryPage: Sendable {
   private func snapshot(_ source: RPC, _ sid: String) async throws -> HistoryPage {
     let anchor = lastTurnID
     let interrupted = uncertainTurn
-    let loaded = lines
+    let loadedRevision = revision
+    var loaded = lines
+    var confirmed: Set<Substring>?
+    var scanned = false
+    @MainActor func overlaps(_ page: HistoryPage) async throws -> Bool {
+      // The index can contain empty turns. Only a miss at the captured
+      // revision proves that another page is necessary.
+      let turns = page.results.keys.lazy.filter { $0 != interrupted }.map { $0[...] }
+      if let confirmed { return !confirmed.isDisjoint(with: turns) }
+      guard !loaded.isEmpty else { return false }
+      if revision == loadedRevision, let loadedTurns, loadedTurns.isDisjoint(with: turns) {
+        return false
+      }
+      let requested = Set(turns)
+      if loaded.count <= 64 {
+        return loaded.reversed().contains { requested.contains($0.turnKey) }
+      }
+      // A two-page refresh doesn't need an index of all historical IDs.
+      // On a second miss keep only the keys until this read completes.
+      guard let keys = try await Self.scanHistory(loaded, matching: requested, collect: scanned)
+      else { return true }
+      if scanned {
+        confirmed = keys
+        loaded = []
+      }
+      scanned = true
+      return false
+    }
     var page: HistoryPage
     do {
       page = try await HistoryPage.read(source, id: sid)
@@ -597,9 +916,8 @@ struct HistoryPage: Sendable {
       }
       // Another client may have added more turns than fit on the first page.
       var cursors = Set<String>()
-      while !anchor.isEmpty, !page.turnIDs.contains(anchor), !page.next.isEmpty,
-        !loaded.contains(where: { $0.turnID != interrupted && page.results[$0.turnID] != nil })
-      {
+      while !anchor.isEmpty, !page.turnIDs.contains(anchor), !page.next.isEmpty {
+        if try await overlaps(page) { break }
         try Task.checkCancellation()
         guard !ended, source === rpc, cursors.insert(page.next).inserted else {
           throw Issue("历史分页已失效。")
@@ -629,16 +947,38 @@ struct HistoryPage: Sendable {
     return page
   }
 
+  // A hit returns nil. A miss returns the requested scratch index, if
+  // any. Neither the rows nor the index are written back to the Chat.
+  #if compiler(>=6.2)
+    @concurrent
+  #endif
+  nonisolated private static func scanHistory(_ rows: [Line], matching requested: Set<Substring>,
+    collect: Bool) async throws -> Set<Substring>? {
+    var keys = Set<Substring>()
+    var previous: Substring?
+    for i in rows.indices.reversed() {
+      if i.isMultiple(of: 1024) { try Task.checkCancellation() }
+      let id = rows[i].id
+      if let previous, Line.hasTurnPrefix(id, previous) { continue }
+      let key = rows[i].turnKey
+      if requested.contains(key) { return nil }
+      if collect { keys.insert(key) }
+      previous = key.endIndex == id.endIndex ? nil : id[...key.endIndex]
+    }
+    return keys
+  }
+
   private func resolveInterruption(_ page: HistoryPage) {
     guard let interrupted = uncertainTurn else { return }
     guard !interrupted.isEmpty, let result = page.results[interrupted], result.terminal else {
-      lastStatus = "unknown"
-      error = "连接已恢复，但未确认上次任务的结果。请核对记录，任务没有自动重发。"
+      if lastStatus != "unknown" { lastStatus = "unknown" }
+      let message = "连接已恢复，但未确认上次任务的结果。请核对记录，任务没有自动重发。"
+      if error != message { error = message }
       return
     }
     uncertainTurn = nil
-    lastStatus = page.status
-    error = result.message
+    if !SourceText.identical(lastStatus, page.status) { lastStatus = page.status }
+    if !SourceText.identical(error, result.message) { error = result.message }
     changed?(result.label)
   }
 
@@ -657,9 +997,19 @@ struct HistoryPage: Sendable {
       if codex {
         if !sessionID.isEmpty {
           let sid = sessionID
-          let page = try await snapshot(rpc, sid)
-          guard !ended, sid == sessionID else { return }
-          guard accept(page) else { throw Issue("最近记录暂不可用，已保留当前对话。") }
+          let source = rpc, stamp = generation, ticket = submission, rev = revision
+          func current() -> Bool {
+            !Task.isCancelled && !ended && !running && !loadingOlder
+              && sid == sessionID && source === rpc && generation == stamp
+              && submission == ticket && revision == rev
+          }
+          let page = try await snapshot(source, sid)
+          guard current() else { return }
+          let prepared = await prepareHistory(page)
+          guard current() else { return }
+          guard applyHistory(page, prepared: prepared) else {
+            throw Issue("最近记录暂不可用，已保留当前对话。")
+          }
           historyReady = true
           let thread = try await rpc.call("thread/read", ["threadId": sid, "includeTurns": false])
             .obj("thread")
@@ -751,7 +1101,9 @@ struct HistoryPage: Sendable {
       throw Issue("该会话正在执行，请在原客户端完成后重新打开。")
     }
   }
-  nonisolated static func line(_ item: JSON, turn: String, started: Bool = false) -> Line? {
+  nonisolated static func line(
+    _ item: JSON, turn: String, started: Bool = false, completed: Bool = false
+  ) -> Line? {
     let type = item.str("type")
     let id = turn + "/" + item.str("id")
     switch type {
@@ -791,8 +1143,18 @@ struct HistoryPage: Sendable {
     var text = ""
     switch type {
     case "commandExecution":
-      label = "终端 · " + item.str("status")
-      text = item.str("command") + "\n" + item.str("aggregatedOutput")
+      let header = item.str("command") + "\n"
+      let output = item["aggregatedOutput"] as? String
+      let status = item.str("status")
+      // A command can finish before its turn, or still be marked active
+      // in an interrupted turn. Missing status alone is not confirmation.
+      let terminal = activity.state == .done || activity.state == .failed || activity.state == .declined
+      let closed = activity.state != .active && (completed || (!started && !status.isEmpty && terminal))
+      let source: Line.CommandOutput = output == nil
+        ? (closed ? .completeOmitted : .omitted) : (closed ? .complete : .partial)
+      return Line(id: id, kind: .tool, commandOutput: source,
+        commandHeaderBytes: UInt32(exactly: header.utf8.count) ?? 0,
+        text: header + (output ?? ""), label: "终端 · " + status, activity: activity)
     case "fileChange":
       label = "文件变更 · " + item.str("status")
       text = item.rows("changes").map { $0.str("path") + "\n" + $0.str("diff") }.joined(
@@ -819,11 +1181,43 @@ struct HistoryPage: Sendable {
   }
 
   func upsert(_ row: Line) {
-    if let i = lines.lastIndex(where: { $0.id == row.id }) {
-      if row.kind == .tool && lines[i...].allSatisfy({ $0.kind == .tool }) { nextEdit = .toolSuffix }
+    upsert(row, at: lines.lastIndex(where: { $0.id == row.id }))
+  }
+  private func upsert(_ row: Line, at index: Int?) {
+    if let i = index {
+      if row.kind == .agent, lines[i].kind == .agent,
+        SourceText.identical(row.id, lines[i].id), row.photos.isEmpty, lines[i].photos.isEmpty,
+        row.activity == nil, lines[i].activity == nil, row.label.isEmpty, lines[i].label.isEmpty {
+        if i == lines.count - 1 {
+          nextEdit = .revisedReply
+        } else {
+          // Keep the structural notification. Only the projection knows
+          // whether this earlier reply still occupies the same rows.
+          firstOutput = i
+        }
+      } else if row.kind == .tool {
+        // Only a confirmed active -> terminal transition of the very
+        // same command can use the output window. A later correction,
+        // a new command, or a missing identity still breaks that window.
+        if row.commandOutput.finished, row.activity?.kind == .shell,
+          let state = row.activity?.state, state == .done || state == .failed || state == .declined,
+          lines[i].kind == .tool, lines[i].activity?.kind == .shell,
+          lines[i].activity?.state == .active, !lines[i].commandOutput.finished,
+          lines[i].photos.isEmpty, row.photos.isEmpty, row.sameCommand(as: lines[i]) {
+          firstOutput = i
+        }
+        let answer = lines.last?.kind == .agent
+        let end = lines.count - (answer ? 1 : 0)
+        if i < end && lines[i..<end].allSatisfy({ $0.kind == .tool }) {
+          nextEdit = answer ? .toolsAndReply : .toolSuffix
+        }
+      }
+      identifiedEdit = verifiedUniqueRows && SourceText.identical(row.id, lines[i].id)
       lines[i] = row
     } else {
       if row.kind == .tool { nextEdit = .toolSuffix }
+      if row.kind == .agent { nextEdit = .newReply }
+      includeRowID(row, checked: true)
       lines.append(row)
     }
   }
@@ -832,35 +1226,61 @@ struct HistoryPage: Sendable {
     guard !ended else { return }
     switch event {
     case .item(var row, let final):
-      guard !finalized.contains(row.id) else { return }
+      let repeated = finalized.contains(row.id)
+      if repeated {
+        // A second explicit command result can correct an earlier one.
+        // Never reopen the stream for starts, deltas or missing output.
+        guard final, row.commandOutput == .complete, let state = row.activity?.state,
+          state == .done || state == .failed || state == .declined else { return }
+      }
       flushText()
-      if final { finalized.insert(row.id) }
-      if row.kind == .user, let i = lines.lastIndex(where: { $0.id == promptID }) {
+      if final && !repeated { finalized.insert(row.id) }
+      if row.kind == .user, !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }),
+        lines[i].kind == .user {
         if row.photos.isEmpty { row.photos = lines[i].photos }
         if row.text.isEmpty { row.text = lines[i].text }
+        promptReceipt?.confirm(promptID, as: row.id, revision: revision &+ 1)
+        // Only an immediately echoed local prompt is known to own its
+        // entire provisional key. After any other edit, keep the superset.
+        if let receipt = promptReceipt, receipt.index == i, receipt.base &+ 1 == revision,
+          SourceText.identical(receipt.local, lines[i].id) {
+          loadedTurns?.remove(lines[i].turnKey)
+        }
+        includeRowID(row, checked: false)
         lines[i] = row
         promptID = ""
       } else {
-        if let old = lines.last(where: { $0.id == row.id }) {
-          if row.text.isEmpty || (!final && old.text.hasPrefix(row.text))
-            || (row.activity?.kind == .shell && row.text.hasSuffix("\n")
-              && old.text.hasPrefix(row.text))
-          {
-            row.text = old.text
-          }
-          if row.photos.isEmpty { row.photos = old.photos }
+        let index = lines.lastIndex(where: { $0.id == row.id })
+        if repeated {
+          guard let index, lines[index].commandOutput.finished,
+            row.sameCommand(as: lines[index]) else { return }
         }
-        upsert(row)
+        if let index {
+          let old = lines[index]
+          row.reconcileText(with: old, final: final)
+          row.inheritMissingImages(from: old)
+          // The accumulator may already contain the entire reply. Keep the
+          // finalization barrier above without invalidating its append range.
+          // A started/completed pair can repeat the same server echo.
+          // Finalization above still closes its event stream. Retain the
+          // exact append boundary only when all source and attachment IDs agree.
+          if final, row.kind == .user, promptReceipt?.echo?.id == row.id,
+            SourceText.identical(old.id, row.id), old.photos.elementsEqual(row.photos, by: { $0.id == $1.id }),
+            old.sameContent(as: row) { return }
+          let reply = final && row.kind == .agent && SourceText.identical(old.id, row.id)
+          if (!final || repeated || reply), row.photos.isEmpty, old.sameContent(as: row) { return }
+        }
+        upsert(row, at: index)
       }
-    case .delta(let key, let kind, let text):
+    case .delta(let key, let kind, let text, let command):
       guard !finalized.contains(key), !text.isEmpty else { return }
       // Interleaved stdout usually targets one of the newest tools. Walk
       // from the tail just like flushText, including for non-last commands.
       if lines.lastIndex(where: { $0.id == key }) != nil {
         enqueue(text, for: key)
       } else {
-        if kind == .tool { nextEdit = .toolSuffix }
-        lines.append(Line(id: key, kind: kind, text: text, label: kind == .tool ? "执行中" : ""))
+        upsert(Line(id: key, kind: kind, commandOutput: command ? .fragment : .none,
+          text: text, label: kind == .tool ? "执行中" : ""), at: nil)
       }
     case .finished(let result):
       flushText()
@@ -869,6 +1289,7 @@ struct HistoryPage: Sendable {
         lastTurnID = activeTurn
         settled.insert(activeTurn)
         if !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }) {
+          promptReceipt?.confirm(promptID, as: activeTurn + "/pending", revision: revision &+ 1, synthetic: true)
           lines[i].id = activeTurn + "/pending"
         }
       }
@@ -895,6 +1316,7 @@ struct HistoryPage: Sendable {
               lines.remove(at: i)
               restorePrompt()
             } else {
+              promptReceipt?.confirm(promptID, as: activeTurn + "/pending", revision: revision &+ 1, synthetic: true)
               lines[i].id = activeTurn + "/pending"
             }
           }
@@ -992,6 +1414,8 @@ struct HistoryPage: Sendable {
         if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
         sent = true
         promptID = user.id
+        promptReceipt = PromptReceipt(local: user.id, index: lines.count, base: revision)
+        includeRowID(user, checked: false)
         lines.append(user)
         let input = payload(question, pics)
         if codex {
@@ -1073,6 +1497,8 @@ struct HistoryPage: Sendable {
     #if TANDEM_RUST
       rpc.onDelta = nil
     #endif
+    loadedTurns = nil
+    activePage = nil
     flushClock.bind(nil)
     flushText()
     usageTask?.cancel()
@@ -1089,7 +1515,8 @@ struct HistoryPage: Sendable {
   }
   private func receiveDelta(_ method: String, turn: String, item: String, text: String) {
     receive(.delta(id: turn + "/" + item,
-      kind: method == "item/agentMessage/delta" ? .agent : .tool, text: text))
+      kind: method == "item/agentMessage/delta" ? .agent : .tool, text: text,
+      command: method == "item/commandExecution/outputDelta"))
   }
   func event(_ method: String, _ p: JSON, _ requestID: Any?) {
     if let key = requestID {
@@ -1153,8 +1580,9 @@ struct HistoryPage: Sendable {
     guard acceptTurn(tid, method: method) else { return }
     switch method {
     case "item/started", "item/completed":
-      if let row = Self.line(p.obj("item"), turn: tid, started: method == "item/started") {
-        receive(.item(row, final: method == "item/completed"))
+      let completed = method == "item/completed"
+      if let row = Self.line(p.obj("item"), turn: tid, started: !completed, completed: completed) {
+        receive(.item(row, final: completed))
       }
     case "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/plan/delta":
       receiveDelta(method, turn: tid, item: p.str("itemId"), text: p.str("delta"))

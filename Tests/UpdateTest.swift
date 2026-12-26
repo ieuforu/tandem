@@ -68,6 +68,31 @@ import AppKit
     {
       reject { _ = try select([package(123, changes: change), package(122)]) }
     }
+    // A newer release can be separated from its run by successful gate-only
+    // dispatches and by other packages. Verify both lists before choosing.
+    func paged(_ last: [Row], total: Int = 101) throws -> UpdateFeed.Artifact {
+      let first = (301...400).map { package($0, origin: ["head_branch": "preview"]) }
+      return try UpdateFeed.discover { route in
+        let json: Row
+        switch route {
+        case UpdateFeed.feed:
+          json = ["total_count": 101, "workflow_runs": (124...223).map { run($0) }]
+        case UpdateFeed.feed + "&page=2":
+          json = ["total_count": 101, "workflow_runs": [run(123)]]
+        case UpdateFeed.packages:
+          json = ["total_count": total, "artifacts": first]
+        case UpdateFeed.packages + "&page=2":
+          json = ["total_count": total, "artifacts": last]
+        default: preconditionFailure("unexpected metadata route")
+        }
+        return try JSONSerialization.data(withJSONObject: json)
+      }
+    }
+    let second = try paged([package(123)])
+    precondition(second.id == info.id)
+    reject { _ = try paged([]) }
+    reject { _ = try paged([package(123, origin: ["head_repository_id": 43])]) }
+    reject { _ = try paged([package(123), package(123, changes: ["id": 987])], total: 102) }
     print("PASS manual main macOS dispatch only, skip Gate-only run, reject conflicting provenance")
     let bad = try select([package(123, changes: ["digest": "sha256:" + String(repeating: "0", count: 64)])])
     reject { _ = try UpdateFeed.prepare(zip, info: bad, in: root, current: current - 1) }

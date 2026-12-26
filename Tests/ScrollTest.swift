@@ -294,6 +294,10 @@ import SwiftUI
     try await checkOverflow()
     try await checkReadingStore(root)
     try await checkReading(root)
+    #if SCROLL_TEST
+      try await checkReplacement(root)
+      try await checkRenumberedHistory(root)
+    #endif
   }
 
   @MainActor static func checkReadingStore(_ root: URL) async throws {
@@ -399,8 +403,29 @@ import SwiftUI
       reopened.draft == chat.draft else { throw Issue("Missing restored draft") }
     reopened.opened = true
     reopened.lines = Array(chat.lines.suffix(5))
-    let second = try await display(reopened)
+    var second = try await display(reopened)
     precondition(second.reading == nil)
+    // The preview can include the target but be too short to scroll.
+    // Losing the pending anchor here would pin the full page to the end.
+    guard let preview = chat.lines.first(where: { "a/" + $0.id + "/0" == before.id }) else {
+      throw Issue("Expected a stable reply anchor")
+    }
+    reopened.lines = [preview]
+    try await Task.sleep(for: .milliseconds(150))
+    guard second.maximum == 0, second.visibleIDs.contains(before.id) else {
+      throw Issue("Missing single-row bookmark preview")
+    }
+    guard let end = chat.lines.firstIndex(where: { $0.id == preview.id }) else {
+      throw Issue("Missing fixture row")
+    }
+    reopened.lines = Array(chat.lines[...end])
+    try await Task.sleep(for: .milliseconds(150))
+    guard second.maximum > 0, second.visibleIDs.contains(before.id),
+      second.reading?.id != before.id else { throw Issue("Expected a clamped partial preview") }
+    // Evict while the bookmark is clamped. A replacement feed must still
+    // consult the disk bookmark instead of retaining the temporary top row.
+    window.contentView = nil
+    second = try await display(reopened)
     reopened.lines = chat.lines
     reopened.ready = true
     reopened.historyReady = true
@@ -441,7 +466,515 @@ import SwiftUI
       throw Issue("Return to latest retained a stale bookmark")
     }
     print("PASS bookmark after restart, delayed history, draft, repeated hits in long code, search and return to latest")
+    #if SCROLL_TEST
+      // Keep both IDs. Change only which message contains the literal.
+      guard let stale = reopened.lines.firstIndex(where: { $0.id == "t40/reply" }),
+        let correct = reopened.lines.firstIndex(where: { $0.id == "t11/reply" })
+      else { throw Issue("Missing search revision fixture") }
+      second.afterSearchScan = {
+        var fresh = reopened.lines
+        fresh[stale].text = "已修正"
+        fresh[correct].text = "现在命中 #40!"
+        reopened.lines = fresh
+      }
+      Timeline.find("#40!", in: reopened)
+      try await Task.sleep(for: .milliseconds(300))
+      guard second.afterSearchScan == nil, second.visibleIDs.contains("a/t11/reply/0"),
+        !second.visibleIDs.contains("a/t40/reply/0")
+      else { throw Issue("Revised search jumped to stale content") }
+      precondition(second.returnToLatest() && second.reading == nil)
+      print("PASS same-ID search snapshot replaced before reveal")
+
+      // Context spans a frozen paragraph. A per-piece search would pick
+      // the first occurrence, several viewports above the requested hit.
+      let block = String(repeating: "中文🙂 " + String(repeating: "x", count: 96) + "\n", count: 16)
+      let repeated = "crossPiece 早先的示例\n" + block + "\n" + block
+        + "需要这里\n\ncrossPiece 最后结果\n" + block
+      var scanner = ReplySlices()
+      let pieces = scanner.render(repeated)
+      precondition(pieces.count == 3 && pieces[2].hasPrefix("crossPiece"))
+      reopened.lines.insert(Line(id: "pieces/reply", kind: .agent, text: repeated), at: 0)
+      Timeline.find("crossPiece", in: reopened, snippet: "需要这里 crossPiece 最后结果")
+      try await Task.sleep(for: .milliseconds(300))
+      guard second.visibleIDs.contains("a/pieces/reply/2"),
+        !second.visibleIDs.contains("a/pieces/reply/0")
+      else { throw Issue("Search lost context at a Markdown boundary") }
+      precondition(second.returnToLatest() && second.reading == nil)
+      print("PASS search excerpt crosses Markdown pieces")
+
+      // One tall piece creates a separate text view per paragraph. An
+      // earlier literal must not mask the excerpt, even across an LF.
+      @MainActor func runContaining(_ view: NSView, _ needle: String) -> SelectionView? {
+        if let text = view as? SelectionView, text.string.contains(needle) { return text }
+        for child in view.subviews where !child.isHidden {
+          if let hit = runContaining(child, needle) { return hit }
+        }
+        return nil
+      }
+      for (name, target) in [("line", "目标 sameRun 标记"), ("across", "目标\nsameRun 标记")] {
+        let body = "较早 sameRun 示例\n" + String(repeating: "没有命中\n", count: 65)
+          + target + "\n" + String(repeating: "后续内容\n", count: 16)
+        var sliced = ReplySlices()
+        precondition(sliced.render(body).count == 1)
+        let item = "runs/" + name
+        reopened.lines.insert(Line(id: item, kind: .agent, text: body), at: 0)
+        Timeline.find("sameRun", in: reopened, snippet: "目标 sameRun 标记")
+        try await Task.sleep(for: .milliseconds(300))
+        guard let host = second.visibleHost("a/" + item + "/0"),
+          let matching = runContaining(host, "sameRun 标记"), !matching.visibleRect.isEmpty,
+          let earlier = runContaining(host, "较早 sameRun"), earlier.visibleRect.isEmpty
+        else { throw Issue("Earlier literal masked the matching paragraph") }
+        precondition(second.returnToLatest() && second.reading == nil)
+        reopened.lines.removeAll { $0.id == item }
+      }
+      print("PASS same-piece duplicate literal and cross-line excerpt")
+
+      // The full-text result includes the closing marker. The code
+      // text view omits both fences and the language header.
+      let fenceLines = (0..<120).map { i in
+        "let line\(i) = " + (i == 3 || i == 119 ? "fenceHit" : "0")
+      }.joined(separator: "\r\n")
+      let rawFence = "  ````swift\r\n" + fenceLines + "\r\n  `````\r\n"
+      reopened.lines.insert(Line(id: "fence/reply", kind: .agent, text: rawFence), at: 0)
+      Timeline.find("fenceHit", in: reopened, snippet: "let line119 = fenceHit `````")
+      try await Task.sleep(for: .milliseconds(300))
+      guard let fenceHost = second.visibleHost("a/fence/reply/0"), let fenceText = code(fenceHost),
+        let layout = fenceText.layoutManager, let box = fenceText.textContainer
+      else { throw Issue("Missing matched fenced reply") }
+      let match = (fenceText.string as NSString).range(of: "line119")
+      guard match.location != NSNotFound else { throw Issue("Missing final line") }
+      let glyphRange = layout.glyphRange(forCharacterRange: match, actualCharacterRange: nil)
+      let lastRect = layout.boundingRect(forGlyphRange: glyphRange, in: box)
+        .offsetBy(dx: fenceText.textContainerOrigin.x, dy: fenceText.textContainerOrigin.y)
+      precondition(fenceText.visibleRect.intersects(lastRect), "Lost search context at the closing marker")
+      precondition(second.returnToLatest() && second.reading == nil)
+      print("PASS fenced CRLF code with closing marker in excerpt")
+
+      // The same excerpt in a middle piece needs two translations,
+      // from full reply to slice and then from slice to code body.
+      let splitPreamble = String(repeating: "中文🙂 " + String(repeating: "x", count: 90) + "\r\n", count: 6) + "\r\n"
+      let splitSource = splitPreamble + splitPreamble
+        + rawFence.replacingOccurrences(of: "fenceHit", with: "splitFenceHit") + "后记"
+      var splitScanner = ReplySlices()
+      precondition(splitScanner.render(splitSource).count == 4)
+      reopened.lines.insert(Line(id: "split-fence/reply", kind: .agent, text: splitSource), at: 0)
+      Timeline.find("splitFenceHit", in: reopened, snippet: "let line119 = splitFenceHit `````")
+      try await Task.sleep(for: .milliseconds(300))
+      guard let splitHost = second.visibleHost("a/split-fence/reply/2"), let splitView = code(splitHost),
+        let splitManager = splitView.layoutManager, let splitBox = splitView.textContainer
+      else { throw Issue("Missing middle Markdown piece") }
+      let splitRange = (splitView.string as NSString).range(of: "line119")
+      guard splitRange.location != NSNotFound else { throw Issue("Missing final split line") }
+      let splitGlyph = splitManager.glyphRange(forCharacterRange: splitRange, actualCharacterRange: nil)
+      let splitRect = splitManager.boundingRect(forGlyphRange: splitGlyph, in: splitBox)
+        .offsetBy(dx: splitView.textContainerOrigin.x, dy: splitView.textContainerOrigin.y)
+      precondition(splitView.visibleRect.intersects(splitRect), "Wrong occurrence in split Markdown code")
+      precondition(second.returnToLatest() && second.reading == nil)
+      reopened.lines.removeAll { $0.id == "split-fence/reply" }
+      print("PASS repeated code literal in a middle piece and return to latest")
+
+      // A new scroll schedules paging after this main-actor turn. Clear the
+      // synthetic cursor before yielding even if the assertion would fail.
+      reopened.earlier = "scroll-fixture"
+      second.contentView.scroll(to: NSPoint(x: 0, y: 160))
+      second.reflectScrolledClipView(second.contentView)
+      let requested = second.hasQueuedOlder
+      let returned = second.returnToLatest()
+      let leaked = second.hasQueuedOlder
+      reopened.earlier = ""
+      guard requested, returned, !leaked, second.reading == nil else {
+        throw Issue("Automatic history request survived return to latest")
+      }
+      print("PASS immediate return cancels queued edge request")
+    #endif
   }
+
+  #if SCROLL_TEST
+    @MainActor static func checkRenumberedHistory(_ root: URL) async throws {
+      let setting = "Tandem.restoreReading"
+      let previous = UserDefaults.standard.object(forKey: setting)
+      defer { UserDefaults.standard.set(previous, forKey: setting) }
+      UserDefaults.standard.set(true, forKey: setting)
+      let frame = NSRect(x: 0, y: 0, width: 800, height: 720)
+      let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+      window.alphaValue = 0
+      defer { window.orderOut(nil) }
+      let ids = (0..<120).map(String.init)
+      let paragraphs = Array(repeating: "一行内容", count: 26).joined(separator: "\n\n")
+      func history(_ names: [String], tall: Bool, block: String? = nil, blockID: String = "60") -> HistoryPage {
+        let items: [JSON] = names.map { id in
+          let high = tall && ["60", "61", "new-60", "new-61"].contains(id)
+          let text = id == blockID ? block : nil
+          return ["type": "agentMessage", "id": id, "text": text ?? (high ? paragraphs : "回复")]
+        }
+        return HistoryPage([["id": "t", "status": "completed", "items": items]])
+      }
+      @MainActor func install(_ chat: Chat, _ control: ReturnControl) async throws -> FeedScroll {
+        let host = NSHostingView(rootView: Timeline(chat: chat, pending: nil, arriving: nil,
+          phase: .idle, jump: 0, footer: 88, follow: .constant(true), returnControl: control)
+          .frame(width: 800, height: 720))
+        window.contentView = host
+        window.orderFront(nil)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+        guard let feed = control.scroll, feed.window === window else { throw Issue("Missing feed") }
+        return feed
+      }
+      // An accepted empty page can look like a spinner if a cursor is
+      // concatenated with the old loading flag. No network or real Chat.
+      do {
+        let item = Session(id: "pager-test", title: "pager-test", cwd: root.path)
+        let chat = Chat(.codex, item, root.path)
+        chat.opened = true
+        chat.ready = true
+        chat.historyReady = true
+        var first = history(ids, tall: false)
+        first.next = "A"
+        guard chat.accept(first) else { throw Issue("Missing synthetic history") }
+        chat.loadingOlder = true
+        let control = ReturnControl()
+        let feed = try await install(chat, control)
+        feed.resumeDisplay()
+        precondition(feed.projectedPager?.loading == true)
+        let passes = feed.fullOffsetPasses
+        var empty = HistoryPage([])
+        empty.next = "A*"
+        chat.prepend(empty)
+        chat.loadingOlder = false
+        feed.resumeDisplay()
+        precondition(feed.projectedPager?.loading == false && feed.fullOffsetPasses == passes)
+        chat.olderError = "e\u{301}"
+        feed.resumeDisplay()
+        chat.olderError = "é"
+        feed.resumeDisplay()
+        precondition(feed.projectedPager?.error.utf8.elementsEqual("é".utf8) == true)
+        chat.olderError = ""
+        chat.activeTurn = "live"
+        chat.running = true
+        chat.lines.append(Line(id: "live/reply", kind: .agent, text: "开始"))
+        feed.resumeDisplay()
+        feed.contentView.scroll(to: NSPoint(x: 0, y: feed.maximum / 2))
+        feed.reflectScrolledClipView(feed.contentView)
+        guard let mark = feed.reading else { throw Issue("Missing reader during paging") }
+        let originalPasses = feed.fullOffsetPasses
+        for busy in [true, false] {
+          chat.loadingOlder = busy
+          chat.event("item/agentMessage/delta", ["threadId": chat.sessionID, "turnId": "live",
+            "itemId": "reply", "delta": "🙂"], nil)
+          chat.flushText()
+          feed.resumeDisplay()
+          precondition(feed.projectedPager?.loading == busy && feed.deferredThrough == chat.revision)
+          precondition(feed.fullOffsetPasses == originalPasses && feed.reading?.id == mark.id)
+        }
+        precondition(feed.returnToLatest() && feed.renderedText(for: "live/reply") == "开始🙂🙂")
+        chat.running = false
+        chat.prepend(HistoryPage([]))
+        feed.resumeDisplay()
+        precondition(feed.projectedPager == nil)
+        print("PASS empty page, loading indicator, retry tooltip and last page")
+      }
+      for count in [3, 5] {
+        let middle = count / 2
+        let cases = [(false, false, middle, false), (true, false, middle, false),
+          (false, false, middle, true)] + (0..<count).map { (false, true, $0, false) }
+        for (remove, tall, slot, clamped) in cases {
+          let key = "renumber-\(count)-\(remove)-\(tall)-\(slot)-\(clamped)"
+          let chat = Chat(.codex, Session(id: key, title: key, cwd: root.path), root.path)
+          let workspace = root.appendingPathComponent(key + ".plist")
+          let diskKey = "Codex/" + key
+          let store = ReadingStore(workspace)
+          chat.readingStore = store
+          if tall || clamped { store.set(.init(row: "a/t/60/0", offset: 9), for: diskKey) }
+          chat.opened = true
+          chat.ready = true
+          chat.historyReady = !clamped
+          let initial = clamped ? Array(ids.prefix(64)) : ids
+          guard chat.accept(history(initial, tall: tall)) else { throw Issue("Rejected synthetic turn") }
+          let control = ReturnControl()
+          var feed = try await install(chat, control)
+          if !tall && !clamped {
+            feed.contentView.scroll(to: NSPoint(x: 0, y: feed.maximum / 2))
+            feed.reflectScrolledClipView(feed.contentView)
+          }
+          try await Task.sleep(for: .milliseconds(100))
+          guard let mark = feed.reading, let actual = ids.firstIndex(where: { mark.id == "a/t/\($0)/0" }),
+            actual > count, actual + count < ids.count else { throw Issue("No middle reply in \(key)") }
+          if clamped {
+            guard feed.maximum > 0, actual < 60, store.position(diskKey)?.row == "a/t/60/0"
+            else { throw Issue("Expected a clamped disk preview in \(key)") }
+          }
+          let i = clamped ? 60 : actual
+          let range = (i - slot)...(i - slot + count - 1)
+          let survivor = "a/t/\(range.upperBound + 1)/0"
+          let screen = (feed.visibleFrames[survivor]?.minY ?? .infinity) - feed.y
+          if tall {
+            guard i == 60, abs(mark.offset - 9) < 2, screen >= 720 - 88 else {
+              throw Issue("Expected both edges outside the readable area in \(key)")
+            }
+          } else if !clamped && screen >= 720 - 88 {
+            throw Issue("Missing readable successor in \(key)")
+          }
+          if count == 5 {
+            // Exercise a further preview on remount before the canonical page.
+            window.contentView = nil
+            chat.historyReady = false
+            chat.lines = Array(chat.lines.suffix(3))
+            feed = try await install(chat, control)
+            guard feed.maximum == 0 else { throw Issue("Expected short preview in \(key)") }
+          }
+          var names = ids
+          if remove { names.removeSubrange(range) }
+          else { for j in range { names[j] = "new-\(j)" } }
+          chat.historyReady = true
+          guard chat.accept(history(names, tall: tall)) else { throw Issue("Rejected replacement in \(key)") }
+          try await Task.sleep(for: .milliseconds(120))
+          guard let repaired = feed.reading else { throw Issue("Unexpected follow in \(key)") }
+          if tall || clamped {
+            guard repaired.id == "a/t/new-60/0", abs(repaired.offset - 9) < 2 else {
+              throw Issue("Lost position inside renumbered replies in \(key)")
+            }
+          } else {
+            guard let current = feed.visibleFrames[survivor], abs(current.minY - feed.y - screen) < 2
+            else { throw Issue("Readable reply moved in \(key)") }
+          }
+          store.flush()
+          guard let saved = ReadingStore(workspace).position(diskKey), saved.row == repaired.id,
+            abs(saved.offset - repaired.offset) < 2 else { throw Issue("Stale bookmark in \(key)") }
+          feed.verifyOffsets()
+          guard feed.returnToLatest(), feed.reading == nil, store.position(diskKey) == nil
+          else { throw Issue("Return failed in \(key)") }
+        }
+      }
+
+      // There is no stable left edge at the very beginning of a chat.
+      func opening(_ replaced: Int) -> HistoryPage {
+        let items: [JSON] = (0..<120).map { i in
+          let name = i < replaced ? "new-\(i)" : "\(i)"
+          if i == 0 {
+            return ["id": name, "type": "userMessage", "content": [["type": "text", "text": paragraphs]]]
+          }
+          return ["id": name, "type": "agentMessage", "text": i == 1 ? paragraphs : "回复 \(i)"]
+        }
+        return HistoryPage([["id": "t", "status": "completed", "items": items]])
+      }
+      for count in [3, 5] {
+        for y: CGFloat in [0, 71] {
+          let key = "opening-\(count)-\(Int(y))"
+          let chat = Chat(.codex, Session(id: key, title: key, cwd: root.path), root.path)
+          let store = ReadingStore(root.appendingPathComponent(key + ".plist"))
+          chat.readingStore = store
+          chat.opened = true
+          chat.ready = true
+          chat.historyReady = true
+          guard chat.accept(opening(0)) else { throw Issue("Missing first turn") }
+          let control = ReturnControl()
+          var feed = try await install(chat, control)
+          feed.contentView.scroll(to: NSPoint(x: 0, y: y))
+          feed.reflectScrolledClipView(feed.contentView)
+          try await Task.sleep(for: .milliseconds(80))
+          guard let first = feed.reading, first.id == "m/t/0", abs(feed.y - y) < 2,
+            feed.visibleFrames["a/t/\(count)/0"] == nil else {
+            throw Issue("Expected the first stable reply offscreen in \(key)")
+          }
+          if count == 5 { window.contentView = nil }
+          guard chat.accept(opening(count)) else { throw Issue("Rejected opening correction") }
+          if count == 5 { feed = try await install(chat, control) }
+          try await Task.sleep(for: .milliseconds(120))
+          guard let next = feed.reading, next.id == "m/t/new-0",
+            abs(next.offset - first.offset) < 2, abs(feed.y - y) < 2,
+            store.position("Codex/" + key)?.row == next.id else {
+            throw Issue("Lost first question in \(key)")
+          }
+          feed.verifyOffsets()
+          store.flush()
+          guard feed.returnToLatest(), feed.reading == nil else { throw Issue("Opening return failed") }
+        }
+      }
+
+      // At the other edge, the reader can be well above the bottom even
+      // inside the final reply. Keep it one slice, taller than the viewport.
+      let endingText = String(repeating: "行\n\n", count: 65) + "末行"
+      func ending(_ replaced: Int, size: Int, append: Bool) -> HistoryPage {
+        var items: [JSON] = ((120 - size)..<120).map { i in
+          let name = i >= 120 - replaced ? "new-\(i)" : "\(i)"
+          return ["id": name, "type": "agentMessage", "text": i == 119 ? endingText : "回复 \(i)"]
+        }
+        if append { items.append(["id": "after", "type": "agentMessage", "text": "新消息"]) }
+        return HistoryPage([["id": "t", "status": "completed", "items": items]])
+      }
+      for (size, count) in [(3, 1), (120, 1), (120, 3), (120, 5)] {
+        let key = "ending-\(size)-\(count)"
+        let chat = Chat(.codex, Session(id: key, title: key, cwd: root.path), root.path)
+        let url = root.appendingPathComponent(key + ".plist")
+        let store = ReadingStore(url)
+        let diskKey = "Codex/" + key
+        store.set(.init(row: "a/t/119/0", offset: 9), for: diskKey)
+        chat.readingStore = store
+        chat.opened = true
+        chat.ready = true
+        chat.historyReady = true
+        guard chat.accept(ending(0, size: size, append: false)) else { throw Issue("Missing ending") }
+        let control = ReturnControl()
+        var feed = try await install(chat, control)
+        guard let mark = feed.reading, mark.id == "a/t/119/0",
+          abs(mark.offset - 9) < 2, feed.maximum - feed.y > 3 else {
+          throw Issue("Expected a tall final reply in \(key)")
+        }
+        if count == 5 { window.contentView = nil }
+        guard chat.accept(ending(count, size: size, append: count != 1)) else { throw Issue("Rejected ending") }
+        if count == 5 { feed = try await install(chat, control) }
+        try await Task.sleep(for: .milliseconds(120))
+        store.flush()
+        guard let repaired = feed.reading, repaired.id == "a/t/new-119/0",
+          abs(repaired.offset - mark.offset) < 2,
+          let position = ReadingStore(url).position(diskKey), position.row == repaired.id,
+          abs(position.offset - repaired.offset) < 2 else { throw Issue("Lost ending in \(key)") }
+        feed.verifyOffsets()
+        guard feed.returnToLatest(), feed.reading == nil, store.position(diskKey) == nil
+        else { throw Issue("Stale ending on return in \(key)") }
+      }
+      // A surviving source item is not proof that its final slice survived.
+      let key = "shortened-markdown"
+      let chat = Chat(.codex, Session(id: key, title: key, cwd: root.path), root.path)
+      let store = ReadingStore(root.appendingPathComponent(key + ".plist"))
+      let block = String(repeating: "中文👋 连续文字与代码测试\n\n", count: 46) + "结尾"
+      var parser = ReplySlices()
+      let last = parser.render(block).count - 1
+      let anchor = "a/t/60/\(last)"
+      store.set(.init(row: anchor, offset: 9), for: "Codex/" + key)
+      chat.readingStore = store
+      chat.opened = true
+      chat.ready = true
+      chat.historyReady = true
+      guard last > 1, chat.accept(history(ids, tall: false, block: block)) else {
+        throw Issue("Expected multiple Markdown slices")
+      }
+      let control = ReturnControl()
+      let feed = try await install(chat, control)
+      let successor = "a/t/61/0"
+      guard feed.reading?.id == anchor, let before = feed.visibleFrames[successor] else {
+        throw Issue("Missing neighboring reply after final Markdown slice")
+      }
+      let screenY = before.minY - feed.y
+      guard screenY < 632, chat.accept(history(ids, tall: false)) else {
+        throw Issue("Missing readable successor for shortened Markdown")
+      }
+      try await Task.sleep(for: .milliseconds(120))
+      guard let after = feed.visibleFrames[successor], abs(after.minY - feed.y - screenY) < 2,
+        let current = feed.reading, current.id != anchor,
+        store.position("Codex/" + key)?.row == current.id else {
+        throw Issue("Lost neighboring reply after Markdown correction")
+      }
+      feed.verifyOffsets()
+      store.flush()
+      // Short replies occupy projected rows without retaining scanners.
+      // Renaming a large reply must retire its previous slices immediately.
+      for version in 0..<3 {
+        var corrected = ids
+        corrected[60] = "large-\(version)"
+        guard chat.accept(history(corrected, tall: false, block: block, blockID: corrected[60])) else {
+          throw Issue("Rejected Markdown resync")
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        guard feed.stamp == chat.revision, feed.cachedSliceCount == 1 else {
+          throw Issue("Retained outdated Markdown scanners after resync")
+        }
+      }
+      guard chat.accept(history(ids, tall: false)) else { throw Issue("Rejected plain history") }
+      try await Task.sleep(for: .milliseconds(100))
+      guard feed.stamp == chat.revision, feed.cachedSliceCount == 0 else {
+        throw Issue("Retained Markdown after replacement by plain history")
+      }
+      feed.verifyOffsets()
+      print("PASS replaced Markdown scanners follow the current projection")
+
+      let measuredIDs = feed.cachedHeightIDs
+      let renumbered = ids.map { "replacement-" + $0 }
+      guard !measuredIDs.isEmpty, chat.accept(history(renumbered, tall: false)) else {
+        throw Issue("Missing measured history before renumber")
+      }
+      try await Task.sleep(for: .milliseconds(120))
+      guard feed.stamp == chat.revision, !feed.cachedHeightIDs.isEmpty,
+        feed.cachedHeightIDs.isDisjoint(with: measuredIDs) else {
+        throw Issue("Kept measurements for rows outside the replacement history")
+      }
+      feed.verifyOffsets()
+      print("PASS discarded obsolete row heights after full renumber")
+      print("PASS renumber/delete 3/5, all tall slots, eviction, short and clamped previews, Markdown correction, corrected bookmark, return")
+    }
+
+    @MainActor static func checkReplacement(_ root: URL) async throws {
+      let chat = Chat(.codex, Session(id: "replace", title: "fixture", cwd: root.path), root.path)
+      chat.opened = true
+      chat.ready = true
+      chat.historyReady = true
+      let lines = (0..<100).map { Line(id: "r\($0)/a", kind: .agent, text: "回复 \($0)") }
+      chat.lines = lines
+      let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      window.alphaValue = 0
+      let container = FeedContainer(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+      window.contentView = container
+      window.orderFront(nil)
+      defer { window.orderOut(nil) }
+      let state = Timeline(chat: chat, pending: nil, arriving: nil, phase: .idle,
+        jump: 0, footer: 88, follow: .constant(true))
+      @MainActor func draw(_ feed: FeedScroll) {
+        guard let container = feed.superview as? FeedContainer else { preconditionFailure("Detached feed") }
+        container.needsLayout = true
+        container.layoutSubtreeIfNeeded()
+        feed.update(state) { _ in }
+        container.layoutSubtreeIfNeeded()
+        container.displayIfNeeded()
+      }
+      let feed = FeedScroll(chat, saved: nil)
+      // First projection with a zero-size frame, then a real column.
+      feed.update(state) { _ in }
+      feed.verifyOffsets()
+      precondition(feed.fullOffsetPasses == 1)
+      container.install(feed)
+      draw(feed)
+      feed.verifyOffsets()
+      precondition(feed.fullOffsetPasses == 1, "First width repeated an estimate-only pass")
+      try await Task.sleep(for: .milliseconds(200))
+      feed.contentView.scroll(to: NSPoint(x: 0, y: feed.maximum - 1400))
+      feed.reflectScrolledClipView(feed.contentView)
+      try await Task.sleep(for: .milliseconds(150))
+      guard let mark = feed.reading, let i = lines.firstIndex(where: { "a/" + $0.id + "/0" == mark.id }),
+        i + 1 < lines.count else { throw Issue("Missing replacement target") }
+      let next = "a/" + lines[i + 1].id + "/0"
+      guard let frame = feed.visibleFrames[next] else { throw Issue("Missing adjacent reply") }
+      let screenY = frame.minY - feed.y
+      chat.lines.remove(at: i)
+      draw(feed)
+      chat.lines.append(Line(id: "new/a", kind: .agent, text: "继续输出"))
+      draw(feed)
+      try await Task.sleep(for: .milliseconds(120))
+      guard let same = feed.visibleFrames[next], feed.reading != nil,
+        abs(same.minY - feed.y - screenY) < 2 else { throw Issue("Adjacent row moved after deletion") }
+      feed.detach()
+
+      // Reopen from memory without a ReadingStore. The first projection
+      // deliberately omits the anchor and both of its neighbors.
+      chat.ready = false
+      chat.historyReady = false
+      chat.lines = Array(lines.suffix(3))
+      let replacement = FeedScroll(chat, saved: mark)
+      let nextContainer = FeedContainer(frame: container.bounds)
+      window.contentView = nextContainer
+      nextContainer.install(replacement)
+      draw(replacement)
+      precondition(replacement.maximum == 0)
+      chat.lines = lines
+      chat.historyReady = true
+      chat.ready = true
+      draw(replacement)
+      try await Task.sleep(for: .milliseconds(120))
+      guard let restored = replacement.reading, restored.id == mark.id,
+        abs(restored.offset - mark.offset) < 2 else { throw Issue("In-memory anchor lost to preview") }
+      print("PASS deletion preserves adjacent reply, in-memory anchor survives short preview")
+    }
+  #endif
 
   @MainActor static func checkOverflow() async throws {
     let table =

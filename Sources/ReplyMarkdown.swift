@@ -21,7 +21,9 @@ enum ReplyMarkdown {
     var task: Bool?
     init?(_ raw: String) {
       let leading = raw.prefix { $0 == " " || $0 == "\t" }
-      let line = raw.dropFirst(leading.count)
+      let line = raw[leading.endIndex...]
+      guard let first = line.first, first == "*" || first == "+" || first == "-" || first.isNumber
+      else { return nil }
       // The longest accepted marker has ten characters including punctuation.
       guard let split = line.prefix(11).firstIndex(where: { $0 == " " || $0 == "\t" }) else { return nil }
       let tag = line[..<split]
@@ -72,7 +74,7 @@ enum ReplyMarkdown {
       }
     }
 
-    var math = Formula.spans(line).filter(\.closed)[...]
+    var math = Formula.spans(line, tableTicks: lastRun).filter(\.closed)[...]
     var result = [String]()
     var cell = ""
     var codeWidth = 0
@@ -133,18 +135,34 @@ enum ReplyMarkdown {
       row.map(singleLineCell).joined(separator: "\t") + String(repeating: "\t", count: pad ? max(0, columnCount - row.count) : 0)
     }.joined(separator: "\n")
   }
-  static func parse(_ text: String) -> [Part] {
-    let lines: [String]
-    // Returning to a live paragraph can deliver thousands of tokens at once.
-    // Reuse the source if normalizing CRLF, trimming and splitting are all no-ops.
+  private static func paragraphLines(_ text: String) -> [String] {
+    // Preserve the single-line path for a long paragraph returning to view.
     if let first = text.unicodeScalars.first, let last = text.unicodeScalars.last,
       !CharacterSet.newlines.contains(first), !CharacterSet.newlines.contains(last),
       text.utf8.withContiguousStorageIfAvailable({ !$0.contains(10) }) == true {
-      lines = [text]
-    } else {
-      lines = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .newlines)
-        .components(separatedBy: "\n")
+      return [text]
     }
+    var body = text.trimmingCharacters(in: .newlines)
+    return body.withUTF8 { bytes -> [String]? in
+      var result = [String]()
+      var from = 0
+      for i in bytes.indices where bytes[i] == 10 {
+        let crlf = i > from && bytes[i - 1] == 13
+        // Repeated CR or a combining mark after CRLF can change Foundation's
+        // normalized boundaries. Defer the entire input in those cases.
+        if crlf && ((i > from + 1 && bytes[i - 2] == 13)
+          || (i + 1 < bytes.count && bytes[i + 1] >= 128)) { return nil }
+        result.append(String(decoding: bytes[from..<(crlf ? i - 1 : i)], as: UTF8.self))
+        from = i + 1
+      }
+      result.append(String(decoding: bytes[from...], as: UTF8.self))
+      return result
+    } ?? text.replacingOccurrences(of: "\r\n", with: "\n")
+      .trimmingCharacters(in: .newlines).components(separatedBy: "\n")
+  }
+
+  static func parse(_ text: String) -> [Part] {
+    let lines = paragraphLines(text)
     var parts = [Part]()
     var i = 0
     while i < lines.count {

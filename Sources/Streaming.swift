@@ -1,5 +1,32 @@
 import Foundation
 
+// An authoritative edit may preserve every grapheme while changing source
+// bytes or UTF-16 offsets. Compare only valid UTF-8 from the two strings.
+enum SourceText {
+  static func identical(_ lhs: String, _ rhs: String) -> Bool {
+    lhs.utf8.count == rhs.utf8.count && starts(lhs, with: rhs)
+  }
+
+  // A nonterminal item can end mid-grapheme. Keep the already received
+  // suffix for both byte prefixes and canonical replays of earlier text.
+  static func replaysPrefix(_ prefix: String, of text: String) -> Bool {
+    starts(text, with: prefix) || text.hasPrefix(prefix)
+  }
+
+  static func starts(_ text: String, with prefix: String) -> Bool {
+    let count = prefix.utf8.count
+    guard count > 0 else { return true }
+    guard count <= text.utf8.count else { return false }
+    var incoming = text, previous = prefix
+    return incoming.withUTF8 { current in
+      previous.withUTF8 { old in
+        guard let a = current.baseAddress, let b = old.baseAddress else { return false }
+        return a == b || memcmp(a, b, count) == 0
+      }
+    }
+  }
+}
+
 // A platform-independent invalidation cursor. A consumer may skip any number
 // of flushes, but must never patch across a history or structure change.
 struct TextAppendRange: Sendable {
@@ -105,14 +132,34 @@ struct ReplySlices: Sendable {
   private var fence = ReplyFence()
   private var lines = 0
   private var displayEnd: String?
-  private var displayStart = 0
+  private var displayBytes = 0
   private var displayLine = 0
   private var last = ""
   private(set) var pieces = [String]()
+
+  private static func possibleDisplay(_ line: Substring) -> Bool {
+    guard line.utf8.count <= 4096 else { return false }
+    let rest = line.utf8.drop(while: { $0 == 32 })
+    guard let first = rest.first else { return false }
+    if first == 36 || first == 92 { return true }
+    // Formula.block allows mixed whitespace after an initial ASCII space.
+    // ReplyMarkdown splits on LF (including CRLF), whereas the streaming
+    // scanner also visits soft breaks that cannot start a Markdown block.
+    switch first {
+    case 9: break
+    case 0xC2, 0xE1, 0xE2, 0xE3:  // Possible UTF-8 prefixes for Foundation whitespace.
+      guard CharacterSet.whitespaces.contains(line.unicodeScalars[rest.startIndex]) else { return false }
+    default: return false
+    }
+    let source = line.base.utf8
+    return line.startIndex == source.startIndex || source[source.index(before: line.startIndex)] == 10
+  }
+
   mutating func render(_ text: String) -> [String] {
-    if last.utf8.elementsEqual(text.utf8) && !pieces.isEmpty { return pieces }
-    if !text.utf8.starts(with: last.utf8) {
+    if !SourceText.starts(text, with: last) {
       self = Self()
+    } else if last.utf8.count == text.utf8.count && !pieces.isEmpty {
+      return pieces
     }
     appendVerified(text)
     return pieces
@@ -133,43 +180,66 @@ struct ReplySlices: Sendable {
       searched = bytes.count
       // UTF-8 lead bytes for LF...CR, NEL, line and paragraph separators.
       // Only decode non-ASCII candidates that might actually be a break.
-      while let newline = bytes[cursor...].firstIndex(where: {
-        (10...13).contains($0) || $0 == 0xC2 || $0 == 0xE2
-      }) {
+      func nextBreak(from index: String.Index) -> String.Index? {
+        func possible(_ b: UInt8) -> Bool { (10...13).contains(b) || b == 0xC2 || b == 0xE2 }
+        if let offset = bytes.withContiguousStorageIfAvailable({ buffer -> Int in
+          let i = bytes.distance(from: bytes.startIndex, to: index)
+          return buffer[i...].firstIndex(where: possible) ?? buffer.count
+        }) {
+          return offset == bytes.count ? nil : bytes.index(bytes.startIndex, offsetBy: offset)
+        }
+        return bytes[index...].firstIndex(where: possible)
+      }
+      while let newline = nextBreak(from: cursor) {
         if bytes[newline] >= 0x80 && !Character(text.unicodeScalars[newline]).isNewline {
           cursor = text.unicodeScalars.index(after: newline)
           continue
         }
-        // Advance as a Character so CRLF is one break. Revisit a terminal
-        // newline on the next append: a lone CR might still gain its LF.
-        let end = text.index(after: newline)
+        // LF is one byte. Advance other candidates as Characters for CRLF.
+        // Revisit a terminal newline in case a lone CR gains its LF.
+        let end = bytes[newline] == 10 ? bytes.index(after: newline) : text.index(after: newline)
         guard end < text.endIndex else {
           searched = bytes.distance(from: bytes.startIndex, to: newline)
           break
         }
-        let line = text[bytes.index(bytes.startIndex, offsetBy: lineStart)..<newline]
+        let start = bytes.index(bytes.startIndex, offsetBy: lineStart)
         lineStart = bytes.distance(from: bytes.startIndex, to: end)
         cursor = end
+        lines += 1
+        // A nonempty ordinary line cannot split a paragraph or change a
+        // fence. A pending display equation can close at the end of any line.
+        if start != newline, displayEnd == nil {
+          switch bytes[start] {
+          case UInt8(ascii: " "):
+            // A closing fence may be indented by up to three spaces.
+            if fence.open && !bytes[start..<newline].prefix(4).contains(UInt8(ascii: "`")) { continue }
+          case UInt8(ascii: "$"), UInt8(ascii: "\\"), UInt8(ascii: "`"): break
+          default: continue
+          }
+        }
+        let line = text[start..<newline]
         let before = fence.open
         _ = fence.consume(line)
-        lines += 1
         // A blank line inside a display equation must not freeze half of
         // it. Bound an unfinished opener just like Formula.block, and keep
         // code fences on the fast path even when they contain dollar signs.
         if before || fence.open {
           displayEnd = nil
         } else if let closing = displayEnd {
-          if lineStart - displayStart > 4096 || lines - displayLine > 65
-            || line.trimmingCharacters(in: .whitespaces).hasSuffix(closing)
+          // ReplyMarkdown normalizes CRLF before Formula.block counts a
+          // single separator per line. Only the opening line is trimmed.
+          displayBytes += line.utf8.count + 1
+          // Only trim candidate closers. Ordinary lines still count in full.
+          let marker = closing == "$$" ? UInt8(ascii: "$") : UInt8(ascii: "]")
+          if displayBytes > 4096 || lines - displayLine > 65
+            || (line.utf8.contains(marker) && line.trimmingCharacters(in: .whitespaces).hasSuffix(closing))
           { displayEnd = nil }
-        } else if line.utf8.count <= 4096,
-          let first = line.utf8.drop(while: { $0 == 32 }).first, first == 36 || first == 92
-        {
+        } else if Self.possibleDisplay(line) {
           let trimmed = line.trimmingCharacters(in: .whitespaces)
           let closing = trimmed.hasPrefix("$$") ? "$$" : (trimmed.hasPrefix("\\[") ? "\\]" : nil)
           if let closing, trimmed.utf8.count == 2 || !trimmed.hasSuffix(closing) {
             displayEnd = closing
-            displayStart = lineStart - line.utf8.count
+            displayBytes = trimmed.utf8.count
             displayLine = lines
           }
         }

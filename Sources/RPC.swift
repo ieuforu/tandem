@@ -111,9 +111,11 @@ struct RPCTimeout: LocalizedError {
         let count = Darwin.read(handle.fileDescriptor, &bytes, 32768)
         if count < 0 && errno == EINTR { continue }
         guard count > 0 else { break }
+        // The saved prefix has no LF. Only this read can complete a line.
         let scanned = data.endIndex
         data.append(contentsOf: bytes.prefix(count))
-        if let last = data[scanned...].lastIndex(of: 10) {
+        if let newline = bytes.prefix(count).lastIndex(of: 10) {
+          let last = scanned + newline
           // Never wait for a timer or another read to fill a batch.
           let block = data[...last]
           data.removeSubrange(...last)
@@ -132,7 +134,10 @@ struct RPCTimeout: LocalizedError {
             }
           #endif
           var start = block.startIndex
-          while let end = block[start...].firstIndex(of: 10) {
+          // The read buffer stays local to this task across consume().
+          // Include the saved prefix in the first packet without rescanning it.
+          for offset in 0...newline where bytes[offset] == 10 {
+            let end = scanned + offset
             if let packet = Self.decode(block[start..<end], pageIDs: pageIDs) {
               await self?.consume(packet)
             }
@@ -163,14 +168,53 @@ struct RPCTimeout: LocalizedError {
   nonisolated private static func decode(_ line: Data, pageIDs: OSAllocatedUnfairLock<Set<Int>>)
     -> sending JSON?
   {
-    guard var packet = try? JSONSerialization.jsonObject(with: line) as? JSON else { return nil }
+    guard var packet = WireJSON.object(line) else { return nil }
+    // Foundation can leave a non-ASCII delta backed by NSString. Materialize
+    // UTF-8 in the detached reader, before Chat appends on the main actor.
+    // Mutating a local String alone doesn't update the bridged dictionaries.
+    let method = packet["method"] as? String
+    if let method,
+      method == "item/agentMessage/delta" || method == "item/commandExecution/outputDelta"
+        || method == "item/plan/delta",
+      var params = packet["params"] as? JSON, var text = params["delta"] as? String,
+      !text.isContiguousUTF8
+    {
+      text.makeContiguousUTF8()
+      params["delta"] = text
+      packet["params"] = params
+    } else if method == "item/completed" || method == "item/started",
+      var params = packet["params"] as? JSON, var item = params["item"] as? JSON
+    {
+      // Prepare bytes before Chat compares a final reply or joins stdout.
+      // Keep missing, null and explicitly empty fields distinct.
+      let field: String?
+      switch item["type"] as? String {
+      case "commandExecution": field = "aggregatedOutput"
+      case "agentMessage": field = "text"
+      default: field = nil
+      }
+      if let field, var output = item[field] as? String, !output.isContiguousUTF8 {
+        output.makeContiguousUTF8()
+        item[field] = output
+        params["item"] = item
+        packet["params"] = params
+      }
+    }
     if let id = packet["id"] as? Int, packet["method"] == nil,
       pageIDs.withLock({ $0.contains(id) }), let result = packet["result"] as? JSON,
       let turns = result["data"] as? [JSON]
     {
+      // A malformed cursor must not turn an earlier page into the end
+      // of history. Deliver the reply ID so HistoryPage.read fails now
+      // and leaves the existing conversation and cursor available to retry.
+      let cursor = result["nextCursor"]
+      guard cursor == nil || cursor is NSNull || cursor is String else {
+        packet["result"] = nil
+        return packet
+      }
       // Expand large attachments and command results off the main actor.
       var page = HistoryPage(Array(turns.reversed()))
-      page.next = result.str("nextCursor")
+      page.next = cursor as? String ?? ""
       packet["result"] = ["page": page] as JSON
     }
     return packet

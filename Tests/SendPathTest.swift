@@ -40,9 +40,69 @@ import SwiftUI
     }
     app.run()
   }
+  @MainActor static func checkWorkspaceBytes(_ root: String) {
+    // This model has no selected tab, so restoring cannot start any agent.
+    let model = Model()
+    model.storage = URL(fileURLWithPath: root).appendingPathComponent("saved-drafts.plist")
+    let first = Chat(.codex, nil, root)
+    let second = Chat(.codex, nil, root)
+    let restored = Model()
+    restored.storage = model.storage
+    defer {
+      model.pendingSave?.cancel()
+      restored.pendingSave?.cancel()
+      for tab in model.tabs + restored.tabs { tab.close() }
+    }
+    first.draft = "代码 é"
+    second.draft = first.draft
+    model.register(first)
+    model.register(second)
+    model.pendingSave?.cancel()
+    model.pendingSave = nil
+    second.draft = "代码 e\u{301}"
+    precondition(model.pendingSave != nil)
+    model.pendingSave?.cancel()
+    model.pendingSave = nil
+    second.draft = "代码 e\u{301}"
+    precondition(model.pendingSave == nil)
+    precondition(model.save())
+    restored.restore()
+    precondition(!restored.saveError && restored.tabs.count == 2 && restored.chat == nil)
+    precondition(restored.tabs[0].draft.utf8.elementsEqual(first.draft.utf8))
+    precondition(restored.tabs[1].draft.utf8.elementsEqual(second.draft.utf8))
+    print("PASS byte-aware save scheduling and separate restored drafts")
+  }
+  @MainActor static func checkDraftImages(_ chat: Chat) {
+    let original = Attachment(data: Data([65]))
+    let existing = Attachment(data: Data([68]))
+    let source = Line(id: "t/q", kind: .user, text: "图片", photos: [original])
+    for quoteFirst in [false, true] {
+      chat.draft = "草稿"
+      chat.photos = [existing]
+      MessageTools.insertInDraft(source, quoted: quoteFirst, chat: chat)
+      MessageTools.insertInDraft(source, quoted: false, chat: chat)
+      let all = chat.photos
+      precondition(all.map(\.data) == [existing.data, original.data, original.data])
+      precondition(all[0].id == existing.id && Set(all.map(\.id)).count == 3)
+      precondition(!all.contains { $0.id == original.id })
+      for i in [1, 2] {
+        chat.photos = all
+        chat.photos.removeAll { $0.id == all[i].id }
+        precondition(chat.photos.map(\.id) == [existing.id, all[3 - i].id])
+        let payload = chat.payload(chat.draft, chat.photos)
+        precondition(payload.count == 3 && payload[2].str("text") == chat.draft)
+        precondition(payload[1].str("url") == original.input(codex: true).str("url"))
+      }
+      precondition(chat.draft.hasPrefix("草稿\n\n") && !chat.running && chat.rpc.submitted.isEmpty)
+    }
+    chat.draft = ""
+    chat.photos = []
+  }
   @MainActor static func run() async throws {
     let root = CommandLine.arguments[1]
+    checkWorkspaceBytes(root)
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: root), root)
+    checkDraftImages(chat)
     let rpc = chat.rpc
     chat.ready = true
     chat.opened = true
@@ -80,7 +140,7 @@ import SwiftUI
     let feed = find(FeedScroll.self, in: host)!
     func type(_ text: String) {
       editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-      precondition(chat.draft == text)
+      precondition(chat.draft.utf8.elementsEqual(text.utf8))
     }
     func pressReturn(_ flags: NSEvent.ModifierFlags = [], repeating: Bool = false) {
       let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
@@ -98,7 +158,8 @@ import SwiftUI
     editor.breakUndoCoalescing()
     try await wait("close typing group") { undo.groupingLevel == 0 }
     func checkHistory(_ value: String, redo: Bool, line: Int = #line) throws {
-      guard editor.string == value, chat.draft == value, undo.canRedo == redo else {
+      guard editor.string.utf8.elementsEqual(value.utf8), chat.draft.utf8.elementsEqual(value.utf8),
+        undo.canRedo == redo else {
         throw Issue("history at \(line): text=\(editor.string), draft=\(chat.draft), "
           + "canUndo=\(undo.canUndo), canRedo=\(undo.canRedo), level=\(undo.groupingLevel)")
       }
@@ -112,11 +173,42 @@ import SwiftUI
     undo.undo()
     try checkHistory("", redo: true)
     print("PASS native undo and redo update only the active draft")
+    // Replace a whole selection in one edit. The two strings compare
+    // equal in Swift, but both the source and undo history must change.
+    for (oldText, newText) in [("é", "e\u{301}"), ("a\u{340}", "a\u{300}")] {
+      chat.draft = oldText
+      editor.syncDraft(oldText)
+      type(newText)
+      editor.breakUndoCoalescing()
+      try await wait("close Unicode edit") { undo.groupingLevel == 0 }
+      try checkHistory(newText, redo: false)
+      editor.syncDraft(newText)
+      precondition(undo.canUndo)
+      undo.undo()
+      try checkHistory(oldText, redo: true)
+      undo.redo()
+      try checkHistory(newText, redo: false)
+      chat.draft = oldText
+      editor.syncDraft(oldText)
+      try checkHistory(oldText, redo: false)
+      precondition(!undo.canUndo && rpc.submitted.isEmpty)
+    }
+    chat.draft = ""
+    editor.syncDraft("")
+    print("PASS UTF8 replacement, undo, redo and external draft sync")
     editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: 0, length: 0))
     editor.syncDraft("")
     precondition(editor.hasMarkedText() && editor.string == "周末")
+    precondition(!MessageView.automaticFocusAllowed(in: window))
+    let late = MessageView(frame: NSRect(x: 0, y: 0, width: 40, height: 20))
+    late.chat = chat
+    host.addSubview(late)
+    try await Task.sleep(for: .milliseconds(30))
+    precondition(window.firstResponder === editor && editor.hasMarkedText() && editor.string == "周末")
+    late.removeFromSuperview()
     editor.finishComposition()
+    precondition(MessageView.automaticFocusAllowed(in: window))
     precondition(!editor.hasMarkedText() && chat.draft == "周末")
     precondition(window.makeFirstResponder(nil))
     precondition(MessageView.focus(chat, in: host) && window.firstResponder === editor)
@@ -136,11 +228,15 @@ import SwiftUI
       pressReturn(phase == "resume" ? .command : [])
       defaults.set(false, forKey: "Tandem.commandReturn")
       precondition(chat.running && chat.draft.isEmpty)
+      guard let user = chat.pendingUser else { throw Issue("missing optimistic prompt") }
+      let originalRevision = chat.revision
+      precondition(user.text == phase && !user.id.isEmpty && chat.promptID.isEmpty)
       try await wait("waiting to resume") { rpc.resume != nil && editor.string.isEmpty }
       precondition(!undo.canUndo && !undo.canRedo)
       try await Task.sleep(for: .milliseconds(550))
       try await wait("slow resume placeholder") { promptCount() == 1 }
-      precondition(chat.lines.count == 3000)
+      precondition(chat.lines.count == 3000 && chat.pendingUser?.id == user.id)
+      try await wait("stable local ID after landing") { feed.visibleIDs.contains("m/" + user.id) }
       let resume = rpc.resume!
       rpc.resume = nil
       if phase == "resume" {
@@ -152,6 +248,9 @@ import SwiftUI
           rpc.start != nil && projected() && promptCount() == 1 && chat.lines.count == 3001
         }
         precondition(chat.lines.last?.text == phase && rpc.submitted.last == phase)
+        precondition(chat.promptID == user.id && chat.lines.last?.id == user.id)
+        precondition(chat.promptReceipt?.local == user.id && chat.promptReceipt?.index == 3000)
+        precondition(chat.promptReceipt?.base == originalRevision && chat.promptReceipt?.echo == nil)
         let start = rpc.start!
         rpc.start = nil
         if phase == "ok" { start.resume(); break }
@@ -165,9 +264,27 @@ import SwiftUI
       print("PASS", phase, "failure restored both drafts, no ghost prompt")
     }
     try await wait("active turn") { chat.activeTurn == "t" }
-    rpc.emit("item/completed", ["item": ["id": "user", "type": "userMessage",
-      "content": [["type": "text", "text": "ok"]]]] as JSON)
+    // Force a single projection even if SwiftUI happens to schedule the
+    // on-screen view before both notifications have arrived.
+    let batched = FeedScroll(chat, saved: nil)
+    let state = Timeline(chat: chat, pending: nil, arriving: 0, phase: .working,
+      jump: 0, footer: 88, follow: .constant(true))
+    batched.update(state) { _ in }
+    precondition(batched.projectedOffset(for: "landing") != nil)
+    let question: JSON = ["item": ["id": "user", "type": "userMessage",
+      "content": [["type": "text", "text": "ok"]]] as JSON]
+    rpc.emit("item/started", question)
+    let accepted = chat.revision
+    rpc.emit("item/completed", question)
+    precondition(chat.revision == accepted)
+    precondition(chat.promptReceipt?.echo?.id == "t/user" && chat.promptReceipt?.echo?.revision == chat.revision)
+    precondition(chat.promptID.isEmpty && chat.lines.last?.id == "t/user")
     rpc.emit("item/started", ["item": ["id": "live", "type": "agentMessage", "text": "开头"]])
+    batched.update(state) { _ in }
+    let reference = FeedScroll(chat, saved: nil)
+    reference.update(state) { _ in }
+    precondition(batched.batchedPrompts == 1 && batched.matchesProjection(reference))
+    precondition(batched.renderedText(for: "t/live") == "开头")
     try await wait("server echo") { projected() && feed.renderedText(for: "t/live") == "开头" }
     precondition(chat.lines.filter { $0.kind == .user }.count == 1 && promptCount() == 1)
     print("PASS slow resume, local insertion and server echo each showed one prompt")

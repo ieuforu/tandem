@@ -11,8 +11,8 @@ import Darwin
 enum UpdateFeed {
   static let repo = "ieuforu/tandem"
   static let identifier = "local.tandem.viewer"
-  // One page per endpoint. Gate-only dispatches can succeed without creating
-  // an artifact. Join by run ID (not just SHA) instead of probing each run.
+  // Gate-only dispatches can succeed without creating an artifact.
+  // Join by run ID rather than probing each run or trusting a SHA alone.
   static let feed = "repos/\(repo)/actions/workflows/macos.yml/runs?branch=main&event=workflow_dispatch&status=success&exclude_pull_requests=true&per_page=100"
   static let packages = "repos/\(repo)/actions/artifacts?name=Tandem-macOS&per_page=100"
   struct Failure: LocalizedError {
@@ -20,7 +20,7 @@ enum UpdateFeed {
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
   }
-  struct Run: Decodable, Sendable {
+  struct Run: Decodable, Sendable, Identifiable {
     struct Repository: Decodable, Sendable {
       let id: Int
       let full_name: String
@@ -39,7 +39,7 @@ enum UpdateFeed {
         && head_sha.count == 40 && head_sha.allSatisfy(\.isHexDigit)
     }
   }
-  struct Artifact: Decodable, Sendable {
+  struct Artifact: Decodable, Sendable, Identifiable {
     let id, size_in_bytes: Int
     let name: String
     let digest: String?
@@ -56,15 +56,71 @@ enum UpdateFeed {
     let build: Int
     let executableHash: String
   }
+  private struct Page: Decodable {
+    let total_count: Int?
+    let workflow_runs: [Run]?
+    let artifacts: [Artifact]?
+  }
+  private static func pages<Item: Identifiable>(_ route: String, _ key: KeyPath<Page, [Item]?>,
+    fetch: (String) throws -> Data, until found: ([Item]) throws -> Bool) throws {
+    var ids = Set<Item.ID>(), total: Int?
+    for number in 1...10 {
+      try Task.checkCancellation()
+      let data = try fetch(number == 1 ? route : route + "&page=\(number)")
+      let page = try JSONDecoder().decode(Page.self, from: data)
+      if let count = page.total_count {
+        guard count >= 0, total == nil || total == count else {
+          throw Failure("构建记录在检查期间发生变化，请重试。")
+        }
+        total = count
+      }
+      guard let batch = page[keyPath: key], batch.count <= 100,
+        batch.allSatisfy({ ids.insert($0.id).inserted }),
+        total.map({ ids.count <= $0 && (batch.count == 100 || ids.count == $0) }) ?? true
+      else { throw Failure("构建记录重复或不完整，请重试。") }
+      try Task.checkCancellation()
+      if try found(batch) { return }
+      if batch.count < 100 || total == ids.count { return }
+    }
+    throw Failure("构建记录过多，无法确认最新安装包。")
+  }
+  static func discover(_ fetch: (String) throws -> Data) throws -> Artifact {
+    var runs = [Run]()
+    var catalog = [Artifact]()
+    var remaining = Set<Int>()
+    try pages(feed, \.workflow_runs, fetch: fetch) { batch in
+      if runs.isEmpty {
+        guard batch.contains(where: \.eligible) else { return false }
+        // A second page can contain a newer build or a conflicting package
+        // for the same run. Validate the complete catalog before choosing.
+        try pages(packages, \.artifacts, fetch: fetch) { items in
+          for item in items where item.name == "Tandem-macOS" && !item.expired {
+            guard let id = item.workflow_run?.id else { continue }
+            remaining.insert(id)
+            catalog.append(item)
+          }
+          return false
+        }
+      }
+      // Run numbers, not page order, decide which trusted build is newest.
+      runs.append(contentsOf: batch)
+      for run in batch { remaining.remove(run.id) }
+      return remaining.isEmpty
+    }
+    return try matchingArtifact(catalog, from: trusted(runs))
+  }
   static func sources(_ data: Data) throws -> [Run] {
-    struct Runs: Decodable { let workflow_runs: [Run] }
-    let runs = try JSONDecoder().decode(Runs.self, from: data).workflow_runs.filter(\.eligible)
+    try trusted(JSONDecoder().decode(Page.self, from: data).workflow_runs ?? [])
+  }
+  private static func trusted(_ input: [Run]) throws -> [Run] {
+    let runs = input.filter(\.eligible)
     guard !runs.isEmpty else { throw Failure("暂无成功的 main 分支手动 macOS 构建。") }
     return runs.sorted { $0.run_number > $1.run_number }
   }
   static func artifact(_ data: Data, from runs: [Run]) throws -> Artifact {
-    struct List: Decodable { let artifacts: [Artifact] }
-    let list = try JSONDecoder().decode(List.self, from: data).artifacts
+    try matchingArtifact(JSONDecoder().decode(Page.self, from: data).artifacts ?? [], from: runs)
+  }
+  private static func matchingArtifact(_ list: [Artifact], from runs: [Run]) throws -> Artifact {
     for run in runs where run.eligible {
       let matches = list.filter {
         $0.workflow_run?.id == run.id && $0.name == "Tandem-macOS" && !$0.expired
@@ -136,8 +192,11 @@ enum UpdateFeed {
       try command(gh, ["api", "--hostname", "github.com", route], to: target)
       return target
     }
-    let runs = try sources(Data(contentsOf: api(feed, "run.json")))
-    let info = try artifact(Data(contentsOf: api(packages, "info.json")), from: runs)
+    var request = 0
+    let info = try discover { route in
+      request += 1
+      return try Data(contentsOf: api(route, "metadata-\(request).json"))
+    }
     let outer = try api("repos/\(repo)/actions/artifacts/\(info.id)/zip", "outer.zip")
     let prepared = try prepare(outer, info: info, in: dir, current: current)
     keep = prepared != nil

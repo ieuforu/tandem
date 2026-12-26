@@ -10,6 +10,29 @@ def api(path):
     return json.loads(result)
 
 
+def records(url, key, fetch):
+    """A partial listing must never authorize a new macOS job."""
+    page = 1
+    total = None
+    while True:
+        result = fetch(f"{url}&page={page}")
+        batch = result[key]
+        if not isinstance(batch, list) or len(batch) > 100:
+            raise RuntimeError(f"Invalid Actions {key} page")
+        if "total_count" in result:
+            count = result["total_count"]
+            if type(count) is not int or count < 0 or (total is not None and count != total):
+                raise RuntimeError(f"Inconsistent Actions {key} count")
+            total = count
+        seen = (page - 1) * 100 + len(batch)
+        if total is not None and (seen > total or (len(batch) < 100 and seen < total)):
+            raise RuntimeError(f"Incomplete Actions {key} page")
+        yield from batch
+        if len(batch) < 100 or seen == total:
+            return
+        page += 1
+
+
 def history(root, workflow, event, sha, fetch, run_id, attempt):
     # A re-run replaces the visible status of its own run with "in_progress".
     # Inspect earlier attempts as well so "Re-run all jobs" reuses a success.
@@ -18,14 +41,13 @@ def history(root, workflow, event, sha, fetch, run_id, attempt):
         yield fetch(f"{root}/runs/{run_id}{suffix}"), suffix
     route = (f"{root}/workflows/{workflow}/runs?event={event}&head_sha={sha}"
              "&status=success&per_page=100")
-    page = 1
-    while True:
-        runs = fetch(f"{route}&page={page}")["workflow_runs"]
-        for run in runs:
-            yield run, ""
-        if len(runs) < 100:
-            break
-        page += 1
+    for run in records(route, "workflow_runs", fetch):
+        yield run, ""
+
+
+def jobs(url, fetch):
+    # filter=all can include hundreds of jobs across attempts.
+    return records(url, "jobs", fetch)
 
 
 def decide(suite, sha, branch, repo, fetch=api, *, run_id=None, attempt=1):
@@ -48,11 +70,10 @@ def decide(suite, sha, branch, repo, fetch=api, *, run_id=None, attempt=1):
         jobs_url = f"{prior}{attempt_path}/jobs?per_page=100"
         if not attempt_path:
             jobs_url += "&filter=all"
-        jobs = fetch(jobs_url)["jobs"]
         marker = "Build and package offline" if suite == "regression" else "Run checks"
         if not any(j["name"] == suite and j["conclusion"] == "success"
                    and any(s["name"] == marker and s["conclusion"] == "success"
-                           for s in (j.get("steps") or [])) for j in jobs):
+                           for s in (j.get("steps") or [])) for j in jobs(jobs_url, fetch)):
             continue
         if suite != "regression":
             return "skip", url
@@ -61,7 +82,7 @@ def decide(suite, sha, branch, repo, fetch=api, *, run_id=None, attempt=1):
         # own trusted package. Never promote a feature-branch artifact.
         if branch == "main" and run["head_branch"] != "main":
             continue
-        artifacts = fetch(f"{prior}/artifacts?per_page=100")["artifacts"]
+        artifacts = records(f"{prior}/artifacts?per_page=100", "artifacts", fetch)
         if any(a["name"] == "Tandem-macOS" and not a["expired"] for a in artifacts):
             return "skip", url
     return ("package", previous) if previous else ("run", None)

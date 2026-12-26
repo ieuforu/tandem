@@ -378,6 +378,12 @@ struct RecentCache: Codable, Equatable {
   private(set) var failureMessage = "历史搜索失败，重试"
   private(set) var query: Query?
   private var cursors = [Bool: [String]]()
+  private struct Move {
+    let archived: Bool
+    let forward: Bool
+    let cursor: String
+  }
+  private var failedMove: Move?
   private var source: RPC?
   private var task: Task<Void, Never>?
 
@@ -389,6 +395,7 @@ struct RecentCache: Codable, Equatable {
     query = nil
     if !pages.isEmpty { pages = [:] }
     cursors = [:]
+    failedMove = nil
     if busy { busy = false }
     if failure { failure = false }
     failureMessage = "历史搜索失败，重试"
@@ -403,7 +410,7 @@ struct RecentCache: Codable, Equatable {
       failureMessage = "请重启新版 Tandem 以启用账号隔离的全文搜索"
       failure = true
     #else
-      run(next, scopes: next.includeArchived ? [false, true] : [false], debounce: true)
+      run(next)
     #endif
   }
 
@@ -411,21 +418,34 @@ struct RecentCache: Codable, Equatable {
 
   func page(archived: Bool, forward: Bool) {
     guard let query, !busy else { return }
+    let cursor: String
     if forward {
-      guard let cursor = pages[archived]?.next, !cursor.isEmpty else { return }
-      cursors[archived, default: []].append(cursor)
+      guard let next = pages[archived]?.next, !next.isEmpty else { return }
+      cursor = next
     } else {
-      guard cursors[archived]?.isEmpty == false else { return }
-      cursors[archived]?.removeLast()
+      guard let previous = cursors[archived], !previous.isEmpty else { return }
+      cursor = previous.dropLast().last ?? ""
     }
-    run(query, scopes: [archived], debounce: false)
+    // Keep the displayed page and its number together until the request
+    // succeeds. A failure must not consume a cursor in either direction.
+    run(query, move: Move(archived: archived, forward: forward, cursor: cursor))
   }
 
-  private func run(_ request: Query, scopes: [Bool], debounce: Bool) {
+  func retry(_ request: Query) {
+    guard request == query, failure, !busy else { return }
+    if let failedMove {
+      page(archived: failedMove.archived, forward: failedMove.forward)
+    } else {
+      start(request)
+    }
+  }
+
+  private func run(_ request: Query, move: Move? = nil) {
+    failedMove = nil
     busy = true
     failure = false
     task = Task { [weak self] in
-      if debounce {
+      if move == nil {
         do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
       }
       guard let self, !Task.isCancelled, self.query == request else { return }
@@ -451,21 +471,36 @@ struct RecentCache: Codable, Equatable {
           // Gate both thread/search and the paginated thread/list fallback
           // before sending a query or requesting any history.
           guard rpc.experimentalSearch else {
+            self.cursors = [:]
             self.pages = [:]
             self.failureMessage = "全文搜索需要 Codex CLI 0.168.0 或更高版本，升级后重试"
             self.failure = true
             return
           }
         #endif
+        let scopes = move.map { [$0.archived] } ?? (request.includeArchived ? [false, true] : [false])
         for archived in scopes {
           try Task.checkCancellation()
-          let cursor = self.cursors[archived]?.last ?? ""
+          let cursor = move?.cursor ?? ""
           let page = try await Self.fetch(rpc, request, archived: archived, cursor: cursor)
           guard !Task.isCancelled, self.source === rpc else { return }
+          if let move {
+            // On back navigation, the discarded last cursor is a valid
+            // next page. Earlier ancestors would create a cycle.
+            let path = self.cursors[archived] ?? []
+            let retained = path.dropLast(move.forward ? 0 : 1)
+            guard page.next.isEmpty || (page.next != cursor && !retained.contains(page.next))
+            else { throw Page.Invalid.cursor }
+            if move.forward { self.cursors[archived, default: []].append(cursor) }
+            else { self.cursors[archived]?.removeLast() }
+          }
           self.pages[archived] = page
         }
       } catch {
-        if !Task.isCancelled, self.source === rpc { self.failure = true }
+        if !Task.isCancelled, self.source === rpc {
+          self.failedMove = move
+          self.failure = true
+        }
       }
     }
   }
@@ -491,6 +526,7 @@ struct RecentCache: Codable, Equatable {
     var result = Page()
     var after = cursor
     var visited = Set<String>()
+    var displayed = Set<String>()
     repeat {
       try Task.checkCancellation()
       guard visited.insert(after).inserted else { throw Page.Invalid.cursor }
@@ -501,7 +537,7 @@ struct RecentCache: Codable, Equatable {
       for thread in threads {
         try Task.checkCancellation()
         let id = thread.str("id")
-        guard !id.isEmpty else { continue }
+        guard !id.isEmpty, !displayed.contains(id) else { continue }
         let title = ["name", "title", "preview"].contains {
           thread.str($0).localizedCaseInsensitiveContains(query.text)
         }
@@ -520,10 +556,12 @@ struct RecentCache: Codable, Equatable {
         if title || match != nil, let hit = HistorySearch.Hit(
           thread: thread, body: match ?? "", query: query.text, archived: archived)
         {
+          displayed.insert(id)
           result.hits.append(hit)
         }
       }
-      after = batch.str("nextCursor")
+      after = try Page.nextCursor(in: batch)
+      guard after.isEmpty || !visited.contains(after) else { throw Page.Invalid.cursor }
     } while result.hits.count < 10 && !after.isEmpty
     result.next = after
     return result

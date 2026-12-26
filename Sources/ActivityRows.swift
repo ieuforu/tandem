@@ -7,17 +7,33 @@ import SwiftUI
 extension Line {
   // Only an entire agent message can be a completion marker. Never interpret
   // a quoted example, a code block, user input or tool output as UI metadata.
+  struct BrowserCompletion {
+    // Compile on the first candidate in this projection. Regex is not
+    // Sendable, so keep it local to the pass instead of sharing a cache.
+    private lazy var pattern = /::browser-complete\{title="([^"\r\n]+)"\}\s*/
+    mutating func title(of line: Line) -> String? {
+      guard line.kind == .agent, line.text.hasPrefix("::browser-complete{"),
+        let match = line.text.wholeMatch(of: pattern)
+      else { return nil }
+      return String(match.1)
+    }
+  }
   var browserCompletionTitle: String? {
-    guard kind == .agent, text.hasPrefix("::browser-complete{"),
-      let match = text.wholeMatch(of: /::browser-complete\{title="([^"\r\n]+)"\}\s*/)
-    else { return nil }
-    return String(match.1)
+    var completion = BrowserCompletion()
+    return completion.title(of: self)
   }
 
   var activityKind: ToolActivity.Kind { activity?.kind ?? .other }
   var activityTurn: Substring? {
-    guard let slash = id.firstIndex(of: "/") else { return nil }
-    return id[..<slash]
+    #if LEGACY_PROMPT
+      guard let slash = id.firstIndex(of: "/") else { return nil }
+      return id[..<slash]
+    #else
+      // Use the history parser's ASCII fast path and grapheme fallback.
+      // An unscoped ID remains nil, unlike a standalone history key.
+      let key = turnKey
+      return key.endIndex == id.endIndex ? nil : key
+    #endif
   }
   var activityIcon: String {
     switch activityKind {
@@ -210,8 +226,12 @@ struct ViewedImageSource: Hashable, Sendable {
     case invalid = "图片无法解码"
   }
 
-  func key(_ project: String) -> String {
-    ["activity", project, itemID, path].joined(separator: "\0")
+  func key(_ project: String, embeddedID: UUID? = nil) -> String {
+    let file = ["activity", project, itemID, path].joined(separator: "\0")
+    // An embedded correction can share the exact tool ID and fallback path
+    // of a saved file. Keep file snapshots reusable, and payloads distinct.
+    guard let embeddedID else { return file }
+    return file + "\0embedded\0" + embeddedID.uuidString
   }
 
   func read(project: String, temporary: URL = FileManager.default.temporaryDirectory) throws -> Data
@@ -323,7 +343,7 @@ struct ViewedImage: View {
         do {
           let result: NSImage
           if let embedded {
-            guard let decoded = await ThumbnailStore.decode(embedded.data, key: source.key(project), pixels: 1440)
+            guard let decoded = await ThumbnailStore.decode(embedded.data, key: source.key(project, embeddedID: embedded.id), pixels: 1440)
             else { throw ViewedImageSource.Failure.invalid }
             result = decoded
           } else {
@@ -443,19 +463,40 @@ struct ActivityDetail: View {
   }
 }
 
+// Keep the timing dependency on this small label, separate from the
+// digest, disclosure buttons, images and selectable tool output.
+struct TurnTime: View {
+  let chat: Chat
+  let turn: String
+
+  var text: String? {
+    #if LEGACY_CORE
+      return nil
+    #else
+      guard let duration = chat.durations[turn] else { return nil }
+      return duration >= 60 ? "本轮 \(duration/60) 分 \(duration%60) 秒" : "本轮 \(duration) 秒"
+    #endif
+  }
+
+  var body: some View {
+    if let text { Text(text).font(.caption).foregroundStyle(.tertiary).lineLimit(1) }
+  }
+}
+
 struct WorkSummary: View {
   let memory: RowMemory
-  init(group: RunGroup, duration: Int?, project: String, memory: RowMemory) {
+  init(group: RunGroup, durationTurn: String?, chat: Chat, memory: RowMemory) {
     self.group = group
-    self.duration = duration
-    self.project = project
+    self.durationTurn = durationTurn
+    self.chat = chat
     self.memory = memory
     _expanded = State(initialValue: memory.expanded.contains(group.id))
     _showImages = State(initialValue: !memory.collapsed.contains(group.id))
   }
   let group: RunGroup
-  let duration: Int?
-  let project: String
+  let durationTurn: String?
+  let chat: Chat
+  private var project: String { chat.cwd }
   @State private var expanded = false
   @State private var showImages = true
   var body: some View {
@@ -497,10 +538,7 @@ struct WorkSummary: View {
           }
           Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
             .rotationEffect(.degrees(open ? 90 : 0))
-          if let duration {
-            Text(duration >= 60 ? "本轮 \(duration/60) 分 \(duration%60) 秒" : "本轮 \(duration) 秒")
-              .font(.caption).foregroundStyle(.tertiary).lineLimit(1)
-          }
+          if let durationTurn { TurnTime(chat: chat, turn: durationTurn) }
         }.font(.system(size: 14)).foregroundStyle(.secondary).contentShape(Rectangle())
       }.buttonStyle(.plain)
       if !digest.title.isEmpty, let live = digest.live {

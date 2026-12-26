@@ -32,6 +32,45 @@ struct Week: Sendable {
 struct SavedChat: Codable {
   var engine: String, id: String, title: String, path: String, draft: String, images: [Data],
     active: Bool
+  var draftUTF8: Data?
+
+  var restoredDraft: String {
+    // Keep a leading U+FEFF when validating the original source.
+    guard let draftUTF8, let raw = String(validating: draftUTF8, as: UTF8.self),
+      raw == draft else { return draft }
+    return raw
+  }
+
+  // Binary encoders can intern canonically equal strings across tabs.
+  // Only ambiguous drafts need extra bytes. Keep the old string for
+  // existing readers and leave all unambiguous rows unchanged.
+  static func encoded(_ rows: [Self]) throws -> Data {
+    struct Written: Decodable { let draft: String }
+    let encoder = PropertyListEncoder()
+    let data = try encoder.encode(rows)
+    guard rows.contains(where: { !$0.draft.isEmpty }) else { return data }
+    // A canonical match must share the same suffix of whole characters.
+    // Only read back the draft fields if a match is possible.
+    var seen = Set<Substring>(), shared = Set<Substring>()
+    for row in rows {
+      for text in [row.id, row.title, row.engine, row.path, row.draft] where !text.isEmpty {
+        let key = text.suffix(8)
+        if !seen.insert(key).inserted { shared.insert(key) }
+      }
+    }
+    guard rows.contains(where: { shared.contains($0.draft.suffix(8)) }) else { return data }
+    let written = try PropertyListDecoder().decode([Written].self, from: data)
+    var ambiguous = Set<String>()
+    for (row, saved) in zip(rows, written) where !SourceText.identical(row.draft, saved.draft) {
+      ambiguous.insert(row.draft)
+    }
+    guard !ambiguous.isEmpty else { return data }
+    var output = rows
+    for i in rows.indices where ambiguous.contains(rows[i].draft) {
+      output[i].draftUTF8 = Data(rows[i].draft.utf8)
+    }
+    return try encoder.encode(output)
+  }
 }
 extension Model {
   func register(_ c: Chat) {
@@ -47,7 +86,7 @@ extension Model {
       }
       self.scheduleSave()
     }
-    watchers[c.id] = c.$draft.removeDuplicates().map { _ in () }.merge(
+    watchers[c.id] = c.$draft.removeDuplicates(by: SourceText.identical).map { _ in () }.merge(
       with: c.$photos.map { _ in () }, c.$sessionID.map { _ in () }, c.$title.map { _ in () }
     ).sink { [weak self] _ in self?.scheduleSave() }
   }
@@ -69,7 +108,7 @@ extension Model {
           engine: $0.engine.rawValue, id: $0.sessionID, title: $0.title, path: $0.cwd,
           draft: $0.draft, images: $0.photos.map(\.data), active: $0 === chat)
       }
-      let bytes = try PropertyListEncoder().encode(rows)
+      let bytes = try SavedChat.encoded(rows)
       try FileManager.default.createDirectory(
         at: storage.deletingLastPathComponent(), withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
@@ -92,7 +131,7 @@ extension Model {
     for row in rows {
       guard let e = Engine(rawValue: row.engine) else { continue }
       let c = Chat(e, Session(id: row.id, title: row.title, cwd: row.path, updated: nil), row.path)
-      c.draft = row.draft
+      c.draft = row.restoredDraft
       c.photos = row.images.map { Attachment(data: $0) }
       register(c)
       if row.active { active = c }

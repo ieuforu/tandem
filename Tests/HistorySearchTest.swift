@@ -29,6 +29,15 @@ import Foundation
     for bad: [String: Any] in [["data": [row], "nextCursor": "t"], ["data": [["id": "missing"]]], [:]] {
       precondition((try? HistorySearch.Page(bad, query: "测试", archived: false, cursor: "t")) == nil)
     }
+    for end: [String: Any] in [[:], ["nextCursor": NSNull()], ["nextCursor": ""]] {
+      let result = try HistorySearch.Page(end.merging(["data": [row]]) { previous, _ in previous },
+        query: "测试", archived: true, cursor: "t")
+      precondition(result.next.isEmpty)
+    }
+    for invalid: Any in [42, ["x"], ["cursor": "x"]] {
+      let result: [String: Any] = ["data": [row], "nextCursor": invalid]
+      precondition((try? HistorySearch.Page(result, query: "测试", archived: false, cursor: "")) == nil)
+    }
     print("PASS account scoping, archive cursors, duplicate rows, bounded Unicode search snippets and malformed replies")
   }
 }
