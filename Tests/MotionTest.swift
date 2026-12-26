@@ -389,7 +389,12 @@ private final class ProbeWindow: NSWindow {
           f.stamp == chat.revision && (f.visibleFrames["a/t/live/0"]?.height ?? 0) > height + 10
         }
       }
-      guard let anchor = f.reading else { throw Issue("wheel did not leave bottom") }
+      guard f.reading != nil else { throw Issue("wheel did not leave bottom") }
+      // At 256 pt the reply itself is below the viewport. Bring it into
+      // view for the line-height check while keeping follow disabled.
+      move(f.maximum - 64)
+      try await wait("visible live row") { f.visibleFrames["a/t/live/0"] != nil }
+      guard let anchor = f.reading else { throw Issue("missing wheel anchor") }
       try await append("\n\n向上阅读时继续输出。")
       try checkInput()
       guard let held = f.reading, held.id == anchor.id, abs(held.offset - anchor.offset) < 1 else {
@@ -794,6 +799,64 @@ private final class ProbeWindow: NSWindow {
       host.cacheDisplay(in: host.bounds, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])!.write(
         to: URL(fileURLWithPath: root).appendingPathComponent("after-jump.png"))
+    }
+    // Outside the timed return, reverse across several backing boundaries.
+    // Keep the same selection and validate ink as well as TextKit geometry.
+    if CommandLine.arguments.contains("--sample") {
+      guard let row = f.visibleHost("a/t/live/0"), let text = find(SelectionView.self, in: row),
+        let manager = text.layoutManager, let container = text.textContainer
+      else { throw Issue("missing long paragraph") }
+      guard let contents = text.layer?.contents, CFGetTypeID(contents as CFTypeRef) == CGImage.typeID
+      else { throw Issue("missing native paragraph surface") }
+      let pixels = NSBitmapImageRep(cgImage: contents as! CGImage)
+      try pixels.representation(using: .png, properties: [:])!.write(
+        to: URL(fileURLWithPath: root).appendingPathComponent("text-layer.png"))
+      let source = text.string as NSString
+      let token = source.range(of: "继续1598")
+      guard token.location != NSNotFound else { throw Issue("missing tail token") }
+      text.setSelectedRange(token)
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      var origins = Set<CGFloat>()
+      for distance: CGFloat in [0, 290, 640, 1260, 1950, 720, 0] {
+        move(f.maximum - distance)
+        try await Task.sleep(for: .milliseconds(24))
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        let visible = text.visibleRect.insetBy(dx: 10, dy: 20)
+        let origin = text.textContainerOrigin
+        let point = NSPoint(x: visible.midX - origin.x, y: visible.midY - origin.y)
+        let glyph = manager.glyphIndex(for: point, in: container)
+        let line = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+          .offsetBy(dx: origin.x, dy: origin.y).intersection(visible)
+        guard line.width > 120, line.height > 5, text.selectedRange() == token,
+          text.bounds.height <= f.contentView.bounds.height + 513,
+          f.visibleHost("a/t/live/0") === row, text.string == expected,
+          let image = text.bitmapImageRepForCachingDisplay(in: line.integral)
+        else { throw Issue("missing visible line or lost selection during scroll") }
+        text.cacheDisplay(in: line.integral, to: image)
+        var ink = 0
+        for y in stride(from: 0, to: image.pixelsHigh, by: 2) {
+          for x in stride(from: 0, to: image.pixelsWide, by: 2) {
+            if let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+              color.alphaComponent > 0.3 && color.brightnessComponent < 0.8 { ink += 1 }
+          }
+        }
+        guard ink > 15 else { throw Issue("empty glyphs in the visible slice") }
+        let index = manager.characterIndexForGlyph(at: glyph)
+        let box = manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        let hit = text.characterIndexForInsertion(at:
+          NSPoint(x: box.minX + box.width * 0.25 + origin.x, y: box.midY + origin.y))
+        guard hit != NSNotFound, abs(hit - index) <= 2 else {
+          throw Issue("text hit testing shifted at viewport boundary")
+        }
+        origins.insert(text.frame.minY)
+      }
+      guard origins.count >= 4, text.writeSelection(to: board, types: text.writablePasteboardTypes),
+        board.string(forType: .string) == source.substring(with: token) else {
+        throw Issue("lost selected text after reversing direction")
+      }
+      print("PASS long paragraph ink, hit testing and selection across", origins.count, "backing regions")
     }
     print("PASS", received.count, "deltas,", streamingSteps, "concurrent steps,", photos.count,
       "photo rows, max drift pt", worstDrift, idle ? "idle," : "single catch-up,", "Chinese composition committed")

@@ -23,13 +23,18 @@ if [[ ${1:-} == --ca-study ]]; then
       # Sample only our isolated replay. Do not profile the app or the desktop.
       /usr/bin/sample "$replay" 5 2 -file "$d/return.sample" &
       sampler=$!
-      wait "$replay"
+      status=0
+      wait "$replay" || status=$?
       if wait "$sampler" && grep -q "Thread_" "$d/return.sample"; then
         mkdir -p build
-        cp "$d/return.sample" "$d/after-jump.png" build/
+        cp "$d/return.sample" build/
+        for shot in after-jump text-layer; do
+          if [[ -f "$d/$shot.png" ]]; then cp "$d/$shot.png" build/; fi
+        done
       else
         echo "No stacks obtained by sample" >&2
       fi
+      if (( status )); then exit "$status"; fi
       ;;
     plain)
       status=0

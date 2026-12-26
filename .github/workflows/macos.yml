@@ -40,12 +40,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: matrix.first == 'visible'
+        if: ${{ !cancelled() && matrix.first == 'visible' }}
         with:
           name: synthetic-return-profile
           path: |
             build/return.sample
             build/after-jump.png
+            build/text-layer.png
           if-no-files-found: warn
           retention-days: 2
   display-check:

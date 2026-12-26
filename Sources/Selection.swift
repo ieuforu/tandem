@@ -126,6 +126,39 @@ private struct CommentPill: View {
     }
   }
 
+  // Core Animation may synchronously compile Metal glyph pipelines while
+  // committing a large, newly attached reply. For a prepared paragraph only,
+  // paint its bounded viewport with TextKit and hand CA a finished surface.
+  // Never allocate a bitmap for a full document or an unbounded print view.
+  private var paintNatively = false
+  override var wantsUpdateLayer: Bool {
+    !paintNatively && preparedStorage != nil && superview is ParagraphViewport
+      ? true : super.wantsUpdateLayer
+  }
+  override func updateLayer() {
+    guard let layer, preparedStorage != nil, superview is ParagraphViewport,
+      !paintNatively else { super.updateLayer(); return }
+    let scale = window?.backingScaleFactor ?? 1
+    guard !bounds.isEmpty, scale > 0 else { return }
+    let width = ceil(bounds.width * scale), height = ceil(bounds.height * scale)
+    guard width * height <= 8_388_608, let color = CGColorSpace(name: CGColorSpace.sRGB),
+      let context = CGContext(data: nil, width: Int(width), height: Int(height), bitsPerComponent: 8,
+        bytesPerRow: 0, space: color, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
+          | CGImageAlphaInfo.premultipliedFirst.rawValue) else {
+      paintNatively = true
+      layer.contents = nil
+      needsDisplay = true
+      return
+    }
+    context.translateBy(x: 0, y: height)
+    context.scaleBy(x: scale, y: -scale)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+    draw(bounds)
+    NSGraphicsContext.restoreGraphicsState()
+    layer.contentsScale = scale
+    layer.contents = context.makeImage()
+  }
   override func draw(_ dirtyRect: NSRect) {
     if tabularRows > 0 {
       let h = Self.rowHeight
@@ -490,8 +523,9 @@ private final class ParagraphViewport: NSView {
     self.text = text
     super.init(frame: .zero)
     clipsToBounds = true
-    text.wantsLayer = true
     addSubview(text)
+    text.wantsLayer = true
+    if text.preparedStorage != nil { text.layerContentsRedrawPolicy = .onSetNeedsDisplay }
   }
   required init?(coder: NSCoder) { fatalError() }
 
@@ -557,7 +591,7 @@ struct SelectableRun: NSViewRepresentable {
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> NSView {
     let text = Self.makeTextView(buffer?.take(value, coordinator: context.coordinator))
-    if appending || text.preparedStorage != nil { return ParagraphViewport(text) }
+    if text.preparedStorage != nil { return ParagraphViewport(text) }
     return text
   }
   private func textView(_ view: NSView) -> SelectionView {
