@@ -336,7 +336,8 @@ struct RecentCache: Codable, Equatable {
   }
 
   func post(_ note: RecentStore.Notice) {
-    guard let center, let request = Self.request(note, foreground: NSApp.isActive && NSApp.keyWindow != nil)
+    guard (UserDefaults.standard.object(forKey: "Tandem.systemNotifications") as? Bool ?? true),
+      let center, let request = Self.request(note, foreground: NSApp.isActive && NSApp.keyWindow != nil)
     else { return }
     Task {
       let settings = await center.notificationSettings()
@@ -361,6 +362,161 @@ struct RecentCache: Codable, Equatable {
       window.makeKeyAndOrderFront(nil)
     }
     owner?.openNotice(id)
+  }
+}
+
+// A dedicated read-only connection lets cancellation interrupt a large search
+// without touching a conversation's RPC, position, or streaming turn.
+@MainActor final class HistoryLookup: ObservableObject {
+  typealias Query = HistorySearch.Query
+  typealias Page = HistorySearch.Page
+  @Published private(set) var pages = [Bool: Page]()
+  @Published private(set) var busy = false
+  @Published private(set) var failure = false
+  private(set) var query: Query?
+  private var cursors = [Bool: [String]]()
+  private var source: RPC?
+  private var task: Task<Void, Never>?
+
+  func stop() {
+    task?.cancel()
+    task = nil
+    source?.close()
+    source = nil
+    query = nil
+    if !pages.isEmpty { pages = [:] }
+    cursors = [:]
+    if busy { busy = false }
+    if failure { failure = false }
+  }
+
+  func start(_ next: Query?) {
+    stop()
+    guard let next, !next.text.isEmpty else { return }
+    query = next
+    guard next.text.utf8.count <= 65_536 else { failure = true; return }
+    run(next, scopes: next.includeArchived ? [false, true] : [false], debounce: true)
+  }
+
+  func number(_ archive: Bool) -> Int { 1 + (cursors[archive]?.count ?? 0) }
+
+  func page(archived: Bool, forward: Bool) {
+    guard let query, !busy else { return }
+    if forward {
+      guard let cursor = pages[archived]?.next, !cursor.isEmpty else { return }
+      cursors[archived, default: []].append(cursor)
+    } else {
+      guard cursors[archived]?.isEmpty == false else { return }
+      cursors[archived]?.removeLast()
+    }
+    run(query, scopes: [archived], debounce: false)
+  }
+
+  private func run(_ request: Query, scopes: [Bool], debounce: Bool) {
+    busy = true
+    failure = false
+    task = Task { [weak self] in
+      if debounce {
+        do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
+      }
+      guard let self, !Task.isCancelled, self.query == request else { return }
+      let rpc = RPC()
+      #if !LEGACY_SEARCH
+        rpc.experimentalSearch = true
+      #endif
+      self.source = rpc
+      rpc.onEvent = { [weak rpc] _, _, id in
+        if let id { rpc?.send(["id": id, "error": ["code": -32601, "message": "Read only"]]) }
+      }
+      defer {
+        rpc.close()
+        if self.source === rpc {
+          self.source = nil
+          self.busy = false
+        }
+      }
+      do {
+        try await rpc.connect(.codex, cwd: NSHomeDirectory())
+        for archived in scopes {
+          try Task.checkCancellation()
+          let cursor = self.cursors[archived]?.last ?? ""
+          let page = try await Self.fetch(rpc, request, archived: archived, cursor: cursor)
+          guard !Task.isCancelled, self.source === rpc else { return }
+          self.pages[archived] = page
+        }
+      } catch {
+        if !Task.isCancelled, self.source === rpc { self.failure = true }
+      }
+    }
+  }
+
+  static func fetch(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
+    #if !LEGACY_SEARCH
+      do {
+        let params = query.parameters(archived: archived, cursor: cursor)
+        let result = try await rpc.call("thread/search", params)
+        return try Page(result, query: query.text, archived: archived, cursor: cursor)
+      } catch let error as Issue {
+        // Older CLIs do not expose search. Never fall back to an unrestricted
+        // scan of CODEX_HOME, which can contain other accounts and hidden text.
+        let reason = error.localizedDescription.lowercased()
+        guard reason.contains("unknown") || reason.contains("unsupported")
+          || reason.contains("not found") || reason.contains("experimental") else { throw error }
+      }
+    #endif
+    return try await scan(rpc, query, archived: archived, cursor: cursor)
+  }
+
+  private static func scan(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
+    var result = Page()
+    var after = cursor
+    var visited = Set<String>()
+    repeat {
+      try Task.checkCancellation()
+      guard visited.insert(after).inserted else { throw Page.Invalid.cursor }
+      var params = query.parameters(archived: archived, cursor: after, legacy: true)
+      params["limit"] = 10
+      let batch = try await rpc.call("thread/list", params)
+      guard let threads = batch["data"] as? [JSON] else { throw Page.Invalid.response }
+      for thread in threads {
+        try Task.checkCancellation()
+        let id = thread.str("id")
+        guard !id.isEmpty else { continue }
+        let title = ["name", "title", "preview"].contains {
+          thread.str($0).localizedCaseInsensitiveContains(query.text)
+        }
+        var match: String?
+        if !title {
+          var before = ""
+          var read = Set<String>()
+          repeat {
+            try Task.checkCancellation()
+            guard read.insert(before).inserted else { throw Page.Invalid.cursor }
+            let page = try await HistoryPage.read(rpc, id: id, before: before)
+            match = await Self.match(page.lines, query: query.text)
+            before = page.next
+          } while match == nil && !before.isEmpty
+        }
+        if title || match != nil, let hit = HistorySearch.Hit(
+          thread: thread, body: match ?? "", query: query.text, archived: archived)
+        {
+          result.hits.append(hit)
+        }
+      }
+      after = batch.str("nextCursor")
+    } while result.hits.count < 10 && !after.isEmpty
+    result.next = after
+    return result
+  }
+
+  nonisolated private static func match(_ lines: [Line], query: String) async -> String? {
+    for line in lines.reversed() {
+      if Task.isCancelled { return nil }
+      if (line.kind == .user || line.kind == .agent), line.text.localizedCaseInsensitiveContains(query) {
+        return HistorySearch.excerpt(line.text, matching: query)
+      }
+    }
+    return nil
   }
 }
 
@@ -403,6 +559,10 @@ struct RecentCache: Codable, Equatable {
   private var rpc: RPC?
   private var lastSync = Date.distantPast
   private var epoch = 0
+  var searchGeneration: Int? { live ? epoch : nil }
+  func searchIsCurrent(_ generation: Int) -> Bool {
+    live && generation == epoch && stamp == signature("auth.json")
+  }
   private var revision = 0
   private var pending = false
   private var watches = [UUID: Set<AnyCancellable>]()
@@ -829,7 +989,9 @@ struct RecentCache: Codable, Equatable {
         let result = TurnResult(status: c.lastStatus)
         if !running && result.terminal {
           let note = Notice(chatID: c.id, title: c.title, result: result)
-          self.notices.append(note)
+          if UserDefaults.standard.object(forKey: "Tandem.inAppNotifications") as? Bool ?? true {
+            self.notices.append(note)
+          }
           if self.live { self.completionAlerts.post(note) }
         }
       }.store(in: &bag)

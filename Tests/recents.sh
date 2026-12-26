@@ -8,7 +8,7 @@ mkdir -p "$CODEX_HOME"
 source Dev/rust.sh
 swiftc -O -whole-module-optimization -swift-version 6 \
   ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
-  Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Transcript,Workspace,Sessions,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   Tests/RecentBench.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/test"
 /usr/bin/time -l "$d/test" "$d" "$@" || {
   status=$?

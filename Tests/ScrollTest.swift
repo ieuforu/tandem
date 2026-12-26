@@ -103,6 +103,10 @@ import SwiftUI
     var failures = 0
     var allLayout = [Double]()
     if deep {
+      #if SCROLL_TEST
+        precondition(f.cachedSliceCount == 0)
+        print("PASS 28,000 settled short replies, retained slice scanners", f.cachedSliceCount)
+      #endif
       f.contentView.scroll(to: NSPoint(x: 0, y: 24_000))
       f.reflectScrolledClipView(f.contentView)
       host.layoutSubtreeIfNeeded()
@@ -273,9 +277,80 @@ import SwiftUI
       f.verifyOffsets()
     #endif
     w.orderOut(nil)
-    if !short && !deep { try await checkOverflow() }
+    if !short && !deep {
+      try await checkOverflow()
+      try await checkReading(root)
+    }
     if failures > 0 { exit(28) }
     print("PASS scroll coverage, stable rows, direction changes, stream while reading")
+  }
+
+  // Recreate the model, chat and native scroll view. Deliberately keep this
+  // chat inactive on disk, so restore() cannot open a live server connection.
+  @MainActor static func checkReading(_ root: URL) async throws {
+    UserDefaults.standard.set(true, forKey: "Tandem.restoreReading")
+    let model = Model()
+    model.storage = root.appendingPathComponent("reader.plist")
+    let chat = Chat(.codex, Session(id: "reader", title: "reader", cwd: root.path), root.path)
+    chat.ready = true
+    chat.opened = true
+    chat.historyReady = true
+    chat.draft = "独立草稿"
+    chat.lines = (0..<100).map { i in
+      Line(id: "t\(i)/reply", kind: .agent, text: "只存在于内存的消息 #\(i)!")
+    }
+    model.register(chat)
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    window.alphaValue = 0
+    defer { window.orderOut(nil) }
+    @MainActor func display(_ c: Chat) async throws -> FeedScroll {
+      let control = ReturnControl()
+      let host = NSHostingView(rootView: Timeline(chat: c, pending: nil, arriving: nil,
+        phase: .idle, jump: 0, footer: 88, follow: .constant(true), returnControl: control)
+        .frame(width: 800, height: 600))
+      window.contentView = host
+      window.orderFront(nil)
+      host.layoutSubtreeIfNeeded()
+      try await Task.sleep(for: .milliseconds(250))
+      guard let feed = control.scroll else { throw Issue("Missing transcript") }
+      return feed
+    }
+    let first = try await display(chat)
+    first.contentView.scroll(to: NSPoint(x: 0, y: first.maximum - 1500))
+    first.reflectScrolledClipView(first.contentView)
+    try await Task.sleep(for: .milliseconds(100))
+    let key = "Codex/reader"
+    guard let before = first.reading, model.save(), let mark = ReadingStore(model.storage).position(key),
+      mark.row == before.id, abs(mark.offset - before.offset) < 2 else {
+      throw Issue("Reading bookmark did not survive disk roundtrip")
+    }
+    let disk = try Data(contentsOf: model.readingStore.file)
+    precondition(disk.range(of: Data("独立草稿".utf8)) == nil)
+    precondition(disk.range(of: Data("只存在于内存".utf8)) == nil)
+    let restarted = Model()
+    restarted.storage = model.storage
+    restarted.restore()
+    guard let reopened = restarted.tabs.first, reopened.id != chat.id,
+      reopened.draft == chat.draft else { throw Issue("Missing restored draft") }
+    reopened.opened = true
+    reopened.lines = Array(chat.lines.suffix(5))
+    let second = try await display(reopened)
+    precondition(second.reading == nil)
+    reopened.lines = chat.lines
+    reopened.ready = true
+    reopened.historyReady = true
+    try await Task.sleep(for: .milliseconds(300))
+    guard let after = second.reading, after.id == before.id,
+      abs(after.offset - before.offset) < 2 else { throw Issue("Lost bookmark on delayed load") }
+    Timeline.find("#25!", in: reopened)
+    try await Task.sleep(for: .milliseconds(200))
+    precondition(second.visibleIDs.contains("a/t25/reply/0"))
+    precondition(second.returnToLatest() && second.reading == nil)
+    guard restarted.save(), ReadingStore(model.storage).position(key) == nil else {
+      throw Issue("Return to latest retained a stale bookmark")
+    }
+    print("PASS bookmark after restart, delayed history, draft, search and return to latest")
   }
 
   @MainActor static func checkOverflow() async throws {

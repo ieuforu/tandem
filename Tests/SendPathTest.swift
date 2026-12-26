@@ -2,6 +2,7 @@ import SwiftUI
 
 // In-memory double. Sending is impossible outside this process, even on a failed assertion.
 @MainActor final class RPC {
+  var experimentalSearch = false
   var images = false
   var connected = true
   var onEvent: ((String, JSON, Any?) -> Void)?

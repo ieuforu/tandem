@@ -298,6 +298,36 @@ struct RichReply: View {
       .padding(.leading, listIndent)
     }
   }
+  @ViewBuilder private func styledLine(_ line: String, heading: CGFloat? = nil) -> some View {
+    if !Formula.spans(line).isEmpty {
+      let body = ReplyTypography.styledFormula(line, heading: heading)
+      SelectableRun(value: body, project: project).fixedSize(horizontal: false, vertical: true)
+    } else if let heading {
+      inline(line).font(.system(size: heading, weight: .semibold))
+    } else {
+      inline(line).foregroundStyle(.secondary)
+    }
+  }
+
+  private func equation(_ source: String) -> some View {
+    let value = ReplyTypography.prose(source)
+    let attachment = value.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment
+    return VStack(alignment: .trailing, spacing: 6) {
+      CopyTextButton(title: "复制公式") { source }
+        .font(.caption).labelStyle(.iconOnly).frame(width: 22, height: 18)
+      if let attachment {
+        OverflowScroll {
+          SelectableRun(value: value, project: project)
+            .frame(width: ceil(attachment.bounds.width) + 4)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      } else {
+        SelectableRun(value: ReplyTypography.plain(source), project: project)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }.padding(.horizontal, 14).padding(.vertical, 10)
+      .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+  }
   private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column]) -> some View {
     let grid = ReplyTypography.table(rows, columns, streaming: streaming)
     return VStack(alignment: .trailing, spacing: 4) {
@@ -335,6 +365,7 @@ struct RichReply: View {
           VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(lines.enumerated()), id: \.offset) { j, part in
               switch part {
+              case .formula(let source): equation(source)
               case .table(let rows, let alignments):
                 table(rows, alignments)
               case .list(let item):
@@ -365,19 +396,18 @@ struct RichReply: View {
                   HStack(spacing: 10) {
                     RoundedRectangle(cornerRadius: 2).fill(Color.accentColor.opacity(0.6)).frame(
                       width: 3)
-                    inline(String(line.dropFirst(2))).foregroundStyle(.secondary)
+                    styledLine(String(line.dropFirst(2)))
                   }.fixedSize(horizontal: false, vertical: true)
                 } else if let prefix = ReplyMarkdown.heading(line) {
-                  inline(String(line.dropFirst(prefix.count))).font(
-                    .system(size: prefix.count == 2 ? 20 : 16, weight: .semibold)
-                  ).padding(.top, 5)
+                  styledLine(String(line.dropFirst(prefix.count)), heading: prefix.count == 2 ? 20 : 16)
+                    .padding(.top, 5)
                 } else if line.isEmpty {
                   Color.clear.frame(height: 1)
                 } else {
                   // Keep the ink effect on short lines. Animating a whole
                   // screenful of glyphs per delta stalls long single paragraphs.
                   let live = streaming && i == parts.count - 1 && j == lines.count - 1
-                  if live && line.utf8.count < 1024 {
+                  if live && line.utf8.count < 1024 && !Formula.possible(line) {
                     StreamLine(rendered: inline(line), length: line.count, active: true)
                   } else {
                     SelectableRun(value: ReplyTypography.prose(line, live: live),

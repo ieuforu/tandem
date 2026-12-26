@@ -8,6 +8,6 @@ mkdir -p "$CODEX_HOME"
 # Retain wire data types and JSON accessors. Never compile the process-backed RPC.
 sed '/^@MainActor final class RPC/,$d' Sources/RPC.swift > "$d/Wire.swift"
 swiftc -DSTREAM_TEST -whole-module-optimization -swift-version 6 \
-  Sources/{Features,Chat,Bridge,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Transcript,Workspace,Sessions,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  Sources/{Features,Chat,Bridge,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   "$d/Wire.swift" Tests/SendPathTest.swift -o "$d/test"
 "$d/test" "$d"

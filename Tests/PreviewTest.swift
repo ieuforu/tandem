@@ -210,5 +210,47 @@ import SwiftUI
     guard matches.map(\.id) == ["fixture-0", "fixture-5"] else { throw Issue("unexpected search results") }
     try await capture("search")
     print("PASS native search for 整理 with two matching sessions")
+    window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+      isARepeat: false, keyCode: 53)!)
+    store.query = ""
+    chat.lines = [
+      Line(id: "q/math", kind: .user, text: "用公式说明一元二次方程的解，再给一个例子。"),
+      Line(id: "a/math", kind: .agent, text: #"""
+        ## 一元二次方程
+        对于 $ax^2 + bx + c = 0$，当 $a \ne 0$ 时，求根公式为
+
+        $$
+        x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
+        $$
+
+        令 $\Delta = b^2 - 4ac$，实数根的个数取决于判别式的符号。
+
+        | 判别式 | 实数根 |
+        | --- | --- |
+        | $\Delta > 0$ | 两个不同的根 |
+        | $\Delta = 0$ | 两个相等的根 |
+
+        例如 $x^2 - 5x + 6 = 0$ 的两个根为 $x_1 = 2$ 和 $x_2 = 3$。
+        """#)
+    ]
+    try await capture("math")
+    window.appearance = NSAppearance(named: .darkAqua)
+    try await capture("math-dark")
+    window.appearance = NSAppearance(named: .aqua)
+    let updates = TandemUpdater(), sampler = SessionSampler()
+    for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display)] {
+      let content = NSHostingView(rootView: PreferencesPane(page: page,
+        updates: updates, sampler: sampler, model: model, startSample: {}))
+      window.contentView = content
+      window.setContentSize(NSSize(width: 700, height: 510))
+      try await Task.sleep(for: .milliseconds(240))
+      content.layoutSubtreeIfNeeded()
+      let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
+      content.cacheDisplay(in: content.bounds, to: bitmap)
+      try bitmap.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent(name + ".png"))
+    }
+    print("PASS native settings and math previews")
   }
 }

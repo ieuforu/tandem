@@ -3,6 +3,7 @@ import QuartzCore
 
 // Never launch an agent, even if a command is invoked through accessibility.
 @MainActor final class RPC {
+  var experimentalSearch = false
   var images = false
   let connected = false
   var onEvent: ((String, JSON, Any?) -> Void)?
@@ -12,70 +13,6 @@ import QuartzCore
   func send(_ payload: JSON) {}
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
     throw Issue("离线采样")
-  }
-}
-
-private struct Samples {
-  var touches = 0, momentum = 0, flings = 0, endings = 0, reversals = 0
-  var direction = 0
-  var lastEvent: Double?
-  var previous: Double?, priorBudget: Double?
-  var gaps = [Double](), budgets = [Double]()
-  var moved = 0, late = 0
-  var lastY: CGFloat?
-
-  mutating func wheel(_ phase: NSEvent.Phase, _ inertia: NSEvent.Phase, dy: CGFloat, at now: Double) {
-    if inertia.contains(.ended) { endings += 1 }
-    if inertia.contains(.began) { flings += 1 }
-    guard dy != 0 else { return }
-    if !inertia.intersection([.began, .changed]).isEmpty {
-      momentum += 1
-    } else if !phase.intersection([.began, .changed]).isEmpty {
-      touches += 1
-      let sign = dy > 0 ? 1 : -1
-      if direction != 0 && sign != direction { reversals += 1 }
-      direction = sign
-    } else { return }
-    lastEvent = now
-  }
-
-  // Include the first callback after a stall. Exclude idle time between gestures.
-  mutating func tick(_ now: Double, budget: Double, y: CGFloat) {
-    defer { previous = now; priorBudget = budget; lastY = y }
-    guard let previous, let lastEvent, previous - lastEvent <= 0.12,
-      let priorBudget, now > previous, priorBudget > 0 else { return }
-    let gap = now - previous
-    gaps.append(gap * 1000)
-    budgets.append(priorBudget * 1000)
-    if gap > 1.5 * priorBudget { late += 1 }
-    if y != lastY { moved += 1 }
-  }
-
-  func report(maxHz: Int, interrupted: Bool, simulated: Bool) -> String {
-    var lines = [String]()
-    if simulated { lines.append("自测或虚拟环境，不作为真机验收。") }
-    if interrupted { lines.append("窗口失焦、遮挡、换屏或休眠，本次采样无效。") }
-    lines.append("屏幕上限 \(maxHz) Hz · 触摸滚动事件 \(touches) 次 · 方向变化 \(reversals) 次")
-    lines.append("惯性事件 \(momentum) 次 · 开始 \(flings) 次 · 结束 \(endings) 次")
-    if touches == 0 || flings == 0 || momentum == 0 || endings == 0 {
-      lines.append("未采到完整惯性过程，请快速滑动后松手，等滚动停止。")
-    }
-    if gaps.count >= 30 && moved >= 10 {
-      let g = gaps.sorted(), b = budgets.sorted()
-      func p(_ x: Double) -> Double { g[Int(ceil(x * Double(g.count))) - 1] }
-      lines.append(String(format: "滚动段 %d 个回调间隔 · 目标间隔中位数 %.2f ms", g.count, b[b.count / 2]))
-      lines.append(String(format: "回调间隔 P50 %.2f · P95 %.2f · 最大 %.2f ms", p(0.5), p(0.95), p(1)))
-      lines.append("超过当次目标间隔 1.5 倍 \(late) 次 · 超过 16.67 ms \(g.filter { $0 > 16.67 }.count) 次")
-      let high = gaps.indices.filter { (8.1...8.5).contains(budgets[$0]) }.map { gaps[$0] }.sorted()
-      if maxHz < 120 || high.count < 30 {
-        lines.append("120 Hz 目标回调样本不足，请检查显示器刷新率和低电量模式。")
-      } else {
-        let p95 = high[Int(ceil(Double(high.count) * 0.95)) - 1]
-        lines.append(String(format: "120 Hz 目标段 %d 个间隔 · P95 %.2f ms", high.count, p95))
-      }
-    } else { lines.append("有效滚动样本不足，请在消息区连续上下滚动。") }
-    lines.append("仅记录本窗口的滚动阶段和显示回调，无法确认输入设备或实际上屏帧率。")
-    return lines.joined(separator: "\n")
   }
 }
 
@@ -94,7 +31,7 @@ private struct Samples {
   private var window: CheckWindow!
   private var feed: FeedScroll?
   private var source: CADisplayLink?
-  private var samples = Samples()
+  private var samples = ScrollSamples()
   private var display: CGDirectDisplayID = 0
   private var hz = 0
   private var interrupted = false
@@ -206,7 +143,7 @@ private struct Samples {
     display = id
     hz = screen.maximumFramesPerSecond
     guard visible, hz > 0 else { hint.stringValue = "请点亮屏幕并保持窗口可见后重试。"; return }
-    samples = Samples()
+    samples = ScrollSamples()
     interrupted = false
     for name in [NSWindow.didChangeScreenNotification, NSWindow.didChangeOcclusionStateNotification,
                  NSWindow.didResignKeyNotification] {
@@ -283,7 +220,7 @@ private struct Samples {
     precondition(f.reading == nil && abs(f.y - f.maximum) < 1)
     let empty = samples.report(maxHz: 60, interrupted: true, simulated: true)
     precondition(empty.contains("无效") && empty.contains("不足") && empty.contains("虚拟"))
-    var mock = Samples()
+    var mock = ScrollSamples()
     for i in 0...120 {
       let t = Double(i) / 120
       mock.wheel(i < 30 ? .changed : [], i == 30 ? .began : i > 30 ? .changed : [],

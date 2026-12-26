@@ -69,6 +69,14 @@ private struct RowHitArea: NSViewRepresentable {
     v.buttons = buttons
   }
 }
+private func highlighted(_ source: String, query: String) -> Text {
+  var label = AttributedString(source)
+  if let match = label.range(of: query, options: .caseInsensitive, locale: .current) {
+    label[match].backgroundColor = Color.accentColor.opacity(0.19)
+    label[match].inlinePresentationIntent = .stronglyEmphasized
+  }
+  return Text(label)
+}
 private struct RecentRow: View, Equatable {
   let item: RecentEntry
   let query: String
@@ -94,14 +102,6 @@ private struct RecentRow: View, Equatable {
     (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     store.choose(item, tab: chat)
   }
-  private func highlighted(_ source: String) -> Text {
-    var label = AttributedString(source)
-    if let match = label.range(of: query, options: .caseInsensitive, locale: .current) {
-      label[match].backgroundColor = Color.accentColor.opacity(0.19)
-      label[match].inlinePresentationIntent = .stronglyEmphasized
-    }
-    return Text(label)
-  }
   var body: some View {
     HStack(spacing: 2) {
       if query.isEmpty {
@@ -109,9 +109,9 @@ private struct RecentRow: View, Equatable {
           .frame(maxWidth: .infinity, alignment: .leading)
       } else {
         VStack(alignment: .leading, spacing: 3) {
-          highlighted(item.title).font(.system(size: 14)).lineLimit(1)
+          highlighted(item.title, query: query).font(.system(size: 14)).lineLimit(1)
           if !item.cwd.isEmpty {
-            highlighted(item.cwd).lineLimit(1).truncationMode(.middle)
+            highlighted(item.cwd, query: query).lineLimit(1).truncationMode(.middle)
               .font(.system(size: 11)).foregroundStyle(.secondary)
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -228,6 +228,85 @@ private struct Recents: View {
   @FocusState var searching: Bool
   @State private var showSearch = false
   @State private var filter = "全部"
+  @StateObject private var history = HistoryLookup()
+  @AppStorage("Tandem.search.fullText") private var fullText = true
+  @AppStorage("Tandem.search.archived") private var searchArchived = true
+  @State private var archivedHit: HistorySearch.Hit?
+  @State private var searchError: String?
+  private var request: HistorySearch.Query? {
+    guard showSearch, fullText, filter == "全部", let generation = store.searchGeneration else { return nil }
+    let query = HistorySearch.Query(store.query, includeArchived: searchArchived, generation: generation)
+    return query.text.isEmpty ? nil : query
+  }
+  private func open(_ hit: HistorySearch.Hit, confirmed: Bool = false) {
+    guard let request, request == history.query, store.searchIsCurrent(request.generation) else { return }
+    if hit.archived && !confirmed {
+      archivedHit = hit
+      return
+    }
+    let row = Session(id: hit.id, title: hit.title, cwd: hit.cwd, updated: hit.updated)
+    Task { @MainActor in
+      guard request == history.query, store.searchIsCurrent(request.generation) else { return }
+      if hit.archived {
+        guard !sessions.working else { searchError = "请等待当前会话操作完成。"; return }
+        await sessions.apply(.init(engine: .codex, operation: .library), row: row, model: model)
+        if let error = sessions.failure { searchError = error; return }
+        guard request == history.query, store.searchIsCurrent(request.generation) else { return }
+      }
+      store.choose(RecentEntry(row))
+      closeSearch()
+      if let chat = model.chat, chat.codex, chat.sessionID == hit.id,
+        hit.snippet.localizedCaseInsensitiveContains(request.text)
+      {
+        Timeline.find(request.text, in: chat) { [weak chat] in
+          if let chat, chat === model.chat { searchError = "已打开会话，但在加载的消息中未找到该内容。" }
+        }
+      }
+    }
+  }
+  @ViewBuilder private func searchPage(_ archived: Bool, _ query: HistorySearch.Query) -> some View {
+    if let page = history.pages[archived] {
+      let number = history.number(archived)
+      if !page.hits.isEmpty || number > 1 || !page.next.isEmpty {
+        label(archived ? "已归档" : "全部历史")
+        ForEach(page.hits) { hit in
+          Button { open(hit) } label: {
+            VStack(alignment: .leading, spacing: 3) {
+              highlighted(hit.title, query: query.text).font(.system(size: 14)).lineLimit(1)
+              highlighted(hit.snippet.isEmpty ? hit.cwd : hit.snippet, query: query.text)
+                .font(.caption).lineLimit(2).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 9).padding(.vertical, 6).contentShape(Rectangle())
+          }.buttonStyle(.plain).disabled(store.archivingID == hit.id)
+            .help(archived ? "恢复并打开会话" : "打开会话")
+        }
+        if number > 1 || !page.next.isEmpty {
+          HStack {
+            Button("上一页") { history.page(archived: archived, forward: false) }.disabled(number == 1)
+            Text("第 \(number) 页").foregroundStyle(.secondary)
+            Button("下一页") { history.page(archived: archived, forward: true) }.disabled(page.next.isEmpty)
+          }.buttonStyle(.link).disabled(history.busy).font(.caption).padding(.vertical, 5)
+        }
+      }
+    }
+  }
+  @ViewBuilder private func historyContent(_ query: HistorySearch.Query, noLocal: Bool) -> some View {
+    if history.query == query {
+      searchPage(false, query)
+      if query.includeArchived { searchPage(true, query) }
+      if history.busy {
+        ProgressView("正在搜索历史会话…").controlSize(.small).padding()
+      } else if history.failure {
+        Button("历史搜索失败，重试") { history.start(query) }.buttonStyle(.link).padding(.vertical, 12)
+      } else if noLocal && history.pages.values.allSatisfy({ $0.hits.isEmpty }) {
+        VStack(spacing: 8) {
+          Text("没有匹配的会话").foregroundStyle(.secondary)
+          Button("清空搜索") { store.query = ""; searching = true }.buttonStyle(.link)
+        }.padding(.vertical, 12)
+      }
+    }
+  }
   func beginSearch() {
     (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     focus = 0
@@ -301,9 +380,9 @@ private struct Recents: View {
       HStack(spacing: 4) {
         if showSearch {
           Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-          TextField(compact ? "标题或路径" : "搜索标题或路径", text: $store.query).textFieldStyle(.plain)
-            .accessibilityLabel("搜索会话标题或路径")
-            .help("按标题或路径搜索已加载的会话，回车打开第一项，Esc 关闭搜索")
+          TextField(fullText && filter == "全部" ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径", text: $store.query).textFieldStyle(.plain)
+            .accessibilityLabel("搜索会话")
+            .help("回车打开第一项，Esc 关闭搜索")
             .focused($searching).onAppear { searching = true }
             .onExitCommand { closeSearch() }
             .onSubmit {
@@ -312,6 +391,9 @@ private struct Recents: View {
                   RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
               } else if let r = pinned.first ?? recents.first {
                 store.choose(r)
+              } else if let request, history.query == request, let hit = history.pages[false]?.hits.first {
+                open(hit)
+                return
               } else {
                 // AppKit may end editing after the submit handler returns.
                 DispatchQueue.main.async { if showSearch { searching = true } }
@@ -374,7 +456,9 @@ private struct Recents: View {
             label("匹配的最近会话 · \(recents.count)")
           }
           ForEach(recents) { r in row(r, opened[r.id]) }
-          if recents.isEmpty && pinned.isEmpty && local.isEmpty {
+          if let request {
+            historyContent(request, noLocal: recents.isEmpty && pinned.isEmpty && local.isEmpty)
+          } else if recents.isEmpty && pinned.isEmpty && local.isEmpty {
             if store.loading {
               ProgressView().controlSize(.small).accessibilityLabel("正在加载会话").padding()
             } else {
@@ -398,7 +482,7 @@ private struct Recents: View {
               }.foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.vertical, 12)
             }
           }
-          if !store.cursor.isEmpty {
+          if request == nil && !store.cursor.isEmpty {
             Button("加载更多") { store.refresh(more: true) }.buttonStyle(.plain).disabled(store.loading)
               .padding(8)
           }
@@ -430,8 +514,24 @@ private struct Recents: View {
           Image(systemName: "archivebox").frame(width: 26, height: 26)
         }
         .buttonStyle(.plain).help("已归档").accessibilityLabel("已归档会话")
+        Button {
+          NotificationCenter.default.post(name: Notification.Name("Tandem.openSettings"), object: nil)
+        } label: {
+          Image(systemName: "gearshape").frame(width: 26, height: 26)
+        }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
+      .onChange(of: request, initial: true) { _, next in history.start(next) }
+      .onDisappear { history.stop() }
+      .alert("恢复此会话？", isPresented: Binding(
+        get: { archivedHit != nil }, set: { if !$0 { archivedHit = nil } }
+      ), presenting: archivedHit) { hit in
+        Button("取消", role: .cancel) {}
+        Button("恢复并打开") { open(hit, confirmed: true) }
+      } message: { hit in Text(verbatim: hit.title) }
+      .alert("历史搜索", isPresented: Binding(
+        get: { searchError != nil }, set: { if !$0 { searchError = nil } }
+      )) { Button("好") { searchError = nil } } message: { Text(searchError ?? "") }
       .onChange(of: focus) { _, _ in if focus > 0 { beginSearch() } }
       .onAppear { if focus > 0 || !store.query.isEmpty { beginSearch() } }
   }

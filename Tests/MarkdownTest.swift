@@ -5,6 +5,7 @@ import SwiftUI
     checkParagraphs()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
+    formulas()
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     let source = """
       ## 标题
@@ -64,6 +65,56 @@ import SwiftUI
     try await preparedParagraph(in: window)
     try await tables(in: window, output: dir)
     print("PASS background prefetch, cancellation, cache reuse and Markdown layout")
+  }
+
+  @MainActor static func formulas() {
+    let math = #"$E = mc^2$"#, quadratic = #"$$\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$$"#
+    let inline = #"先看 $E = mc^2$，再看 \(\alpha_i + \beta^2\)。"#
+    let spans = Formula.spans(inline)
+    precondition(spans.count == 2 && spans.allSatisfy { $0.closed && !$0.display })
+    precondition(Formula.spans(#"价格 $5 到 $10，转义 \$x\$，`$a$`"#).isEmpty)
+    precondition(Formula.spans(#"```$a$``` 和 $x$"#).count == 1)
+    precondition(Formula.spans(#"[link](https://example.org/?q=$x$)"#).isEmpty)
+    precondition(Formula.block(["$$x =", "2$$"], at: 0)?.raw == "$$x =\n2$$")
+    let raw = #"$$\begin{pmatrix}a & b \\ c & d\end{pmatrix}$$"#
+    let block = "\\[\n\\frac{1}{n} \\sum_{i=1}^{n} x_i\n\\]"
+    let parts = ReplyMarkdown.parse("普通段落\n" + block + "\n" + raw)
+    guard parts.count == 3, case .formula(let expression) = parts[1], expression == block,
+      case .formula(let matrix) = parts[2], matrix == raw else { preconditionFailure() }
+    precondition(ReplyMarkdown.cells("| $|x|$ | `a|b` |") == ["$|x|$", "`a|b`"])
+    for literal in [#"$\unknown{a}$"#, #"\(\frac{2}"#, #"$$\sqrt{a$$"#, #"\[x^"#] {
+      precondition(ReplyTypography.prose(literal, live: true).string == literal)
+    }
+    precondition(ReplyTypography.prose("`" + math + "`").string == math)
+    precondition(Formula.parse(String(repeating: "{", count: 100)) == nil)
+    precondition(Formula.parse(String(repeating: "\\sqrt", count: 100) + "1") == nil)
+    precondition(Formula.parse(String(repeating: "x", count: 5000)) == nil)
+    for source in [inline, math, quadratic, block, raw] {
+      let value = ReplyTypography.prose(source)
+      let view = SelectableRun.makeTextView()
+      view.textStorage!.setAttributedString(value)
+      let range = NSRange(location: 0, length: value.length)
+      view.setSelectedRange(range)
+      precondition(view.quotedText(in: range) == source)
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      precondition(view.writeSelection(to: board, type: .string))
+      precondition(board.string(forType: .string) == source)
+      let token = (value.string as NSString).range(of: "\u{FFFC}")
+      guard token.location != NSNotFound, let attachment = value.attribute(.attachment, at: token.location,
+        effectiveRange: nil) as? NSTextAttachment, let image = attachment.image,
+        let data = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data)
+      else { preconditionFailure("missing equation ink for " + source) }
+      var painted = 0
+      for y in 0..<bitmap.pixelsHigh {
+        for x in 0..<bitmap.pixelsWide where (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.25 {
+          painted += 1
+        }
+      }
+      precondition(painted > 15 && attachment.bounds.height > 12)
+      if source == quadratic { precondition(attachment.bounds.height > 33) }
+    }
+    print("PASS native inline and display math, matrix, incomplete source, ink, selection and TeX copy")
   }
 
   static func checkParagraphs() {

@@ -9,8 +9,71 @@ import SwiftUI
     }
     app.run()
   }
+  // Populate only the temporary home created by recents.sh, before the CLI
+  // has built its first local history index. Never use a developer's account.
+  @MainActor static func testHistorySearch(in dir: URL) async throws {
+    let root = dir.appendingPathComponent("fixture")
+    guard let home = ProcessInfo.processInfo.environment["CODEX_HOME"],
+      URL(fileURLWithPath: home).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path,
+      try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty
+    else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
+    let timestamp = "2026-12-25T10:00:00.000Z"
+    let needle = "独特测试正文"
+    for i in 0...52 {
+      let id = String(format: "019b5e88-5123-751b-8de8-12345678%04d", i)
+      let folder = root.appendingPathComponent(i == 52 ? "archived_sessions" : "sessions/2026/12/25")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      let file = folder.appendingPathComponent("rollout-2026-12-25T10-00-00-\(id).jsonl")
+      var data = Data()
+      func emit(_ type: String, _ payload: JSON) throws {
+        let row: JSON = ["timestamp": timestamp, "type": type, "payload": payload]
+        data.append(try JSONSerialization.data(withJSONObject: row))
+        data.append(10)
+      }
+      let prompt = "问题 \(i)"
+      let reply = "回答 \(i) · \(needle) 🧑🏽‍💻"
+      try emit("session_meta", ["id": id, "timestamp": timestamp, "cwd": root.path,
+        "originator": "codex_cli_rs", "cli_version": "0.130.0", "source": "cli", "model_provider": "openai"])
+      try emit("event_msg", ["type": "task_started", "turn_id": id])
+      try emit("response_item", ["type": "message", "role": "user",
+        "content": [["type": "input_text", "text": prompt]]])
+      try emit("event_msg", ["type": "user_message", "message": prompt,
+        "images": [], "local_images": [], "text_elements": []])
+      try emit("response_item", ["type": "message", "role": "assistant",
+        "content": [["type": "output_text", "text": reply]]])
+      try emit("event_msg", ["type": "agent_message", "message": reply])
+      try emit("event_msg", ["type": "task_complete", "turn_id": id, "last_agent_message": reply])
+      try data.write(to: file)
+    }
+    let search = HistoryLookup()
+    defer { search.stop() }
+    func waitForSearch() async throws {
+      for _ in 0..<600 where search.busy { try await Task.sleep(for: .milliseconds(50)) }
+      guard !search.busy, !search.failure else { throw Issue("Local thread/search failed or timed out") }
+    }
+    search.start(.init("discard", includeArchived: false, generation: 1))
+    search.start(.init(needle, includeArchived: true, generation: 2))
+    try await waitForSearch()
+    guard let first = search.pages[false], let archived = search.pages[true],
+      !first.next.isEmpty, first.hits.count == 50, archived.hits.count == 1,
+      archived.hits[0].archived, archived.hits[0].id.hasSuffix("0052"),
+      (first.hits + archived.hits).allSatisfy({ $0.snippet.contains(needle) && !$0.title.contains(needle) })
+    else { throw Issue("Full-text or archived fixture results missing") }
+    search.page(archived: false, forward: true)
+    try await waitForSearch()
+    guard let second = search.pages[false], second.next.isEmpty, second.hits.count == 2,
+      Set((first.hits + second.hits).map(\.id)).count == 52, search.number(false) == 2
+    else { throw Issue("Search did not reach threads beyond the first 50") }
+    search.page(archived: false, forward: false)
+    try await waitForSearch()
+    guard search.pages[false]?.hits.map(\.id) == first.hits.map(\.id) else { throw Issue("Search back failed") }
+    search.stop()
+    guard search.query == nil, search.pages.isEmpty, !search.busy else { throw Issue("Search retained snippets") }
+    print("PASS local history search 52 active, 1 archived, body-only Unicode, page forward/back, cancellation")
+  }
   @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+    try await testHistorySearch(in: dir)
     let model = Model()
     model.storage = dir.appendingPathComponent("test.plist")
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")

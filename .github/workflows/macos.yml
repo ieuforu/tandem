@@ -135,7 +135,9 @@ jobs:
           vtool -show-build build/Tandem.app/Contents/MacOS/Tandem | tee "$RUNNER_TEMP/target.txt"
           grep -Eq 'minos[[:space:]]+14[.]0([.]0)?$' "$RUNNER_TEMP/target.txt"
       - name: Verify and package the signed application
-        run: bash Dev/package.sh
+        run: |
+          bash Dev/package.sh
+          bash Tests/update.sh
       - name: Check both streaming paths and wire ordering
         run: |
           TANDEM_RUST=0 bash Tests/streaming-core.sh
@@ -164,4 +166,4 @@ jobs:
           name: Tandem-macOS
           path: build/Tandem-*.zip
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90

@@ -49,7 +49,9 @@ final class MessageView: NSTextView {
   }
   override func keyDown(with event: NSEvent) {
     if [36, 76].contains(event.keyCode), !hasMarkedText() {
-      if event.modifierFlags.contains(.shift) {
+      let requireCommand = UserDefaults.standard.bool(forKey: "Tandem.commandReturn")
+      if event.modifierFlags.contains(.shift)
+        || (requireCommand && !event.modifierFlags.contains(.command)) {
         insertNewline(nil)
       } else if !event.isARepeat {
         send?()

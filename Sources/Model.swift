@@ -15,6 +15,7 @@ import SwiftUI
   let meter = Meter()
   var storage = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
     "Library/Application Support/Tandem/workspace.plist")
+  lazy var readingStore = ReadingStore(storage)
   var pendingSave: Task<Void, Never>?
   var watchers = [UUID: AnyCancellable]()
   func leave() {
@@ -47,5 +48,99 @@ import SwiftUI
     meter.start()
     restore()
     // The sidebar owns the single read-only index and hover connection.
+  }
+}
+
+// Bookmarks are independent of the open-tab list. A Codex conversation can
+// leave the workspace and be reopened later from the sidebar. Keep only
+// stable IDs and an offset in points. Never serialize lines or preview text.
+@MainActor final class ReadingStore {
+  struct Position: Codable {
+    let row: String
+    let offset: Double
+    var touched = Date()
+    var valid: Bool {
+      offset.isFinite && (-512...10_000_000).contains(offset)
+        && row.utf8.count <= 1024
+        && (row.hasPrefix("a/") || row.hasPrefix("m/") || row.hasPrefix("generated/") || row.hasPrefix("ui/"))
+    }
+  }
+  let file: URL
+  private var entries = [String: Position]()
+  private var loaded = false
+  private var dirty = false
+  private var deadline = ContinuousClock.now
+  private var writer: Task<Void, Never>?
+  private static let limit = 256
+  private var enabled: Bool {
+    UserDefaults.standard.object(forKey: "Tandem.restoreReading") as? Bool ?? true
+  }
+
+  init(_ workspace: URL) {
+    file = workspace.deletingPathExtension().appendingPathExtension("reading.plist")
+  }
+
+  private func load() {
+    guard !loaded else { return }
+    loaded = true
+    guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+      size <= 2_000_000, let bytes = try? Data(contentsOf: file),
+      let saved = try? PropertyListDecoder().decode([String: Position].self, from: bytes),
+      saved.count <= Self.limit else { return }
+    entries = saved.filter { $0.key.utf8.count <= 512 && $0.value.valid }
+  }
+
+  func position(_ key: String) -> Position? {
+    guard enabled, !key.isEmpty else { return nil }
+    load()
+    return entries[key]
+  }
+
+  func set(_ position: Position?, for key: String) {
+    guard enabled, !key.isEmpty, key.utf8.count <= 512, position?.valid != false else { return }
+    load()
+    guard entries[key]?.row != position?.row || entries[key]?.offset != position?.offset else { return }
+    entries[key] = position
+    if entries.count > Self.limit, let oldest = entries.min(by: { $0.value.touched < $1.value.touched }) {
+      entries[oldest.key] = nil
+    }
+    dirty = true
+    deadline = .now.advanced(by: .milliseconds(700))
+    guard writer == nil else { return }
+    // One sleeper per scroll burst, not one new task per wheel event.
+    writer = Task { [weak self] in
+      while let due = self?.deadline {
+        do { try await Task.sleep(until: due, clock: .continuous) } catch { return }
+        guard !Task.isCancelled, let self else { return }
+        if self.deadline > .now { continue }
+        self.writer = nil
+        self.flush()
+        return
+      }
+    }
+  }
+
+  func flush() {
+    guard dirty, enabled else { return }
+    do {
+      try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+        withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let bytes = try PropertyListEncoder().encode(entries)
+      try bytes.write(to: file, options: .atomic)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+      dirty = false
+    } catch {
+      // A transient cache failure must never block saving a draft or quitting.
+      // Leave dirty set so the workspace's next save retries this write.
+    }
+  }
+
+  func clear() {
+    writer?.cancel()
+    writer = nil
+    loaded = true
+    entries.removeAll()
+    dirty = false
+    try? FileManager.default.removeItem(at: file)
   }
 }

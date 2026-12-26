@@ -54,6 +54,14 @@ import QuartzCore
     app.run()
   }
   @MainActor static func check() async throws {
+    precondition(StreamRate.target(screen: 120, preference: 0, lowPower: false, hot: false) == 120)
+    precondition(StreamRate.target(screen: 144, preference: 0, lowPower: false, hot: false) == 120)
+    precondition(StreamRate.target(screen: 120, preference: 60, lowPower: false, hot: false) == 60)
+    precondition(StreamRate.target(screen: 60, preference: 0, lowPower: false, hot: false) == 60)
+    precondition(StreamRate.target(screen: 120, preference: 0, lowPower: true, hot: false) == 30)
+    precondition(StreamRate.target(screen: 120, preference: 0, lowPower: false, hot: true) == 30)
+    precondition(StreamRate.target(screen: 0, preference: 0, lowPower: false, hot: false) == 60)
+    print("PASS 120 Hz policy, screen caps, user preference and energy fallback")
     let window = NSWindow(contentRect: NSRect(x: 70, y: 70, width: 8, height: 8),
       styleMask: .borderless, backing: .buffered, defer: false)
     window.backgroundColor = .clear
@@ -108,6 +116,11 @@ import QuartzCore
       try await Task.sleep(for: .milliseconds(65))
       unverified = unverified ?? unavailable()
       precondition(chat.revision == i + 2)
+    }
+    if let source = view.source, let screen = window.screen {
+      let range = source.preferredFrameRateRange
+      precondition(range.maximum <= Float(max(60, screen.maximumFramesPerSecond)) && range.maximum <= 120)
+      print("requested stream Hz", range.preferred, "display maximum", screen.maximumFramesPerSecond)
     }
     let ticks = view.automaticTicks
     let fallback = 10 - view.automaticCommits - view.manualCommits

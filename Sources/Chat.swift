@@ -1,6 +1,16 @@
 import SwiftUI
 import QuartzCore
 
+// Only the display link consumes this policy. AppKit keeps control of
+// scrolling; a requested cadence is not a measurement of presented frames.
+enum StreamRate {
+  static func target(screen: Int, preference: Int, lowPower: Bool, hot: Bool) -> Int {
+    let available = screen > 0 ? min(screen, 120) : 60
+    if lowPower || hot { return min(30, available) }
+    return min(available, preference == 30 || preference == 60 ? preference : 120)
+  }
+}
+
 // One clock per chat. The visible transcript provides the clock source, not
 // ownership of the text. NSView's link follows the window between displays.
 @MainActor private final class DeltaClock {
@@ -16,6 +26,9 @@ import QuartzCore
 
   weak private(set) var view: NSView?
   private var link: CADisplayLink?
+  private weak var lastScreen: NSScreen?
+  private var nextPolicyCheck: CFTimeInterval = 0
+  private var requestedRate = 0
   private var fallback: Task<Void, Never>?
   private var delivery: (() -> Void)?
 
@@ -25,6 +38,7 @@ import QuartzCore
     guard next !== view || (next == nil && link != nil) else { return }
     link?.invalidate()
     link = nil
+    requestedRate = 0
     view = next
     // An already scheduled fallback still commits the pending batch if
     // the transcript goes away. Never publish during a SwiftUI view update.
@@ -43,15 +57,29 @@ import QuartzCore
 
   private func armDisplay() {
     guard let view, !view.isHiddenOrHasHiddenAncestor, let window = view.window,
-      window.isVisible, !window.isMiniaturized, window.screen != nil else { return }
+      window.isVisible, !window.isMiniaturized, let screen = window.screen else { return }
     if link == nil {
       let target = Tick()
       target.clock = self
       let source = view.displayLink(target: target, selector: #selector(Tick.fire(_:)))
-      source.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
       source.isPaused = true
       link = source
       source.add(to: .main, forMode: .common)
+    }
+    let now = CACurrentMediaTime()
+    if requestedRate == 0 || lastScreen !== screen || now >= nextPolicyCheck {
+      nextPolicyCheck = now + 1
+      lastScreen = screen
+      let process = ProcessInfo.processInfo
+      let rate = StreamRate.target(screen: screen.maximumFramesPerSecond,
+        preference: UserDefaults.standard.integer(forKey: "Tandem.streamRate"),
+        lowPower: process.isLowPowerModeEnabled, hot: process.thermalState.rawValue >= 2)
+      if requestedRate != rate {
+        let target = Float(rate)
+        link?.preferredFrameRateRange = CAFrameRateRange(
+          minimum: min(30, target), maximum: target, preferred: target)
+        requestedRate = rate
+      }
     }
     if delivery != nil { link?.isPaused = false }
   }
@@ -61,10 +89,12 @@ import QuartzCore
     delivery = action
     armDisplay()
     // A view may disappear, be occluded or change displays after arming.
-    // Keep the original batching cadence when no display is available.
+    // Coalesce work on a cached, hidden tab without waking the display.
+    // A headless transport still uses the original 16 ms deadline.
     // Count the batch from the first delta. Starting the sleep only when
     // this task gets a turn would add any backlog on the main actor.
-    let deadline = ContinuousClock.now.advanced(by: .milliseconds(link?.isPaused == false ? 40 : 16))
+    let delay = link?.isPaused == false ? 40 : (view?.isHiddenOrHasHiddenAncestor == true ? 32 : 16)
+    let deadline = ContinuousClock.now.advanced(by: .milliseconds(delay))
     fallback = Task { [weak self] in
       do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
       guard !Task.isCancelled else { return }
@@ -182,6 +212,7 @@ struct HistoryPage: Sendable {
 }
 
 @MainActor final class Chat: ObservableObject, Identifiable {
+  weak var readingStore: ReadingStore?
   let id = UUID()
   weak var meter: Meter?
   private(set) var rpc = RPC()

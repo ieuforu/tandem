@@ -1,0 +1,265 @@
+import AppKit
+import CryptoKit
+import Darwin
+#if LIVE
+  @testable import TandemCore
+#endif
+
+// The private repository is the trust boundary. gh supplies the user's
+// existing authorization. Never read, store or pass an access token.
+enum UpdateFeed {
+  static let repo = "ieuforu/tandem"
+  static let identifier = "local.tandem.viewer"
+  static let feed = "repos/\(repo)/actions/workflows/macos.yml/runs?branch=main&event=push&status=success&per_page=1"
+  struct Failure: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+  }
+  struct Run: Decodable, Sendable {
+    struct Repository: Decodable { let full_name: String }
+    let id: Int
+    let head_sha, head_branch, event, conclusion: String
+    let head_repository: Repository
+  }
+  struct Artifact: Decodable, Sendable {
+    let id, size_in_bytes: Int
+    let name: String
+    let digest: String?
+    let expired: Bool
+  }
+  struct Prepared: Sendable {
+    let app: URL
+    let version: String
+    let build: Int
+    let executableHash: String
+  }
+  static func source(_ data: Data) throws -> Run {
+    struct Runs: Decodable { let workflow_runs: [Run] }
+    guard let run = try JSONDecoder().decode(Runs.self, from: data).workflow_runs.first,
+      run.id > 0, run.event == "push", run.head_branch == "main", run.conclusion == "success",
+      run.head_repository.full_name == repo, run.head_sha.count == 40,
+      run.head_sha.allSatisfy(\.isHexDigit)
+    else { throw Failure("没有可用的主分支构建。") }
+    return run
+  }
+  static func artifact(_ data: Data) throws -> Artifact {
+    struct List: Decodable { let artifacts: [Artifact] }
+    let list = try JSONDecoder().decode(List.self, from: data).artifacts
+    let matches = list.filter { $0.name == "Tandem-macOS" && !$0.expired }
+    guard matches.count == 1, let item = matches.first, item.id > 0,
+      (1...100_000_000).contains(item.size_in_bytes), let digest = item.digest,
+      digest.hasPrefix("sha256:"), digest.count == 71, digest.dropFirst(7).allSatisfy(\.isHexDigit)
+    else { throw Failure("构建已过期或缺少完整的校验信息。") }
+    return item
+  }
+  static func hash(_ file: URL) throws -> String {
+    SHA256.hash(data: try Data(contentsOf: file, options: .mappedIfSafe))
+      .map { String(format: "%02x", $0) }.joined()
+  }
+  static func command(_ path: String, _ args: [String], to output: URL? = nil) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = args
+    var env = ProcessInfo.processInfo.environment
+    env["GH_PROMPT_DISABLED"] = "1"
+    env["GH_NO_UPDATE_NOTIFIER"] = "1"
+    process.environment = env
+    process.standardInput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    var handle: FileHandle?
+    if let output {
+      try Data().write(to: output, options: .withoutOverwriting)
+      handle = try FileHandle(forWritingTo: output)
+    }
+    defer { try? handle?.close() }
+    process.standardOutput = handle ?? FileHandle.nullDevice
+    try process.run()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+    while process.isRunning {
+      if Task.isCancelled || ContinuousClock.now >= deadline {
+        process.terminate()
+        throw Failure("更新操作超时或已取消，请稍后重试。")
+      }
+      Thread.sleep(forTimeInterval: 0.025)
+    }
+    guard process.terminationStatus == 0 else {
+      throw Failure(path.hasSuffix("/gh") ? "无法读取私有仓库。请检查网络和 gh 登录权限。" : "安装包解压或签名校验失败。")
+    }
+  }
+  static func check(current: Int, root: URL) throws -> Prepared? {
+    let fm = FileManager.default
+    let paths = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh",
+      fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/gh").path]
+    guard let gh = paths.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+      throw Failure("私有仓库更新需要 GitHub CLI。请安装 gh 并登录 github.com。")
+    }
+    let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var keep = false
+    defer { if !keep { try? fm.removeItem(at: dir) } }
+    func api(_ route: String, _ name: String) throws -> URL {
+      let target = dir.appendingPathComponent(name)
+      try command(gh, ["api", "--hostname", "github.com", route], to: target)
+      return target
+    }
+    let run = try source(Data(contentsOf: api(feed, "run.json")))
+    let info = try artifact(Data(contentsOf: api("repos/\(repo)/actions/runs/\(run.id)/artifacts", "info.json")))
+    let outer = try api("repos/\(repo)/actions/artifacts/\(info.id)/zip", "outer.zip")
+    let prepared = try prepare(outer, info: info, in: dir, current: current)
+    keep = prepared != nil
+    return prepared
+  }
+  static func prepare(_ outer: URL, info: Artifact, in dir: URL, current: Int) throws -> Prepared? {
+    let fm = FileManager.default
+    guard try outer.resourceValues(forKeys: [.fileSizeKey]).fileSize == info.size_in_bytes,
+      try "sha256:" + hash(outer) == info.digest else { throw Failure("下载包的 SHA-256 校验失败。") }
+    let listing = dir.appendingPathComponent("names")
+    try command("/usr/bin/unzip", ["-Z1", outer.path], to: listing)
+    let names = try String(contentsOf: listing, encoding: .utf8).split(separator: "\n")
+    guard names.count == 1, let name = names.first,
+      name.wholeMatch(of: /^Tandem-[0-9]+\.[0-9]+\.[0-9]+-arm64\.zip$/) != nil
+    else { throw Failure("不支持该安装包或处理器架构。") }
+    let inner = dir.appendingPathComponent("app.zip")
+    try command("/usr/bin/unzip", ["-p", outer.path, String(name)], to: inner)
+    let files = dir.appendingPathComponent("contents")
+    try command("/usr/bin/unzip", ["-Z1", inner.path], to: files)
+    let contents = try String(contentsOf: files, encoding: .utf8).split(separator: "\n")
+    guard !contents.isEmpty, contents.allSatisfy({ path in
+      (path.hasPrefix("Tandem.app/") || path.hasPrefix("__MACOSX/Tandem.app/") || path == "__MACOSX/"
+        || path == "__MACOSX/._Tandem.app") && !path.split(separator: "/").contains("..")
+    }) else { throw Failure("应用归档包含意外路径。") }
+    let stage = dir.appendingPathComponent("stage")
+    try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+    try command("/usr/bin/ditto", ["-x", "-k", inner.path, stage.path])
+    let app = stage.appendingPathComponent("Tandem.app")
+    let binary = app.appendingPathComponent("Contents/MacOS/Tandem")
+    let plist = try metadata(app)
+    guard let version = plist["CFBundleShortVersionString"] as? String,
+      name == "Tandem-\(version)-arm64.zip", let build = Int(plist["CFBundleVersion"] as? String ?? ""),
+      fm.isExecutableFile(atPath: binary.path), binary.resolvingSymlinksInPath().standardizedFileURL ==
+        stage.resolvingSymlinksInPath().appendingPathComponent("Tandem.app/Contents/MacOS/Tandem").standardizedFileURL
+    else { throw Failure("应用版本或可执行文件不匹配。") }
+    guard current > 0, build > current else { return nil }
+    try command("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+    try command("/usr/bin/lipo", ["-verify_arch", "arm64", binary.path])
+    try fm.removeItem(at: inner)
+    try fm.removeItem(at: outer)
+    return try Prepared(app: app, version: version, build: build, executableHash: hash(binary))
+  }
+  static func metadata(_ app: URL) throws -> [String: Any] {
+    let data = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+    guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+      dict["CFBundleIdentifier"] as? String == identifier,
+      dict["CFBundleExecutable"] as? String == "Tandem", dict["CFBundlePackageType"] as? String == "APPL"
+    else { throw Failure("应用标识校验失败。") }
+    return dict
+  }
+
+  // Same-volume atomic exchange. Keep the complete old app for rollback.
+  // Both the loader and this updater take the same per-directory lock.
+  static func swap(_ item: Prepared, into destination: URL, current: Int) throws {
+    let directory = destination.deletingLastPathComponent()
+    let file = directory.appendingPathComponent(".tandem-update.lock")
+    let lock = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard lock >= 0 else { throw Failure("无法写入应用目录，请将 Tandem 移到个人应用程序目录后重试。") }
+    defer { close(lock) }
+    guard flock(lock, LOCK_EX | LOCK_NB) == 0, destination.pathExtension == "app",
+      try destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true,
+      try metadata(destination)["CFBundleVersion"] as? String == String(current),
+      try metadata(item.app)["CFBundleVersion"] as? String == String(item.build), item.build > current,
+      try hash(item.app.appendingPathComponent("Contents/MacOS/Tandem")) == item.executableHash
+    else { throw Failure("应用已更改或正在更新，请重新检查。") }
+    try command("/usr/bin/codesign", ["--verify", "--deep", "--strict", item.app.path])
+    guard renamex_np(item.app.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+      throw Failure("无法原子替换。请确认应用位于本机可写的应用程序目录。")
+    }
+  }
+}
+
+@MainActor final class TandemUpdater: ObservableObject {
+  @Published private(set) var busy = false
+  @Published private(set) var message = "更新来自通过全部检查的 GitHub 主分支。"
+  @Published private(set) var pending: UpdateFeed.Prepared?
+  private var work: Task<Void, Never>?
+  private var installRequested = false
+  private let defaults = UserDefaults.standard
+  private let root = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Tandem/Updates")
+  static var version: String {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.16.0"
+  }
+  private var build: Int { Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0 }
+  var previous: URL? {
+    guard let path = defaults.string(forKey: "Tandem.previousBuild"), path.hasPrefix(root.path + "/"),
+      FileManager.default.fileExists(atPath: path) else { return nil }
+    return URL(fileURLWithPath: path)
+  }
+  var available: Bool {
+    #if LIVE
+      return false
+    #else
+      return Bundle.main.bundleIdentifier == UpdateFeed.identifier && build > 0
+    #endif
+  }
+  func automatic() {
+    guard defaults.bool(forKey: "Tandem.autoUpdate"),
+      Date().timeIntervalSince1970 - defaults.double(forKey: "Tandem.updateCheckTime") >= 86_400
+    else { return }
+    check()
+  }
+  func check() {
+    guard available, !busy, pending == nil else { return }
+    busy = true
+    defaults.set(Date().timeIntervalSince1970, forKey: "Tandem.updateCheckTime")
+    message = "正在检查主分支并校验安装包…"
+    let current = build, folder = root
+    let worker = Task.detached(priority: .utility) {
+      try UpdateFeed.check(current: current, root: folder)
+    }
+    work = Task { [weak self] in
+      defer { self?.busy = false }
+      do {
+        let result = try await withTaskCancellationHandler(operation: { try await worker.value },
+          onCancel: { worker.cancel() })
+        guard !Task.isCancelled else { return }
+        self?.pending = result
+        self?.message = result.map { "Tandem \($0.version) 已通过校验。" } ?? "已是当前可用的最新版本。"
+      } catch {
+        self?.message = error.localizedDescription
+      }
+    }
+  }
+  func apply() {
+    guard pending != nil else { return }
+    installRequested = true
+    NSApp.terminate(nil)
+    installRequested = false
+  }
+  func finish(hasRunningTasks: Bool) throws {
+    guard let pending else { work?.cancel(); return }
+    let folder = pending.app.deletingLastPathComponent().deletingLastPathComponent()
+    guard !hasRunningTasks, installRequested ||
+      (defaults.bool(forKey: "Tandem.autoUpdate") && defaults.bool(forKey: "Tandem.installOnQuit"))
+    else {
+      if installRequested { throw UpdateFeed.Failure("请先等待运行中的任务完成。") }
+      if folder.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL {
+        try? FileManager.default.removeItem(at: folder)
+      }
+      return
+    }
+    guard NSRunningApplication.runningApplications(withBundleIdentifier: UpdateFeed.identifier)
+      .allSatisfy({ $0.processIdentifier == ProcessInfo.processInfo.processIdentifier }) else {
+      throw UpdateFeed.Failure("请先关闭其他 Tandem 实例。")
+    }
+    do {
+      try UpdateFeed.swap(pending, into: Bundle.main.bundleURL, current: build)
+      defaults.set(pending.app.path, forKey: "Tandem.previousBuild")
+      self.pending = nil
+    } catch {
+      defaults.set(false, forKey: "Tandem.installOnQuit")
+      message = error.localizedDescription
+      throw error
+    }
+  }
+}

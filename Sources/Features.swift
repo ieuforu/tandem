@@ -35,6 +35,7 @@ struct SavedChat: Codable {
 }
 extension Model {
   func register(_ c: Chat) {
+    c.readingStore = readingStore
     if c.codex { c.meter = meter }
     tabs.append(c)
     c.changed = { [weak self, weak c] message in
@@ -58,6 +59,7 @@ extension Model {
     }
   }
   @discardableResult func save() -> Bool {
+    readingStore.flush()
     do {
       let rows = tabs.filter {
         !$0.codex || $0 === chat || $0.running || !$0.draft.isEmpty || !$0.photos.isEmpty ||

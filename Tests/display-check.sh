@@ -13,7 +13,7 @@ mkdir -p "$d/home/.codex" "$app/Contents/MacOS" "$app/Contents/Resources"
 # Reuse wire types only. The process-backed RPC is never compiled into this tool.
 sed '/^@MainActor final class RPC/,$d' Sources/RPC.swift > "$d/Wire.swift"
 swiftc -O -whole-module-optimization -swift-version 6 -target "$arch-apple-macos14.0" \
-  Sources/{Features,Chat,Bridge,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Transcript,Workspace,Sessions,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  Sources/{DisplaySampling,Features,Chat,Bridge,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   "$d/Wire.swift" Tests/DisplayCheck.swift -o "$bin"
 cp Assets/Tandem.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -25,7 +25,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Tandem Display Check</string>
 <key>CFBundleIdentifier</key><string>local.tandem.displaycheck</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.15.0</string>
+<key>CFBundleShortVersionString</key><string>0.16.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>

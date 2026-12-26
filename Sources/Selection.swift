@@ -283,8 +283,9 @@ private struct CommentPill: View {
 
   override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
     let range = selectedRange()
-    if isTable, type == .string, selectedRanges.count == 1, range.length > 0,
-      range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count
+    if type == .string, selectedRanges.count == 1, range.length > 0,
+      range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count,
+      isTable || (string as NSString).range(of: "\u{FFFC}", options: [], range: range).location != NSNotFound
     {
       return pasteboard.setString(quotedText(in: range), forType: type)
     }
@@ -295,19 +296,31 @@ private struct CommentPill: View {
   // cells from the same row and omit the last selected cell's terminator.
   func quotedText(in range: NSRange) -> String {
     let source = string as NSString
+    func original(_ span: NSRange) -> String {
+      let raw = source.substring(with: span)
+      guard raw.contains("\u{FFFC}"), let store = textStorage else { return raw }
+      let value = NSMutableString(string: raw)
+      store.enumerateAttribute(.formulaSource, in: span, options: .reverse) { formula, part, _ in
+        guard let formula = formula as? String else { return }
+        // Two adjacent identical formulas may be merged into one attribute run.
+        value.replaceCharacters(in: NSRange(location: part.location - span.location, length: part.length),
+          with: String(repeating: formula, count: part.length))
+      }
+      return value as String
+    }
     guard let store = textStorage, range.length > 0,
       let style = store.attribute(.paragraphStyle, at: range.location, effectiveRange: nil)
         as? NSParagraphStyle
-    else { return source.substring(with: range) }
+    else { return original(range) }
     if tabularRows > 0 && style.firstLineHeadIndent == 0 {
       // The leading tab aligns the first column. Never remove a real
       // empty field, or a field separator at the start of a partial selection.
-      let text = source.substring(with: range)
+      let text = original(range)
       let atStart = range.location == 0 || source.character(at: range.location - 1) == 10
       let body = atStart && text.hasPrefix("\t") ? String(text.dropFirst()) : text
       return body.replacingOccurrences(of: "\n\t", with: "\n")
     }
-    guard style.textBlocks.first is NSTextTableBlock else { return source.substring(with: range) }
+    guard style.textBlocks.first is NSTextTableBlock else { return original(range) }
     var result = ""
     var previous: Int?
     store.enumerateAttribute(.paragraphStyle, in: range) { value, span, _ in
@@ -315,7 +328,7 @@ private struct CommentPill: View {
       else { return }
       if let previous { result += previous == block.startingRow ? "\t" : "\n" }
       previous = block.startingRow
-      let raw = source.substring(with: span)
+      let raw = original(span)
       result += raw.hasSuffix("\n") ? String(raw.dropLast()) : raw
     }
     return result
@@ -831,58 +844,107 @@ struct CodeDocument: NSViewRepresentable {
   }
   static func prose(_ input: String, live: Bool = false) -> NSAttributedString {
     if live && !needsInlineParsing(input) { return plain(input) }
-    return cache.value(input) {
-      let output = NSMutableAttributedString()
-      let parsed = RichReply.parsedInline(input)
-      let style = paragraph(9)
-      var lastLink: URL?
-      for run in parsed.runs {
-        let token = String(parsed[run.range].characters)
-        let kind = run.inlinePresentationIntent ?? []
-        let weight: NSFont.Weight = kind.contains(.stronglyEmphasized) ? .bold : .regular
-        var font =
-          kind.contains(.code)
-          ? NSFont.monospacedSystemFont(ofSize: 12.25, weight: weight)
-          : NSFont.systemFont(ofSize: 14, weight: weight)
-        if kind.contains(.emphasized) {
-          font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-        }
-        var attrs: [NSAttributedString.Key: Any] = [
-          .font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style,
-        ]
-        if kind.contains(.strikethrough) {
-          attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-        }
-        if let link = run.link {
-          attrs[.link] = link
-          attrs[.foregroundColor] = NSColor.linkColor
-          let ext = link.pathExtension.lowercased()
-          if link != lastLink,
-            [
-              "swift", "cpp", "h", "hpp", "c", "go", "py", "js", "jsx", "ts", "tsx", "rs", "java",
-              "json", "md", "css", "html",
-            ].contains(ext)
+    return cache.value(input) { formatted(input) }
+  }
+
+  static func styledFormula(_ input: String, heading: CGFloat?) -> NSAttributedString {
+    let text = NSMutableAttributedString(attributedString: prose(input))
+    let all = NSRange(location: 0, length: text.length)
+    if let heading {
+      text.addAttribute(.font, value: NSFont.systemFont(ofSize: heading, weight: .semibold), range: all)
+    } else {
+      text.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: all)
+    }
+    return text
+  }
+
+  private static func formatted(_ input: String, compact: Bool = false) -> NSAttributedString {
+    // Protect TeX from the inline Markdown parser. A single placeholder
+    // lets emphasis and links span a formula without losing their styling.
+    let spans = Formula.spans(input)
+    let placeholder = "\u{E000}"
+    var markdown = input
+    if !spans.isEmpty {
+      guard !input.contains(placeholder) else { return plain(input) }
+      markdown = ""
+      var cursor = input.startIndex
+      for span in spans {
+        markdown += input[cursor..<span.range.lowerBound]
+        markdown += placeholder
+        cursor = span.range.upperBound
+      }
+      markdown += input[cursor...]
+    }
+    let output = NSMutableAttributedString()
+    let parsed = RichReply.parsedInline(markdown)
+    let style = paragraph(9)
+    var lastLink: URL?
+    for run in parsed.runs {
+      let token = String(parsed[run.range].characters)
+      let kind = run.inlinePresentationIntent ?? []
+      let weight: NSFont.Weight = kind.contains(.stronglyEmphasized) ? .bold : .regular
+      var font =
+        kind.contains(.code)
+        ? NSFont.monospacedSystemFont(ofSize: 12.25, weight: weight)
+        : NSFont.systemFont(ofSize: 14, weight: weight)
+      if kind.contains(.emphasized) {
+        font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+      }
+      var attrs: [NSAttributedString.Key: Any] = [
+        .font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style,
+      ]
+      if kind.contains(.strikethrough) {
+        attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+      }
+      if let link = run.link {
+        attrs[.link] = link
+        attrs[.foregroundColor] = NSColor.linkColor
+        let ext = link.pathExtension.lowercased()
+        if link != lastLink,
+          [
+            "swift", "cpp", "h", "hpp", "c", "go", "py", "js", "jsx", "ts", "tsx", "rs", "java",
+            "json", "md", "css", "html",
+          ].contains(ext)
+        {
+          let name = ext == "swift" ? "swift" : "chevron.left.forwardslash.chevron.right"
+          if let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))?
+            .withSymbolConfiguration(.init(paletteColors: [.linkColor]))
           {
-            let name = ext == "swift" ? "swift" : "chevron.left.forwardslash.chevron.right"
-            if let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-              .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))?
-              .withSymbolConfiguration(.init(paletteColors: [.linkColor]))
-            {
-              let attach = NSTextAttachment()
-              attach.image = symbol
-              attach.bounds = NSRect(x: 0, y: -1, width: 14, height: 12)
-              let glyph = NSMutableAttributedString(attachment: attach)
-              glyph.addAttributes(attrs, range: NSRange(location: 0, length: glyph.length))
-              output.append(glyph)
-              output.append(NSAttributedString(string: "\u{2009}", attributes: attrs))
-            }
+            let attach = NSTextAttachment()
+            attach.image = symbol
+            attach.bounds = NSRect(x: 0, y: -1, width: 14, height: 12)
+            let glyph = NSMutableAttributedString(attachment: attach)
+            glyph.addAttributes(attrs, range: NSRange(location: 0, length: glyph.length))
+            output.append(glyph)
+            output.append(NSAttributedString(string: "\u{2009}", attributes: attrs))
           }
         }
-        lastLink = run.link
-        output.append(NSAttributedString(string: token, attributes: attrs))
       }
-      return output
+      lastLink = run.link
+      output.append(NSAttributedString(string: token, attributes: attrs))
     }
+    if !spans.isEmpty {
+      let raw = output.string as NSString
+      // Entities in prose can also decode to the reserved placeholder.
+      // If that happens, preserve the input rather than misplacing math.
+      guard raw.components(separatedBy: placeholder).count == spans.count + 1 else { return plain(input) }
+      var search = NSRange(location: 0, length: raw.length)
+      for span in spans.reversed() {
+        let hit = raw.range(of: placeholder, options: .backwards, range: search)
+        guard hit.location != NSNotFound else { return plain(input) }
+        let original = String(input[span.range])
+        if let rendered = Formula.typeset(original, span: span, compact: compact) {
+          let attributes = output.attributes(at: hit.location, effectiveRange: nil)
+          output.replaceCharacters(in: hit, with: rendered)
+          output.addAttributes(attributes, range: hit)
+        } else {
+          output.replaceCharacters(in: hit, with: original)
+        }
+        search.length = hit.location
+      }
+    }
+    return output
   }
   struct Table {
     let width: CGFloat
@@ -981,8 +1043,8 @@ struct CodeDocument: NSViewRepresentable {
   private static let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: "\t"))
   // A decoded tab or paragraph break is data, not a new table cell.
   // Keep attributes intact, including links on either side of the break.
-  private static func tableCell(_ value: String) -> NSAttributedString {
-    let parsed = prose(value)
+  private static func tableCell(_ value: String, compact: Bool = false) -> NSAttributedString {
+    let parsed = compact && Formula.possible(value) ? formatted(value, compact: true) : prose(value)
     guard parsed.string.rangeOfCharacter(from: separators) != nil else { return parsed }
     let cleaned = NSMutableAttributedString(attributedString: parsed)
     let source = parsed.string as NSString
@@ -996,7 +1058,7 @@ struct CodeDocument: NSViewRepresentable {
     return cleaned
   }
   nonisolated static func needsInlineParsing(_ value: String) -> Bool {
-    value.utf8.contains { "*_`[~<&\\".utf8.contains($0) }
+    value.utf8.contains { "$*_`[~<&\\".utf8.contains($0) }
   }
   // TextKit lays out text blocks eagerly, including empty cells. Larger
   // tables use one paragraph per actual row and share aligned tab stops.
@@ -1025,7 +1087,7 @@ struct CodeDocument: NSViewRepresentable {
         guard !value.isEmpty else { continue }
         if needsInlineParsing(value) {
           flush()
-          let rich = tableCell(value)
+          let rich = tableCell(value, compact: true)
           text.append(rich)
           widths[c] = max(widths[c], ceil(rich.size().width) + 32)
           offset = text.length

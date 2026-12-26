@@ -6,11 +6,11 @@ trap 'rm -rf "$d"' EXIT
 export CODEX_HOME="$d/fixture"
 mkdir -p "$CODEX_HOME" "$d/shots"
 swiftc -whole-module-optimization -swift-version 6 \
-  Sources/{Features,Chat,Bridge,RPC,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Transcript,Workspace,Sessions,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  Sources/{DisplaySampling,Settings,Updates,Features,Chat,Bridge,RPC,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   Tests/PreviewTest.swift -o "$d/test"
 status=0
 "$d/test" "$d/shots" -Tandem.showCodeNumbers YES \
   -Tandem.recents.visibility 0 -Tandem.recents.width 290 || status=$?
 mkdir -p build/previews
-cp "$d/shots/"{home,chat,dark,compact,code,reading,search}.png build/previews/
+cp "$d/shots/"{home,chat,dark,compact,code,reading,search,math,math-dark,settings,performance}.png build/previews/
 exit "$status"

@@ -177,6 +177,7 @@ private final class PageCanvas: NSView {
   private final class Mounted {
     var row: TimelineRow
     var index = -1
+    var retainedPass = 0
     let view: NSHostingView<RowContent>
     var width: CGFloat
     init(_ row: TimelineRow, _ view: NSHostingView<RowContent>, width: CGFloat) {
@@ -187,6 +188,7 @@ private final class PageCanvas: NSView {
   }
   #if SCROLL_TEST
     private var probe = ScrollProbe()
+    var cachedSliceCount: Int { slices.count }
     var boundReturnControl: ReturnControl? { latestState?.returnControl }
     var scrollMisses: Int { probe.scrollMisses }
     var scrollMounts: Int { probe.scrollMounts }
@@ -250,6 +252,7 @@ private final class PageCanvas: NSView {
   private var heights = [String: CGFloat]()
   private var offsets = [CGFloat]()
   private var mounted = [String: Mounted]()
+  private var layoutPass = 0
   // One inactive host per reply kind, scoped to this feed. Prefetch is the
   // only consumer, so a new root can settle before it reaches the viewport.
   private var spares = [TimelineRow.Reuse: NSHostingView<RowContent>]()
@@ -305,6 +308,122 @@ private final class PageCanvas: NSView {
   private var report: ((Bool) -> Void)?
   private var pinned = true
   private var saved: Anchor?
+  private var restorePosition: Anchor?
+  private var seek: Task<Void, Never>?
+  private var locateRequest: Timeline.FindRequest?
+  private var scannedPages = Set<String>()
+
+  private var storageKey: String? {
+    // ACP replay lines currently have process-local UUIDs.
+    chat.codex && !chat.sessionID.isEmpty ? chat.engine.rawValue + "/" + chat.sessionID : nil
+  }
+
+  private func persistReading() {
+    #if !LEGACY_BOOKMARKS
+      guard let store = chat.readingStore, !chat.ended, let key = storageKey else { return }
+      store.set(reading.map { ReadingStore.Position(row: $0.id, offset: $0.offset) }, for: key)
+    #endif
+  }
+
+  private func cancelSeek() {
+    seek?.cancel()
+    seek = nil
+    scannedPages.removeAll()
+    restorePosition = nil
+    locateRequest = nil
+  }
+
+  fileprivate func find(_ request: Timeline.FindRequest) {
+    cancelSeek()
+    locateRequest = request
+    startSeek()
+  }
+
+  // Load earlier pages only while the owning conversation is visible. A
+  // scroll, explicit return, hidden page or newer request wins immediately.
+  private func startSeek() {
+    guard (restorePosition != nil || locateRequest != nil), seek == nil, !chat.ended,
+      window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil,
+      viewport.width > 0, viewport.height > 0 else { return }
+    guard chat.ready || !chat.lines.isEmpty || !chat.error.isEmpty else { return }
+    seek = Task { @MainActor [weak self] in
+      guard !Task.isCancelled, let self else { return }
+      defer { if !Task.isCancelled { self.seek = nil } }
+      await self.seekHistory()
+    }
+  }
+
+  private func seekHistory() async {
+    let sid = chat.sessionID
+    func current() -> Bool {
+      !Task.isCancelled && !chat.ended && chat.sessionID == sid && window != nil
+        && !isHiddenOrHasHiddenAncestor && latestState != nil
+    }
+    while current() {
+      #if !LEGACY_BOOKMARKS
+        if let mark = restorePosition, let key = storageKey,
+          chat.readingStore?.position(key)?.row != mark.id { restorePosition = nil }
+      #endif
+      guard restorePosition != nil || locateRequest != nil else { return }
+      if let request = locateRequest {
+        let query = request.query
+        let lines = chat.lines
+        let match = await Task.detached(priority: .userInitiated) {
+          lines.last { $0.kind != .tool && $0.text.localizedCaseInsensitiveContains(query) }?.id
+        }.value
+        guard current() else { return }
+        if let match {
+          if stamp != chat.revision { submit(.content) }
+          if let row = rows.first(where: {
+            switch $0.content {
+            case .reply(let line, _, let piece, _, _):
+              return line.id == match && piece.localizedCaseInsensitiveContains(query)
+            case .group(let group, _, _): return group.id == match
+            case .browserCompletion: return $0.id == "ui/" + match
+            default: return false
+            }
+          }) ?? rows.first(where: { $0.id == "a/" + match + "/0" }) {
+            locateRequest = nil
+            scannedPages.removeAll()
+            pinned = false
+            saved = Anchor(id: row.id, offset: -84)
+            (superview as? FeedContainer)?.accessory.dismiss()
+            submit(.viewport)
+            notify()
+            persistReading()
+            return
+          }
+        }
+      }
+      #if !LEGACY_CORE
+        // Preview data may arrive before the connection is ready. Wait for
+        // the subsequent model update rather than throwing away a bookmark.
+        if !chat.ready || chat.loadingOlder {
+          if chat.error.isEmpty { return }
+          break
+        }
+        let cursor = chat.earlier
+        guard !cursor.isEmpty, chat.codex, chat.historyReady, !chat.running, chat.olderError.isEmpty,
+          scannedPages.count < 64, scannedPages.insert(cursor).inserted else { break }
+        await chat.older()
+        guard current() else { return }
+        guard chat.earlier != cursor else { break }
+        submit(.content)
+        await Task.yield()
+      #else
+        break
+      #endif
+    }
+    guard current() else { return }
+    let failed = locateRequest?.failed
+    #if !LEGACY_BOOKMARKS && !LEGACY_CORE
+      if restorePosition != nil, chat.ready && chat.earlier.isEmpty, let key = storageKey {
+        chat.readingStore?.set(nil, for: key)
+      }
+    #endif
+    cancelSeek()
+    failed?()
+  }
   let chat: Chat
   var reading: Anchor? { pinned ? nil : saved ?? anchor() }
   var visibleIDs: [String] {
@@ -322,6 +441,12 @@ private final class PageCanvas: NSView {
     }
     pinned = saved == nil
     super.init(frame: .zero)
+    identifier = NSUserInterfaceItemIdentifier("Tandem.Transcript")
+    #if !LEGACY_BOOKMARKS
+      if saved == nil, let key = storageKey, let position = chat.readingStore?.position(key) {
+        restorePosition = Anchor(id: position.row, offset: position.offset)
+      }
+    #endif
     drawsBackground = false
     borderType = .noBorder
     hasVerticalScroller = false
@@ -375,6 +500,10 @@ private final class PageCanvas: NSView {
   }
   private func releasePresentation() {
     returnMomentum = ReturnMomentum()
+    seek?.cancel()
+    seek = nil
+    locateRequest = nil
+    scannedPages.removeAll()
     discardParagraph()
     discardSpares()
     #if !LEGACY_FRAME
@@ -402,14 +531,25 @@ private final class PageCanvas: NSView {
       releasePresentation()
       let memo = Timeline.memory(chat.id)
       memo.width = width
-      memo.heights = heights
+      // Evicted tabs need their local geometry, not tens of thousands of
+      // measurements accumulated by scrolling through older history.
+      if heights.count <= 2048 {
+        memo.heights = heights
+      } else {
+        memo.heights = Dictionary(uniqueKeysWithValues: mounted.keys.compactMap { id in
+          heights[id].map { (id, $0) }
+        })
+      }
       Timeline.remember(self)
     }
     super.viewWillMove(toWindow: newWindow)
   }
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    if window != nil && !isHiddenOrHasHiddenAncestor { bindClock() }
+    if window != nil && !isHiddenOrHasHiddenAncestor {
+      bindClock()
+      startSeek()
+    }
   }
   private func bindClock() {
     #if !LEGACY_FRAME
@@ -436,7 +576,7 @@ private final class PageCanvas: NSView {
     guard !isHiddenOrHasHiddenAncestor else { return }
     bindClock()
     if !pendingSizes.isEmpty { submit(.measurement) }
-    defer { prepareNearby() }
+    defer { prepareNearby(); startSeek() }
     if let state = latestState, let report {
       let phase = ReplyState.current(chat, fallback: state.phase)
       let pending = chat.running && chat.promptID.isEmpty && chat.activeTurn.isEmpty ? state.pending : nil
@@ -488,7 +628,11 @@ private final class PageCanvas: NSView {
       defer { probe.record(work, began, mountStart: mountStart) }
     #endif
     committing = true
-    defer { committing = false }
+    defer {
+      committing = false
+      if work.contains(.scroll) { persistReading() }
+      startSeek()
+    }
     while !pendingWork.isEmpty {
       let batch = pendingWork
       pendingWork = []
@@ -675,10 +819,19 @@ private final class PageCanvas: NSView {
         next.append(
           TimelineRow(id: "ui/" + line.id, content: .browserCompletion(title), estimate: 18))
       } else if line.kind == .agent {
+        // A short, settled reply without a possible block delimiter is
+        // always a single slice. Avoid a dictionary entry, a scanner and
+        // a heap-allocated pieces array for each row in deep plain history.
+        let active = chat.running && line.id == chat.lines.last?.id
+        if !active && StreamViewport.isSinglePlainPiece(line.text) {
+          if !slices.isEmpty { slices[line.id] = nil }
+          next.append(replyRow(line, group.question, line.text, 0, true, false))
+          continue
+        }
         let pieces = slices[line.id, default: ReplySlices()].render(line.text)
         for (i, piece) in pieces.enumerated() {
           let final = i == pieces.count - 1
-          let streaming = final && chat.running && line.id == chat.lines.last?.id
+          let streaming = final && active
           if streaming { tail = (next.count, i) }
           next.append(replyRow(line, group.question, piece, i, final, streaming))
         }
@@ -721,6 +874,9 @@ private final class PageCanvas: NSView {
       #endif
     } else {
       rows = next
+      if slices.count > seen.count {
+        slices = slices.filter { seen.contains($0.key) }
+      }
     }
     rebuildOffsets()
     invalidate(anchor: mark)
@@ -970,7 +1126,7 @@ private final class PageCanvas: NSView {
     super.layout()
     if viewport != contentView.bounds.size { submit(.viewport) }
   }
-  private func layoutRows(anchor: Anchor?, ahead: Int? = nil) {
+  private func layoutRows(anchor initial: Anchor?, ahead: Int? = nil) {
     guard !layingOut, !isHiddenOrHasHiddenAncestor, contentView.bounds.width > 50,
       contentView.bounds.height > 1
     else { return }
@@ -991,6 +1147,20 @@ private final class PageCanvas: NSView {
       heights.removeAll()
       pendingSizes.removeAll()
       rebuildOffsets()
+    }
+    var anchor = initial
+    // Restore synchronously on the first projection containing the target.
+    // Until then show the newest available page, never an estimated gap.
+    if let mark = restorePosition, rows.contains(where: { $0.id == mark.id }) {
+      restorePosition = nil
+      scannedPages.removeAll()
+      #if !LEGACY_BOOKMARKS
+        if let key = storageKey, chat.readingStore?.position(key)?.row == mark.id {
+          pinned = false
+          anchor = mark
+          notify()
+        }
+      #endif
     }
     let target = anchor.flatMap { mark in
       let local = index(at: y - mark.offset)
@@ -1070,7 +1240,10 @@ private final class PageCanvas: NSView {
     let end = min(rows.count, last + reserve + 1, index(at: top + viewH + margin) + 1)
     var low = start
     var high = min(last + 1, end)
-    var keep = Set<String>()
+    // Mark mounted objects in place. Rebuilding a string set every display
+    // pass was paying for hashing and allocations even if nothing changed.
+    layoutPass &+= 1
+    var kept = 0
     for i in start..<end {
       let id = rows[i].id
       guard let entry = mounted[id], let h = heights[id], entry.width == width,
@@ -1081,7 +1254,8 @@ private final class PageCanvas: NSView {
       }
       if i == high { high += 1 }
       entry.index = i
-      keep.insert(id)
+      entry.retainedPass = layoutPass
+      kept += 1
       let f = NSRect(
         x: floor((size.width - width) / 2), y: offsets[i], width: width + entry.row.copyMargin,
         height: h)
@@ -1092,9 +1266,16 @@ private final class PageCanvas: NSView {
       else if current.origin != f.origin { entry.view.setFrameOrigin(f.origin) }
     }
     ready = low..<high
-    let largeJump = pinned && retiring.isEmpty && mounted.count - keep.count >= 6
+    let largeJump = pinned && retiring.isEmpty && mounted.count - kept >= 6
       && !NSWorkspace.shared.isVoiceOverEnabled
-    for (id, entry) in mounted where !keep.contains(id) {
+    // Removing from a dictionary while iterating it copies every entry.
+    // Capture only the few outgoing IDs, then remove them in a second pass.
+    var outgoing = [String]()
+    if kept < mounted.count {
+      for (id, entry) in mounted where entry.retainedPass != layoutPass { outgoing.append(id) }
+    }
+    for id in outgoing {
+      guard let entry = mounted.removeValue(forKey: id) else { continue }
       #if SCROLL_TEST
         if entry.index < 0 { probe.discarded += 1 }
       #endif
@@ -1104,7 +1285,6 @@ private final class PageCanvas: NSView {
       } else {
         retire(entry)
       }
-      mounted[id] = nil
     }
     if largeJump && !retiring.isEmpty { releaseAfterJump() }
     if abs(top - y) > 0.5 { contentView.scroll(to: NSPoint(x: 0, y: top)) }
@@ -1212,9 +1392,11 @@ private final class PageCanvas: NSView {
     // Programmatic movement inside layoutRows bypasses applyScroll. The
     // quote pill is in viewport coordinates, independent of the text row.
     (superview as? FeedContainer)?.accessory.dismiss()
+    cancelSeek()
     returnMomentum.jump(at: CACurrentMediaTime())
     pinned = true
     saved = nil
+    persistReading()
   }
   @discardableResult func returnToLatest() -> Bool {
     guard window != nil, !isHiddenOrHasHiddenAncestor, !chat.ended,
@@ -1237,6 +1419,7 @@ private final class PageCanvas: NSView {
   }
   private func applyScroll() {
     guard !rows.isEmpty else { return }
+    if restorePosition != nil || locateRequest != nil { cancelSeek() }
     (superview as? FeedContainer)?.accessory.dismiss()
     lastScroll = CACurrentMediaTime()
     scrollStep = abs(y - lastY)
@@ -1398,6 +1581,21 @@ struct Timeline: NSViewRepresentable {
     }
   #endif
 
+  struct FindRequest {
+    let query: String
+    let failed: @MainActor () -> Void
+  }
+  private static var pendingFind = [UUID: FindRequest]()
+  private static let feeds = NSMapTable<NSUUID, FeedScroll>(keyOptions: .strongMemory, valueOptions: .weakMemory)
+  static func find(_ query: String, in chat: Chat, failed: @escaping @MainActor () -> Void = {}) {
+    guard !query.isEmpty, !chat.ended else { return }
+    let request = FindRequest(query: query, failed: failed)
+    if let feed = feeds.object(forKey: chat.id as NSUUID) {
+      feed.find(request)
+    } else {
+      pendingFind[chat.id] = request
+    }
+  }
   private static var states = [UUID: RowMemory]()
   static func memory(_ id: UUID) -> RowMemory {
     if let saved = states[id] { return saved }
@@ -1412,11 +1610,14 @@ struct Timeline: NSViewRepresentable {
   static func trim(_ ids: Set<UUID>) {
     states = states.filter { ids.contains($0.key) }
     positions = positions.filter { ids.contains($0.key) }
+    pendingFind = pendingFind.filter { ids.contains($0.key) }
   }
   func makeNSView(context: Context) -> FeedContainer {
     let wrapper = FeedContainer()
     let view = FeedScroll(chat, saved: Self.positions[chat.id])
     wrapper.install(view)
+    Self.feeds.setObject(view, forKey: chat.id as NSUUID)
+    if let request = Self.pendingFind.removeValue(forKey: chat.id) { view.find(request) }
     return wrapper
   }
   func updateNSView(_ wrapper: FeedContainer, context: Context) {
@@ -1424,6 +1625,9 @@ struct Timeline: NSViewRepresentable {
   }
   static func dismantleNSView(_ wrapper: FeedContainer, coordinator: ()) {
     guard let view = wrapper.scroll else { return }
+    if feeds.object(forKey: view.chat.id as NSUUID) === view {
+      feeds.removeObject(forKey: view.chat.id as NSUUID)
+    }
     if view.window != nil { remember(view) }
     view.detach()
   }

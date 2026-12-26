@@ -48,6 +48,7 @@ enum ReplyMarkdown {
   enum Part: Sendable {
     case list(ListItem)
     case line(String)
+    case formula(String)
     case table([[String]], [Column])
   }
   static func cells(_ raw: String) -> [String]? {
@@ -71,11 +72,18 @@ enum ReplyMarkdown {
       }
     }
 
+    var math = Formula.spans(line).filter(\.closed)[...]
     var result = [String]()
     var cell = ""
     var codeWidth = 0
     var cursor = line.startIndex
     while cursor < line.endIndex {
+      if let span = math.first, cursor == span.range.lowerBound {
+        cell.append(contentsOf: line[span.range])
+        cursor = span.range.upperBound
+        math.removeFirst()
+        continue
+      }
       let ch = line[cursor]
       let next = line.index(after: cursor)
       if ch == "`" {
@@ -140,6 +148,11 @@ enum ReplyMarkdown {
     var parts = [Part]()
     var i = 0
     while i < lines.count {
+      if let block = Formula.block(lines, at: i) {
+        parts.append(.formula(block.raw))
+        i = block.next
+        continue
+      }
       guard i + 1 < lines.count, let header = cells(lines[i]), let rule = cells(lines[i + 1]),
         header.count == rule.count,
         rule.allSatisfy({ $0.range(of: "^:?-+:?$", options: .regularExpression) != nil })
@@ -208,6 +221,7 @@ enum ReplyMarkdown {
         guard !Task.isCancelled else { return nil }
         if result.inline.count == 96 { break }
         switch part {
+        case .formula: break
         case .list(let item): warm(item.text)
         case .table(let rows, _):
           for cell in rows.joined() {

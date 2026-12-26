@@ -4,13 +4,51 @@ import SwiftUI
   @testable import TandemCore
 #endif
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-  var window: NSWindow!
+  var window: TandemWindow!
+  private var preferences: NSWindow?
+  private let updates = TandemUpdater()
+  private let sampler = SessionSampler()
+  private var closing = false
+  @objc private func preferencesAction(_ sender: Any?) { show(.general) }
+  @objc private func updateAction(_ sender: Any?) {
+    show(.updates)
+    updates.check()
+  }
+  @objc private func checkIfDue() { updates.automatic() }
+  private func show(_ page: PreferencesPane.Page) {
+    let panel = preferences ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 510),
+      styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    if preferences == nil {
+      panel.title = "Tandem 设置"
+      panel.isReleasedWhenClosed = false
+      panel.center()
+      panel.contentMinSize = NSSize(width: 660, height: 480)
+      preferences = panel
+    }
+    panel.contentView = NSHostingView(rootView: PreferencesPane(page: page,
+      updates: updates, sampler: sampler, model: model) { [weak self] in
+        guard let self else { return }
+        self.preferences?.orderOut(nil)
+        self.window.makeKeyAndOrderFront(nil)
+        self.sampler.start(self.window) { [weak self] in
+          guard let self, NSApp.isActive else { return }
+          self.show(.display)
+        }
+      })
+    panel.makeKeyAndOrderFront(nil)
+  }
   let model = Model()
   func applicationDidFinishLaunching(_ notification: Notification) {
+    TandemAppearance.apply(UserDefaults.standard.string(forKey: "Tandem.appearance") ?? "system")
+    NotificationCenter.default.addObserver(self, selector: #selector(preferencesAction(_:)),
+      name: Notification.Name("Tandem.openSettings"), object: nil)
     let menu = NSMenu()
     let appItem = NSMenuItem()
     let sub = NSMenu()
     sub.addItem(withTitle: "关于 Tandem", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    sub.addItem(.separator())
+    sub.addItem(withTitle: "设置…", action: #selector(preferencesAction(_:)), keyEquivalent: ",").target = self
+    sub.addItem(withTitle: "检查更新…", action: #selector(updateAction(_:)), keyEquivalent: "").target = self
     sub.addItem(.separator())
     sub.addItem(withTitle: "隐藏 Tandem", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     sub.addItem(
@@ -37,7 +75,7 @@ import SwiftUI
     menu.addItem(windowItem)
     NSApp.mainMenu = menu
     NSApp.windowsMenu = windows
-    window = NSWindow(
+    window = TandemWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
@@ -59,12 +97,18 @@ import SwiftUI
     #else
       model.start()
     #endif
+    updates.automatic()
+    let timer = Timer(timeInterval: 3600, target: self, selector: #selector(checkIfDue), userInfo: nil, repeats: true)
+    timer.tolerance = 300
+    RunLoop.main.add(timer, forMode: .default)
     #if DEBUG
       if let dir = ProcessInfo.processInfo.environment["TANDEM_CHECK"] { Task { await check(dir) } }
     #endif
   }
   func mayClose() -> Bool {
-    if model.tabs.contains(where: { $0.running }) {
+    if closing { return true }
+    let running = model.tabs.contains(where: { $0.running })
+    if running {
       let alert = NSAlert()
       alert.messageText = "还有任务执行中，退出会断开连接。"
       alert.addButton(withTitle: "取消")
@@ -77,10 +121,18 @@ import SwiftUI
       a.runModal()
       return false
     }
+    do { try updates.finish(hasRunningTasks: running) } catch {
+      NSAlert(error: error).runModal()
+      return false
+    }
+    closing = true
+    sampler.stop()
+    preferences?.close()
     model.tabs.forEach { $0.close() }
     return true
   }
   func applicationDidBecomeActive(_ notification: Notification) {
+    updates.automatic()
     if let c = model.chat {
       model.clearAlert(c)
       c.reconcile()

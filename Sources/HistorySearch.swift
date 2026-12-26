@@ -1,0 +1,78 @@
+import Foundation
+
+// Keep search results ephemeral. Never put message bodies, snippets, or
+// queries into RecentCache. The CLI owns account isolation and pagination.
+enum HistorySearch {
+  struct Query: Equatable, Sendable {
+    let text: String
+    let includeArchived: Bool
+    let generation: Int
+
+    init(_ input: String, includeArchived: Bool, generation: Int) {
+      text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+      self.includeArchived = includeArchived
+      self.generation = generation
+    }
+    func parameters(archived: Bool, cursor: String, legacy: Bool = false) -> [String: Any] {
+      var params: [String: Any] = [
+        "currentAccountOnly": true, "archived": archived, "limit": 50,
+        "sortKey": "updated_at", "sortDirection": "desc",
+      ]
+      if !cursor.isEmpty { params["cursor"] = cursor }
+      if !legacy { params["searchTerm"] = text }
+      return params
+    }
+  }
+
+  struct Hit: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let cwd: String
+    let updated: Date?
+    let archived: Bool
+    let snippet: String
+
+    init?(thread: [String: Any], body: String, query: String, archived: Bool) {
+      guard let key = thread["id"] as? String, !key.isEmpty else { return nil }
+      id = key
+      let name = ["name", "title", "preview"].compactMap { thread[$0] as? String }
+        .first(where: { !$0.isEmpty }) ?? "未命名会话"
+      title = String(name.prefix(120)).components(separatedBy: .newlines).first ?? name
+      cwd = thread["cwd"] as? String ?? ""
+      updated = (thread["updatedAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+      self.archived = archived
+      snippet = HistorySearch.excerpt(body, matching: query)
+    }
+  }
+
+  // Slice before normalizing whitespace, so a match deep in a long paragraph
+  // survives truncation. Swift indices keep emoji and combining marks intact.
+  static func excerpt(_ source: String, matching query: String) -> String {
+    guard !query.isEmpty, !source.isEmpty else { return "" }
+    let start = source.range(of: query, options: .caseInsensitive, locale: .current)?.lowerBound
+      ?? source.startIndex
+    let lo = source.index(start, offsetBy: -14, limitedBy: source.startIndex) ?? source.startIndex
+    let hi = source.index(lo, offsetBy: 112, limitedBy: source.endIndex) ?? source.endIndex
+    let body = source[lo..<hi].split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    return (lo == source.startIndex ? "" : "…") + body + (hi == source.endIndex ? "" : "…")
+  }
+
+  struct Page: Sendable {
+    var hits = [Hit]()
+    var next = ""
+    enum Invalid: Error { case response, cursor }
+    init() {}
+    init(_ result: [String: Any], query: String, archived: Bool, cursor: String) throws {
+      guard let rows = result["data"] as? [[String: Any]], rows.count <= 50 else { throw Invalid.response }
+      var seen = Set<String>()
+      for row in rows {
+        guard let thread = row["thread"] as? [String: Any],
+          let hit = Hit(thread: thread, body: row["snippet"] as? String ?? "", query: query, archived: archived)
+        else { throw Invalid.response }
+        if seen.insert(hit.id).inserted { hits.append(hit) }
+      }
+      next = result["nextCursor"] as? String ?? ""
+      guard next.isEmpty || next != cursor else { throw Invalid.cursor }
+    }
+  }
+}

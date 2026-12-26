@@ -64,3 +64,13 @@ struct TimelineWork: OptionSet, Sendable {
   static let measurement = Self(rawValue: 8)
   static let prefetch = Self(rawValue: 16)
 }
+
+extension StreamViewport {
+  // Match the short-text condition in appendVerified. This applies only to
+  // settled messages; a live reply still needs its incremental scanner.
+  static func isSinglePlainPiece(_ text: String) -> Bool {
+    let bytes = text.utf8
+    return bytes.count <= 480 && !bytes.contains(UInt8(ascii: "|"))
+      && !bytes.contains(UInt8(ascii: "`"))
+  }
+}

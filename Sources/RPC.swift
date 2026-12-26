@@ -15,6 +15,7 @@ struct RPCTimeout: LocalizedError {
 }
 
 @MainActor final class RPC {
+  var experimentalSearch = false
   let process = Process()
   private let input = Pipe(), output = Pipe()
   private let writes = DispatchQueue(label: "tandem.stdin")
@@ -74,10 +75,11 @@ struct RPCTimeout: LocalizedError {
     process.standardError = FileHandle.nullDevice
     try process.run()
     startReading(output.fileHandleForReading, engine: engine, useRust: inherited["TANDEM_RUST"] != "0")
-    let client = ["name": "tandem", "version": "0.15.0"]
+    let client = ["name": "tandem", "version": "0.16.0"]
+    let capabilities: JSON = experimentalSearch ? ["experimentalApi": true] : [:]
     let params: JSON =
       engine == .codex
-      ? ["clientInfo": client, "capabilities": JSON()]
+      ? ["clientInfo": client, "capabilities": capabilities]
       : ["protocolVersion": 1, "clientInfo": client, "clientCapabilities": JSON()]
     let info = try await call("initialize", params)
     images = info.obj("agentCapabilities").obj("promptCapabilities")["image"] as? Bool == true
