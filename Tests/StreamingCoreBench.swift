@@ -17,6 +17,19 @@ import Foundation
     // source lines in one append. Include the fence scan, not only its tail.
     let code = "```swift\n" + String(repeating: "let x = a * b\n", count: 9000)
     measure("fence catch-up", "", [code], repeats: 100)
+    // The renderer looks for a closing marker on every live update. Exercise
+    // that work separately from the incremental timeline splitter above.
+    let script = "```js\n" + String(repeating: "let x = `a + b`;\n", count: 9000)
+    var times = [Double]()
+    for i in 0..<110 {
+      let start = DispatchTime.now().uptimeNanoseconds
+      let sections = ReplyFence.sections(script)
+      let elapsed = DispatchTime.now().uptimeNanoseconds - start
+      precondition(sections.count == 2 && sections[1].utf8.count == script.utf8.count - 3)
+      if i >= 10 { times.append(Double(elapsed) / 1e3) }
+    }
+    times.sort()
+    print("live JS fence n=100 sections p50/p95 µs", times[49], times[94])
     for (name, seed) in [
       ("short", String(repeating: "正文🙂", count: 30)),
       ("long line", String(repeating: "正文🙂", count: 13000)),

@@ -7,6 +7,18 @@ enum StreamViewport {
     // reader doesn't trigger a catch-up every other batch.
     !following && distanceBelow > (deferred ? 80 : 160)
   }
+
+  // Time in seconds for a single speculative pass. A run of short rows
+  // can consume several hosts per wheel event. If the measured edge is
+  // less than four such steps away, amortize the next layout over a batch.
+  // Treat jumps larger than half a screen as seeks, not sustained speed.
+  static func prefetchBudget(moving: Bool, remaining: Double, step: Double, height: Double) -> Double {
+    guard moving else { return 0.0025 }
+    guard step > 0, step <= height * 0.5, remaining < min(height * 0.8, step * 4) else {
+      return 0.001
+    }
+    return 0.003
+  }
 }
 
 // A projection is a snapshot of the latest model, not a list of deltas.

@@ -187,6 +187,8 @@ private final class PageCanvas: NSView {
   }
   #if SCROLL_TEST
     private var probe = ScrollProbe()
+    var scrollMisses: Int { probe.scrollMisses }
+    var scrollMounts: Int { probe.scrollMounts }
     var visibleFrames: [String: CGRect] {
       mounted.compactMapValues { entry in
         entry.view.frame.intersects(contentView.bounds) ? entry.view.frame : nil
@@ -263,7 +265,17 @@ private final class PageCanvas: NSView {
   private var pendingWork: TimelineWork = []
   private var needsLayoutPass = false
   private var layoutAnchor: Anchor?
-  private(set) var deferredThrough: Int?
+  private(set) var deferredThrough: Int? {
+    didSet {
+      guard (oldValue == nil) != (deferredThrough == nil) else { return }
+      // One change per deferral boundary, never one per streaming update.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let control = self.latestState?.returnControl, control.scroll === self else { return }
+        let pending = self.deferredThrough != nil
+        if control.pending != pending { control.pending = pending }
+      }
+    }
+  }
   private var paragraphBuffer: ParagraphBuffer?
   private var lastPrefetch: (index: Int, up: Bool)?
   #if STREAM_TEST
@@ -280,6 +292,7 @@ private final class PageCanvas: NSView {
   private let reserve = 32
   private var waitingForIdle = false
   private var lastScroll: TimeInterval = 0
+  private var scrollStep: CGFloat = 0
   private var lastY: CGFloat = 0
   private var towardsTop = true
   private var pendingSizes = Set<String>()
@@ -440,7 +453,7 @@ private final class PageCanvas: NSView {
       #endif
       let current = Timeline(
         chat: chat, pending: pending, arriving: state.arriving,
-        phase: phase, jump: state.jump, footer: state.footer, follow: state.$follow)
+        phase: phase, jump: state.jump, footer: state.footer, follow: state.$follow, returnControl: state.returnControl)
       update(current, notify: report)
     }
   }
@@ -466,7 +479,8 @@ private final class PageCanvas: NSView {
     }
     #if SCROLL_TEST
       let began = ScrollProbe.now()
-      defer { probe.record(work, began) }
+      let mountStart = probe.mounts.count
+      defer { probe.record(work, began, mountStart: mountStart) }
     #endif
     committing = true
     defer { committing = false }
@@ -989,10 +1003,11 @@ private final class PageCanvas: NSView {
     // prepareNearby() will pick a fresh candidate after measuring the viewport.
     if let ahead, !resized, !ready.isEmpty, rows.indices.contains(ahead) {
       let started = CACurrentMediaTime()
-      let budget = inMotion ? 0.001 : 0.0025
       let up = ahead < ready.lowerBound
       let limit = up ? index(at: y) - reserve : index(at: y + viewH) + reserve
       var distance = up ? y - offsets[ahead + 1] : offsets[ahead] - y - viewH
+      let budget = StreamViewport.prefetchBudget(
+        moving: inMotion, remaining: distance, step: scrollStep, height: viewH)
       var i = ahead
       // Use measured heights, not stale estimates. One tall block can consume
       // the entire runway. Don't build more hosts than this pass will retain.
@@ -1174,6 +1189,27 @@ private final class PageCanvas: NSView {
       }
     }
   }
+  private var suppressMomentum = false
+  override func scrollWheel(with event: NSEvent) {
+    // The remainder of the old fling must not undo an explicit jump.
+    // A new finger gesture or conventional wheel always takes precedence.
+    if suppressMomentum && !event.momentumPhase.isEmpty && event.phase.isEmpty {
+      if !event.momentumPhase.intersection([.ended, .cancelled]).isEmpty { suppressMomentum = false }
+      return
+    }
+    suppressMomentum = false
+    super.scrollWheel(with: event)
+  }
+  func returnToLatest() {
+    guard window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil else { return }
+    suppressMomentum = true
+    pinned = true
+    saved = nil
+    // Apply the latest projection and scroll in the same commit. Avoid
+    // invalidating the composer and title bar just to change the viewport.
+    submit([.content, .viewport])
+    notify()
+  }
   var onMetrics: ((CGFloat, CGFloat, CGFloat) -> Void)?
   override func reflectScrolledClipView(_ clip: NSClipView) {
     super.reflectScrolledClipView(clip)
@@ -1186,6 +1222,7 @@ private final class PageCanvas: NSView {
     guard !rows.isEmpty else { return }
     (superview as? FeedContainer)?.accessory.dismiss()
     lastScroll = CACurrentMediaTime()
+    scrollStep = abs(y - lastY)
     towardsTop = y < lastY
     let bottom = y >= maximum - (towardsTop ? 0.5 : 3)
     if bottom != pinned {
@@ -1291,6 +1328,11 @@ private final class Thumb: NSView {
   }
 }
 
+@MainActor final class ReturnControl: ObservableObject {
+  weak var scroll: FeedScroll?
+  @Published var pending = false
+}
+
 struct Timeline: NSViewRepresentable {
   // A turn can stream many updates while the chat identity and phase stay
   // unchanged. Invalidate the bridge too, then let FeedScroll skip unchanged rows.
@@ -1301,11 +1343,12 @@ struct Timeline: NSViewRepresentable {
   let jump: Int
   let footer: CGFloat
   @Binding var follow: Bool
+  var returnControl: ReturnControl? = nil
   #if !LEGACY_TRANSCRIPT
     @ObservedObject private var transcript: TranscriptRevision
 
     init(chat: Chat, pending: Outgoing?, arriving: Int?, phase: ReplyState,
-      jump: Int, footer: CGFloat, follow: Binding<Bool>) {
+      jump: Int, footer: CGFloat, follow: Binding<Bool>, returnControl: ReturnControl? = nil) {
       self.chat = chat
       self.transcript = chat.transcript
       self.pending = pending
@@ -1314,6 +1357,7 @@ struct Timeline: NSViewRepresentable {
       self.jump = jump
       self.footer = footer
       self._follow = follow
+      self.returnControl = returnControl
     }
   #endif
 
@@ -1339,6 +1383,7 @@ struct Timeline: NSViewRepresentable {
     return wrapper
   }
   func updateNSView(_ wrapper: FeedContainer, context: Context) {
+    returnControl?.scroll = wrapper.scroll
     wrapper.scroll?.update(self) { new in if follow != new { follow = new } }
   }
   static func dismantleNSView(_ wrapper: FeedContainer, coordinator: ()) {

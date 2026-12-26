@@ -9,17 +9,24 @@
     var measure = [Double]()
     var offsets = [Double]()
     var mounts = [Double]()
+    var scrollMisses = 0
+    var scrollMounts = 0
     var discarded = 0
 
     static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
     static func ms(_ start: UInt64) -> Double { Double(now() - start) / 1e6 }
     @MainActor static var onSubmit: ((TimelineWork, Range<UInt64>) -> Void)?
-    @MainActor mutating func record(_ work: TimelineWork, _ start: UInt64) {
+    @MainActor mutating func record(_ work: TimelineWork, _ start: UInt64, mountStart: Int) {
       let end = Self.now()
       let elapsed = Double(end - start) / 1e6
       Self.onSubmit?(work, start..<end)
       switch work {
-      case .scroll: scroll.append(elapsed)
+      case .scroll:
+        scroll.append(elapsed)
+        if mounts.count > mountStart {
+          scrollMisses += 1
+          scrollMounts += mounts.count - mountStart
+        }
       case .prefetch: prefetch.append(elapsed)
       case .measurement: measure.append(elapsed)
       default: break
@@ -42,6 +49,7 @@
       show("measure", measure)
       show("offsets", offsets)
       show("mount", mounts)
+      print("scrolls requiring synchronous mounts", scrollMisses, "rows", scrollMounts)
       print("same-pass host discards", discarded)
     }
   }

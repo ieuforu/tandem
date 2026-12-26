@@ -341,6 +341,18 @@ import SwiftUI
       ["名称", "详情"], ["[链接](https://example.org)", "**加粗**"], ["末行", "代码"],
       [String(repeating: "末格为空也要完整显示", count: 6)]
     ], [.leading, .leading])
+    let tabbed = [["名称", "详情"], ["A\tB", "C\u{2028}D"]]
+    precondition(ReplyMarkdown.tsv(tabbed, columnCount: 2) == "名称\t详情\nA B\tC D")
+    let wrapped = ReplyTypography.table(tabbed, [.leading, .center], streaming: true)
+    precondition(!wrapped.text.string.contains("\t") && !wrapped.text.string.contains("\u{2028}"))
+    let url = "https://example.org/" + String(repeating: "path/", count: 50)
+    let linked = ReplyTypography.table([["标题", "数量"], ["[详情](\(url))", "1"]],
+      [.center, .trailing], streaming: true)
+    precondition(linked.width == 200)
+    let label = (linked.text.string as NSString).range(of: "详情")
+    precondition(label.location != NSNotFound)
+    precondition(linked.text.attribute(.link, at: label.location, effectiveRange: nil) != nil)
+    print("PASS cell separators, visible link widths and two-column TSV")
     let data = (0..<46).map { ["行\($0)", "\($0)", "\($0 * 3)"] }
     let long = ReplyTypography.table(data, aligned)
     let host = NSHostingView(rootView: VStack(alignment: .leading, spacing: 8) {

@@ -17,7 +17,18 @@ if [[ ${1:-} == --ca-study ]]; then
   # Independent processes share the same runner's font and shader caches.
   # The first case varies across fresh runners. Keep every cold sample.
   case "${2:-}" in
-    visible)  TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush ;;
+    visible)
+      TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush &
+      replay=$!
+      # Sample only our isolated replay. Do not profile the app or the desktop.
+      /usr/bin/sample "$replay" 10 2 -mayDie -file "$d/return.sample" &
+      sampler=$!
+      wait "$replay"
+      if wait "$sampler" && [[ -s "$d/return.sample" ]]; then
+        mkdir -p build
+        cp "$d/return.sample" build/return.sample
+      fi
+      ;;
     plain)    TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush --no-emoji ;;
     natural)  TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split ;;
     *) echo "Choose visible, plain or natural" >&2; exit 2 ;;

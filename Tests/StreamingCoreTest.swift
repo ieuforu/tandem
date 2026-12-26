@@ -35,6 +35,15 @@ import Foundation
       precondition(ReplyFence.sections(sample) == [sample])
     }
     precondition(ReplyFence.sections("  ```swift\nx\n ````  \t\n") == ["", "swift\nx\n", "\n"])
+    // Search windows may straddle a multi-byte scalar, a pair of ticks
+    // or the first byte of the real delimiter. None can shift the boundary.
+    for pad in 0..<12 {
+      let prose = "中文🙂" + String(repeating: "x", count: pad) + " `x` ``y``\n"
+      let body = "js\n" + String(repeating: "let x = `a + b`;\n", count: 500)
+      let open = prose + "```" + body
+      precondition(ReplyFence.sections(open) == [prose, body])
+      precondition(ReplyFence.sections(open + "```\nOK") == [prose, body, "\nOK"])
+    }
     print("PASS literal backticks, indented fences, longer closing runs and nested examples")
     print("PASS short tail, correction, split Unicode, CRLF, tables and fences")
 

@@ -52,9 +52,25 @@ struct ReplyFence {
     var fence = Self()
     // Scan for candidate markers in UTF-8. Avoid splitting a large live
     // document into a new array of lines on every update.
-    while let next = bytes[cursor...].firstIndex(of: tick) {
-      cursor = bytes.index(after: next)
-      guard bytes[cursor...].starts(with: [tick, tick]) else { continue }
+    func candidate(from index: String.Index) -> String.Index? {
+      // Most ticks in JavaScript templates and Markdown examples are single.
+      // A non-tick at the end of a three-byte window rules out all three starts.
+      if let offset = bytes.withContiguousStorageIfAvailable({ buffer -> Int in
+        var i = bytes.distance(from: bytes.startIndex, to: index)
+        while i + 2 < buffer.count {
+          if buffer[i + 2] != tick { i += 3 }
+          else if buffer[i + 1] != tick { i += 2 }
+          else if buffer[i] != tick { i += 1 }
+          else { return i }
+        }
+        return buffer.count
+      }) {
+        return offset == bytes.count ? nil : bytes.index(bytes.startIndex, offsetBy: offset)
+      }
+      return bytes[index...].firstRange(of: "```".utf8)?.lowerBound
+    }
+    while let next = candidate(from: cursor) {
+      cursor = bytes.index(next, offsetBy: 3)
       var left = next
       for _ in 0..<3 where left != bytes.startIndex {
         let prior = bytes.index(before: left)

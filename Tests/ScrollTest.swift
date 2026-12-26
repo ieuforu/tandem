@@ -8,7 +8,20 @@ import SwiftUI
 // timer covers the NSClipView move plus synchronous layout/display. The step
 // timer also catches work queued between steps (including timer jitter).
 @main struct ScrollTest {
+  static func checkPrefetchBudget() {
+    func budget(_ remaining: Double, _ step: Double, moving: Bool = true) -> Double {
+      StreamViewport.prefetchBudget(moving: moving, remaining: remaining, step: step, height: 800)
+    }
+    let normal = budget(400, 100)
+    let urgent = budget(399, 100)
+    precondition(normal == budget(120, 20) && normal == budget(650, 250))
+    precondition(normal == budget(0, 1_600) && normal == budget(0, 0))
+    precondition(urgent > normal && urgent <= 0.003)
+    precondition(budget(0, 100, moving: false) == budget(800, 0, moving: false))
+  }
+
   @MainActor static func main() async throws {
+    checkPrefetchBudget()
     let app = NSApplication.shared
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
@@ -111,6 +124,7 @@ import SwiftUI
       var drift = 0
       var peak = 0
       #if SCROLL_TEST
+        let misses = f.scrollMisses, mounts = f.scrollMounts
         var holes = 0
         var overlaps = 0
         var delayedDrift = 0
@@ -206,6 +220,10 @@ import SwiftUI
         f.documentView!.subviews.count, "peak", peak, "holes", holes, "overlaps", overlaps,
         "delayed drift", delayedDrift)
       print("first", name, "move/layout/display/total ms", first.map { String(format: "%.2f", $0) })
+      #if SCROLL_TEST
+        print("foreground mounts", name, f.scrollMounts - mounts, "rows across",
+          f.scrollMisses - misses, "scrolls")
+      #endif
       for spike in slow.prefix(5) {
         print("slow", name, spike.step, "move/layout/display ms",
           [spike.move, spike.layout, spike.display].map { String(format: "%.2f", $0) })

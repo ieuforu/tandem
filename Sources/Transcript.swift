@@ -732,6 +732,7 @@ struct Conversation: View {
     }
   }
   @State var follow = true
+  @State private var returnControl = ReturnControl()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var outgoing: Outgoing?
   @State private var arrivingIndex: Int?
@@ -960,7 +961,7 @@ struct Conversation: View {
       // can clear promptID in that same frame, by which point activeTurn is set.
       chat: chat, pending: chat.running && chat.promptID.isEmpty && chat.activeTurn.isEmpty ? outgoing : nil,
       arriving: arrivingIndex,
-      phase: phase, jump: jump, footer: footerHeight, follow: $follow
+      phase: phase, jump: jump, footer: footerHeight, follow: $follow, returnControl: returnControl
     )
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .overlay {
@@ -981,10 +982,8 @@ struct Conversation: View {
       }
     }
     .overlay(alignment: .bottom) {
-      JumpToBottom(follow: $follow) {
-        follow = true
-        jump &+= 1
-      }.padding(.bottom, footerHeight + 10)
+      JumpToBottom(follow: $follow, control: returnControl)
+        .padding(.bottom, footerHeight + 10)
     }
     .overlay(alignment: .bottom) {
       composer.frame(maxWidth: .infinity)
@@ -1164,21 +1163,29 @@ private struct WhileReadingHistory<Content: View>: View {
 struct JumpToBottom: View {
   @Binding var follow: Bool
   @Environment(\.colorScheme) private var scheme
-  let action: () -> Void
+  @ObservedObject var control: ReturnControl
   var body: some View {
-    Button(action: action) {
-      Image(systemName: "arrow.down")
-        .font(.system(size: 14, weight: .semibold))
-        .frame(width: 29, height: 29)
-        .contentShape(Circle())
+    Button {
+      control.scroll?.returnToLatest()
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "arrow.down").font(.system(size: 14, weight: .semibold))
+        if control.pending {
+          Text("查看新内容").font(.system(size: 12, weight: .medium))
+        }
+      }
+      .padding(.horizontal, control.pending ? 11 : 0)
+      .frame(minWidth: 29, minHeight: 29)
+      .contentShape(Capsule())
     }
     .buttonStyle(.plain)
     .foregroundStyle(scheme == .dark ? Color.white : Color.black.opacity(0.84))
-    .background((scheme == .dark ? Color(white: 0.2) : Color.white).opacity(0.92), in: Circle())
-    .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
+    .background((scheme == .dark ? Color(white: 0.2) : Color.white).opacity(0.96), in: Capsule())
+    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
     .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-    .help("回到底部")
-    .accessibilityLabel("回到底部")
+    .help("回到最新消息  ⌥⌘↓")
+    .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+    .accessibilityLabel(control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
     // Keep the button laid out so that the first scroll doesn't have to
     // construct it. At the bottom it's absent from input and accessibility.
     .disabled(follow)

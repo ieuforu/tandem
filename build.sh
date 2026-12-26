@@ -16,8 +16,8 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>Tandem.icns</string>
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
-<key>CFBundleVersion</key><string>18</string>
-<key>CFBundleShortVersionString</key><string>0.14.0</string>
+<key>CFBundleVersion</key><string>19</string>
+<key>CFBundleShortVersionString</key><string>0.15.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST

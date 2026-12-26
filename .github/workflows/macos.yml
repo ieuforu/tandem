@@ -39,6 +39,28 @@ jobs:
             grep -E '^(return |follow-up main|LIVE |PASS )' "$RUNNER_TEMP/ca.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.first == 'visible'
+        with:
+          name: synthetic-return-profile
+          path: build/return.sample
+          if-no-files-found: warn
+          retention-days: 2
+  display-check:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify offline display and momentum diagnostics
+        run: bash Tests/display-check.sh --self-test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: DisplayCheck-macOS
+          path: build/DisplayCheck-*.zip
+          if-no-files-found: error
+          retention-days: 14
   preview:
     runs-on: macos-26
     timeout-minutes: 20

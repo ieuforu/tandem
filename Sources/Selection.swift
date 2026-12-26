@@ -368,11 +368,28 @@ private extension NSAttributedString {
       manager.addTextContainer(container)
     }
 
+    // Exercise the actual fallback fonts on the worker before this long
+    // paragraph is visible. One short line, no views and no retained bitmap.
+    private static let warmed = OSAllocatedUnfairLock(initialState: false)
+    private func prepareGlyphs() {
+      guard !Task.isCancelled, Self.warmed.withLock({ done in
+        if done { return false }
+        done = true
+        return true
+      }) else { return }
+      let sample = ReplyTypography.plain(String(source.string.prefix(80)))
+      guard let bitmap = CGContext(data: nil, width: 1280, height: 48, bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+      bitmap.textPosition = CGPoint(x: 0, y: 12)
+      CTLineDraw(CTLineCreateWithAttributedString(sample), bitmap)
+    }
+
     func update(_ line: String) {
       let next = ReplyTypography.plain(line)
       next.apply(to: storage, appendingTo: source)
       source = next
-      if !Task.isCancelled { manager.ensureLayout(for: container) }
+      if !Task.isCancelled { manager.ensureLayout(for: container); prepareGlyphs() }
     }
   }
 
@@ -821,11 +838,13 @@ struct CodeDocument: NSViewRepresentable {
         return table
       }
     }
-    let font = NSFont.systemFont(ofSize: 15, weight: .medium)
+    // Size the displayed label rather than the hidden link destination or
+    // Markdown syntax. Reuse the parsed cells when constructing the grid.
+    let rendered = rows.map { row in row.map { tableCell($0) } }
     let widths = columns.indices.map { c in
-      let longest = rows.reduce(CGFloat(0)) {
+      let longest = rendered.reduce(CGFloat(0)) {
         guard c < $1.count else { return $0 }
-        return max($0, ($1[c] as NSString).size(withAttributes: [.font: font]).width)
+        return max($0, $1[c].size().width)
       }
       return min(320, max(100, ceil(longest) + 32))
     }
@@ -835,10 +854,9 @@ struct CodeDocument: NSViewRepresentable {
     let width = widths.reduce(0, +)
     grid.setContentWidth(width, type: .absolute)
     let text = NSMutableAttributedString()
-    for (r, row) in rows.enumerated() {
+    for (r, row) in rendered.enumerated() {
       let font = NSFont.systemFont(ofSize: 14, weight: r == 0 ? .semibold : .regular)
       for c in columns.indices {
-        let cell = c < row.count ? row[c] : ""
         let block = NSTextTableBlock(table: grid, startingRow: r, rowSpan: 1,
           startingColumn: c, columnSpan: 1)
         block.setContentWidth(widths[c] - 24, type: .absolute)
@@ -856,7 +874,7 @@ struct CodeDocument: NSViewRepresentable {
         style.textBlocks = [block]
         style.alignment = alignment[c]
         let start = text.length
-        text.append(prose(cell))
+        if c < row.count { text.append(row[c]) }
         text.append(NSAttributedString(string: "\n", attributes: [.font: font]))
         let range = NSRange(location: start, length: text.length - start)
         if r == 0 { text.applyFontTraits(.boldFontMask, range: range) }
@@ -868,6 +886,22 @@ struct CodeDocument: NSViewRepresentable {
     return table
   }
   private static let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: "\t"))
+  // A decoded tab or paragraph break is data, not a new table cell.
+  // Keep attributes intact, including links on either side of the break.
+  private static func tableCell(_ value: String) -> NSAttributedString {
+    let parsed = prose(value)
+    guard parsed.string.rangeOfCharacter(from: separators) != nil else { return parsed }
+    let cleaned = NSMutableAttributedString(attributedString: parsed)
+    let source = parsed.string as NSString
+    var search = NSRange(location: 0, length: source.length)
+    while search.length > 0 {
+      let match = source.rangeOfCharacter(from: separators, options: .backwards, range: search)
+      guard match.location != NSNotFound else { break }
+      cleaned.replaceCharacters(in: match, with: " ")
+      search.length = match.location
+    }
+    return cleaned
+  }
   nonisolated static func needsInlineParsing(_ value: String) -> Bool {
     value.utf8.contains { "*_`[~<&\\".utf8.contains($0) }
   }
@@ -898,29 +932,12 @@ struct CodeDocument: NSViewRepresentable {
         guard !value.isEmpty else { continue }
         if needsInlineParsing(value) {
           flush()
-          let parsed = prose(value)
-          // Decoded line breaks and tabs must not shift the remaining columns.
-          let rich: NSAttributedString
-          if parsed.string.rangeOfCharacter(from: separators) == nil {
-            rich = parsed
-          } else {
-            let cleaned = NSMutableAttributedString(attributedString: parsed)
-            let source = parsed.string as NSString
-            var search = NSRange(location: 0, length: source.length)
-            while search.length > 0 {
-              let match = source.rangeOfCharacter(from: separators, options: .backwards, range: search)
-              guard match.location != NSNotFound else { break }
-              cleaned.replaceCharacters(in: match, with: " ")
-              search.length = match.location
-            }
-            rich = cleaned
-          }
+          let rich = tableCell(value)
           text.append(rich)
           widths[c] = max(widths[c], ceil(rich.size().width) + 32)
           offset = text.length
         } else {
-          let cell = value.rangeOfCharacter(from: separators) == nil
-            ? value : value.components(separatedBy: separators).joined(separator: " ")
+          let cell = ReplyMarkdown.singleLineCell(value)
           plain += cell
           let length = cell.utf16.count
           spans.append((c, CFRange(location: offset, length: length)))

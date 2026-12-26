@@ -111,12 +111,18 @@ enum ReplyMarkdown {
     if line.hasPrefix("|") { result.removeFirst() }
     return result.isEmpty ? nil : result
   }
+  private static let cellBreaks = CharacterSet.newlines.union(CharacterSet(charactersIn: "\t"))
+  static func singleLineCell(_ value: String) -> String {
+    guard value.rangeOfCharacter(from: cellBreaks) != nil else { return value }
+    return value.components(separatedBy: cellBreaks).joined(separator: " ")
+  }
+
   static func tsv(_ rows: [[String]], columnCount: Int) -> String {
     // Materialize missing separators on explicit copy only. Bound the
     // amount of padding for pathological sparse input.
     let pad = rows.count * columnCount <= 1_000_000
     return rows.map { row in
-      row.joined(separator: "\t") + String(repeating: "\t", count: pad ? max(0, columnCount - row.count) : 0)
+      row.map(singleLineCell).joined(separator: "\t") + String(repeating: "\t", count: pad ? max(0, columnCount - row.count) : 0)
     }.joined(separator: "\n")
   }
   static func parse(_ text: String) -> [Part] {
