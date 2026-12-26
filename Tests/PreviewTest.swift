@@ -94,5 +94,34 @@ import SwiftUI
         """)
     ]
     try await capture("code")
+    func numbered(_ view: NSView) -> SelectionView? {
+      if view.isHidden { return nil }
+      if let code = view as? SelectionView, code.codeGutter > 0 { return code }
+      for child in view.subviews { if let code = numbered(child) { return code } }
+      return nil
+    }
+    // Positions alone cannot prove that the margin survived NSTextView clipping.
+    guard let code = numbered(host), code.codeLineStarts.count == 11,
+      let pixels = code.bitmapImageRepForCachingDisplay(in: code.bounds) else {
+      throw Issue("missing numbered code document")
+    }
+    code.cacheDisplay(in: code.bounds, to: pixels)
+    let width = Int((code.codeGutter - 10) * CGFloat(pixels.pixelsWide) / code.bounds.width)
+    var runs = 0, previous = false
+    for y in 0..<pixels.pixelsHigh {
+      var ink = false
+      for x in 0..<width {
+        if let color = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+          color.alphaComponent > 0.2 && color.brightnessComponent < 0.84 {
+          ink = true
+          break
+        }
+      }
+      if ink && !previous { runs += 1 }
+      previous = ink
+    }
+    print("Line number ink bands", runs, "in", width, "pixels")
+    guard runs >= code.codeLineStarts.count else { throw Issue("missing line number glyphs") }
+    print("PASS rendered line number glyphs")
   }
 }

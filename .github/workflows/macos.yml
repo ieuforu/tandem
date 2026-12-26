@@ -25,6 +25,7 @@ jobs:
       - name: Render native window fixtures
         run: bash Tests/preview.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && hashFiles('build/previews/*.png') != '' }}
         with:
           name: native-previews
           path: build/previews/*.png
@@ -84,6 +85,8 @@ jobs:
           codesign --verify --strict build/Tandem.app
           vtool -show-build build/Tandem.app/Contents/MacOS/Tandem | tee "$RUNNER_TEMP/target.txt"
           grep -Eq 'minos[[:space:]]+14[.]0([.]0)?$' "$RUNNER_TEMP/target.txt"
+      - name: Verify and package the signed application
+        run: bash Dev/package.sh
       - name: Check both streaming paths and wire ordering
         run: |
           TANDEM_RUST=0 bash Tests/streaming-core.sh
@@ -107,8 +110,6 @@ jobs:
         run: bash Tests/fence.sh
       - name: Verify scroll anchors including deep history
         run: bash Tests/scroll.sh
-      - name: Verify and package the signed application
-        run: bash Dev/package.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Tandem-macOS

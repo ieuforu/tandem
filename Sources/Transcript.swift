@@ -54,6 +54,11 @@ extension NSColor {
       ? NSColor(srgbRed: 0.48, green: 0.82, blue: 0.88, alpha: 1)
       : NSColor(srgbRed: 0.19, green: 0.41, blue: 0.46, alpha: 1)
   }
+  fileprivate static let tandemLiteral = NSColor(name: nil) { appearance in
+    appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      ? NSColor(srgbRed: 1, green: 0.70, blue: 0.42, alpha: 1)
+      : NSColor(srgbRed: 0.60, green: 0.26, blue: 0.07, alpha: 1)
+  }
   fileprivate static let tandemKeyword = NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
       ? NSColor(srgbRed: 0.93, green: 0.61, blue: 0.94, alpha: 1)
@@ -202,7 +207,7 @@ struct RichReply: View {
       switch kind {
       case .function: .tandemFunction
       case .comment: .secondaryLabelColor
-      case .literal: .systemOrange
+      case .literal: .tandemLiteral
       case .keyword: .tandemKeyword
       }
     }

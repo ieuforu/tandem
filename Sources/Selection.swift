@@ -106,7 +106,7 @@ private struct CommentPill: View {
     .foregroundColor: NSColor.secondaryLabelColor,
   ]
   private func drawCodeNumbers(in dirty: NSRect) {
-    let region = visibleRect.intersection(dirty)
+    let region = bounds.intersection(dirty)
     guard !region.isEmpty, region.minX < codeGutter else { return }
     let origin = textContainerOrigin
     var lo = 0, hi = codeLineStarts.count
@@ -149,8 +149,10 @@ private struct CommentPill: View {
         return
       }
     #endif
-    super.draw(dirtyRect)
+    // NSTextView can clip its drawing context to the text container.
+    // Draw the margin first, including any prefetched dirty fragments.
     if codeGutter > 0 { drawCodeNumbers(in: dirtyRect) }
+    super.draw(dirtyRect)
   }
 
   // TextKit treats element.IsLoaded as one word. In a code block a double
