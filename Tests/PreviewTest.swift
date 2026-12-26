@@ -21,7 +21,7 @@ import SwiftUI
         updated: Date().addingTimeInterval(-Double(i * i * 3600 + 60)))
     }
     model.snapshots[.codex] = Snapshot(info: "fixture", canList: true, sessions: rows)
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
+    let window = TandemWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
       styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
     window.titlebarAppearsTransparent = true
     window.titleVisibility = .hidden
@@ -240,7 +240,16 @@ import SwiftUI
     try await capture("math-dark")
     window.appearance = NSAppearance(named: .aqua)
     let updates = TandemUpdater(), sampler = SessionSampler()
-    for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display)] {
+    let sample = SessionSampler()
+    sample.start(window) {}
+    guard sample.active, window.recorder === sample else { throw Issue("missing transcript sampler") }
+    sample.stop()
+    guard !sample.active, window.recorder == nil, sample.report.contains("采样无效"),
+      sample.report.contains("CPU") else { throw Issue("short sample must be rejected") }
+    print("PASS in-app sampler finds the transcript and rejects incomplete sessions")
+    window.styleMask.remove(.fullSizeContentView)
+    for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display),
+                         ("preferences-reading", .reading), ("updates", .updates)] {
       let content = NSHostingView(rootView: PreferencesPane(page: page,
         updates: updates, sampler: sampler, model: model, startSample: {}))
       window.contentView = content

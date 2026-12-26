@@ -72,6 +72,10 @@ import SwiftUI
     try await wait("native editor and feed") {
       find(MessageView.self, in: host)?.send != nil && find(FeedScroll.self, in: host)?.stamp == chat.revision
     }
+    let defaults = UserDefaults.standard
+    let old = defaults.object(forKey: "Tandem.commandReturn")
+    defer { defaults.set(old, forKey: "Tandem.commandReturn") }
+    defaults.set(false, forKey: "Tandem.commandReturn")
     let editor = find(MessageView.self, in: host)!
     let feed = find(FeedScroll.self, in: host)!
     func type(_ text: String) {
@@ -121,12 +125,16 @@ import SwiftUI
     pressReturn(repeating: true)
     precondition(chat.draft == "周末\n" && !chat.running && rpc.submitted.isEmpty)
     print("PASS composing across focus changes, Shift-Return and repeated Return")
+    defaults.set(true, forKey: "Tandem.commandReturn")
+    pressReturn()
+    precondition(chat.draft == "周末\n\n" && !chat.running && rpc.submitted.isEmpty)
     // The optimistic row must survive beyond the 420 ms arrival animation.
     for phase in ["resume", "start", "ok"] {
       type(phase)
       editor.breakUndoCoalescing()
       precondition(undo.canUndo)
-      pressReturn()
+      pressReturn(phase == "resume" ? .command : [])
+      defaults.set(false, forKey: "Tandem.commandReturn")
       precondition(chat.running && chat.draft.isEmpty)
       try await wait("waiting to resume") { rpc.resume != nil && editor.string.isEmpty }
       precondition(!undo.canUndo && !undo.canRedo)

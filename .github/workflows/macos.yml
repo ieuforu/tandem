@@ -135,17 +135,22 @@ jobs:
           vtool -show-build build/Tandem.app/Contents/MacOS/Tandem | tee "$RUNNER_TEMP/target.txt"
           grep -Eq 'minos[[:space:]]+14[.]0([.]0)?$' "$RUNNER_TEMP/target.txt"
       - name: Verify and package the signed application
+        id: package
         run: |
           bash Dev/package.sh
-          bash Tests/update.sh
+      - name: Exercise signed updates and account-scoped search
+        run: bash Tests/update.sh
       - name: Check both streaming paths and wire ordering
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
           TANDEM_RUST=0 bash Tests/streaming-core.sh
           bash Tests/streaming-core.sh --bench
           bash Tests/wire.sh
       - name: Check streaming, deferred updates and reading position
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: bash Tests/stream.sh
       - name: Replay scroll and jump to latest with isolated follow-up probes
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         shell: bash
         run: |
           bash Tests/motion.sh --returns | tee "$RUNNER_TEMP/return.log"
@@ -156,10 +161,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Check Markdown and prepared text handoff
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: bash Tests/markdown.sh
       - name: Stream code fences and long paragraphs
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: bash Tests/fence.sh
       - name: Verify scroll anchors including deep history
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: bash Tests/scroll.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

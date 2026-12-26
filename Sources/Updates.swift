@@ -66,7 +66,11 @@ enum UpdateFeed {
     env["GH_NO_UPDATE_NOTIFIER"] = "1"
     process.environment = env
     process.standardInput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
+    #if UPDATE_TEST
+      process.standardError = .standardError
+    #else
+      process.standardError = FileHandle.nullDevice
+    #endif
     var handle: FileHandle?
     if let output {
       try Data().write(to: output, options: .withoutOverwriting)
@@ -84,7 +88,7 @@ enum UpdateFeed {
       Thread.sleep(forTimeInterval: 0.025)
     }
     guard process.terminationStatus == 0 else {
-      throw Failure(path.hasSuffix("/gh") ? "无法读取私有仓库。请检查网络和 gh 登录权限。" : "安装包解压或签名校验失败。")
+      throw Failure(path.hasSuffix("/gh") ? "无法读取私有仓库。请检查网络和 gh 登录权限。" : "安装包校验失败（\(process.executableURL?.lastPathComponent ?? "工具") \(process.terminationStatus)）。")
     }
   }
   static func check(current: Int, root: URL) throws -> Prepared? {
@@ -142,7 +146,10 @@ enum UpdateFeed {
     else { throw Failure("应用版本或可执行文件不匹配。") }
     guard current > 0, build > current else { return nil }
     try command("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
-    try command("/usr/bin/lipo", ["-verify_arch", "arm64", binary.path])
+    let arch = dir.appendingPathComponent("arch")
+    try command("/usr/bin/lipo", ["-archs", binary.path], to: arch)
+    guard try String(contentsOf: arch, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "arm64"
+    else { throw Failure("安装包缺少适用的 Apple Silicon 可执行文件。") }
     try fm.removeItem(at: inner)
     try fm.removeItem(at: outer)
     return try Prepared(app: app, version: version, build: build, executableHash: hash(binary))

@@ -33,6 +33,9 @@ import SwiftUI
     m.storage = root.appendingPathComponent("test.plist")
     m.chat = chat
     m.tabs = [chat]
+    // Include the production bookmark update path in the scroll probes.
+    chat.readingStore = m.readingStore
+    m.readingStore.clear()
     m.selected = .codex
     let deep = CommandLine.arguments.contains("--deep")
     let short = CommandLine.arguments.contains("--short")
@@ -279,16 +282,66 @@ import SwiftUI
     w.orderOut(nil)
     if !short && !deep {
       try await checkOverflow()
+      try await checkReadingStore(root)
       try await checkReading(root)
     }
     if failures > 0 { exit(28) }
     print("PASS scroll coverage, stable rows, direction changes, stream while reading")
   }
 
+  @MainActor static func checkReadingStore(_ root: URL) async throws {
+    let setting = "Tandem.restoreReading"
+    let defaults = UserDefaults.standard
+    let previous = defaults.object(forKey: setting)
+    defer { defaults.set(previous, forKey: setting) }
+    defaults.set(true, forKey: setting)
+    let url = root.appendingPathComponent("bookmarks.plist")
+    let store = ReadingStore(url)
+    store.clear()
+    store.set(.init(row: "a/t1/answer/0", offset: 87.5), for: "Codex/first")
+    // No workspace save here. An idle application still needs to checkpoint.
+    for _ in 0..<40 {
+      if FileManager.default.fileExists(atPath: store.file.path) { break }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    let disk = ReadingStore(url)
+    precondition(disk.position("Codex/first")?.offset == 87.5)
+    precondition(disk.position("Codex/second") == nil)
+    let attrs = try FileManager.default.attributesOfItem(atPath: disk.file.path)
+    precondition((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    disk.set(.init(row: "phase", offset: 1), for: "Codex/invalid")
+    disk.set(.init(row: "m/value", offset: .nan), for: "Codex/invalid")
+    precondition(disk.position("Codex/invalid") == nil)
+    let start = Date()
+    for i in 0..<256 {
+      disk.set(.init(row: "m/\(i)", offset: 1, touched: start.addingTimeInterval(Double(i + 1))),
+        for: "Codex/\(i)")
+    }
+    disk.flush()
+    let reloaded = ReadingStore(url)
+    precondition(reloaded.position("Codex/first") == nil)
+    for i in 0..<256 { precondition(reloaded.position("Codex/\(i)")?.row == "m/\(i)") }
+    defaults.set(false, forKey: setting)
+    precondition(reloaded.position("Codex/0") == nil)
+    reloaded.clear()
+    reloaded.set(.init(row: "m/disabled", offset: 1), for: "Codex/0")
+    reloaded.flush()
+    precondition(!FileManager.default.fileExists(atPath: reloaded.file.path))
+    defaults.set(true, forKey: setting)
+    try Data("corrupt".utf8).write(to: reloaded.file)
+    let damaged = ReadingStore(url)
+    precondition(damaged.position("Codex/0") == nil)
+    damaged.clear()
+    print("PASS reading store debounce, permissions, validation, eviction, disabled setting, corrupt data")
+  }
+
   // Recreate the model, chat and native scroll view. Deliberately keep this
   // chat inactive on disk, so restore() cannot open a live server connection.
   @MainActor static func checkReading(_ root: URL) async throws {
-    UserDefaults.standard.set(true, forKey: "Tandem.restoreReading")
+    let setting = "Tandem.restoreReading"
+    let previous = UserDefaults.standard.object(forKey: setting)
+    defer { UserDefaults.standard.set(previous, forKey: setting) }
+    UserDefaults.standard.set(true, forKey: setting)
     let model = Model()
     model.storage = root.appendingPathComponent("reader.plist")
     let chat = Chat(.codex, Session(id: "reader", title: "reader", cwd: root.path), root.path)
@@ -326,8 +379,12 @@ import SwiftUI
       throw Issue("Reading bookmark did not survive disk roundtrip")
     }
     let disk = try Data(contentsOf: model.readingStore.file)
-    precondition(disk.range(of: Data("独立草稿".utf8)) == nil)
-    precondition(disk.range(of: Data("只存在于内存".utf8)) == nil)
+    let records = try PropertyListSerialization.propertyList(from: disk, format: nil)
+      as? [String: [String: Any]]
+    guard let fields = records?[key]?.keys, records?.count == 1,
+      Set(fields) == ["row", "offset", "touched"] else {
+      throw Issue("Unexpected content in the reading store")
+    }
     let restarted = Model()
     restarted.storage = model.storage
     restarted.restore()

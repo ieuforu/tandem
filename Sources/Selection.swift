@@ -417,11 +417,34 @@ private extension NSAttributedString {
       manager.addTextContainer(container)
     }
 
+    // The first color glyph on a CPU-backed text surface may lazily load
+    // the emoji font's bitmap data. Rasterize one short sample while the
+    // reader is away. Never wait for this work on the main thread.
+    private static let warm = OSAllocatedUnfairLock(initialState: false)
+    private static func prepareColorGlyphs(_ line: String) {
+      guard !Task.isCancelled, !warm.withLock({ $0 }) else { return }
+      let suffix = String(line.suffix(48))
+      guard suffix.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }),
+        warm.withLock({ done in
+          if done { return false }
+          done = true
+          return true
+        }), let color = CGColorSpace(name: CGColorSpace.sRGB),
+        let ctx = CGContext(data: nil, width: 1024, height: 48, bitsPerComponent: 8,
+          bytesPerRow: 0, space: color, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
+            | CGImageAlphaInfo.premultipliedFirst.rawValue) else { return }
+      ctx.textPosition = CGPoint(x: 0, y: 14)
+      CTLineDraw(CTLineCreateWithAttributedString(ReplyTypography.plain(suffix)), ctx)
+    }
+
     func update(_ line: String) {
       let next = ReplyTypography.plain(line)
       next.apply(to: storage, appendingTo: source)
       source = next
-      if !Task.isCancelled { manager.ensureLayout(for: container) }
+      if !Task.isCancelled {
+        manager.ensureLayout(for: container)
+        Self.prepareColorGlyphs(line)
+      }
     }
   }
 
@@ -832,6 +855,9 @@ struct CodeDocument: NSViewRepresentable {
 
 @MainActor enum ReplyTypography {
   private static let cache = RenderMemo<NSAttributedString>(count: 1024, bytes: 4 << 20)
+  // Keep the same attachment identity while text continues after a
+  // closed formula. Otherwise each token invalidates the paragraph prefix.
+  private static let formulas = RenderMemo<NSAttributedString?>(count: 128, bytes: 256 << 10)
   private static let source = RenderMemo<NSAttributedString>(count: 96, bytes: 8 << 20)
   nonisolated private static func paragraph(_ gap: CGFloat) -> NSParagraphStyle {
     let style = NSMutableParagraphStyle()
@@ -934,7 +960,10 @@ struct CodeDocument: NSViewRepresentable {
         let hit = raw.range(of: placeholder, options: .backwards, range: search)
         guard hit.location != NSNotFound else { return plain(input) }
         let original = String(input[span.range])
-        if let rendered = Formula.typeset(original, span: span, compact: compact) {
+        let rendered = span.closed ? formulas.value(compact ? "compact" + original : original) {
+          Formula.typeset(original, span: span, compact: compact)
+        } : nil
+        if let rendered {
           let attributes = output.attributes(at: hit.location, effectiveRange: nil)
           output.replaceCharacters(in: hit, with: rendered)
           output.addAttributes(attributes, range: hit)

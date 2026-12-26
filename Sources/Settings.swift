@@ -84,6 +84,7 @@ struct PreferencesPane: View {
       }
     }
     .frame(minWidth: 660, minHeight: 480)
+    .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
     .environment(\.locale, Locale(identifier: "zh_CN"))
   }
 

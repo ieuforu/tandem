@@ -69,7 +69,7 @@ private struct RowHitArea: NSViewRepresentable {
     v.buttons = buttons
   }
 }
-private func highlighted(_ source: String, query: String) -> Text {
+@MainActor private func highlighted(_ source: String, query: String) -> Text {
   var label = AttributedString(source)
   if let match = label.range(of: query, options: .caseInsensitive, locale: .current) {
     label[match].backgroundColor = Color.accentColor.opacity(0.19)
@@ -499,7 +499,11 @@ private struct Recents: View {
       }
       if model.saveError { Text("草稿保存失败").foregroundStyle(.red) }
       HStack(spacing: 4) {
-        WeekButton(meter: model.meter)
+        if compact {
+          WeekButton(meter: model.meter).labelStyle(.iconOnly)
+        } else {
+          WeekButton(meter: model.meter)
+        }
         Button {
           store.notificationError = nil
           store.completionAlerts.configure()
@@ -521,7 +525,10 @@ private struct Recents: View {
         }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
-      .onChange(of: request, initial: true) { _, next in history.start(next) }
+      .onChange(of: request, initial: true) { _, next in
+        archivedHit = nil
+        history.start(next)
+      }
       .onDisappear { history.stop() }
       .alert("恢复此会话？", isPresented: Binding(
         get: { archivedHit != nil }, set: { if !$0 { archivedHit = nil } }

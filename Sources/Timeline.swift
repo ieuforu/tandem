@@ -312,6 +312,7 @@ private final class PageCanvas: NSView {
   private var seek: Task<Void, Never>?
   private var locateRequest: Timeline.FindRequest?
   private var scannedPages = Set<String>()
+  private var checkedPreview: Int?
 
   private var storageKey: String? {
     // ACP replay lines currently have process-local UUIDs.
@@ -329,6 +330,7 @@ private final class PageCanvas: NSView {
     seek?.cancel()
     seek = nil
     scannedPages.removeAll()
+    checkedPreview = nil
     restorePosition = nil
     locateRequest = nil
   }
@@ -345,7 +347,12 @@ private final class PageCanvas: NSView {
     guard (restorePosition != nil || locateRequest != nil), seek == nil, !chat.ended,
       window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil,
       viewport.width > 0, viewport.height > 0 else { return }
-    guard chat.ready || !chat.lines.isEmpty || !chat.error.isEmpty else { return }
+    // During connection, the preview can be projected before the canonical
+    // page arrives. Never rescan the same preview on every prefetch pass.
+    if !chat.ready && chat.error.isEmpty {
+      guard locateRequest != nil, !chat.lines.isEmpty, checkedPreview != stamp else { return }
+      checkedPreview = stamp
+    }
     seek = Task { @MainActor [weak self] in
       guard !Task.isCancelled, let self else { return }
       defer { if !Task.isCancelled { self.seek = nil } }
@@ -359,6 +366,7 @@ private final class PageCanvas: NSView {
       !Task.isCancelled && !chat.ended && chat.sessionID == sid && window != nil
         && !isHiddenOrHasHiddenAncestor && latestState != nil
     }
+    var prior: (first: String, count: Int)?
     while current() {
       #if !LEGACY_BOOKMARKS
         if let mark = restorePosition, let key = storageKey,
@@ -367,13 +375,19 @@ private final class PageCanvas: NSView {
       guard restorePosition != nil || locateRequest != nil else { return }
       if let request = locateRequest {
         let query = request.query
-        let lines = chat.lines
-        let match = await Task.detached(priority: .userInitiated) {
+        // Older pages prepend messages. Avoid a quadratic rescan of every
+        // loaded page; on a replacement or changed boundary search it all.
+        var lines = chat.lines[...]
+        if let prior, lines.count >= prior.count, lines[lines.count - prior.count].id == prior.first {
+          lines = lines.prefix(lines.count - prior.count)
+        }
+        prior = chat.lines.first.map { ($0.id, chat.lines.count) }
+        let match = await Task.detached(priority: .userInitiated) { [lines] in
           lines.last { $0.kind != .tool && $0.text.localizedCaseInsensitiveContains(query) }?.id
         }.value
         guard current() else { return }
         if let match {
-          if stamp != chat.revision { submit(.content) }
+          submit(.content)
           if let row = rows.first(where: {
             switch $0.content {
             case .reply(let line, _, let piece, _, _):
@@ -779,6 +793,7 @@ private final class PageCanvas: NSView {
     var timed = Set<String>()
     var liveTool = false
     let count = prepend > 0 ? prepend : chat.lines.count
+    let activeReply = chat.running ? chat.lines.last?.id : nil
     let groups = RunGroup.group(chat.lines.prefix(count), pending: state.pending)
     let firstTool = (groups.lastIndex { $0.rows[0].kind != .tool } ?? -1) + 1
     let lastUser = groups.lastIndex { $0.userIndex != nil } ?? -1
@@ -822,7 +837,7 @@ private final class PageCanvas: NSView {
         // A short, settled reply without a possible block delimiter is
         // always a single slice. Avoid a dictionary entry, a scanner and
         // a heap-allocated pieces array for each row in deep plain history.
-        let active = chat.running && line.id == chat.lines.last?.id
+        let active = line.id == activeReply
         if !active && StreamViewport.isSinglePlainPiece(line.text) {
           if !slices.isEmpty { slices[line.id] = nil }
           next.append(replyRow(line, group.question, line.text, 0, true, false))
@@ -1151,7 +1166,7 @@ private final class PageCanvas: NSView {
     var anchor = initial
     // Restore synchronously on the first projection containing the target.
     // Until then show the newest available page, never an estimated gap.
-    if let mark = restorePosition, rows.contains(where: { $0.id == mark.id }) {
+    if ahead == nil, let mark = restorePosition, rows.contains(where: { $0.id == mark.id }) {
       restorePosition = nil
       scannedPages.removeAll()
       #if !LEGACY_BOOKMARKS

@@ -104,6 +104,9 @@ struct ReplySlices: Sendable {
   private var searched = 0
   private var fence = ReplyFence()
   private var lines = 0
+  private var displayEnd: String?
+  private var displayStart = 0
+  private var displayLine = 0
   private var last = ""
   private(set) var pieces = [String]()
   mutating func render(_ text: String) -> [String] {
@@ -150,12 +153,32 @@ struct ReplySlices: Sendable {
         let before = fence.open
         _ = fence.consume(line)
         lines += 1
+        // A blank line inside a display equation must not freeze half of
+        // it. Bound an unfinished opener just like Formula.block, and keep
+        // code fences on the fast path even when they contain dollar signs.
+        if before || fence.open {
+          displayEnd = nil
+        } else if let closing = displayEnd {
+          if lineStart - displayStart > 4096 || lines - displayLine > 65
+            || line.trimmingCharacters(in: .whitespaces).hasSuffix(closing)
+          { displayEnd = nil }
+        } else if line.utf8.count <= 4096,
+          let first = line.utf8.drop(while: { $0 == 32 }).first, first == 36 || first == 92
+        {
+          let trimmed = line.trimmingCharacters(in: .whitespaces)
+          let closing = trimmed.hasPrefix("$$") ? "$$" : (trimmed.hasPrefix("\\[") ? "\\]" : nil)
+          if let closing, trimmed.utf8.count == 2 || !trimmed.hasSuffix(closing) {
+            displayEnd = closing
+            displayStart = lineStart - line.utf8.count
+            displayLine = lines
+          }
+        }
         // Give a table and a following code sample separate layout turns.
         // A later combining mark can change a Character, but not its first byte.
         let nextBlock = line.isEmpty && lines >= 2
           && (bytes[end] == UInt8(ascii: "|") || bytes[end] == UInt8(ascii: "`"))
         let paragraph = (before || line.isEmpty) && lines >= 6
-        if !fence.open && (nextBlock || paragraph || (before && lineStart - consumed > 480)) {
+        if !fence.open && displayEnd == nil && (nextBlock || paragraph || (before && lineStart - consumed > 480)) {
           let part = String(text[begin..<end])
           pieces.append(part)
           consumed = lineStart

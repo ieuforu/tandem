@@ -76,6 +76,14 @@ import SwiftUI
     precondition(Formula.spans(#"```$a$``` 和 $x$"#).count == 1)
     precondition(Formula.spans(#"[link](https://example.org/?q=$x$)"#).isEmpty)
     precondition(Formula.block(["$$x =", "2$$"], at: 0)?.raw == "$$x =\n2$$")
+    let start = String(repeating: "A", count: 500) + "\n1\n2\n3\n"
+    for (open, close) in [("$$", "$$"), ("\\[", "\\]")] {
+      let source = open + "\nx = 1 +\n\n2\n" + close
+      var slices = ReplySlices()
+      _ = slices.render(start + open + "\nx = 1 +\n\n2")
+      let pieces = slices.render(start + source + "\n\n尾部")
+      precondition(pieces.count == 2 && pieces[0].contains(source))
+    }
     let raw = #"$$\begin{pmatrix}a & b \\ c & d\end{pmatrix}$$"#
     let block = "\\[\n\\frac{1}{n} \\sum_{i=1}^{n} x_i\n\\]"
     let parts = ReplyMarkdown.parse("普通段落\n" + block + "\n" + raw)
@@ -86,6 +94,9 @@ import SwiftUI
       precondition(ReplyTypography.prose(literal, live: true).string == literal)
     }
     precondition(ReplyTypography.prose("`" + math + "`").string == math)
+    let prefix = ReplyTypography.prose(math, live: true)
+    let appended = ReplyTypography.prose(math + " 继续", live: true)
+    precondition(prefix.isEqual(to: appended.attributedSubstring(from: NSRange(location: 0, length: prefix.length))))
     precondition(Formula.parse(String(repeating: "{", count: 100)) == nil)
     precondition(Formula.parse(String(repeating: "\\sqrt", count: 100) + "1") == nil)
     precondition(Formula.parse(String(repeating: "x", count: 5000)) == nil)

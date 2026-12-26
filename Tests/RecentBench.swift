@@ -42,6 +42,9 @@ import SwiftUI
       try emit("response_item", ["type": "message", "role": "assistant",
         "content": [["type": "output_text", "text": reply]]])
       try emit("event_msg", ["type": "agent_message", "message": reply])
+      try emit("response_item", ["type": "message", "role": "developer",
+        "content": [["type": "input_text", "text": "hiddenprobe developer"]]])
+      try emit("response_item", ["type": "function_call_output", "call_id": "call-01", "output": "hiddenprobe tool"])
       try emit("event_msg", ["type": "task_complete", "turn_id": id, "last_agent_message": reply])
       try data.write(to: file)
     }
@@ -67,9 +70,14 @@ import SwiftUI
     search.page(archived: false, forward: false)
     try await waitForSearch()
     guard search.pages[false]?.hits.map(\.id) == first.hits.map(\.id) else { throw Issue("Search back failed") }
+    search.start(.init("hiddenprobe", includeArchived: true, generation: 3))
+    try await waitForSearch()
+    guard search.pages.count == 2, search.pages.values.allSatisfy({ $0.hits.isEmpty }) else {
+      throw Issue("Developer instructions or raw tool output appeared in search results")
+    }
     search.stop()
     guard search.query == nil, search.pages.isEmpty, !search.busy else { throw Issue("Search retained snippets") }
-    print("PASS local history search 52 active, 1 archived, body-only Unicode, page forward/back, cancellation")
+    print("PASS local history search 52 active, 1 archived, body-only Unicode, page forward/back, cancellation, hidden text excluded")
   }
   @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
