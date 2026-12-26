@@ -1184,7 +1184,6 @@ struct JumpToBottom: View {
     .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
     .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
     .help("回到最新消息  ⌥⌘↓")
-    .keyboardShortcut(.downArrow, modifiers: [.option, .command])
     .accessibilityLabel(control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
     // Keep the button laid out so that the first scroll doesn't have to
     // construct it. At the bottom it's absent from input and accessibility.

@@ -368,28 +368,11 @@ private extension NSAttributedString {
       manager.addTextContainer(container)
     }
 
-    // Exercise the actual fallback fonts on the worker before this long
-    // paragraph is visible. One short line, no views and no retained bitmap.
-    private static let warmed = OSAllocatedUnfairLock(initialState: false)
-    private func prepareGlyphs() {
-      guard !Task.isCancelled, Self.warmed.withLock({ done in
-        if done { return false }
-        done = true
-        return true
-      }) else { return }
-      let sample = ReplyTypography.plain(String(source.string.prefix(80)))
-      guard let bitmap = CGContext(data: nil, width: 1280, height: 48, bitsPerComponent: 8,
-        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-      bitmap.textPosition = CGPoint(x: 0, y: 12)
-      CTLineDraw(CTLineCreateWithAttributedString(sample), bitmap)
-    }
-
     func update(_ line: String) {
       let next = ReplyTypography.plain(line)
       next.apply(to: storage, appendingTo: source)
       source = next
-      if !Task.isCancelled { manager.ensureLayout(for: container); prepareGlyphs() }
+      if !Task.isCancelled { manager.ensureLayout(for: container) }
     }
   }
 

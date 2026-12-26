@@ -8,7 +8,7 @@ export TMPDIR="$PWD/.live/check/tmp/"
 export CLANG_MODULE_CACHE_PATH="$PWD/.live/check/modules"
 mkdir -p "$TMPDIR" "$CLANG_MODULE_CACHE_PATH"
 flags=(-swift-version 6 -sdk "$sdk" -module-cache-path "$CLANG_MODULE_CACHE_PATH")
-for script in build.sh dev.sh Dev/*.sh; do bash -n "$script"; done
+for script in build.sh dev.sh Dev/*.sh Tests/*.sh; do bash -n "$script"; done
 source Dev/rust.sh
 flags+=(${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"})
 "$compiler" "${flags[@]}" -parse Sources/*.swift

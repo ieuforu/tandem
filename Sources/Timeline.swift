@@ -187,6 +187,7 @@ private final class PageCanvas: NSView {
   }
   #if SCROLL_TEST
     private var probe = ScrollProbe()
+    var boundReturnControl: ReturnControl? { latestState?.returnControl }
     var scrollMisses: Int { probe.scrollMisses }
     var scrollMounts: Int { probe.scrollMounts }
     var visibleFrames: [String: CGRect] {
@@ -269,11 +270,7 @@ private final class PageCanvas: NSView {
     didSet {
       guard (oldValue == nil) != (deferredThrough == nil) else { return }
       // One change per deferral boundary, never one per streaming update.
-      DispatchQueue.main.async { [weak self] in
-        guard let self, let control = self.latestState?.returnControl, control.scroll === self else { return }
-        let pending = self.deferredThrough != nil
-        if control.pending != pending { control.pending = pending }
-      }
+      latestState?.returnControl?.refreshPending()
     }
   }
   private var paragraphBuffer: ParagraphBuffer?
@@ -377,6 +374,7 @@ private final class PageCanvas: NSView {
     spares.updateValue(host, forKey: kind)?.removeFromSuperview()
   }
   private func releasePresentation() {
+    returnMomentum = ReturnMomentum()
     discardParagraph()
     discardSpares()
     #if !LEGACY_FRAME
@@ -394,6 +392,7 @@ private final class PageCanvas: NSView {
     releasePresentation()
     pendingWork = []
     report = nil
+    latestState?.returnControl?.unbind(self)
     latestState = nil
     jumping = nil
     removeFromSuperview()
@@ -419,7 +418,8 @@ private final class PageCanvas: NSView {
   }
   private func notify() {
     DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
+      guard let self, !self.chat.ended else { return }
+      if let control = self.latestState?.returnControl, control.scroll !== self { return }
       self.report?(self.pinned)
     }
   }
@@ -460,6 +460,11 @@ private final class PageCanvas: NSView {
   func update(_ state: Timeline, notify: @escaping (Bool) -> Void) {
     // Cached tabs keep their viewport and only need the latest presentation.
     // SwiftUI can skip the update entirely while the hosting view is hidden.
+    guard state.chat === chat else { return }
+    if state.returnControl !== latestState?.returnControl {
+      latestState?.returnControl?.unbind(self)
+      state.returnControl?.bind(self)
+    }
     report = notify
     latestState = state
     guard !isHiddenOrHasHiddenAncestor else { return }
@@ -527,10 +532,7 @@ private final class PageCanvas: NSView {
     let resuming = jumping == nil
     let jump = jumping != nil && jumping != state.jump
     jumping = state.jump
-    if jump {
-      pinned = true
-      saved = nil
-    }
+    if jump { pinToLatest() }
     if resuming || jump { self.notify() }
     let insetChanged = footer != state.footer
     if insetChanged {
@@ -1189,26 +1191,41 @@ private final class PageCanvas: NSView {
       }
     }
   }
-  private var suppressMomentum = false
+  private var returnMomentum = ReturnMomentum()
   override func scrollWheel(with event: NSEvent) {
-    // The remainder of the old fling must not undo an explicit jump.
-    // A new finger gesture or conventional wheel always takes precedence.
-    if suppressMomentum && !event.momentumPhase.isEmpty && event.phase.isEmpty {
-      if !event.momentumPhase.intersection([.ended, .cancelled]).isEmpty { suppressMomentum = false }
-      return
+    if returnMomentum.active {
+      let step: ReturnMomentum.Event
+      if !event.phase.intersection([.mayBegin, .began, .changed]).isEmpty {
+        step = .direct
+      } else if !event.momentumPhase.isEmpty {
+        step = event.momentumPhase.intersection([.ended, .cancelled]).isEmpty ? .momentum : .momentumEnded
+      } else if !event.phase.intersection([.stationary, .ended]).isEmpty {
+        step = .lifted
+      } else {
+        step = .direct  // Conventional wheel or cancelled touch.
+      }
+      if returnMomentum.consume(step, at: CACurrentMediaTime()) { return }
     }
-    suppressMomentum = false
     super.scrollWheel(with: event)
   }
-  func returnToLatest() {
-    guard window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil else { return }
-    suppressMomentum = true
+  private func pinToLatest() {
+    // Programmatic movement inside layoutRows bypasses applyScroll. The
+    // quote pill is in viewport coordinates, independent of the text row.
+    (superview as? FeedContainer)?.accessory.dismiss()
+    returnMomentum.jump(at: CACurrentMediaTime())
     pinned = true
     saved = nil
+  }
+  @discardableResult func returnToLatest() -> Bool {
+    guard window != nil, !isHiddenOrHasHiddenAncestor, !chat.ended,
+      let state = latestState, state.chat === chat, state.returnControl?.scroll === self
+    else { return false }
+    pinToLatest()
     // Apply the latest projection and scroll in the same commit. Avoid
     // invalidating the composer and title bar just to change the viewport.
     submit([.content, .viewport])
     notify()
+    return true
   }
   var onMetrics: ((CGFloat, CGFloat, CGFloat) -> Void)?
   override func reflectScrolledClipView(_ clip: NSClipView) {
@@ -1329,8 +1346,28 @@ private final class Thumb: NSView {
 }
 
 @MainActor final class ReturnControl: ObservableObject {
-  weak var scroll: FeedScroll?
-  @Published var pending = false
+  private(set) weak var scroll: FeedScroll?
+  @Published private(set) var pending = false
+
+  fileprivate func bind(_ view: FeedScroll) {
+    scroll = view
+    refreshPending()
+  }
+  fileprivate func unbind(_ view: FeedScroll) {
+    guard scroll === view else { return }
+    scroll = nil
+    refreshPending()
+  }
+  fileprivate func refreshPending() {
+    guard pending != (scroll?.deferredThrough != nil) else { return }
+    // Publish outside updateNSView. Resolve the owner at delivery time,
+    // since the previous feed can be dismantled after its replacement binds.
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      let value = self.scroll?.deferredThrough != nil
+      if self.pending != value { self.pending = value }
+    }
+  }
 }
 
 struct Timeline: NSViewRepresentable {
@@ -1383,7 +1420,6 @@ struct Timeline: NSViewRepresentable {
     return wrapper
   }
   func updateNSView(_ wrapper: FeedContainer, context: Context) {
-    returnControl?.scroll = wrapper.scroll
     wrapper.scroll?.update(self) { new in if follow != new { follow = new } }
   }
   static func dismantleNSView(_ wrapper: FeedContainer, coordinator: ()) {
@@ -1407,9 +1443,12 @@ struct ConversationShelf: NSViewRepresentable {
   final class Shelf: NSView {
     private final class Page: NSHostingView<Conversation> {
       weak var transcript: FeedScroll?
-      func resume() {
+      var feed: FeedScroll? {
         if transcript == nil { transcript = findFeed(in: self) }
-        transcript?.resumeDisplay()
+        return transcript
+      }
+      func resume() {
+        feed?.resumeDisplay()
       }
       private func findFeed(in node: NSView) -> FeedScroll? {
         if let feed = node as? FeedScroll { return feed }
@@ -1422,10 +1461,28 @@ struct ConversationShelf: NSViewRepresentable {
     private var pages = [Page]()
     private weak var retiring: Page?
     private var pending: ConversationShelf?
+    private weak var currentModel: Model?
+
+    // Route only to the active page. The other hosting views keep their own
+    // scroll state and can still be alive when the selection changes.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+      let keys: NSEvent.ModifierFlags = [.command, .option, .shift, .control]
+      guard event.type == .keyDown, event.keyCode == 125,
+        event.modifierFlags.intersection(keys) == [.command, .option],
+        let window, event.window === window, window.attachedSheet == nil,
+        let page = pages.last, page.rootView.chat === currentModel?.chat,
+        let feed = page.feed, feed.chat === page.rootView.chat, feed.reading != nil
+      else { return super.performKeyEquivalent(with: event) }
+      if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor || editor.hasMarkedText() {
+        return false
+      }
+      return feed.returnToLatest()
+    }
     func select(_ state: ConversationShelf) {
       // Hiding a first-responder hosting view during updateNSView can
       // re-enter the outer SwiftUI graph. Apply the last selection in the
       // same AppKit layout pass, before drawing or accepting another click.
+      currentModel = state.model
       pending = state
       needsLayout = true
     }

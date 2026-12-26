@@ -168,7 +168,13 @@ private final class ProbeWindow: NSWindow {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in
-      do { try await run(); exit(0) }
+      do {
+        try await run()
+        // Allow sample to finish symbolication with a live process. Do not
+        // extend the measured interval or hold onto the window and chat.
+        if CommandLine.arguments.contains("--sample") { try await Task.sleep(for: .seconds(5)) }
+        exit(0)
+      }
       catch { print("FAIL", error.localizedDescription); exit(1) }
     }
     app.run()
@@ -374,6 +380,45 @@ private final class ProbeWindow: NSWindow {
       guard f.reading == nil, abs(f.maximum - f.y) < 1, !f.visibleFrames.isEmpty,
         chat.draft == "周末" else { throw Issue("lost follow or draft after click") }
       print("PASS 168 precise wheel steps, 10 returns, Chinese composition, held anchor, click and follow")
+
+      // Outside the timed replay, jump a short distance so the selected
+      // source stays mounted. Removing the row would dismiss the pill itself.
+      move(f.maximum - 32)
+      guard let wrapper = f.superview as? FeedContainer, let control = f.boundReturnControl,
+        let row = f.visibleHost("a/t/live/0"), let text = find(SelectionView.self, in: row),
+        !text.string.isEmpty, window.makeFirstResponder(text)
+      else { throw Issue("missing selectable live reply") }
+      let range = NSRange(location: 0, length: 1)
+      text.setSelectedRange(range)
+      text.presentSelection()
+      guard wrapper.accessory.bubble != nil, f.reading != nil, f.returnToLatest(),
+        wrapper.accessory.bubble == nil, text.selectedRange() == range,
+        window.firstResponder === text, text.window === window, chat.draft == "周末",
+        f.reading == nil, abs(f.y - f.maximum) < 1
+      else { throw Issue("direct return lost selection or retained its old quote pill") }
+
+      move(f.maximum - 2400)
+      chat.event("item/agentMessage/delta", ["threadId": "demo", "turnId": "t",
+        "itemId": "live", "delta": "更多内容"], nil)
+      chat.flushText()
+      try await wait("deferred return indicator") {
+        f.deferredThrough == chat.revision && control.scroll === f && control.pending
+      }
+      // Replace the feed before dismantling its predecessor. The new feed
+      // has no deferred tail and won't emit a nil/non-nil transition.
+      let replacement = FeedScroll(chat, saved: nil)
+      replacement.isHidden = true
+      replacement.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .working,
+        jump: 0, footer: f.footer, follow: .constant(true), returnControl: control)) { _ in }
+      guard !f.returnToLatest(), f.reading != nil, !replacement.returnToLatest() else {
+        throw Issue("stale or hidden feed accepted direct return")
+      }
+      try await wait("replacement return indicator") { !control.pending }
+      f.detach()
+      guard control.scroll === replacement else { throw Issue("old feed detached new owner") }
+      replacement.detach()
+      guard control.scroll == nil else { throw Issue("detached feed retained its control") }
+      print("PASS direct return clears quote pill, preserves selection and draft, and rejects stale owners")
       return
     }
 

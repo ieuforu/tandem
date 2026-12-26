@@ -18,15 +18,17 @@ if [[ ${1:-} == --ca-study ]]; then
   # The first case varies across fresh runners. Keep every cold sample.
   case "${2:-}" in
     visible)
-      TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush &
+      TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush --sample &
       replay=$!
       # Sample only our isolated replay. Do not profile the app or the desktop.
-      /usr/bin/sample "$replay" 10 2 -mayDie -file "$d/return.sample" &
+      /usr/bin/sample "$replay" 5 2 -file "$d/return.sample" &
       sampler=$!
       wait "$replay"
-      if wait "$sampler" && [[ -s "$d/return.sample" ]]; then
+      if wait "$sampler" && grep -q "Thread_" "$d/return.sample"; then
         mkdir -p build
         cp "$d/return.sample" build/return.sample
+      else
+        echo "No stacks obtained by sample" >&2
       fi
       ;;
     plain)    TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush --no-emoji ;;
@@ -47,6 +49,7 @@ if [[ ${1:-} == --returns ]]; then
     echo "Return via button, probe phase $phase ms"
     "$d/test" "$d" --burst --jump --split --flush
   done
+  "$d/test" "$d" --wheel
   exit 0
 fi
 if (( $# )); then

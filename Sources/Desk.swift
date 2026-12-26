@@ -71,6 +71,7 @@ private struct RowHitArea: NSViewRepresentable {
 }
 private struct RecentRow: View, Equatable {
   let item: RecentEntry
+  let query: String
   let chat: Chat?
   let selected: Bool
   let pinned: Bool
@@ -80,7 +81,7 @@ private struct RecentRow: View, Equatable {
   let model: Model
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.item == rhs.item && lhs.chat === rhs.chat && lhs.selected == rhs.selected
+    lhs.query == rhs.query && lhs.item == rhs.item && lhs.chat === rhs.chat && lhs.selected == rhs.selected
       && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread
   }
   var engine: Engine { chat?.engine ?? .codex }
@@ -93,10 +94,28 @@ private struct RecentRow: View, Equatable {
     (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     store.choose(item, tab: chat)
   }
+  private func highlighted(_ source: String) -> Text {
+    var label = AttributedString(source)
+    if let match = label.range(of: query, options: .caseInsensitive, locale: .current) {
+      label[match].backgroundColor = Color.accentColor.opacity(0.19)
+      label[match].inlinePresentationIntent = .stronglyEmphasized
+    }
+    return Text(label)
+  }
   var body: some View {
     HStack(spacing: 2) {
-      Text(verbatim: item.title).font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      if query.isEmpty {
+        Text(verbatim: item.title).font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      } else {
+        VStack(alignment: .leading, spacing: 3) {
+          highlighted(item.title).font(.system(size: 14)).lineLimit(1)
+          if !item.cwd.isEmpty {
+            highlighted(item.cwd).lineLimit(1).truncationMode(.middle)
+              .font(.system(size: 11)).foregroundStyle(.secondary)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      }
       if hover && canManage {
         HStack(spacing: 0) {
           if engine == .codex {
@@ -128,7 +147,7 @@ private struct RecentRow: View, Equatable {
           Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
         }
       }.frame(width: 15)
-    }.padding(.horizontal, 9).frame(height: 32)
+    }.padding(.horizontal, 9).frame(height: query.isEmpty ? 32 : 48)
       .background(
         selected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(hover ? 0.045 : 0),
         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -243,7 +262,7 @@ private struct Recents: View {
   }
   func row(_ entry: RecentEntry, _ c: Chat?) -> some View {
     RecentRow(
-      item: entry, chat: c, selected: selected != nil && c?.id == selected,
+      item: entry, query: store.query, chat: c, selected: selected != nil && c?.id == selected,
       pinned: store.pins.contains(entry.id),
       unread: store.unread.contains(entry.id) || c.map { alerts[$0.id] != nil } == true,
       store: store, sessions: sessions, model: model
@@ -349,7 +368,11 @@ private struct Recents: View {
             label("置顶")
             ForEach(pinned) { r in row(r, opened[r.id]) }
           }
-          label(filter == "全部" ? "最近活跃" : filter)
+          if store.query.isEmpty {
+            label(filter == "全部" ? "最近活跃" : filter)
+          } else if !recents.isEmpty {
+            label("匹配的最近会话 · \(recents.count)")
+          }
           ForEach(recents) { r in row(r, opened[r.id]) }
           if recents.isEmpty && pinned.isEmpty && local.isEmpty {
             if store.loading {

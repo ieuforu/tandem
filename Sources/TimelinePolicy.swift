@@ -21,6 +21,38 @@ enum StreamViewport {
   }
 }
 
+// Lifting a finger finishes the touch phase before momentum begins. Keep
+// the jump in effect across that boundary, but never across a new gesture.
+struct ReturnMomentum {
+  enum Event { case direct, lifted, momentum, momentumEnded }
+  private var last: Double?
+  var active: Bool { last != nil }
+
+  mutating func jump(at now: Double) { last = now }
+  mutating func consume(_ event: Event, at now: Double) -> Bool {
+    // A nested scroll view or a window change can take the final event.
+    // Expire after a gap, not after a fixed duration of continuous inertia.
+    guard let previous = last, now - previous <= 0.25 else {
+      last = nil
+      return false
+    }
+    switch event {
+    case .direct:
+      last = nil
+      return false
+    case .lifted:
+      last = now
+      return false
+    case .momentum:
+      last = now
+      return true
+    case .momentumEnded:
+      last = nil
+      return true
+    }
+  }
+}
+
 // A projection is a snapshot of the latest model, not a list of deltas.
 // Reentrant requests of each kind can therefore be coalesced without dropping
 // any agent event. Views and prefetch indices are resolved at commit time.

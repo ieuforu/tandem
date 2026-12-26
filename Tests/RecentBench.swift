@@ -253,6 +253,26 @@ import SwiftUI
       }
     }
     print("PASS keyboard navigation")
+    guard let activeFeed = feed(host), activeFeed.chat === chats[1] else { exit(20) }
+    activeFeed.contentView.scroll(to: NSPoint(x: 0, y: activeFeed.maximum - 950))
+    activeFeed.reflectScrolledClipView(activeFeed.contentView)
+    draw()
+    try await Task.sleep(for: .milliseconds(100))
+    let draft = chats[1].draft
+    guard activeFeed.reading != nil else { exit(20) }
+    let arrow = "\u{F701}"
+    let latest = NSEvent.keyEvent(with: .keyDown, location: .zero,
+      modifierFlags: [.option, .command, .function, .numericPad],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+      context: nil, characters: arrow, charactersIgnoringModifiers: arrow, isARepeat: false,
+      keyCode: 125)!
+    let jumped = w.performKeyEquivalent(with: latest)
+    try await Task.sleep(for: .milliseconds(100))
+    draw()
+    guard jumped, activeFeed.reading == nil, abs(activeFeed.y - activeFeed.maximum) < 1,
+      model.chat === chats[1], chats[1].draft == draft, chats[0].draft.hasSuffix("中文输入")
+    else { print("return shortcut failed", jumped, activeFeed.maximum - activeFeed.y); exit(20) }
+    print("PASS return shortcut targets visible conversation, keeps drafts")
     try await click(218, 68)
     try snap("search")
     guard let field = w.firstResponder as? NSTextView, field.isFieldEditor else {

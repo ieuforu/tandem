@@ -2,15 +2,22 @@ import SwiftUI
 
 // Render the same Desk and native text views as the app, using synthetic data only.
 @main struct PreviewTest {
-  @MainActor static func main() async throws {
+  @MainActor static func main() {
     let app = NSApplication.shared
-    app.setActivationPolicy(.prohibited)
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in
+      do { try await run(); exit(0) }
+      catch { print("FAIL", error.localizedDescription); exit(1) }
+    }
+    app.run()
+  }
+  @MainActor static func run() async throws {
     let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     let model = Model()
     model.storage = root.appendingPathComponent("fixture.plist")
     let titles = ["整理本周的开发进展", "导出项目的更新记录", "检查同步逻辑", "配置新的工作区", "优化列表滚动", "整理快捷键"]
     let rows = titles.enumerated().map { i, title in
-      Session(id: "fixture-\(i)", title: title, cwd: root.appendingPathComponent("Tandem").path,
+      Session(id: "fixture-\(i)", title: title, cwd: i == 5 ? "/Demo/Projects/Notes" : "/Demo/Projects/Tandem",
         updated: Date().addingTimeInterval(-Double(i * i * 3600 + 60)))
     }
     model.snapshots[.codex] = Snapshot(info: "fixture", canList: true, sessions: rows)
@@ -20,9 +27,19 @@ import SwiftUI
     window.titleVisibility = .hidden
     window.titlebarSeparatorStyle = .none
     window.appearance = NSAppearance(named: .aqua)
-    let host = NSHostingView(rootView: Desk(model: model))
+    let store = RecentStore()
+    let host = NSHostingView(rootView: Desk(model: model, index: store))
     window.contentView = host
     window.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+    func wait(_ reason: String, until ready: () -> Bool) async throws {
+      for _ in 0..<200 {
+        host.layoutSubtreeIfNeeded()
+        if ready() { return }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      throw Issue("Preview timed out: " + reason)
+    }
     func capture(_ name: String) async throws {
       try await Task.sleep(for: .milliseconds(450))
       host.layoutSubtreeIfNeeded()
@@ -58,6 +75,7 @@ import SwiftUI
     ]
     model.register(chat)
     model.chat = chat
+    let progress = chat.lines
     try await capture("chat")
     window.appearance = NSAppearance(named: .darkAqua)
     try await capture("dark")
@@ -123,5 +141,74 @@ import SwiftUI
     print("Line number ink bands", runs, "in", width, "pixels")
     guard runs >= code.codeLineStarts.count else { throw Issue("missing line number glyphs") }
     print("PASS rendered line number glyphs")
+
+    func activeFeed(_ view: NSView) -> FeedScroll? {
+      guard !view.isHidden else { return nil }
+      if let f = view as? FeedScroll { return f }
+      for child in view.subviews { if let f = activeFeed(child) { return f } }
+      return nil
+    }
+    guard let feed = activeFeed(host), feed.chat === chat else { throw Issue("missing timeline") }
+    var history = [
+      Line(id: "first/q", kind: .user, text: "长对话里，怎样确认新回复没有打断阅读？"),
+      Line(id: "first/a", kind: .agent, text: """
+        ## 阅读位置检查
+        先向上翻几屏，记住正在读的那一行。即使有新的回复，**这一行也应该停在原处**。
+
+        | 操作 | 预期表现 |
+        | --- | --- |
+        | 继续阅读 | 正文保持原位 |
+        | 收到回复 | 底部提示有新内容 |
+        | 回到最新消息 | 显示完整回复 |
+        """),
+      Line(id: "second/q", kind: .user, text: "不用鼠标也能回到最新消息吗？"),
+      Line(id: "second/a", kind: .agent, text: "可以。按 **⌥⌘↓** 回到最新消息，再次向上滚动就能继续阅读历史。")
+    ]
+    for i in 1...30 {
+      history.append(Line(id: "p\(i)/q", kind: .user, text: "再检查一次滚动位置。"))
+      history.append(Line(id: "p\(i)/a", kind: .agent, text: "第 \(i) 次检查完成。"))
+    }
+    history.append(Line(id: "more/live", kind: .agent, text: "正在汇总本轮结果。"))
+    chat.activeTurn = "more"
+    chat.running = true
+    chat.lines = history
+    try await wait("long history") { feed.stamp == chat.revision && feed.maximum > 1500 }
+    feed.contentView.scroll(to: .zero)
+    feed.reflectScrolledClipView(feed.contentView)
+    try await wait("reading old messages") { feed.reading != nil && feed.y < 1 }
+    let before = feed.incrementalUpdates
+    let delta = "已核对滚动位置和新增回复。"
+    chat.event("item/agentMessage/delta", ["threadId": chat.sessionID, "turnId": "more",
+      "itemId": "live", "delta": delta], nil)
+    chat.flushText()
+    try await wait("deferred reply") { feed.deferredThrough == chat.revision }
+    try await capture("reading")
+    guard feed.deferredThrough == chat.revision, feed.reading != nil, feed.y < 1,
+      chat.lines.last?.text.hasSuffix(delta) == true else { throw Issue("lost deferred reply or anchor") }
+    guard feed.returnToLatest() else { throw Issue("missing return control") }
+    try await wait("return to latest") {
+      feed.reading == nil && feed.deferredThrough == nil && feed.stamp == chat.revision
+    }
+    guard feed.incrementalUpdates == before + 1 else { throw Issue("expected one catch-up") }
+    print("PASS deferred reply preserved the reading position and caught up once")
+
+    chat.running = false
+    chat.activeTurn = ""
+    chat.lines = progress
+    try await wait("restored conversation") { feed.stamp == chat.revision }
+    // Exercise the actual search shortcut and field editor, including the
+    // production matching, highlight and result-count views.
+    let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40)!
+    guard window.performKeyEquivalent(with: key) else { throw Issue("search shortcut unavailable") }
+    try await wait("search field") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+    guard let field = window.firstResponder as? NSTextView else { throw Issue("missing search field") }
+    field.insertText("整理", replacementRange: NSRange(location: 0, length: field.string.utf16.count))
+    try await wait("search query") { store.query == "整理" }
+    let matches = store.rows.filter { $0.title.localizedCaseInsensitiveContains(store.query) }
+    guard matches.map(\.id) == ["fixture-0", "fixture-5"] else { throw Issue("unexpected search results") }
+    try await capture("search")
+    print("PASS native search for 整理 with two matching sessions")
   }
 }

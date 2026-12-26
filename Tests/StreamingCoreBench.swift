@@ -16,6 +16,7 @@ import Foundation
     // Returning after a long scroll can deliver thousands of complete
     // source lines in one append. Include the fence scan, not only its tail.
     let code = "```swift\n" + String(repeating: "let x = a * b\n", count: 9000)
+    print("Swift splitter only, 9000 source lines, no UI or text layout")
     measure("fence catch-up", "", [code], repeats: 100)
     // The renderer looks for a closing marker on every live update. Exercise
     // that work separately from the incremental timeline splitter above.

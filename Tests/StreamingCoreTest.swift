@@ -62,6 +62,21 @@ import Foundation
     precondition(!StreamViewport.shouldDefer(distanceBelow: 999, following: true, deferred: true))
     print("PASS revision barriers and viewport thresholds")
 
+    var momentum = ReturnMomentum()
+    precondition(!momentum.consume(.momentum, at: 0))
+    momentum.jump(at: 1)
+    precondition(!momentum.consume(.lifted, at: 1.01))
+    for i in 1...60 {
+      precondition(momentum.consume(.momentum, at: 1.01 + Double(i) / 60))
+    }
+    precondition(momentum.consume(.momentumEnded, at: 2.02) && !momentum.active)
+    momentum.jump(at: 3)
+    precondition(!momentum.consume(.direct, at: 3.01))
+    precondition(!momentum.consume(.momentum, at: 3.02))
+    momentum.jump(at: 4)
+    precondition(!momentum.consume(.momentum, at: 5) && !momentum.active)
+    print("PASS return across finger lift, continuous inertia, new input and missing end")
+
     #if TANDEM_RUST
       checkWire()
     #endif

@@ -9,7 +9,8 @@ swiftc -whole-module-optimization -swift-version 6 \
   Sources/{Features,Chat,Bridge,RPC,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Transcript,Workspace,Sessions,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   Tests/PreviewTest.swift -o "$d/test"
 status=0
-"$d/test" "$d/shots" -Tandem.showCodeNumbers YES || status=$?
+"$d/test" "$d/shots" -Tandem.showCodeNumbers YES \
+  -Tandem.recents.visibility 0 -Tandem.recents.width 290 || status=$?
 mkdir -p build/previews
-cp "$d/shots/"{home,chat,dark,compact,code}.png build/previews/
+cp "$d/shots/"{home,chat,dark,compact,code,reading,search}.png build/previews/
 exit "$status"
