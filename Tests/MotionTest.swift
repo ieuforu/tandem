@@ -346,7 +346,7 @@ private final class ProbeWindow: NSWindow {
           event.scrollingDeltaY == CGFloat(delta) else { throw Issue("invalid wheel event") }
         let start = now()
         f.scrollWheel(with: event)
-        if i == 0 { print("wheel after event", f.maximum - f.y, "phase", event.phase.rawValue) }
+        let afterEvent = f.maximum - f.y
         display()
         synchronous.append(ms(now(), start))
         // A hosted window can defer its clip bounds change to the next
@@ -357,6 +357,9 @@ private final class ProbeWindow: NSWindow {
           display()
         }
         delivery.append(ms(now(), start))
+        if i < 2 || abs(f.maximum - f.y - distance) >= 1 {
+          print("wheel step", i, "phase", event.phase.rawValue, "offset", afterEvent, f.maximum - f.y)
+        }
         try checkOffset(distance)
         // FeedScroll reports bottom changes asynchronously. Time the next
         // synchronous layout separately from time spent waiting in the queue.
@@ -378,11 +381,13 @@ private final class ProbeWindow: NSWindow {
       report("wheel steady event + layout + display", Array(synchronous.dropFirst()))
       report("wheel steady next layout + display", Array(next.dropFirst()))
       func append(_ text: String) async throws {
-        let height = f.maximum
+        let height = f.visibleFrames["a/t/live/0"]?.height ?? 0
         chat.event("item/agentMessage/delta", ["threadId": "demo", "turnId": "t",
           "itemId": "live", "delta": text], nil)
         chat.flushText()
-        try await wait("wheel delta layout") { f.stamp == chat.revision && f.maximum > height + 10 }
+        try await wait("wheel delta layout") {
+          f.stamp == chat.revision && (f.visibleFrames["a/t/live/0"]?.height ?? 0) > height + 10
+        }
       }
       guard let anchor = f.reading else { throw Issue("wheel did not leave bottom") }
       try await append("\n\n向上阅读时继续输出。")
@@ -729,13 +734,15 @@ private final class ProbeWindow: NSWindow {
         .offsetBy(dx: origin.x, dy: origin.y)
       let viewport = f.contentView.bounds
       let inFeed = text.convert(rect, to: f.contentView)
+      print("return text frame", text.frame, "bounds", text.bounds, "visible", text.visibleRect,
+        "origin", origin, "glyph", rect, "in feed", inFeed, "limit", viewport.maxY - f.footer,
+        "parent", text.superview?.frame as Any, "through commit ms", ms(returned, toBottom))
       guard !rect.isEmpty, text.visibleRect.intersects(rect),
         inFeed.maxY <= viewport.maxY - f.footer + 1 else {
         throw Issue("last glyph not visible above composer")
       }
       print("tail visible", text.string.utf8.count, "prepared", text.usedPreparedStorage, "clicked", click)
       if text.usedPreparedStorage {
-        print("return text bounds", text.bounds, "visible", text.visibleRect, "glyph", rect)
         let draw = text.firstDrawMS.map { String(format: "%.3f", $0) } ?? "not observed"
         print("return paragraph UTF16 prepared", text.preparedLength, "final", expected.utf16.count,
           "handoff ms", text.handoffMS, "measure total ms", text.measuredMS, "first draw ms", draw)

@@ -98,6 +98,9 @@ private struct CommentPill: View {
   }
   override var textContainerOrigin: NSPoint {
     var origin = super.textContainerOrigin
+    // The backing view begins inside a much taller document. TextKit
+    // converts document glyph positions into this view's local space.
+    if superview is ParagraphViewport { origin.y = bounds.minY - frame.minY }
     origin.x += codeGutter
     return origin
   }
@@ -476,8 +479,8 @@ private extension NSAttributedString {
 
 // Preserve a single text storage, layout manager and selection across a tall
 // reply, without asking CA to allocate a backing surface for the full height.
-// Keep view and document coordinates identical by translating frame and bounds
-// together. AppKit still handles selection, hit testing and accessibility.
+// Offset the native text container by the start of the backing view.
+// AppKit still handles selection, hit testing and accessibility.
 private final class ParagraphViewport: NSView {
   let text: SelectionView
   private weak var clip: NSClipView?
@@ -486,6 +489,7 @@ private final class ParagraphViewport: NSView {
   init(_ text: SelectionView) {
     self.text = text
     super.init(frame: .zero)
+    clipsToBounds = true
     text.wantsLayer = true
     addSubview(text)
   }
@@ -495,10 +499,16 @@ private final class ParagraphViewport: NSView {
     super.viewDidMoveToWindow()
     NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: clip)
     clip = window == nil ? nil : enclosingScrollView?.contentView
+    needsLayout = true
     if let clip {
+      clip.postsBoundsChangedNotifications = true
       NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
         name: NSView.boundsDidChangeNotification, object: clip)
     }
+  }
+  override func viewDidUnhide() {
+    super.viewDidUnhide()
+    needsLayout = true
   }
   @objc private func scrolled(_ note: Notification) { updateRegion() }
   override func layout() {
@@ -511,7 +521,8 @@ private final class ParagraphViewport: NSView {
   }
 
   private func updateRegion() {
-    guard bounds.width > 0, bounds.height > 0 else { return }
+    guard window != nil, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0,
+      clip == nil || (clip?.bounds.height ?? 0) > 0 else { return }
     var region = bounds
     if let clip, bounds.height > clip.bounds.height + 512, clip.bounds.height > 0 {
       let visible = convert(clip.bounds, from: clip).intersection(bounds)
@@ -519,12 +530,14 @@ private final class ParagraphViewport: NSView {
       // Extra ink above and below the viewport avoids redrawing the whole
       // visible area on every wheel event. Snap to integral point boundaries.
       let height = min(bounds.height, ceil(clip.bounds.height) + 512)
-      let top = min(bounds.height - height, max(0, floor((visible.minY - 128) / 256) * 256))
+      // Allow the clipped bottom margin to overshoot a growing document,
+      // so following the tail doesn't resize the backing on each new line.
+      let top = max(0, floor((visible.minY - 128) / 256) * 256)
       region = NSRect(x: 0, y: top, width: bounds.width, height: height)
     }
-    guard text.frame != region || text.bounds != region else { return }
+    guard text.frame != region else { return }
     text.frame = region
-    text.bounds = region
+    text.invalidateTextContainerOrigin()
     text.needsDisplay = true
   }
 }

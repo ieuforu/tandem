@@ -31,14 +31,18 @@ if [[ ${1:-} == --ca-study ]]; then
         echo "No stacks obtained by sample" >&2
       fi
       ;;
-    plain)    TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush --no-emoji ;;
+    plain)
+      status=0
+      TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush --no-emoji || status=$?
+      TANDEM_LIVE_MOTION=0 "$d/test" "$d" --wheel
+      if (( status )); then exit "$status"; fi
+      ;;
     natural)  TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split ;;
     *) echo "Choose visible, plain or natural" >&2; exit 2 ;;
   esac
   TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush
   TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush
   TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --jump
-  if [[ $2 == plain ]]; then TANDEM_LIVE_MOTION=0 "$d/test" "$d" --wheel; fi
   exit 0
 fi
 if [[ ${1:-} == --returns ]]; then
