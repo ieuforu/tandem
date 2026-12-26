@@ -31,14 +31,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Install isolated Codex CLI for fixture tests
+        id: cli
         run: |
           npm install -g --prefix "$HOME/.local" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0
           ln -sf "$(command -v node)" "$HOME/.local/bin/node"
           "$HOME/.local/bin/codex" --version
       - name: Check search, focus, hot switching and drafts
+        id: recents
         run: bash Tests/recents.sh
       - name: Save synthetic interaction screenshots on failure
-        if: failure()
+        if: failure() && steps.recents.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: recents-diagnostics
@@ -50,7 +52,7 @@ jobs:
         if: ${{ !cancelled() }}
       - name: Check history recovery and simulated timeline
         run: bash Tests/performance.sh
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
       - name: Check display link fallback, tool updates and pagination
         run: |
           bash Tests/frame-clock.sh

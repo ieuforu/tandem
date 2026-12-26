@@ -11,7 +11,7 @@ final class MessageView: NSTextView {
   // to the editor so it can't change a hidden conversation's draft.
   private lazy var edits: UndoManager = {
     let manager = UndoManager()
-    for name in [UndoManager.didUndoChangeNotification, UndoManager.didRedoChangeNotification] {
+    for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
       NotificationCenter.default.addObserver(self, selector: #selector(historyChanged(_:)),
         name: name, object: manager)
     }
