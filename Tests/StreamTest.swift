@@ -2,6 +2,8 @@ import SwiftUI
 
 // Measures synchronous event ingestion through FeedScroll.update, not display FPS.
 @main struct StreamTest {
+  private static let functional = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"] == "functional"
+
   static func checkDeferral() {
     var deferred = false
     func step(_ distance: Double, following: Bool = false, expect: Bool) {
@@ -26,8 +28,10 @@ import SwiftUI
   }
 
   @MainActor static func checkPartialHandoff() async throws {
-    let text = "正在回复。" + (0..<1600).map { "继续\($0)🙂 " }.joined()
+    // Even the short fixture must cross ParagraphBuffer.minimum.
+    let text = "正在回复。" + (0..<(functional ? 384 : 1600)).map { "继续\($0)🙂 " }.joined()
     let prefix = String(text.dropLast(100))
+    precondition(prefix.utf8.count >= ParagraphBuffer.minimum)
     func prepared() async throws -> ParagraphBuffer {
       let buffer = ParagraphBuffer(item: "t/live", width: 800)
       buffer.prepare(prefix)
@@ -71,7 +75,10 @@ import SwiftUI
     func add(_ kind: Line.Kind, _ text: String, _ id: String) {
       chat.lines.append(Line(id: id, kind: kind, text: text))
     }
-    for i in 0..<1000 {
+    // Keep enough measured history to evict six screens on the return test.
+    let rounds = functional ? 40 : 1000
+    let updates = functional ? 32 : 120
+    for i in 0..<rounds {
       add(.user, "测试对话 \(i)", "user\(i)")
       add(.tool, "abc", "tool\(i)")
       add(
@@ -115,7 +122,14 @@ import SwiftUI
         [0.5, 0.95, 0.99, 1].map { String(format: "%.2f", t[Int(ceil($0 * Double(t.count))) - 1]) },
         ">8,16", t.filter { $0 > 8.34 }.count, t.filter { $0 > 16.67 }.count)
     }
-    try await Task.sleep(for: .milliseconds(1400))
+    if functional {
+      for _ in 0..<70 {
+        if let feed = active(host), feed.stamp == chat.revision, !feed.visibleIDs.isEmpty { break }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+    } else {
+      try await Task.sleep(for: .milliseconds(1400))
+    }
     let f = active(host)!
     let timeline = Timeline(chat: chat, pending: nil, arriving: nil, phase: .working,
       jump: 0, footer: f.footer, follow: .constant(true))
@@ -142,22 +156,22 @@ import SwiftUI
       let mark = f.reading
       if !pinned { precondition(mark != nil) }
       var times = [Double]()
-      for i in 0..<120 {
+      for i in 0..<updates {
         let part = i % 10 == 0 ? "\n\n**进度**\n\n" : "继续测试文字 "
         expected += part
-        let start = now()
+        let start = functional ? nil : now()
         append(part)
         update()
-        times.append(now() - start)
+        if let start { times.append(now() - start) }
         if i % 10 == 0 { await Task.yield() }
         precondition(chat.lines.last?.text == expected)
         if let mark, !pinned {
           precondition(f.reading?.id == mark.id && abs((f.reading?.offset ?? 0) - mark.offset) < 1)
         }
       }
-      report(pinned ? "tail" : "reading", times)
+      if !functional { report(pinned ? "tail" : "reading", times) }
       if !pinned {
-        precondition(f.deferredThrough == chat.revision && f.incrementalUpdates - initial == 120)
+        precondition(f.deferredThrough == chat.revision && f.incrementalUpdates - initial == updates)
         precondition(f.renderedText(for: "t/live") == shown)
         print("reading layout passes including speculative work", f.layoutPasses - passes)
         let index = f.incrementalUpdates
@@ -168,8 +182,8 @@ import SwiftUI
       }
 
     }
-    precondition(f.incrementalUpdates - initial == 121)
-    print("PASS 120 visible patches, 120 deferred updates, one catch-up")
+    precondition(f.incrementalUpdates - initial == updates + 1)
+    print("PASS \(updates) visible patches, \(updates) deferred updates, one catch-up")
     precondition(f.renderedText(for: "t/live") == expected)
     let count = f.incrementalUpdates
     append("A")
@@ -314,6 +328,6 @@ import SwiftUI
     precondition(f.reading?.id == mark.id && abs((f.reading?.offset ?? 0) - mark.offset) < 1)
     precondition(visibleTable(in: f)?.tabularRows == 3)
     print("PASS table finalization preserves the reading anchor")
-    print("PASS 3001 lines, 240 flushes, coalescing, invalidation, Markdown")
+    print("PASS \(rounds * 3 + 1) lines, \(updates * 2) flushes, coalescing, invalidation, Markdown")
   }
 }

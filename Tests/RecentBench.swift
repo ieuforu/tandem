@@ -11,6 +11,9 @@ import SwiftUI
   }
   @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+    let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
+    let functional = suite == "functional"
+    let performance = suite == "performance"
     let model = Model()
     model.storage = dir.appendingPathComponent("test.plist")
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
@@ -94,7 +97,8 @@ import SwiftUI
     var overlaps = 0
     let begin = now()
     let cpu = clock()
-    for k in 0..<102 {
+    // Both paths finish on chats[0] before the eviction and anchor checks.
+    for k in 0..<(functional ? 6 : 102) {
       let c = chats[(k + 1) % 3]
       let t = now()
       model.focus(c)
@@ -115,12 +119,14 @@ import SwiftUI
       }
       try await Task.sleep(for: .milliseconds(14))
     }
-    var mem = rusage()
-    getrusage(RUSAGE_SELF, &mem)
-    print(
-      "hot", times.sorted()[49], times.sorted()[94], times.sorted()[98], "ms; wall ms",
-      now() - begin, "cpu ms", Double(clock() - cpu) / 1000, "peak MiB", mem.ru_maxrss / 1_048_576,
-      "blank", misses, "wrong", crossed, "overlap", overlaps)
+    if !functional {
+      var mem = rusage()
+      getrusage(RUSAGE_SELF, &mem)
+      print(
+        "hot", times.sorted()[49], times.sorted()[94], times.sorted()[98], "ms; wall ms",
+        now() - begin, "cpu ms", Double(clock() - cpu) / 1000, "peak MiB", mem.ru_maxrss / 1_048_576,
+        "blank", misses, "wrong", crossed, "overlap", overlaps)
+    }
     let f = feed(host)!
     f.contentView.scroll(to: NSPoint(x: 0, y: f.maximum - 940))
     f.reflectScrolledClipView(f.contentView)
@@ -164,6 +170,29 @@ import SwiftUI
       }
       try await Task.sleep(for: .milliseconds(22))
       draw()
+    }
+    @MainActor func checkClicks(_ count: Int) async throws {
+      for i in 0..<count {
+        let k = (i + 1) % 3
+        try await click(85, 174 + CGFloat(k * 33))
+        if model.chat !== chats[k] || feed(host)?.chat !== chats[k]
+          || feed(host)?.visibleIDs.isEmpty != false
+        {
+          print("click failed", i, model.chat?.sessionID ?? "nil")
+          try snap("fail")
+          exit(7)
+        }
+      }
+      print("PASS", count, "clicks")
+    }
+    if performance {
+      // Let the restored sidebar settle without running the input/UI fixtures.
+      try await Task.sleep(for: .milliseconds(100))
+      draw()
+      try await checkClicks(100)
+      w.orderOut(nil)
+      if misses + crossed + overlaps > 0 { exit(3) }
+      return
     }
     func input(_ v: NSView) -> MessageView? {
       if v.isHidden { return nil }
@@ -213,18 +242,8 @@ import SwiftUI
       try snap(collapsed ? "collapsed" : "expanded")
     }
     print("PASS sidebar header collapse and glass expansion")
-    for i in 0..<100 {
-      let k = (i + 1) % 3
-      try await click(85, 174 + CGFloat(k * 33))
-      if model.chat !== chats[k] || feed(host)?.chat !== chats[k]
-        || feed(host)?.visibleIDs.isEmpty != false
-      {
-        print("click failed", i, model.chat?.sessionID ?? "nil")
-        try snap("fail")
-        exit(7)
-      }
-    }
-    print("PASS 100 clicks")
+    // Both counts leave chats[1] active for the following UI checks.
+    try await checkClicks(functional ? 4 : 100)
     for x in [231, 267] {
       try await click(CGFloat(x), 16)
       precondition(model.chat === chats[1])

@@ -1,8 +1,14 @@
 import SwiftUI
 
 @main @MainActor struct PrependTest {
+  private static let functional = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"] == "functional"
   static func main() async throws {
     NSApplication.shared.setActivationPolicy(.prohibited)
+    if functional {
+      // Exercise each projection once, including the cursor change on the last page.
+      for fast in [false, true] { _ = try await exercise(incremental: fast) }
+      return
+    }
     // Alternate the order so neither implementation always runs cold.
     var results = [false: [Double](), true: [Double]()]
     for fast in [false, true, true, false, false, true] {
@@ -45,7 +51,9 @@ import SwiftUI
   static func exercise(incremental: Bool) async throws -> [Double] {
     let root = CommandLine.arguments[1]
     let chat = Chat(.codex, Session(id: "demo", title: "demo", cwd: root), root)
-    chat.accept(page(0..<250, next: "start"))
+    let turns = functional ? 20 : 250
+    let pages = functional ? 2 : 5
+    chat.accept(page(0..<turns, next: "start"))
     let host = FeedContainer(frame: NSRect(x: 0, y: 0, width: 840, height: 680))
     let feed = FeedScroll(chat, saved: nil)
     host.install(feed)
@@ -92,13 +100,13 @@ import SwiftUI
     // Time only the mutation, synchronous projection, layout and display calls.
     // The fresh full projection for correctness runs outside the timer.
     var samples = [Double]()
-    for i in 1...5 {
+    for i in 1...pages {
       let start = -5 * i
-      let added = page(start..<(start + 5), next: i == 5 ? "" : "p\(i)")
+      let added = page(start..<(start + 5), next: i == pages ? "" : "p\(i)")
       chat.loadingOlder = true
       commit()
       checkViewport()
-      let t = CACurrentMediaTime()
+      let t = functional ? nil : CACurrentMediaTime()
       if incremental {
         chat.prepend(added)
       } else {
@@ -110,9 +118,9 @@ import SwiftUI
       }
       chat.loadingOlder = false
       commit()
-      samples.append((CACurrentMediaTime() - t) * 1000)
+      if let t { samples.append((CACurrentMediaTime() - t) * 1000) }
       checkViewport()
-      precondition(chat.lines.count == 1000 + 20 * i && chat.earlier == added.next)
+      precondition(chat.lines.count == turns * 4 + 20 * i && chat.earlier == added.next)
       precondition(chat.lines.first?.id == "t\(start)/q" && chat.durations["t\(start)"] == 3)
       verify(incremental ? i : 0)
       try await Task.sleep(for: .milliseconds(100))
@@ -124,29 +132,34 @@ import SwiftUI
     commit()
     precondition(feed.reading == nil && abs(feed.maximum - feed.y) <= 0.5)
     precondition(feed.visibleIDs.contains("a/end/live/0"))
-    print(incremental ? "prepend" : "full", "5 x 20 rows, median/max ms", samples.sorted()[2],
-      samples.max()!, "max drift pt", drift, "PASS projection, viewport, bottom follow")
+    if functional {
+      print("PASS", incremental ? "prepend" : "full", "projection, viewport, bottom follow")
+    } else {
+      print(incremental ? "prepend" : "full", "5 x 20 rows, median/max ms", samples.sorted()[2],
+        samples.max()!, "max drift pt", drift, "PASS projection, viewport, bottom follow")
+    }
     guard incremental else { return samples }
 
     // A partial first turn can change the association between a question and its answer.
     chat.lines.removeFirst()
     chat.earlier = "older"
     commit()
-    chat.prepend(page(-26 ..< -25, next: "older2"))
+    let prior = -5 * pages - 1
+    chat.prepend(page(prior..<(prior + 1), next: "older2"))
     commit()
-    verify(5)
+    verify(pages)
     // Replayed items are dropped; unseen items in a shared turn require regrouping.
-    var overlap = page(-26 ..< -25, next: "older3")
-    overlap.lines.insert(Line(id: "t-26/new", kind: .user, text: "补充"), at: 0)
+    var overlap = page(prior..<(prior + 1), next: "older3")
+    overlap.lines.insert(Line(id: "t\(prior)/new", kind: .user, text: "补充"), at: 0)
     let count = chat.lines.count
     chat.prepend(overlap)
     commit()
-    verify(5)
-    precondition(chat.lines.count == count + 1 && chat.lines.first?.id == "t-26/new")
+    verify(pages)
+    precondition(chat.lines.count == count + 1 && chat.lines.first?.id == "t\(prior)/new")
     chat.lines[chat.lines.count - 1].text = "并发修正"
-    chat.prepend(page(-27 ..< -26, next: ""))
+    chat.prepend(page((prior - 1)..<prior, next: ""))
     commit()
-    verify(5)
+    verify(pages)
     precondition(feed.renderedText(for: "end/live") == "并发修正")
     print("PASS fallback for partial first turn, shared turn, duplicate IDs and intervening edit")
 
@@ -159,7 +172,7 @@ import SwiftUI
       ["type": "agentMessage", "id": "caption", "text": "示例"] as JSON,
     ]]]))
     commit()
-    verify(6)
+    verify(pages + 1)
     return samples
   }
 }

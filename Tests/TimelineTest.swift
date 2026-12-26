@@ -3,6 +3,8 @@ import SwiftUI
 @main struct TimelineTest {
   @MainActor static func main() async throws {
     _ = NSApplication.shared
+    let functional = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"] == "functional"
+    let rounds = functional ? 16 : 80
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     let m = Model()
     m.storage = dir.appendingPathComponent("test.plist")
@@ -10,7 +12,7 @@ import SwiftUI
       let c = Chat(.agy, Session(id: name, title: name, cwd: "/tmp"), "/tmp")
       c.ready = true
       c.opened = true
-      for i in 0..<80 {
+      for i in 0..<rounds {
         c.lines.append(Line(kind: .user, text: "\(name) · 测试对话  \(i)"))
         c.lines.append(Line(kind: .tool, text: "abc", label: "工具"))
         c.lines.append(
@@ -61,20 +63,22 @@ import SwiftUI
       return data
     }
     try await Task.sleep(for: .milliseconds(400))
-    try capture("cold")
+    if !functional { try capture("cold") }
     var samples = [Double]()
-    for k in 0..<12 {
-      let start = DispatchTime.now().uptimeNanoseconds
+    for k in 0..<(functional ? 4 : 12) {
+      let start = functional ? nil : DispatchTime.now().uptimeNanoseconds
       m.focus(k % 2 == 0 ? a : b)
       host.layoutSubtreeIfNeeded()
       host.displayIfNeeded()
-      samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+      if let start { samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6) }
       try await Task.sleep(for: .milliseconds(100))
-      if k == 1 { try capture("second") }
+      if !functional && k == 1 { try capture("second") }
     }
-    let warm = samples.dropFirst(2).sorted()
-    print("Switch ms", samples, "median", (warm[4] + warm[5]) / 2)
-    try capture("last")
+    if !functional {
+      let warm = samples.dropFirst(2).sorted()
+      print("Switch ms", samples, "median", (warm[4] + warm[5]) / 2)
+      try capture("last")
+    }
     #if !BASELINE
       @MainActor func active(_ view: NSView) -> FeedScroll? {
         if view.isHidden { return nil }
@@ -135,7 +139,7 @@ import SwiftUI
       // Select a real identifier in the last visible code block. Quoting must
       // append to this tab's draft without sending or leaking to another tab.
       @MainActor func lastCode(_ view: NSView) -> SelectionView? {
-        if let view = view as? SelectionView, view.isCode, view.string.contains("let value = 79") {
+        if let view = view as? SelectionView, view.isCode, view.string.contains("let value = \(rounds - 1)") {
           return view
         }
         for child in view.subviews { if let match = lastCode(child) { return match } }
@@ -172,23 +176,25 @@ import SwiftUI
       }
       print("start", feed.y, feed.maximum, feed.visibleIDs.count)
       var frames = [Double]()
-      for i in 0..<60 {
-        let start = DispatchTime.now().uptimeNanoseconds
+      for i in 0..<(functional ? 8 : 60) {
+        let start = functional ? nil : DispatchTime.now().uptimeNanoseconds
         move(feed, feed.y - (i % 3 == 2 ? 360 : 110))
-        frames.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+        if let start { frames.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6) }
         try await Task.sleep(for: .milliseconds(18))
         if i == 15 { try capture("scroll") }
       }
-      print(
-        "60 scroll checks", frames.sorted()[30], frames.sorted()[56], frames.max()!, feed.y,
-        feed.maximum)
-      try capture("up")
+      if !functional {
+        print(
+          "60 scroll checks", frames.sorted()[30], frames.sorted()[56], frames.max()!, feed.y,
+          feed.maximum)
+        try capture("up")
+      }
       guard let bookmark = feed.reading else { exit(11) }
       m.focus(a)
       try await Task.sleep(for: .milliseconds(150))
       _ = getFeed(a)
       let stamp = feed.stamp
-      for i in 1...18 {
+      for i in 1...(functional ? 3 : 18) {
         b.lines.append(Line(kind: .agent, text: "切换期间后台生成的内容 " + String(i)))
         try await Task.sleep(for: .milliseconds(20))
         precondition(feed.stamp == stamp, "background transcript rendered")
@@ -208,13 +214,13 @@ import SwiftUI
       guard restored.reading?.id == bookmark.id,
         abs((restored.reading?.offset ?? 10000) - bookmark.offset) < 2
       else { exit(12) }
-      try capture("restored")
+      if !functional { try capture("restored") }
       let pt = restored.convert(
         NSPoint(x: restored.bounds.midX, y: restored.bounds.maxY - restored.footer - 24), to: nil)
       click(pt)
       try await Task.sleep(for: .milliseconds(480))
       print("jump", restored.y, restored.maximum)
-      try capture("jump")
+      if !functional { try capture("jump") }
       if restored.reading != nil { exit(13) }
       m.focus(cold)
       try await Task.sleep(for: .milliseconds(80))
@@ -239,8 +245,12 @@ import SwiftUI
         line.append(10)
         try pipe.fileHandleForWriting.write(contentsOf: line)
       }
-      for i in 0..<50 {
-        try send("第 \(i) 行 **流式输出**，检查换行与滚动\n\n")
+      // Preserve all 50 paragraphs so the tail stays outside the viewport
+      // during composition, but send them in fewer events for correctness.
+      let batch = functional ? 5 : 1
+      for start in stride(from: 0, to: 50, by: batch) {
+        let text = (start..<(start + batch)).map { "第 \($0) 行 **流式输出**，检查换行与滚动\n\n" }.joined()
+        try send(text)
         try await Task.sleep(for: .milliseconds(20))
         precondition(!f.visibleIDs.isEmpty)
       }
@@ -256,7 +266,7 @@ import SwiftUI
         exit(24)
       }
       precondition(f.incrementalUpdates > 0)
-      try capture("streaming")
+      if !functional { try capture("streaming") }
       print("PASS live stream followed to bottom before completion", f.stamp)
       // Exercise production scheduling and SwiftUI observation without a
       // manual flush or explicit feed update during Chinese text composition.
@@ -267,8 +277,9 @@ import SwiftUI
       editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
         replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
       let patches = f.incrementalUpdates
-      let expectedText = cold.lines.last!.text + String(repeating: "继续🙂", count: 36)
-      for _ in 0..<36 {
+      let composing = functional ? 8 : 36
+      let expectedText = cold.lines.last!.text + String(repeating: "继续🙂", count: composing)
+      for _ in 0..<composing {
         try send("继续🙂")
         try await Task.sleep(for: .milliseconds(8))
         precondition(f.reading?.id == reading.id && abs((f.reading?.offset ?? -100) - reading.offset) < 1)
@@ -280,28 +291,28 @@ import SwiftUI
       precondition(cold.lines.last?.text == expectedText && f.deferredThrough == cold.revision)
       precondition(editor.hasMarkedText() && editor.string.hasSuffix("周末"))
       precondition(f.incrementalUpdates == patches)
-      try capture("reading")
+      if !functional { try capture("reading") }
       move(f, f.maximum)
       precondition(f.stamp == cold.revision && f.incrementalUpdates == patches + 1)
       precondition(editor.hasMarkedText() && abs(f.maximum - f.y) < 2)
       editor.unmarkText()
       editor.didChangeText()
       #if TANDEM_RUST
-        precondition(accelerated == 86)
-        print("PASS 86 Rust deltas through the production reader and AppKit timeline")
+        precondition(accelerated == 50 / batch + composing)
+        print("PASS \(accelerated) Rust deltas through the production reader and AppKit timeline")
       #endif
       print("PASS real event queue, deferred while reading, single catch-up, marked Chinese input")
       cold.finish()
       try await Task.sleep(for: .milliseconds(300))
       print("after stream", f.y, f.maximum)
-      try capture("stream")
+      if !functional { try capture("stream") }
       guard abs(f.maximum - f.y) < 2 else { exit(14) }
       cold.running = true
       cold.activeTurn = "fixture-turn"
       try pipe.fileHandleForWriting.close()
       try await Task.sleep(for: .milliseconds(200))
       precondition(cold.link == .reconnecting(1) && ReplyState.current(cold) == .unknown)
-      try capture("reconnecting")
+      if !functional { try capture("reconnecting") }
       cold.close()
       // Exercise an actual tool disclosure, reflow after a width change and LRU eviction.
       m.focus(a)
@@ -316,7 +327,7 @@ import SwiftUI
       if let tool {
         click(tool.convert(NSPoint(x: 30, y: tool.bounds.midY), to: nil))
         try await Task.sleep(for: .milliseconds(260))
-        try capture("tool")
+        if !functional { try capture("tool") }
         print("tool expansion", beforeHeight, af.maximum)
         if af.maximum <= beforeHeight { exit(15) }
       } else {
@@ -341,7 +352,7 @@ import SwiftUI
       try await Task.sleep(for: .milliseconds(300))
       let slim = getFeed(a)
       print("resize", slim.reading as Any)
-      try capture("slim")
+      if !functional { try capture("slim") }
       guard slim.reading?.id == oldMark.id else { exit(18) }
       let image = NSBitmapImageRep(
         bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 768, bitsPerSample: 8,
@@ -352,15 +363,20 @@ import SwiftUI
       precondition(
         thumbnail != nil && thumbnail === ThumbnailStore.lookup("fixture")
           && thumbnail!.size.width <= 560)
-      let code = (0..<300).map { "let x\($0) = 100 // comment" }.joined(separator: "\n")
-      let t = DispatchTime.now().uptimeNanoseconds
-      let body = RichReply.highlight(code)
-      let next = DispatchTime.now().uptimeNanoseconds
-      var check = 0
-      for _ in 0..<100 { check += RichReply.highlight(code).runs.count }
-      let done = DispatchTime.now().uptimeNanoseconds
-      precondition(check == body.runs.count * 100)
-      print("300 lines cold ms", Double(next - t) / 1e6, "warm mean ms", Double(done - next) / 1e8)
+      let code = (0..<(functional ? 12 : 300)).map { "let x\($0) = 100 // comment" }.joined(separator: "\n")
+      if functional {
+        let body = RichReply.highlight(code)
+        precondition(!body.runs.isEmpty && RichReply.highlight(code) == body)
+      } else {
+        let t = DispatchTime.now().uptimeNanoseconds
+        let body = RichReply.highlight(code)
+        let next = DispatchTime.now().uptimeNanoseconds
+        var check = 0
+        for _ in 0..<100 { check += RichReply.highlight(code).runs.count }
+        let done = DispatchTime.now().uptimeNanoseconds
+        precondition(check == body.runs.count * 100)
+        print("300 lines cold ms", Double(next - t) / 1e6, "warm mean ms", Double(done - next) / 1e8)
+      }
       // Use a separate Chat and mount Activity before the output arrives.
       // A stale snapshot would leave the preview showing only "pwd".
       let task = Chat(.codex, Session(id: "task", title: "测试", cwd: "/tmp"), "/tmp")

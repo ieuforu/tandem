@@ -1,22 +1,168 @@
 name: macOS regression
+run-name: macOS ${{ inputs.suite }} · ${{ github.ref_name }}
 
 on:
-  push:
-    branches: [main, 'codex/**']
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      suite:
+        description: 'regression 运行功能检查并打包，performance 仅运行发版前压测'
+        required: true
+        type: choice
+        default: regression
+        options: [regression, performance]
 
 permissions:
   contents: read
 
+# Serialize identical requests. Never cancel a paid run to start a duplicate.
 concurrency:
-  group: macos-${{ github.ref }}
-  cancel-in-progress: true
+  group: macos-${{ github.sha }}-${{ inputs.suite }}
+  cancel-in-progress: false
 
 jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      work: ${{ steps.plan.outputs.work }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check prior results for this commit
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUITE: ${{ inputs.suite }}
+        run: python3 Dev/ci_plan.py "$SUITE"
+
+  regression:
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.suite == 'regression' &&
+      (needs.plan.outputs.work == 'run' || needs.plan.outputs.work == 'package')
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      TANDEM_CI_SUITE: functional
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check Xcode and Rust
+        run: |
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swiftc --version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          echo "macOS SDK $sdk"
+          test "${sdk%%.*}" -ge 26
+          cargo --version
+      - name: Build and package offline
+        env:
+          TANDEM_RUST: '1'
+        run: |
+          bash Dev/check.sh
+          bash build.sh build
+          codesign --verify --strict build/Tandem.app
+          vtool -show-build build/Tandem.app/Contents/MacOS/Tandem | tee "$RUNNER_TEMP/target.txt"
+          grep -Eq 'minos[[:space:]]+14[.]0([.]0)?$' "$RUNNER_TEMP/target.txt"
+          bash Dev/package.sh
+          if [[ -f Tests/update.sh ]]; then bash Tests/update.sh; fi
+      - name: Run checks
+        if: needs.plan.outputs.work == 'run'
+        run: |
+          TANDEM_RUST=0 bash Tests/streaming-core.sh
+          TANDEM_RUST=1 bash Tests/streaming-core.sh
+          bash Tests/wire.sh
+          bash Tests/markdown.sh
+          bash Tests/stream.sh
+          bash Tests/send-path.sh
+          bash Tests/frame-clock.sh
+          bash Tests/tool-stream.sh
+          bash Tests/prepend.sh
+          TANDEM_RUST=1 bash Tests/scroll.sh
+          TANDEM_RUST=0 bash dev.sh --stage
+          bash Tests/display-check.sh --self-test
+          bash Tests/preview.sh
+      - name: Verify history, search and editor focus using an isolated CLI
+        if: needs.plan.outputs.work == 'run'
+        run: |
+          npm install -g --prefix "$HOME/.local" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0
+          ln -sf "$(command -v node)" "$HOME/.local/bin/node"
+          "$HOME/.local/bin/codex" --version
+          bash Tests/recents.sh
+          bash Tests/history.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure() && hashFiles('build/recents/*.png', 'build/previews/*.png') != ''
+        with:
+          name: fixture-diagnostics
+          path: |
+            build/recents/*.png
+            build/previews/*.png
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.plan.outputs.work == 'run'
+        with:
+          name: DisplayCheck-macOS
+          path: build/DisplayCheck-*.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.plan.outputs.work == 'run'
+        with:
+          name: native-previews
+          path: build/previews/*.png
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Tandem-macOS
+          path: build/Tandem-*.zip
+          if-no-files-found: error
+          retention-days: 90
+
+  performance:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'performance' && needs.plan.outputs.work == 'run'
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      TANDEM_CI_SUITE: performance
+      TANDEM_RUST: '1'
+      TANDEM_LIVE_MOTION: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Run checks
+        shell: bash
+        run: |
+          bash Tests/streaming-core.sh --bench-only
+          bash Tests/history.sh
+          bash Tests/markdown.sh
+          bash Tests/wire.sh
+          bash Tests/recents.sh
+          bash Tests/scroll.sh
+          bash Tests/stream.sh
+          bash Tests/tool-stream.sh
+          bash Tests/prepend.sh
+          bash Tests/fence.sh
+          bash Tests/motion.sh --returns | tee "$RUNNER_TEMP/return.log"
+          {
+            echo '### Jump to latest (runner timings, not display FPS)'
+            echo '```'
+            grep -E '^(Return via|tail visible|return |follow-up |released after jump|PASS )' "$RUNNER_TEMP/return.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   ca-study:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ca-study]')
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'performance' && needs.plan.outputs.work == 'run'
     runs-on: macos-26
     timeout-minutes: 10
     strategy:
@@ -49,119 +195,3 @@ jobs:
             build/text-layer.png
           if-no-files-found: warn
           retention-days: 2
-  display-check:
-    runs-on: macos-26
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Verify offline display and momentum diagnostics
-        run: bash Tests/display-check.sh --self-test
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: DisplayCheck-macOS
-          path: build/DisplayCheck-*.zip
-          if-no-files-found: error
-          retention-days: 14
-  preview:
-    runs-on: macos-26
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Render native window fixtures
-        run: bash Tests/preview.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ !cancelled() && hashFiles('build/previews/*.png') != '' }}
-        with:
-          name: native-previews
-          path: build/previews/*.png
-          if-no-files-found: error
-          retention-days: 7
-      - name: Install isolated Codex CLI for fixture tests
-        id: cli
-        run: |
-          npm install -g --prefix "$HOME/.local" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0
-          ln -sf "$(command -v node)" "$HOME/.local/bin/node"
-          "$HOME/.local/bin/codex" --version
-      - name: Check search, focus, hot switching and drafts
-        id: recents
-        run: bash Tests/recents.sh
-      - name: Save synthetic interaction screenshots on failure
-        if: failure() && steps.recents.outcome == 'failure'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: recents-diagnostics
-          path: build/recents/*.png
-          if-no-files-found: ignore
-          retention-days: 2
-      - name: Check editor, composition and simulated send failures
-        run: bash Tests/send-path.sh
-        if: ${{ !cancelled() }}
-      - name: Check history recovery and simulated timeline
-        run: bash Tests/performance.sh
-        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
-      - name: Check display link fallback, tool updates and pagination
-        run: |
-          bash Tests/frame-clock.sh
-          bash Tests/tool-stream.sh
-          bash Tests/prepend.sh
-  regression:
-    runs-on: macos-26
-    timeout-minutes: 35
-    env:
-      TANDEM_RUST: '1'
-      TANDEM_LIVE_MOTION: '0'
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Check Xcode and Rust
-        run: |
-          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
-          xcodebuild -version
-          swiftc --version
-          sdk=$(xcrun --sdk macosx --show-sdk-version)
-          echo "macOS SDK $sdk"
-          test "${sdk%%.*}" -ge 26
-          cargo --version
-      - name: Check Swift sources and build app
-        run: |
-          bash Dev/check.sh
-          bash build.sh build
-          codesign --verify --strict build/Tandem.app
-          vtool -show-build build/Tandem.app/Contents/MacOS/Tandem | tee "$RUNNER_TEMP/target.txt"
-          grep -Eq 'minos[[:space:]]+14[.]0([.]0)?$' "$RUNNER_TEMP/target.txt"
-      - name: Verify and package the signed application
-        run: bash Dev/package.sh
-      - name: Check both streaming paths and wire ordering
-        run: |
-          TANDEM_RUST=0 bash Tests/streaming-core.sh
-          bash Tests/streaming-core.sh --bench
-          bash Tests/wire.sh
-      - name: Check streaming, deferred updates and reading position
-        run: bash Tests/stream.sh
-      - name: Replay scroll and jump to latest with isolated follow-up probes
-        shell: bash
-        run: |
-          bash Tests/motion.sh --returns | tee "$RUNNER_TEMP/return.log"
-          {
-            echo '### Jump to latest (runner timings, not display FPS)'
-            echo '```'
-            grep -E '^(Return via|tail visible|return |follow-up |released after jump|PASS )' "$RUNNER_TEMP/return.log"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Check Markdown and prepared text handoff
-        run: bash Tests/markdown.sh
-      - name: Stream code fences and long paragraphs
-        run: bash Tests/fence.sh
-      - name: Verify scroll anchors including deep history
-        run: bash Tests/scroll.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: Tandem-macOS
-          path: build/Tandem-*.zip
-          if-no-files-found: error
-          retention-days: 14

@@ -1,6 +1,8 @@
 import SwiftUI
 
 @main struct MarkdownTest {
+  private static let functional = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"] == "functional"
+
   @MainActor static func main() async throws {
     checkParagraphs()
     let app = NSApplication.shared
@@ -23,7 +25,7 @@ import SwiftUI
       }
       preconditionFailure("preparation stalled")
     }
-    let heavy = (1...90).map { "第 \($0) 行 **测试**" }.joined(separator: "\n")
+    let heavy = (1...(functional ? 12 : 90)).map { "第 \($0) 行 **测试**" }.joined(separator: "\n")
     RichReply.prefetch([heavy, "旧的请求"])
     RichReply.prefetch([])
     RichReply.prefetch([source, source])
@@ -34,9 +36,13 @@ import SwiftUI
       precondition(RichReply.warmed(source, inline: key))
       precondition(RichReply.parsedInline(key) == ReplyMarkdown.inline(key))
     }
-    let start = CACurrentMediaTime()
-    for _ in 0..<1000 { RichReply.prefetch([source, source]) }
-    print("1000 warm requests ms", (CACurrentMediaTime() - start) * 1000)
+    if functional {
+      RichReply.prefetch([source, source])
+    } else {
+      let start = CACurrentMediaTime()
+      for _ in 0..<1000 { RichReply.prefetch([source, source]) }
+      print("1000 warm requests ms", (CACurrentMediaTime() - start) * 1000)
+    }
     precondition(!RichReply.workerBusy)
     let text = source + "\n\n```swift\nlet result = 42\n```\n\n完成"
     RichReply.prefetch([String(repeating: "a", count: 17000), text])
@@ -67,8 +73,8 @@ import SwiftUI
   }
 
   static func checkParagraphs() {
-    let paragraph = "正在回复。" + (0..<1600).map { "继续\($0)🙂 " }.joined()
-    for input in [paragraph, String(repeating: "正文🙂", count: 13_000), " 1234567890. text", "e\u{301}"] {
+    let paragraph = "正在回复。" + (0..<(functional ? 128 : 1600)).map { "继续\($0)🙂 " }.joined()
+    for input in [paragraph, String(repeating: "正文🙂", count: functional ? 512 : 13_000), " 1234567890. text", "e\u{301}"] {
       for wrapped in [input, "\r\n" + input + "\u{2028}"] {
         let parts = ReplyMarkdown.parse(wrapped)
         guard parts.count == 1, case .line(let line) = parts[0] else { preconditionFailure() }
@@ -284,7 +290,7 @@ import SwiftUI
     }
     let v = view(), coordinator = CodeDocument.Coordinator()
     precondition(coordinator.size(in: v)!.height >= 17)
-    let original = String(repeating: "let value = 42 // 原始内容\r\n", count: 200)
+    let original = String(repeating: "let value = 42 // 原始内容\r\n", count: functional ? 60 : 200)
     coordinator.update(original, closed: true, view: v)
     let pending = coordinator.highlight!
     let size = coordinator.size(in: v)!
@@ -434,18 +440,22 @@ import SwiftUI
     checkCopy(actual, range: NSRange(location: 0, length: "\t行0\t0\t0\n\t\t左\t右".utf16.count),
       expected: "行0\t0\t0\n\t左\t右")
     checkCopy(actual, range: (actual.string as NSString).range(of: "\t左\t右"), expected: "\t左\t右")
-    let header = "|" + String(repeating: "列|", count: 1000)
-    let rule = "|" + String(repeating: "-|", count: 1000)
-    let sparse = header + "\n" + rule + String(repeating: "\n|x|", count: 1000)
+    // Preserve the >128-cell tabbed layout and check sparse storage growth.
+    let dimension = functional ? 64 : 1000
+    let header = "|" + String(repeating: "列|", count: dimension)
+    let rule = "|" + String(repeating: "-|", count: dimension)
+    let sparse = header + "\n" + rule + String(repeating: "\n|x|", count: dimension)
     guard case let .table(rows, cols) = ReplyMarkdown.parse(sparse).first else {
       preconditionFailure("lost sparse table")
     }
-    precondition(rows.count == 1001 && cols.count == 1000 && rows.reduce(0) { $0 + $1.count } == 2000)
+    precondition(rows.count == dimension + 1 && cols.count == dimension
+      && rows.reduce(0) { $0 + $1.count } == 2 * dimension)
     let grid = ReplyTypography.table(rows, cols)
-    precondition(grid.text.length < 10_000 && grid.width >= 100_000)
+    precondition(grid.text.length < dimension * 10 && grid.width >= CGFloat(dimension * 100))
     // Jump straight to the bottom of a previously unseen document. Checking
     // all glyphs up front would mask non-contiguous layout errors.
-    let large = ReplyTypography.table((0..<500).map { ["第 \($0) 行", "\($0)", "\($0 * 3)"] }, aligned)
+    let rowCount = functional ? 64 : 500
+    let large = ReplyTypography.table((0..<rowCount).map { ["第 \($0) 行", "\($0)", "\($0 * 3)"] }, aligned)
     let doc = NSHostingView(rootView: SelectableRun(value: large.text,
       tableWidth: large.width, tabularRows: large.tabularRows)
       .frame(width: large.width).fixedSize().background(.white).environment(\.colorScheme, .light))
@@ -479,12 +489,12 @@ import SwiftUI
       }
       precondition(ink, "missing visible text in last four rows")
     }
-    let end = (view.string as NSString).range(of: "第 499 行")
+    let end = (view.string as NSString).range(of: "第 \(rowCount - 1) 行")
     let last = manager.boundingRect(forGlyphRange: manager.glyphRange(forCharacterRange: end,
       actualCharacterRange: nil), in: box)
       .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
     print("last row", last, "visible", visible)
     precondition(visible.contains(last) && abs(view.bounds.maxY - last.maxY - 9) <= 1)
-    print("PASS table copy, links, wrapping, sparse input and jumping to row 500")
+    print("PASS table copy, links, wrapping, sparse input and jumping to row \(rowCount)")
   }
 }

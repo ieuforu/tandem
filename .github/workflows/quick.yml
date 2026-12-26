@@ -1,0 +1,37 @@
+name: Quick checks
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['**/*.md']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**/*.md']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: quick-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  quick:
+    # Same-repository PRs are covered by push. Fork PRs test the merge tree.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check prior results for this commit
+        id: plan
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 Dev/ci_plan.py quick
+      - name: Run checks
+        if: github.event_name == 'pull_request' || steps.plan.outputs.work == 'run'
+        run: bash Dev/quick.sh

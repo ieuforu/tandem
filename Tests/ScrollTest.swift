@@ -26,6 +26,11 @@ import SwiftUI
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
+    let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
+    if suite == "functional" {
+      try await checkOverflow()
+      return
+    }
     let chat = Chat(.codex, Session(id: "demo", title: "demo", cwd: root.path), root.path)
     chat.ready = true
     chat.opened = true
@@ -273,7 +278,7 @@ import SwiftUI
       f.verifyOffsets()
     #endif
     w.orderOut(nil)
-    if !short && !deep { try await checkOverflow() }
+    if !short && !deep && suite != "performance" { try await checkOverflow() }
     if failures > 0 { exit(28) }
     print("PASS scroll coverage, stable rows, direction changes, stream while reading")
   }
