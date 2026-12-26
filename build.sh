@@ -7,7 +7,7 @@ source Dev/rust.sh
 out="${1:-build}/Tandem.app"
 mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
 cp Assets/Tandem.icns "$out/Contents/Resources/"
-swiftc -swift-version 6 -parse-as-library -O ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
+swiftc -target "$(uname -m)-apple-macos${MACOSX_DEPLOYMENT_TARGET}" -swift-version 6 -parse-as-library -O ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
   Sources/*.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$out/Contents/MacOS/Tandem"
 cat > "$out/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -21,4 +21,5 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST
+plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$out/Contents/Info.plist"
 codesign --force --sign - "$out"

@@ -9,7 +9,19 @@ final class MessageView: NSTextView {
   var send: (() -> Void)?
   // Cached conversation pages share one NSWindow. Keep typing undo local
   // to the editor so it can't change a hidden conversation's draft.
-  private let edits = UndoManager()
+  private lazy var edits: UndoManager = {
+    let manager = UndoManager()
+    for name in [UndoManager.didUndoChangeNotification, UndoManager.didRedoChangeNotification] {
+      NotificationCenter.default.addObserver(self, selector: #selector(historyChanged(_:)),
+        name: name, object: manager)
+    }
+    return manager
+  }()
+  // An undo group can restore the backing store without going through the
+  // normal typing path. Publish only after the entire group has been applied.
+  @objc private func historyChanged(_ note: Notification) {
+    if chat?.draft != string { chat?.draft = string }
+  }
   override var undoManager: UndoManager? { edits }
   func syncDraft(_ draft: String) {
     guard !hasMarkedText(), string != draft else { return }

@@ -61,11 +61,38 @@ import SwiftUI
     try await capture("chat")
     window.appearance = NSAppearance(named: .darkAqua)
     try await capture("dark")
-    window.setContentSize(NSSize(width: 780, height: 580))
+    window.setContentSize(NSSize(width: 780, height: 636))
     chat.running = true
     chat.activeTurn = "t"
     chat.lines.append(Line(id: "t/live", kind: .agent, text: "正在检查最新的滚动测试结果。"))
     try await capture("compact")
     precondition(chat.lines.count == 3 && model.chat === chat)
+    window.setContentSize(NSSize(width: 1024, height: 670))
+    window.appearance = NSAppearance(named: .aqua)
+    chat.running = false
+    chat.activeTurn = ""
+    chat.lines = [
+      Line(id: "u2", kind: .user, text: "用 Swift 统计一下这周的任务进度。"),
+      Line(id: "a2", kind: .agent, text: """
+        用 `filter` 筛出已完成的任务，再统计总数。
+
+        ```swift
+        struct TaskItem {
+            let title: String
+            let done: Bool
+        }
+
+        let tasks = [
+            TaskItem(title: "检查会话切换", done: true),
+            TaskItem(title: "检查滚动位置", done: false)
+        ]
+        let completed = tasks.filter { $0.done }
+        print(completed.count, "/", tasks.count)
+        ```
+
+        这组数据的输出是 **1 / 2**。
+        """)
+    ]
+    try await capture("code")
   }
 }

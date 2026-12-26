@@ -219,8 +219,17 @@ private struct Recents: View {
     store.query = ""
     searching = false
     showSearch = false
-    if let chat = model.chat, let root = NSApp.keyWindow?.contentView {
-      _ = MessageView.focus(chat, in: root)
+    guard let chat = model.chat else { return }
+    // The field editor relinquishes first responder when SwiftUI removes
+    // the field. Restore the composer after that update has finished.
+    DispatchQueue.main.async {
+      guard !showSearch, model.chat === chat else { return }
+      // A newly activated window may not yet be key. Only match the visible
+      // editor for this exact conversation.
+      let windows = NSApp.keyWindow.map { [$0] } ?? NSApp.windows.filter(\.isVisible)
+      for window in windows {
+        if let root = window.contentView, MessageView.focus(chat, in: root) { break }
+      }
     }
   }
   func matches(_ title: String, _ cwd: String) -> Bool {

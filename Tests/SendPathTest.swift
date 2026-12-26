@@ -91,13 +91,21 @@ import SwiftUI
     precondition(undo !== window.undoManager && undo !== MessageView().undoManager)
     type("undo fixture")
     editor.breakUndoCoalescing()
-    await Task.yield()
+    try await wait("close typing group") { undo.groupingLevel == 0 }
+    func checkHistory(_ value: String, redo: Bool, line: Int = #line) throws {
+      guard editor.string == value, chat.draft == value, undo.canRedo == redo else {
+        throw Issue("history at \(line): text=\(editor.string), draft=\(chat.draft), "
+          + "canUndo=\(undo.canUndo), canRedo=\(undo.canRedo), level=\(undo.groupingLevel)")
+      }
+    }
+    try checkHistory("undo fixture", redo: false)
+    precondition(undo.canUndo)
     undo.undo()
-    precondition(editor.string.isEmpty && chat.draft.isEmpty && undo.canRedo)
+    try checkHistory("", redo: true)
     undo.redo()
-    precondition(editor.string == "undo fixture" && chat.draft == editor.string)
+    try checkHistory("undo fixture", redo: false)
     undo.undo()
-    precondition(editor.string.isEmpty && chat.draft.isEmpty)
+    try checkHistory("", redo: true)
     print("PASS native undo and redo update only the active draft")
     editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: 0, length: 0))

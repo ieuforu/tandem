@@ -85,6 +85,44 @@ private struct CommentPill: View {
   var tabularRows = 0
   static let rowHeight: CGFloat = 36
 
+  // Line numbers live outside the selectable text. Use the same TextKit
+  // fragments as the source so fallback fonts and CRLF stay aligned.
+  fileprivate(set) var codeLineStarts = [CGFloat]()
+  fileprivate(set) var codeGutter: CGFloat = 0 {
+    didSet {
+      if codeGutter != oldValue {
+        invalidateTextContainerOrigin()
+        needsDisplay = true
+      }
+    }
+  }
+  override var textContainerOrigin: NSPoint {
+    var origin = super.textContainerOrigin
+    origin.x += codeGutter
+    return origin
+  }
+  fileprivate static let numberStyle: [NSAttributedString.Key: Any] = [
+    .font: NSFont.monospacedSystemFont(ofSize: 12.25, weight: .regular),
+    .foregroundColor: NSColor.secondaryLabelColor,
+  ]
+  private func drawCodeNumbers(in dirty: NSRect) {
+    let region = visibleRect.intersection(dirty)
+    guard !region.isEmpty, region.minX < codeGutter else { return }
+    let origin = textContainerOrigin
+    var lo = 0, hi = codeLineStarts.count
+    while lo < hi {
+      let mid = (lo + hi) / 2
+      if origin.y + codeLineStarts[mid] < region.minY { lo = mid + 1 } else { hi = mid }
+    }
+    for i in max(0, lo - 1)..<codeLineStarts.count {
+      let y = origin.y + codeLineStarts[i]
+      if y >= region.maxY { break }
+      let label = String(i + 1) as NSString
+      let x = origin.x - 12 - label.size(withAttributes: Self.numberStyle).width
+      label.draw(at: NSPoint(x: x, y: y), withAttributes: Self.numberStyle)
+    }
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     if tabularRows > 0 {
       let h = Self.rowHeight
@@ -112,6 +150,7 @@ private struct CommentPill: View {
       }
     #endif
     super.draw(dirtyRect)
+    if codeGutter > 0 { drawCodeNumbers(in: dirtyRect) }
   }
 
   // TextKit treats element.IsLoaded as one word. In a code block a double
@@ -512,6 +551,7 @@ struct SelectableRun: NSViewRepresentable {
 struct CodeDocument: NSViewRepresentable {
   let text: String
   let closed: Bool
+  var showNumbers = false
 
   @MainActor final class Coordinator {
     var snapshot = ""
@@ -520,6 +560,8 @@ struct CodeDocument: NSViewRepresentable {
     private var prepared = false
     var sealedWidth: CGFloat = 0
     var lastLine = 0
+    private var sealedLines = 0
+    private var numbered = false
 
     private func extendsSnapshot(_ text: String) -> Bool {
       if snapshot.isEmpty { return true }
@@ -532,7 +574,13 @@ struct CodeDocument: NSViewRepresentable {
         }
       }
     }
-    func update(_ text: String, closed: Bool, view: SelectionView) {
+    func update(_ text: String, closed: Bool, view: SelectionView, showNumbers: Bool = false) {
+      if numbered != showNumbers {
+        numbered = showNumbers
+        measured = nil
+        lastLine = 0
+        sealedWidth = 0
+      }
       guard let storage = view.textStorage, let manager = view.layoutManager else { return }
       let oldCount = snapshot.utf8.count
       let bytes = text.utf8
@@ -613,15 +661,28 @@ struct CodeDocument: NSViewRepresentable {
         sealedWidth = 0
       }
       var width = sealedWidth
+      // The previous last fragment may have grown. Keep only sealed origins,
+      // just as we do for width, rather than laying out a second text column.
+      if lastLine == 0 { sealedLines = 0 }
+      view.codeLineStarts.removeSubrange(sealedLines...)
       let range = NSRange(location: lastLine, length: end - lastLine)
-      manager.enumerateLineFragments(forGlyphRange: range) { _, used, _, glyphs, _ in
+      manager.enumerateLineFragments(forGlyphRange: range) { rect, used, _, glyphs, _ in
         width = max(width, used.maxX)
+        if self.numbered { view.codeLineStarts.append(rect.minY) }
         if NSMaxRange(glyphs) < end {
           self.lastLine = NSMaxRange(glyphs)
           self.sealedWidth = width
+          self.sealedLines = view.codeLineStarts.count
         }
       }
-      measured = CGSize(width: ceil(width) + 2, height: max(17, ceil(manager.usedRect(for: container).height)))
+      if numbered, snapshot.last?.isNewline == true, manager.extraLineFragmentTextContainer === container {
+        view.codeLineStarts.append(manager.extraLineFragmentRect.minY)
+      }
+      let count = view.codeLineStarts.count
+      view.codeGutter = count < 2 ? 0 :
+        ceil((String(count) as NSString).size(withAttributes: SelectionView.numberStyle).width) + 12
+      measured = CGSize(width: ceil(width) + 2 + view.codeGutter,
+        height: max(17, ceil(manager.usedRect(for: container).height)))
       return measured
     }
   }
@@ -633,7 +694,7 @@ struct CodeDocument: NSViewRepresentable {
     return view
   }
   func updateNSView(_ view: SelectionView, context: Context) {
-    context.coordinator.update(text, closed: closed, view: view)
+    context.coordinator.update(text, closed: closed, view: view, showNumbers: showNumbers)
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView view: SelectionView, context: Context)
     -> CGSize? {

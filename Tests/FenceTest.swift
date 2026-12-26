@@ -22,6 +22,10 @@ import SwiftUI
     let split = CommandLine.arguments.contains("--split")
     let wide = CommandLine.arguments.contains("--wide")
     let crlf = CommandLine.arguments.contains("--crlf")
+    let showNumbers = UserDefaults.standard.bool(forKey: "Tandem.showCodeNumbers")
+    if let option = CommandLine.arguments.firstIndex(of: "-Tandem.showCodeNumbers") {
+      precondition(CommandLine.arguments[option + 1] == (showNumbers ? "YES" : "NO"))
+    }
     let newline = crlf ? "\r\n" : "\n"
     let prefix = prose ? "" : "这是代码。" + newline + newline + "```swift" + newline
     func sample(_ i: Int) -> String {
@@ -75,6 +79,28 @@ import SwiftUI
       }
     }
     let code = codeView()!
+    // Keep glyph lookups outside the timing loop. CRLF is one line ending,
+    // and the Chinese comment can change TextKit's fallback font metrics.
+    func checkLineNumbers(_ rows: Int) {
+      guard !prose && showNumbers else {
+        precondition(code.codeGutter == 0 && code.codeLineStarts.isEmpty)
+        return
+      }
+      precondition(code.codeGutter > 12 && abs(code.textContainerOrigin.x - code.codeGutter) < 0.5)
+      let starts = code.codeLineStarts
+      precondition(starts.count == rows, "expected \(rows) numbered lines, got \(starts.count)")
+      let manager = code.layoutManager!
+      let text = code.string as NSString
+      for row in [0, rows / 2, count - 1, rows - 1] {
+        let location = text.range(of: "let value_\(row) =").location
+        precondition(location != NSNotFound)
+        let glyph = manager.glyphIndexForCharacter(at: location)
+        let frame = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        precondition(abs(starts[row] - frame.minY) < 0.5, "misaligned number on line \(row + 1)")
+      }
+    }
+    checkLineNumbers(count)
+    let initialGutter = code.codeGutter
     let key = prose ? "继续" : "value_"
     let identifier = (code.string as NSString).range(of: key + "\(count - 1)")
     precondition(identifier.location != NSNotFound)
@@ -110,7 +136,8 @@ import SwiftUI
     }
     var patches = [Double](), draws = [Double](), total = [Double]()
     feed.resetScrollProbe()
-    print(prose ? "paragraph" : "open fence", count, "items", source.utf8.count, "bytes", reading ? "reading" : "following")
+    print(prose ? "paragraph" : "open fence", count, "items", source.utf8.count, "bytes",
+      reading ? "reading" : "following", "line numbers", !prose && showNumbers, crlf ? "CRLF" : "LF")
     let steps = count == 5 ? 2 : 80
     for i in count..<(count + steps) {
       let text = sample(i)
@@ -130,6 +157,10 @@ import SwiftUI
     report("append", patches)
     report("draw", draws)
     feed.reportScrollProbe()
+    checkLineNumbers(count + steps)
+    if !prose && showNumbers && String(count + steps).count > String(count).count {
+      precondition(code.codeGutter > initialGutter, "line number column did not grow for the extra digit")
+    }
     let closing = (prose ? "" : "```") + newline + newline + "完成"
     if split {
       for _ in 0..<2 {
@@ -151,6 +182,7 @@ import SwiftUI
     precondition(chat.lines.last?.text.utf8.elementsEqual((prefix + source + closing).utf8) == true)
     let expected = prose ? source : String(source.dropLast())
     precondition(code.string.utf8.elementsEqual(expected.utf8))
+    checkLineNumbers(count + steps)
     let manager = code.layoutManager!
     if !prose && code.string.utf8.count < 60_000 {
       precondition(manager.temporaryAttribute(.foregroundColor, atCharacterIndex: 0, effectiveRange: nil) != nil)
@@ -159,12 +191,14 @@ import SwiftUI
       let range = (code.string as NSString).range(of: key + "\(count + steps - 1)")
       let last = manager.boundingRect(forGlyphRange: manager.glyphRange(forCharacterRange: range,
         actualCharacterRange: nil), in: code.textContainer!)
+        .offsetBy(dx: code.textContainerOrigin.x, dy: code.textContainerOrigin.y)
       precondition(code.visibleRect.contains(last))
     }
     let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
     host.cacheDisplay(in: host.bounds, to: bitmap)
     let kind = prose ? "paragraph" : "code"
-    let url = URL(fileURLWithPath: root).appendingPathComponent("\(kind)-\(count)-\(reading)-\(wide).png")
+    let suffix = !prose && showNumbers ? "-numbered" : ""
+    let url = URL(fileURLWithPath: root).appendingPathComponent("\(kind)-\(count)-\(reading)-\(wide)\(suffix).png")
     try bitmap.representation(using: .png, properties: [:])!.write(to: url)
     print("PASS", kind, "stable document, selection, composition, content, viewport and finalization")
   }

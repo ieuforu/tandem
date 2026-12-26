@@ -285,19 +285,7 @@ struct RichReply: View {
             .labelStyle(.iconOnly).frame(width: 22, height: 18)
         }
         OverflowScroll {
-          HStack(alignment: .top, spacing: 12) {
-            if showNumbers && body.utf8.contains(10) {
-              let lineCount = body.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
-              Text(
-                (1...lineCount).map(String.init).joined(
-                  separator: "\n")
-              )
-              .font(.system(size: 12.25, design: .monospaced)).lineSpacing(9).multilineTextAlignment(
-                .trailing
-              ).foregroundStyle(.secondary).textSelection(.disabled).fixedSize()
-            }
-            CodeDocument(text: body, closed: !incomplete).fixedSize()
-          }
+          CodeDocument(text: body, closed: !incomplete, showNumbers: showNumbers).fixedSize()
         }
       }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14).background(
         .primary.opacity(0.046), in: RoundedRectangle(cornerRadius: 13)

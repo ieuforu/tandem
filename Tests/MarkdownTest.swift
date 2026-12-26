@@ -304,6 +304,18 @@ import SwiftUI
       fresh.update(current, closed: false, view: reference)
       precondition(coordinator.size(in: v) == fresh.size(in: reference))
     }
+    let unnumbered = coordinator.size(in: v)!
+    let selected = NSRange(location: 0, length: 3)
+    v.setSelectedRange(selected)
+    coordinator.update(current, closed: false, view: v, showNumbers: true)
+    let numbered = coordinator.size(in: v)!
+    precondition(v.codeLineStarts.count == 3 && v.codeGutter > 12)
+    precondition(numbered.width == unnumbered.width + v.codeGutter && numbered.height == unnumbered.height)
+    precondition(v.selectedRange() == selected && v.string.utf8.elementsEqual(current.utf8))
+    coordinator.update(current, closed: false, view: v)
+    precondition(coordinator.size(in: v) == unnumbered && v.codeGutter == 0 && v.codeLineStarts.isEmpty)
+    precondition(v.selectedRange() == selected)
+    print("PASS toggling line numbers preserves code, height and selection")
     coordinator.update(current, closed: true, view: v)
     await coordinator.highlight!.value
     precondition(v.layoutManager!.temporaryAttribute(.foregroundColor, atCharacterIndex: 0,

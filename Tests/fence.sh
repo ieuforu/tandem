@@ -14,6 +14,9 @@ swiftc -O -whole-module-optimization -swift-version 6 -D SCROLL_TEST \
 for rows in 40 400 1200 3600; do
   "$d/test" "$d" "$rows"
 done
+# Exercise the two-to-three digit width change while following the end.
+"$d/test" "$d" 40 -Tandem.showCodeNumbers YES
+"$d/test" "$d" 1200 --reading --crlf --split -Tandem.showCodeNumbers NO
 "$d/test" "$d" 1200 --reading --crlf --split -Tandem.showCodeNumbers YES
 "$d/test" "$d" 400 --reading --wide
 "$d/test" "$d" 1600 --paragraph
