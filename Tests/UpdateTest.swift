@@ -10,23 +10,66 @@ import AppKit
     let root = URL(fileURLWithPath: args[1]).resolvingSymlinksInPath()
     let src = URL(fileURLWithPath: args[2])
     let current = Int(try UpdateFeed.metadata(src)["CFBundleVersion"] as! String)!
+    typealias Row = [String: Any]
     let sha = String(repeating: "a", count: 40)
-    let run = """
-    {"workflow_runs":[{"id":123,"head_sha":"\(sha)","event":"push","head_branch":"main","conclusion":"success","head_repository":{"full_name":"ieuforu/tandem"}}]}
-    """
-    let chosen = try UpdateFeed.source(Data(run.utf8))
-    precondition(chosen.id == 123)
-    for text in ["main", "ieuforu/tandem", "push", "success"] {
-      reject { _ = try UpdateFeed.source(Data(run.replacingOccurrences(of: text, with: "other").utf8)) }
+    func run(_ id: Int, _ changes: Row = [:]) -> Row {
+      let repository: Row = ["id": 42, "full_name": "ieuforu/tandem"]
+      let row: Row = ["id": id, "run_number": id, "head_sha": sha, "path": ".github/workflows/macos.yml",
+        "event": "workflow_dispatch", "head_branch": "main", "status": "completed", "conclusion": "success",
+        "repository": repository, "head_repository": repository]
+      return row.merging(changes) { _, new in new }
     }
+    func sources(_ rows: [Row]) throws -> [UpdateFeed.Run] {
+      try UpdateFeed.sources(JSONSerialization.data(withJSONObject: ["workflow_runs": rows]))
+    }
+    precondition(UpdateFeed.feed.contains("event=workflow_dispatch") && UpdateFeed.feed.contains("branch=main"))
+    reject { _ = try sources([]) }
+    let fork: Row = ["id": 43, "full_name": "someone/tandem"]
+    for change: Row in [["event": "push"], ["event": "pull_request"], ["status": "in_progress"],
+      ["head_branch": "preview"], ["head_sha": "abc"], ["conclusion": "failure"],
+      ["path": ".github/workflows/other.yml"], ["repository": fork], ["head_repository": fork],
+      ["head_repository": NSNull()]]
+    {
+      reject { _ = try sources([run(123, change)]) }
+    }
+    // Same commit, two legitimate releases and a later successful Gate-only
+    // dispatch. A push run must not win, even with a valid same-SHA artifact.
+    let choices = try sources([run(122), run(124), run(123), run(125, ["event": "push"])])
+    precondition(choices.map(\.id) == [124, 123, 122])
     let zip = root.appendingPathComponent("outer.zip")
     let size = try zip.resourceValues(forKeys: [.fileSizeKey]).fileSize!
-    let json = """
-    {"artifacts":[{"name":"Tandem-macOS","id":456,"size_in_bytes":\(size),"expired":false,"digest":"sha256:\(try UpdateFeed.hash(zip))"}]}
-    """
-    let info = try UpdateFeed.artifact(Data(json.utf8))
-    reject { _ = try UpdateFeed.artifact(Data(json.replacingOccurrences(of: "false", with: "true").utf8)) }
-    let bad = UpdateFeed.Artifact(id: 456, size_in_bytes: size, name: "Tandem-macOS", digest: nil, expired: false)
+    let digest = "sha256:" + (try UpdateFeed.hash(zip))
+    func package(_ runID: Int, changes: Row = [:], origin: Row = [:]) -> Row {
+      let source: Row = ["id": runID, "repository_id": 42, "head_repository_id": 42,
+        "head_sha": sha, "head_branch": "main"]
+      let row: Row = ["name": "Tandem-macOS", "id": runID + 333, "size_in_bytes": size,
+        "expired": false, "digest": digest, "workflow_run": source.merging(origin) { _, new in new }]
+      return row.merging(changes) { _, new in new }
+    }
+    func select(_ rows: [Row]) throws -> UpdateFeed.Artifact {
+      try UpdateFeed.artifact(JSONSerialization.data(withJSONObject: ["artifacts": rows]), from: choices)
+    }
+    let info = try select([package(125), package(122), package(123)])
+    precondition(info.id == 456)
+    let fallback = try select([package(123, changes: ["expired": true]), package(122)])
+    precondition(fallback.workflow_run?.id == 122)
+    reject { _ = try select([]) }
+    reject { _ = try select([package(125)]) }
+    reject { _ = try select([package(123, changes: ["expired": true])]) }
+    reject { _ = try select([package(123, changes: ["name": "Other"])]) }
+    reject { _ = try select([package(123), package(123), package(122)]) }
+    for origin: Row in [["head_branch": "preview"], ["head_sha": String(repeating: "b", count: 40)],
+      ["repository_id": 43], ["head_repository_id": 43]]
+    {
+      reject { _ = try select([package(123, origin: origin), package(122)]) }
+    }
+    for change: Row in [["size_in_bytes": 0], ["size_in_bytes": 100_000_001], ["digest": NSNull()],
+      ["digest": "sha256:invalid"], ["id": 0]]
+    {
+      reject { _ = try select([package(123, changes: change), package(122)]) }
+    }
+    print("PASS manual main macOS dispatch only, skip Gate-only run, reject conflicting provenance")
+    let bad = try select([package(123, changes: ["digest": "sha256:" + String(repeating: "0", count: 64)])])
     reject { _ = try UpdateFeed.prepare(zip, info: bad, in: root, current: current - 1) }
     let check = root.appendingPathComponent("same")
     try fm.createDirectory(at: check, withIntermediateDirectories: false)

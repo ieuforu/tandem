@@ -3,6 +3,12 @@ import Foundation
 // Drive the production pipe reader without launching a CLI or contacting an account.
 @main @MainActor struct WireIntegrationTest {
   static func main() async throws {
+    let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
+    if suite != "performance" { try await checkOrder() }
+    if suite != "functional" { try await compare() }
+  }
+
+  static func checkOrder() async throws {
     let methods = ["item/agentMessage/delta", "item/commandExecution/outputDelta", "item/plan/delta"]
     var wire = Data(), expected = [Data]()
     func canonical(_ packet: JSON) -> Data {
@@ -70,7 +76,6 @@ import Foundation
       try await writer.value
       print("PASS \(engine) rust=\(rust) \(received.count) ordered events, split UTF-8, approval, history and EOF")
     }
-    try await compare()
   }
 
   // One write per sample, one marker to end it. Time through the actual Chat

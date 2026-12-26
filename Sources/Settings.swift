@@ -192,8 +192,8 @@ struct PreferencesPane: View {
       }
     }
     Section("更新来源") {
-      Text("使用本机已登录的 GitHub CLI 获取 ieuforu/tandem 的 main 构建。完成下载校验和签名检查后，退出时替换应用，保留上一版。").font(.caption)
-      Link("查看构建记录", destination: URL(string: "https://github.com/ieuforu/tandem/actions/workflows/macos.yml?query=branch%3Amain")!)
+      Text("通过本机已登录的 GitHub CLI，获取 ieuforu/tandem 的 main 分支上手动触发并成功生成的 macOS 安装包。下载和签名校验通过后，按设置在退出时安装并保留上一版。").font(.caption)
+      Link("查看构建记录", destination: URL(string: "https://github.com/ieuforu/tandem/actions/workflows/macos.yml?query=branch%3Amain+event%3Aworkflow_dispatch+status%3Asuccess")!)
     }
   }
 }

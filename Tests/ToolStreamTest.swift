@@ -10,7 +10,8 @@ import SwiftUI
     chat.running = true
     chat.activeTurn = "t"
     chat.durations["t"] = 19
-    chat.lines = (0..<1000).map { Line(id: "old/\($0)", kind: .agent, text: "历史 \($0)") }
+    let functional = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"] == "functional"
+    chat.lines = (0..<(functional ? 48 : 1000)).map { Line(id: "old/\($0)", kind: .agent, text: "历史 \($0)") }
     chat.lines += [Line(id: "t/user", kind: .user, text: "请求"),
       Line(id: "t/agent", kind: .agent, text: "进度说明")]
     let state = Timeline(chat: chat, pending: nil, arriving: nil, phase: .working,
@@ -87,18 +88,19 @@ import SwiftUI
     broad = 0
     local = 0
     output = 0
+    let batches = functional ? 3 : 100
     var costs = [Double]()
-    for _ in 0..<100 {
-      let start = CACurrentMediaTime()
+    for _ in 0..<batches {
+      let start = functional ? nil : CACurrentMediaTime()
       stdout("d")
       chat.flushText()
       feed.update(state) { _ in }
-      costs.append((CACurrentMediaTime() - start) * 1000)
+      if let start { costs.append((CACurrentMediaTime() - start) * 1000) }
     }
-    precondition(feed.toolUpdates == 107)
-    precondition(broad == 0 && local == 100 && output == 100)
+    precondition(feed.toolUpdates == 7 + batches)
+    precondition(broad == 0 && local == batches && output == batches)
     print("PASS command output notifications", broad, "whole chat,", local, "timeline,", output, "Activity")
-    print("PASS 100 tool batches p95", costs.sorted()[94], "ms")
+    if !functional { print("PASS 100 tool batches p95", costs.sorted()[94], "ms") }
     item("d", final: true)
     compare(true)
     chat.activeTurn = "new"

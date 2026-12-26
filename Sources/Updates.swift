@@ -11,23 +11,44 @@ import Darwin
 enum UpdateFeed {
   static let repo = "ieuforu/tandem"
   static let identifier = "local.tandem.viewer"
-  static let feed = "repos/\(repo)/actions/workflows/macos.yml/runs?branch=main&event=push&status=success&per_page=1"
+  // One page per endpoint. Gate-only dispatches can succeed without creating
+  // an artifact. Join by run ID (not just SHA) instead of probing each run.
+  static let feed = "repos/\(repo)/actions/workflows/macos.yml/runs?branch=main&event=workflow_dispatch&status=success&exclude_pull_requests=true&per_page=100"
+  static let packages = "repos/\(repo)/actions/artifacts?name=Tandem-macOS&per_page=100"
   struct Failure: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
   }
   struct Run: Decodable, Sendable {
-    struct Repository: Decodable { let full_name: String }
-    let id: Int
-    let head_sha, head_branch, event, conclusion: String
-    let head_repository: Repository
+    struct Repository: Decodable, Sendable {
+      let id: Int
+      let full_name: String
+    }
+    let id, run_number: Int
+    let head_sha, head_branch, event, status, conclusion, path: String
+    let repository: Repository
+    let head_repository: Repository?
+
+    var eligible: Bool {
+      id > 0 && run_number > 0 && path == ".github/workflows/macos.yml"
+        && event == "workflow_dispatch" && head_branch == "main"
+        && status == "completed" && conclusion == "success"
+        && repository.id > 0 && repository.full_name == UpdateFeed.repo
+        && head_repository?.id == repository.id && head_repository?.full_name == UpdateFeed.repo
+        && head_sha.count == 40 && head_sha.allSatisfy(\.isHexDigit)
+    }
   }
   struct Artifact: Decodable, Sendable {
     let id, size_in_bytes: Int
     let name: String
     let digest: String?
     let expired: Bool
+    struct Origin: Decodable, Sendable {
+      let id, repository_id, head_repository_id: Int
+      let head_sha, head_branch: String
+    }
+    let workflow_run: Origin?
   }
   struct Prepared: Sendable {
     let app: URL
@@ -35,24 +56,31 @@ enum UpdateFeed {
     let build: Int
     let executableHash: String
   }
-  static func source(_ data: Data) throws -> Run {
+  static func sources(_ data: Data) throws -> [Run] {
     struct Runs: Decodable { let workflow_runs: [Run] }
-    guard let run = try JSONDecoder().decode(Runs.self, from: data).workflow_runs.first,
-      run.id > 0, run.event == "push", run.head_branch == "main", run.conclusion == "success",
-      run.head_repository.full_name == repo, run.head_sha.count == 40,
-      run.head_sha.allSatisfy(\.isHexDigit)
-    else { throw Failure("没有可用的主分支构建。") }
-    return run
+    let runs = try JSONDecoder().decode(Runs.self, from: data).workflow_runs.filter(\.eligible)
+    guard !runs.isEmpty else { throw Failure("暂无成功的 main 分支手动 macOS 构建。") }
+    return runs.sorted { $0.run_number > $1.run_number }
   }
-  static func artifact(_ data: Data) throws -> Artifact {
+  static func artifact(_ data: Data, from runs: [Run]) throws -> Artifact {
     struct List: Decodable { let artifacts: [Artifact] }
     let list = try JSONDecoder().decode(List.self, from: data).artifacts
-    let matches = list.filter { $0.name == "Tandem-macOS" && !$0.expired }
-    guard matches.count == 1, let item = matches.first, item.id > 0,
-      (1...100_000_000).contains(item.size_in_bytes), let digest = item.digest,
-      digest.hasPrefix("sha256:"), digest.count == 71, digest.dropFirst(7).allSatisfy(\.isHexDigit)
-    else { throw Failure("构建已过期或缺少完整的校验信息。") }
-    return item
+    for run in runs where run.eligible {
+      let matches = list.filter {
+        $0.workflow_run?.id == run.id && $0.name == "Tandem-macOS" && !$0.expired
+      }
+      if matches.isEmpty { continue }
+      // Only skip missing or expired packages. A conflicting identity,
+      // duplicate package or missing integrity data must stop the update.
+      guard matches.count == 1, let item = matches.first, let origin = item.workflow_run,
+        origin.repository_id == run.repository.id, origin.head_repository_id == run.repository.id,
+        origin.head_branch == run.head_branch, origin.head_sha == run.head_sha,
+        item.id > 0, (1...100_000_000).contains(item.size_in_bytes), let digest = item.digest,
+        digest.hasPrefix("sha256:"), digest.count == 71, digest.dropFirst(7).allSatisfy(\.isHexDigit)
+      else { throw Failure("安装包来源或校验信息不完整，请检查构建记录。") }
+      return item
+    }
+    throw Failure("最近的手动构建中没有可用安装包，可能已跳过或过期。")
   }
   static func hash(_ file: URL) throws -> String {
     SHA256.hash(data: try Data(contentsOf: file, options: .mappedIfSafe))
@@ -108,8 +136,8 @@ enum UpdateFeed {
       try command(gh, ["api", "--hostname", "github.com", route], to: target)
       return target
     }
-    let run = try source(Data(contentsOf: api(feed, "run.json")))
-    let info = try artifact(Data(contentsOf: api("repos/\(repo)/actions/runs/\(run.id)/artifacts", "info.json")))
+    let runs = try sources(Data(contentsOf: api(feed, "run.json")))
+    let info = try artifact(Data(contentsOf: api(packages, "info.json")), from: runs)
     let outer = try api("repos/\(repo)/actions/artifacts/\(info.id)/zip", "outer.zip")
     let prepared = try prepare(outer, info: info, in: dir, current: current)
     keep = prepared != nil
@@ -187,7 +215,7 @@ enum UpdateFeed {
 
 @MainActor final class TandemUpdater: ObservableObject {
   @Published private(set) var busy = false
-  @Published private(set) var message = "更新来自通过全部检查的 GitHub 主分支。"
+  @Published private(set) var message = "仅使用 main 分支手动触发并成功生成的 macOS 安装包。"
   @Published private(set) var pending: UpdateFeed.Prepared?
   private var work: Task<Void, Never>?
   private(set) var installRequested = false

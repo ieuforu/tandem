@@ -53,7 +53,7 @@
 
 独立安装版的「关于与更新」可以检查更新。默认关闭自动检查和自动安装。开启前请安装 GitHub CLI，在本机用有权读取私有仓库的账号登录 github.com，并将应用放在本机可写的目录，如 ~/Applications。开发热更新版沿用源码工作流。
 
-更新只接受 ieuforu/tandem 的 main 分支 push 产生且已成功的 macOS 工作流，选择未过期的 Tandem-macOS 归档。应用比较 SHA-256、标识、处理器架构和递增的构建号，校验本机临时签名。信任来源是 GitHub 仓库及其构建流程，没有独立的开发者身份认证。分支预览包需要手动安装。
+更新只接受 ieuforu/tandem 在 main 分支手动执行且成功的 macos.yml 回归。按运行 ID 和提交匹配未过期的 Tandem-macOS 归档，跳过无包的重复请求或压测。应用比较 SHA-256、标识、处理器架构和递增的构建号，校验本机临时签名。信任来源是 GitHub 仓库及其构建流程，没有独立的开发者身份认证。分支预览包需要手动安装。
 
 可只检查并下载，也可允许在正常退出且无运行任务时安装。替换时保留原应用，下一次启动后可在「关于与更新」显示上一版。需回退时先退出 Tandem，再用上一版替换当前应用。请保留自己的工作区备份。
 
@@ -91,7 +91,7 @@
 | `bash Tests/fence.sh` | 原生窗口中连续追加长中文段落和代码，检查表情、分批闭合、选区、中文组字、横滚和阅读位置 |
 | `bash Tests/scroll.sh` | 首滚分段计时、长对话、反向快速滚动、阅读位置与横向溢出 |
 | `bash Tests/motion.sh --returns` | 编译一次，滚动回底和点击按钮各运行三轮。分别记录同步返回、Core Animation 提交和返回后 200 ms 的主队列等待 |
-| `bash Tests/motion.sh --ca-study natural` | 在测试窗口比较首次和后续回底。可选 natural、visible 或 plain，分别检查系统自动提交、主动提交、无表情文本。在 Actions 手动运行工作流可同时获取三组独立环境的数据 |
+| `bash Tests/motion.sh --ca-study natural` | 在测试窗口比较首次和后续回底。可选 natural、visible 或 plain，分别检查系统自动提交、主动提交、无表情文本。在 Actions 显式选择发版压测可同时获取三组独立环境的数据 |
 | `bash Tests/display-check.sh --self-test` | 检查离线采样工具的窗口、事件统计和解压验签。自动自测不计入真机结果 |
 | `bash Tests/motion.sh` | 对比空闲、单条、每批 8 条增量时的主队列等待和滚动耗时。检查反向滚动、连续上翻、正文复用、中文组字、点击回底后的末尾字形、继续输出和视图释放。亮屏时可加 `TANDEM_LIVE_MOTION=1` 采样显示回调 |
 | `bash Tests/recents.sh` | 50 条索引、连续点击、阅读锚点、输入法与页面淘汰 |
@@ -99,6 +99,19 @@
 | `bash Tests/sessions.sh` | 临时会话的改名、归档和恢复 |
 | `bash Tests/usage.sh` | 模拟额度推送、文件变化、重复打开弹窗 |
 
-[macOS 自动回归](.github/workflows/macos.yml) 在推送到 `main`、`codex/**` 或向 `main` 提交 PR 时运行。使用 macOS 26 Runner 构建并验证签名，检查 Swift 和 Rust 路径、流式更新、回底、Markdown、长段落和滚动。回底时序在 Actions 摘要中，详细日志包含选区、组字和滚动锚点检查。成功后可下载应用和五张原生界面预览。虚拟机不测真实帧率和触控板惯性。
+### GitHub Actions 与成本控制
+
+| 场景 | 实际执行 |
+| --- | --- |
+| 推送代码到任意分支 | [Quick checks](.github/workflows/quick.yml) 在 Linux 上检查语法、Swift 共享逻辑、Rust 与两者的接口。纯 Markdown 变更跳过 |
+| 向 main 提交 PR | 同仓 PR 复用分支推送的检查。来自 fork 的 PR 只在 Linux 检查合并结果 |
+| 手动选择 `regression`（默认） | 1 台 Mac 进行功能检查、原生截图、签名校验与打包，成功后可下载 `Tandem-macOS` |
+| 发版前手动选择 `performance` | 只跑压测。1 台 Mac 测会话切换、分片、滚动、回底与长代码，3 台独立 Mac 比较冷启动时的 Core Animation 提交。无应用安装包 |
+
+在 Actions → [macOS regression](.github/workflows/macos.yml) → Run workflow 选择分支和套件。所有推送和 PR 都不会启动 Mac，提交信息中的 `[ca-study]` 也不会改变调度。旧运行点 Re-run 会沿用旧提交的配置。虚拟机回放不能验证真实 120 Hz 上屏或触控板手感。
+
+相同提交 SHA、相同套件的请求串行处理。Linux 先查 Actions 保留的成功记录，实际跑过的套件直接复用。失败、取消和仅执行去重检查的记录不算通过。没有可用安装包，或同一提交从开发分支快进到 main 需要可信来源的包时，只补构建与包校验。去重检查本身仍会占用少量 Linux 时间。新的合并提交会有新 SHA。
+
+本地执行 `bash Dev/quick.sh` 可完成同一套轻量检查，不消耗 Actions 额度。本地脚本不设置 `TANDEM_CI_SUITE` 时沿用原有完整测试规模。
 
 以上检查无需向模型发消息。其他测试中，`Tests/Smoke.swift` 会发起真实请求，请单独评估后运行。
