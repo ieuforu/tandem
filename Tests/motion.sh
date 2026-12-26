@@ -13,6 +13,20 @@ swiftc -O -whole-module-optimization -swift-version 6 -D SCROLL_TEST \
 if [[ "${TANDEM_LIVE_MOTION:-0}" == 1 ]]; then
   echo "Live display-link sampling requested. Keep the test windows visible on an awake screen."
 fi
+if [[ ${1:-} == --ca-study ]]; then
+  # Independent processes share the same runner's font and shader caches.
+  # The first case varies across fresh runners. Keep every cold sample.
+  case "${2:-}" in
+    visible)  TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush ;;
+    plain)    TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush --no-emoji ;;
+    natural)  TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split ;;
+    *) echo "Choose visible, plain or natural" >&2; exit 2 ;;
+  esac
+  TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush
+  TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush
+  TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --jump
+  exit 0
+fi
 if [[ ${1:-} == --returns ]]; then
   # Compile once. Vary the queue probe phase across independent processes.
   for phase in 2 5 8; do

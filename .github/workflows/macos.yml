@@ -15,6 +15,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ca-study:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ca-study]')
+    runs-on: macos-26
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [visible, plain, natural]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Compare fresh and repeated Core Animation transactions
+        env:
+          TANDEM_RUST: '1'
+        shell: bash
+        run: |
+          bash Tests/motion.sh --ca-study "${{ matrix.first }}" | tee "$RUNNER_TEMP/ca.log"
+          {
+            echo '### First replay on this runner · ${{ matrix.first }}'
+            echo '```'
+            grep -E '^(return |follow-up main|LIVE |PASS )' "$RUNNER_TEMP/ca.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
   preview:
     runs-on: macos-26
     timeout-minutes: 20

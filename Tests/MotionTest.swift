@@ -431,7 +431,10 @@ private final class ProbeWindow: NSWindow {
     let burst = CommandLine.arguments.contains("--burst")
     guard !(idle && burst) else { throw Issue("choose --idle or --burst") }
     let batch = burst ? 8 : 1
-    let chunks = (0..<(idle ? 0 : count * batch)).map { "继续\($0)🙂 " }
+    // Two accented characters match the emoji's four UTF-8 bytes and two
+    // UTF-16 code units, keeping packet sizes and the final range constant.
+    let marker = CommandLine.arguments.contains("--no-emoji") ? "éé" : "🙂"
+    let chunks = (0..<(idle ? 0 : count * batch)).map { "继续\($0)\(marker) " }
     let packets = stride(from: 0, to: chunks.count, by: batch).map { offset in
       let lines = chunks[offset..<(offset + batch)].map {
         "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"demo\","
@@ -569,6 +572,8 @@ private final class ProbeWindow: NSWindow {
     let click = CommandLine.arguments.contains("--jump")
     let split = CommandLine.arguments.contains("--split")
     let flush = CommandLine.arguments.contains("--flush")
+    print("return context alpha", window.alphaValue, "visible", window.occlusionState.contains(.visible),
+      "emoji", marker == "🙂", "force flush", flush)
     let afterJump = WaitTrace()
     window.trace = afterJump
     ScrollProbe.onSubmit = afterJump.submit
@@ -613,9 +618,11 @@ private final class ProbeWindow: NSWindow {
     afterJump.spans.append((.display, stages.laidOut..<arrived))
     // Run separately. Explicitly flushing the transaction changes scheduling,
     // and the end of this call still doesn't prove a frame reached the display.
+    let cpuBeforeFlush = clock()
     let flushStart = now()
     if flush { CATransaction.flush() }
     let returned = now()
+    let cpuAfterFlush = clock()
     if flush { afterJump.spans.append((.flush, flushStart..<returned)) }
     precondition(f.stamp == chat.revision && f.incrementalUpdates == updates + (idle ? 0 : 1))
     precondition(f.reading == nil && abs(f.maximum - f.y) < 2 && !f.visibleFrames.isEmpty)
@@ -701,6 +708,9 @@ private final class ProbeWindow: NSWindow {
     print("return to bottom ms", ms(arrived, toBottom), "move", ms(stages.moved, toBottom),
       "layout", ms(layoutNS, 0), "await", ms(waitingNS, 0), "display", ms(arrived, stages.laidOut))
     if flush { print("return through CA flush ms", ms(returned, toBottom), "flush", ms(returned, flushStart)) }
+    if flush {
+      print("return flush process CPU ms", Double(cpuAfterFlush - cpuBeforeFlush) * 1000 / Double(CLOCKS_PER_SEC))
+    }
     print("follow-up workload", split ? "quiet" : "mixed", "marked at return", markedAtReturn)
     if let continuationMS { print("continued output to layout elapsed ms", continuationMS) }
     if let unmarkMS { print("commit marked text sync ms", unmarkMS) }
