@@ -993,13 +993,14 @@ struct Conversation: View {
           if h > 0 { footerHeight = h }
         }
         .background {
-          LinearGradient(
-            stops: [
-              .init(color: .clear, location: 0),
-              .init(color: Color(nsColor: .textBackgroundColor).opacity(0.88), location: 0.58),
-              .init(color: Color(nsColor: .textBackgroundColor).opacity(0.96), location: 1),
-            ], startPoint: .top, endPoint: .bottom
-          )
+          // Keep the transition above the controls. A gradient spanning the
+          // entire footer leaves text readable behind the draft and buttons,
+          // especially when the draft grows to several lines.
+          VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, Color(nsColor: .textBackgroundColor)],
+              startPoint: .top, endPoint: .bottom).frame(height: 16)
+            Color(nsColor: .textBackgroundColor)
+          }
           .padding(.top, -16).softWindowEdges().allowsHitTesting(false)
         }
     }

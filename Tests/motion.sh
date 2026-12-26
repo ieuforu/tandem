@@ -26,7 +26,7 @@ if [[ ${1:-} == --ca-study ]]; then
       wait "$replay"
       if wait "$sampler" && grep -q "Thread_" "$d/return.sample"; then
         mkdir -p build
-        cp "$d/return.sample" build/return.sample
+        cp "$d/return.sample" "$d/after-jump.png" build/
       else
         echo "No stacks obtained by sample" >&2
       fi
@@ -38,6 +38,7 @@ if [[ ${1:-} == --ca-study ]]; then
   TANDEM_LIVE_MOTION=0 "$d/test" "$d" --burst --split --flush
   TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --flush
   TANDEM_LIVE_MOTION=1 "$d/test" "$d" --burst --split --jump
+  if [[ $2 == plain ]]; then TANDEM_LIVE_MOTION=0 "$d/test" "$d" --wheel; fi
   exit 0
 fi
 if [[ ${1:-} == --returns ]]; then

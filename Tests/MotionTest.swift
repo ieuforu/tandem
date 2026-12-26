@@ -329,7 +329,7 @@ private final class ProbeWindow: NSWindow {
       }
       display()
       try checkOffset(0)
-      var synchronous = [Double](), next = [Double]()
+      var synchronous = [Double](), next = [Double](), delivery = [Double]()
       // Ten short round trips, then stay up to exercise incoming text and the jump button.
       live?.start(f)
       for i in 0..<168 {
@@ -339,12 +339,24 @@ private final class ProbeWindow: NSWindow {
         let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
           wheel1: delta, wheel2: 0, wheel3: 0)!
         cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        // Deliver continuous touch scrolls, not an unphased mouse-wheel
+        // tick that AppKit may animate. Only the fixture receives the event.
+        cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: i == 0 ? 1 : 2)
         guard let event = NSEvent(cgEvent: cg), event.hasPreciseScrollingDeltas,
           event.scrollingDeltaY == CGFloat(delta) else { throw Issue("invalid wheel event") }
         let start = now()
         f.scrollWheel(with: event)
+        if i == 0 { print("wheel after event", f.maximum - f.y, "phase", event.phase.rawValue) }
         display()
         synchronous.append(ms(now(), start))
+        // A hosted window can defer its clip bounds change to the next
+        // run-loop pass. Retain every delta and record delivery separately.
+        let deadline = start + 200_000_000
+        while abs(f.maximum - f.y - distance) >= 1 && now() < deadline {
+          try await Task.sleep(for: .milliseconds(1))
+          display()
+        }
+        delivery.append(ms(now(), start))
         try checkOffset(distance)
         // FeedScroll reports bottom changes asynchronously. Time the next
         // synchronous layout separately from time spent waiting in the queue.
@@ -355,7 +367,13 @@ private final class ProbeWindow: NSWindow {
         try checkOffset(distance)
         try await Task.sleep(for: .milliseconds(8))
       }
+      let end = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+        wheel1: 0, wheel2: 0, wheel3: 0)!
+      end.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+      end.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4)
+      f.scrollWheel(with: NSEvent(cgEvent: end)!)
       live?.report()
+      report("wheel through expected offset", delivery)
       print("wheel first step ms event + layout + display", synchronous[0], "next layout + display", next[0])
       report("wheel steady event + layout + display", Array(synchronous.dropFirst()))
       report("wheel steady next layout + display", Array(next.dropFirst()))
@@ -717,6 +735,7 @@ private final class ProbeWindow: NSWindow {
       }
       print("tail visible", text.string.utf8.count, "prepared", text.usedPreparedStorage, "clicked", click)
       if text.usedPreparedStorage {
+        print("return text bounds", text.bounds, "visible", text.visibleRect, "glyph", rect)
         let draw = text.firstDrawMS.map { String(format: "%.3f", $0) } ?? "not observed"
         print("return paragraph UTF16 prepared", text.preparedLength, "final", expected.utf16.count,
           "handoff ms", text.handoffMS, "measure total ms", text.measuredMS, "first draw ms", draw)
@@ -763,7 +782,7 @@ private final class ProbeWindow: NSWindow {
     report("follow-up main queue wait", followUpWait)
     afterJump.report(returnInterval: toBottom..<returned)
     returning?.report()
-    if CommandLine.arguments.contains("--capture") {
+    if CommandLine.arguments.contains("--capture") || CommandLine.arguments.contains("--sample") {
       let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
       host.cacheDisplay(in: host.bounds, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])!.write(

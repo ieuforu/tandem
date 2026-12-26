@@ -62,9 +62,12 @@ import QuartzCore
     armDisplay()
     // A view may disappear, be occluded or change displays after arming.
     // Keep the original batching cadence when no display is available.
-    let delay = link?.isPaused == false ? 40 : 16
+    // Count the batch from the first delta. Starting the sleep only when
+    // this task gets a turn would add any backlog on the main actor.
+    let deadline = ContinuousClock.now.advanced(by: .milliseconds(link?.isPaused == false ? 40 : 16))
     fallback = Task { [weak self] in
-      do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+      do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+      guard !Task.isCancelled else { return }
       self?.deliver()
     }
   }

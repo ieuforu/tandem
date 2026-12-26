@@ -168,7 +168,10 @@ import Combine
     let rev = c.revision
     for _ in 0..<1000 { delta("中") }
     try await Task.sleep(for: .milliseconds(48))
-    precondition(c.lines.last?.text.count == 1000 && c.revision - rev <= 2)
+    let count = c.lines.last?.text.count ?? 0
+    let commits = c.revision - rev
+    precondition(count == 1000 && commits <= 2, "after 48 ms, got \(count) characters in \(commits) commits")
+    print("PASS 1000 deltas after 48ms, commits", commits)
     delta("end")
     c.event(
       "item/completed",

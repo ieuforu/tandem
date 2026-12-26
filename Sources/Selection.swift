@@ -474,6 +474,61 @@ private extension NSAttributedString {
   }
 }
 
+// Preserve a single text storage, layout manager and selection across a tall
+// reply, without asking CA to allocate a backing surface for the full height.
+// Keep view and document coordinates identical by translating frame and bounds
+// together. AppKit still handles selection, hit testing and accessibility.
+private final class ParagraphViewport: NSView {
+  let text: SelectionView
+  private weak var clip: NSClipView?
+  override var isFlipped: Bool { true }
+
+  init(_ text: SelectionView) {
+    self.text = text
+    super.init(frame: .zero)
+    text.wantsLayer = true
+    addSubview(text)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: clip)
+    clip = window == nil ? nil : enclosingScrollView?.contentView
+    if let clip {
+      NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
+        name: NSView.boundsDidChangeNotification, object: clip)
+    }
+  }
+  @objc private func scrolled(_ note: Notification) { updateRegion() }
+  override func layout() {
+    super.layout()
+    updateRegion()
+  }
+  override func viewWillDraw() {
+    updateRegion()
+    super.viewWillDraw()
+  }
+
+  private func updateRegion() {
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    var region = bounds
+    if let clip, bounds.height > clip.bounds.height + 512, clip.bounds.height > 0 {
+      let visible = convert(clip.bounds, from: clip).intersection(bounds)
+      guard !visible.isEmpty else { return }
+      // Extra ink above and below the viewport avoids redrawing the whole
+      // visible area on every wheel event. Snap to integral point boundaries.
+      let height = min(bounds.height, ceil(clip.bounds.height) + 512)
+      let top = min(bounds.height - height, max(0, floor((visible.minY - 128) / 256) * 256))
+      region = NSRect(x: 0, y: top, width: bounds.width, height: height)
+    }
+    guard text.frame != region || text.bounds != region else { return }
+    text.frame = region
+    text.bounds = region
+    text.needsDisplay = true
+  }
+}
+
 struct SelectableRun: NSViewRepresentable {
   let value: NSAttributedString
   var project: String?
@@ -487,8 +542,14 @@ struct SelectableRun: NSViewRepresentable {
     var source: NSAttributedString?
   }
   func makeCoordinator() -> Coordinator { Coordinator() }
-  func makeNSView(context: Context) -> SelectionView {
-    Self.makeTextView(buffer?.take(value, coordinator: context.coordinator))
+  func makeNSView(context: Context) -> NSView {
+    let text = Self.makeTextView(buffer?.take(value, coordinator: context.coordinator))
+    if appending || text.preparedStorage != nil { return ParagraphViewport(text) }
+    return text
+  }
+  private func textView(_ view: NSView) -> SelectionView {
+    if let viewport = view as? ParagraphViewport { return viewport.text }
+    return view as! SelectionView
   }
   static func makeTextView(_ prepared: SelectionView? = nil) -> SelectionView {
     let view = prepared ?? SelectionView(frame: .zero)
@@ -505,7 +566,8 @@ struct SelectableRun: NSViewRepresentable {
     view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     return view
   }
-  func updateNSView(_ view: SelectionView, context: Context) {
+  func updateNSView(_ host: NSView, context: Context) {
+    let view = textView(host)
     view.project = project
     view.isTable = tableWidth != nil
     if view.tabularRows != tabularRows {
@@ -521,9 +583,10 @@ struct SelectableRun: NSViewRepresentable {
     context.coordinator.source = value
     value.apply(to: store, appendingTo: appending ? previous : nil)
   }
-  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: SelectionView, context: Context)
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView host: NSView, context: Context)
     -> CGSize?
   {
+    let view = textView(host)
     guard let container = view.textContainer, let manager = view.layoutManager else { return nil }
     #if SCROLL_TEST
       let start = view.usedPreparedStorage ? ScrollProbe.now() : nil
