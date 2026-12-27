@@ -921,7 +921,7 @@ private struct QuestionCard: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Label(form.blocking ? "等待你回答" : "Codex 提问，任务仍在继续", systemImage: "questionmark.bubble")
+      Label(form.blocking ? "等待你回答" : "Codex 提问，请回答或跳过", systemImage: "questionmark.bubble")
         .font(.headline)
       ScrollView {
         VStack(alignment: .leading, spacing: 8) {
