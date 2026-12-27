@@ -47,6 +47,7 @@ struct RPCTimeout: LocalizedError {
   var images = false
   private var sequence = 0
   private let requests = RPCRequests()
+  var hasUnwrittenPrompt: Bool { requests.hasUnwrittenPrompt }
   private var reader: Task<Void, Never>?
   deinit {
     requests.close()
@@ -300,11 +301,16 @@ struct RPCTimeout: LocalizedError {
     data.append(10)
     return data
   }
-  private func enqueue(_ data: Data, request: Int?) {
+  private func enqueue(_ data: Data, request: Int?, didWrite: (@MainActor @Sendable () -> Void)? = nil) {
     guard !closed, let handle = input else { return }
     writes.async { [weak self, data, requests] in
       guard requests.claim(request) else { return }
-      do { try handle.write(contentsOf: data) } catch { Task { @MainActor in self?.lost() } }
+      do {
+        try handle.write(contentsOf: data)
+        if let didWrite, let request, requests.wrotePrompt(request) {
+          Task { @MainActor in didWrite() }
+        }
+      } catch { Task { @MainActor in self?.lost() } }
     }
   }
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
@@ -318,7 +324,7 @@ struct RPCTimeout: LocalizedError {
   // the UI actor. Only the final bytes cross back. Check the submission
   // ticket after that suspension, before publishing a prompt or writing.
   func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
-    willSend: () throws -> Void) async throws -> JSON {
+    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
     sequence += 1
     let id = sequence
@@ -328,11 +334,12 @@ struct RPCTimeout: LocalizedError {
     try Task.checkCancellation()
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
     try willSend()
-    return try await submit(data, id: id, method: method, timeout: timeout)
+    return try await submit(data, id: id, method: method, timeout: timeout, didWrite: didWrite)
   }
-  private func submit(_ data: Data, id: Int, method: String, timeout: Int) async throws -> JSON {
+  private func submit(_ data: Data, id: Int, method: String, timeout: Int,
+    didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
-    requests.add(id, page: method == "thread/turns/list")
+    requests.add(id, page: method == "thread/turns/list", prompt: didWrite != nil)
     let reply = try await withCheckedThrowingContinuation {
       (continuation: CheckedContinuation<Reply, Error>) in
       let timer = Task { [weak self] in
@@ -351,7 +358,7 @@ struct RPCTimeout: LocalizedError {
         case .failure(let error): continuation.resume(throwing: error)
         }
       }
-      enqueue(data, request: id)
+      enqueue(data, request: id, didWrite: didWrite)
     }
     return reply.body
   }
@@ -388,6 +395,7 @@ private final class RPCRequests: Sendable {
   private struct State: Sendable {
     var queued = Set<Int>()
     var pages = Set<Int>()
+    var prompt: Int?
     var closed = false
   }
   #if canImport(Darwin)
@@ -396,10 +404,21 @@ private final class RPCRequests: Sendable {
     private let state = Mutex(State())
   #endif
 
-  func add(_ id: Int, page: Bool) {
+  func add(_ id: Int, page: Bool, prompt: Bool) {
     state.withLock {
       $0.queued.insert(id)
       if page { $0.pages.insert(id) }
+      if prompt { $0.prompt = id }
+    }
+  }
+  // A claimed request may be stalled halfway through a large image. Keep
+  // its draft until the writer completes the entire newline-framed packet.
+  var hasUnwrittenPrompt: Bool { state.withLock { $0.prompt != nil } }
+  func wrotePrompt(_ id: Int) -> Bool {
+    state.withLock {
+      guard !$0.closed, $0.prompt == id else { return false }
+      $0.prompt = nil
+      return true
     }
   }
   func claim(_ id: Int?) -> Bool {

@@ -1446,11 +1446,13 @@ struct HistoryPage: Sendable {
     ([pendingDraft, draft].filter { !$0.isEmpty }.joined(separator: "\n"), user.photos + photos)
   }
 
-  // The editor clears before thread/resume finishes. Quitting or an
-  // autosave in that interval must preserve the still-unsent prompt.
+  // The optimistic prompt can still be queued behind another request,
+  // or halfway through writing an image. A live turn ID confirms receipt.
   var workspaceDraft: (text: String, photos: [Attachment]) {
     var snapshot = (text: draft, photos: photos)
-    if running, !sent, let user = pendingUser { snapshot = recoveredDraft(user) }
+    if running, !sent || (activeTurn.isEmpty && rpc.hasUnwrittenPrompt), let user = pendingUser {
+      snapshot = recoveredDraft(user)
+    }
     if !supplements.isEmpty {
       snapshot.text = (supplements.map(\.text) + [snapshot.text]).filter { !$0.isEmpty }
         .joined(separator: "\n")
@@ -1652,6 +1654,9 @@ struct HistoryPage: Sendable {
             promptReceipt = PromptReceipt(local: user.id, index: lines.count, base: revision)
             includeRowID(user, checked: false)
             lines.append(user)
+          }, didWrite: { [weak self, weak source] in
+            guard let self, !self.ended, self.running, self.submission == ticket, self.rpc === source else { return }
+            self.workspace?.scheduleSave()
           })
         if codex {
           if !ended, running, submission == ticket {

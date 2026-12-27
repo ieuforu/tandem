@@ -5,6 +5,7 @@ import QuartzCore
 @MainActor final class RPC {
   var experimentalSearch = false
   var images = false
+  let hasUnwrittenPrompt = false
   let connected = false
   var onEvent: ((String, JSON, Any?) -> Void)?
   var onLoss: ((String) -> Void)?
@@ -12,7 +13,9 @@ import QuartzCore
   func close() {}
   func send(_ payload: JSON) {}
   func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
-    willSend: () throws -> Void) async throws -> JSON { throw Issue("离线采样") }
+    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
+    throw Issue("离线采样")
+  }
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
     throw Issue("离线采样")
   }

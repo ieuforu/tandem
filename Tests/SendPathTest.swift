@@ -30,11 +30,23 @@ import SwiftUI
   var resumeStatus = "idle"
   var interrupts = [String]()
   var duringPreparation: (() async -> Void)?
+  var holdWrite = false
+  var pendingWrite: (@MainActor @Sendable () -> Void)?
+  var hasUnwrittenPrompt: Bool { pendingWrite != nil }
+  func completeWrite() {
+    let callback = pendingWrite
+    pendingWrite = nil
+    callback?()
+  }
   func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
-    willSend: () throws -> Void) async throws -> JSON {
+    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
     let params = prepare()
     await duringPreparation?()
     try willSend()
+    if let didWrite {
+      pendingWrite = didWrite
+      if !holdWrite { completeWrite() }
+    }
     return try await call(method, params, timeout: timeout)
   }
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
@@ -731,6 +743,55 @@ import SwiftUI
     precondition(model.pendingSave != nil && model.save() && file.read().isEmpty)
     print("PASS inactive supplement saved while waiting and removed on late receipt")
   }
+  @MainActor static func checkWriterSave(_ root: String) async throws {
+    let model = Model()
+    model.storage = URL(fileURLWithPath: root).appendingPathComponent("pending-write.plist")
+    let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: root), root)
+    model.register(chat)
+    defer { chat.close(); model.pendingSave?.cancel() }
+    chat.ready = true
+    chat.attached = true
+    let rpc = chat.rpc
+    rpc.holdWrite = true
+    let first = "  先检查 e\u{301}\r\n", next = "再继续"
+    let a = Data([1]), b = Data([2])
+    chat.draft = first
+    chat.photos = [Attachment(data: a)]
+    chat.submit()
+    chat.draft = next
+    chat.photos = [Attachment(data: b)]
+    try await waitFor("pending pipe write") { rpc.start != nil }
+    var file = WorkspaceFile(model.storage)
+    precondition(model.save())
+    let saved = file.read()[0]
+    precondition(saved.restoredDraft.utf8.elementsEqual((first + "\n" + next).utf8))
+    precondition(saved.images == [a, b] && chat.draft == next && chat.photos.map(\.data) == [b])
+    let stale = rpc.pendingWrite!
+    rpc.completeWrite()
+    precondition(model.pendingSave != nil && model.save())
+    let after = file.read()[0]
+    precondition(after.restoredDraft == next && after.images == [b] && chat.activeTurn.isEmpty)
+    rpc.start?.resume()
+    rpc.start = nil
+    try await waitFor("first receipt") { chat.activeTurn == "t" }
+    rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+
+    chat.submit()
+    chat.draft = "最后"
+    try await waitFor("second pipe write") { rpc.start != nil }
+    precondition(model.save())
+    stale()
+    precondition(model.pendingSave == nil && chat.workspaceDraft.text == next + "\n最后")
+    // The CLI can report a turn before the writer's main-actor callback.
+    rpc.returnedID = "second"
+    rpc.onEvent?("turn/started", ["threadId": "demo", "turn": ["id": "second"]], nil)
+    precondition(chat.activeTurn == "second")
+    precondition(chat.workspaceDraft.text == "最后" && chat.workspaceDraft.photos.isEmpty)
+    rpc.completeWrite()
+    rpc.start?.resume()
+    precondition(model.save() && file.read().first?.draft == "最后")
+    print("PASS original and next draft during upload, delayed receipt and stale writer callback")
+  }
   @MainActor static func checkWorkspaceBytes(_ root: String) {
     // This model has no selected tab, so restoring cannot start any agent.
     let model = Model()
@@ -800,6 +861,7 @@ import SwiftUI
     try await checkSupplements()
     try await checkSupplementDuringResume()
     try await checkSupplementSave(root)
+    try await checkWriterSave(root)
     try await checkPromptPreparation()
     try await checkCancelledModelChange()
     try await checkStopOrder()

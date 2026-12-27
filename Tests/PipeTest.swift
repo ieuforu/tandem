@@ -60,7 +60,9 @@ struct HistoryPage {
     var late = false, bulk = false, answered = false, received = false
     while let p = packet() {
       switch p.str("method") {
-      case "fixture/bulk": bulk = p.obj("params").str("text").utf8.count == 1 << 20
+      case "fixture/bulk":
+        bulk = p.obj("params").str("text").utf8.count == 1 << 20
+        try reply(["id": p["id"]!, "result": ["intact": bulk]])
       case "fixture/expired": late = true
       case "fixture/no-reply": received = true
       case "fixture/prompt":
@@ -101,14 +103,27 @@ struct HistoryPage {
         try await rpc.launch(child, engine: .codex, useRust: true)
         precondition(rpc.connected && rpc.experimentalSearch)
         _ = try await rpc.call("fixture/pause", [:], timeout: 3)
-        rpc.send(["method": "fixture/bulk", "params": ["text": String(repeating: "x", count: 1 << 20)]])
+        var writes = 0
+        let upload = Task {
+          let reply = try await rpc.call("fixture/bulk", timeout: 6, prepare: {
+            ["text": String(repeating: "x", count: 1 << 20)]
+          }, willSend: {}, didWrite: { writes += 1 })
+          return reply["intact"] as? Bool == true
+        }
+        for _ in 0..<200 where !rpc.hasUnwrittenPrompt { try await Task.sleep(for: .milliseconds(5)) }
+        precondition(rpc.hasUnwrittenPrompt && writes == 0)
         do {
           _ = try await rpc.call("fixture/expired", [:], timeout: 1)
           preconditionFailure("expected timeout behind a blocked writer")
         } catch let error as RPCTimeout { precondition(error.unsent) }
+        precondition(rpc.hasUnwrittenPrompt && writes == 0)
         // Replies to server requests have their own independent ID space.
         rpc.send(["id": 3, "result": ["answer": "ok"]])
         try Data().write(to: URL(fileURLWithPath: mode))
+        let intact = try await upload.value
+        for _ in 0..<200 where writes == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        precondition(intact && !rpc.hasUnwrittenPrompt && writes == 1)
+        print("PASS queued timeout leaves a partial upload pending until its final byte is written")
         let check = try await rpc.call("fixture/check", [:], timeout: 4)
         precondition(check["bulk"] as? Bool == true && check["answered"] as? Bool == true)
         precondition(check["late"] as? Bool == false, "expired request reached server")
