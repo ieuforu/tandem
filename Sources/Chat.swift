@@ -486,7 +486,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private(set) var lastTurnID = ""
   private var submission = 0
   private var finalized = Set<String>()
-  // Terminal history and disconnected turns cannot own a later submission.
+  // Pre-existing and disconnected turns cannot own a later submission.
   // Only a matching history result can settle an interrupted turn.
   private var retiredTurns = Set<String>()
   // nil = no interruption. An empty ID means the start was never acknowledged.
@@ -589,7 +589,14 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if !olderError.isEmpty { olderError = "" }
     durations.merge(page.durations) { _, fresh in fresh }
     lastTurnID = page.turnIDs.last ?? ""
-    retiredTurns.formUnion(page.turnIDs.filter { page.results[$0]?.terminal == true })
+    // A read before turn/start can already include an interrupted request
+    // whose ID we never received. Even with an unknown status it cannot
+    // own a later send. Live refreshes can still describe the current turn.
+    if running && !waitingToSend {
+      retiredTurns.formUnion(page.turnIDs.filter { page.results[$0]?.terminal == true })
+    } else {
+      retiredTurns.formUnion(page.turnIDs)
+    }
     let status = uncertainTurn == nil ? page.status : "unknown"
     if !SourceText.identical(lastStatus, status) { lastStatus = status }
     let change: HistoryPage.Tail?
@@ -639,6 +646,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
 
   func prepend(_ page: HistoryPage) {
+    // An overlapping older page must not retire the live turn.
+    for id in page.turnIDs where id != activeTurn { retiredTurns.insert(id) }
     durations.merge(page.durations) { current, _ in current }
     if !SourceText.identical(earlier, page.next) { earlier = page.next }
     defer { if earlier.isEmpty || !canKeepTurnIndex { loadedTurns = nil } }

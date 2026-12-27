@@ -611,8 +611,14 @@ import Glibc
     let earlierItem: JSON = ["id": "r", "type": "agentMessage", "text": "e"]
     replay.accept(HistoryPage([["id": "t", "status": "inProgress", "items": [earlierItem]]]))
     precondition(replay.revision == initialStamp + 1)
+    let terminal = HistoryPage([["id": "t", "status": "completed", "items": [earlierItem]]])
+    replay.prepend(terminal)  // A cursor overlap cannot close the live reply.
     publish("item/completed", "e")
     precondition(replay.lines[0].text == "e")
+    precondition(replay.accept(terminal))
+    replay.event("item/agentMessage/delta",
+      ["threadId": "fixture", "turnId": "t", "itemId": "late", "delta": "obsolete"], nil)
+    precondition(replay.lines.count == 1 && replay.lines[0].text == "e")
     replay.close()
     let quota: JSON = ["status": "failed", "error": ["codexErrorInfo": "usageLimitExceeded"]]
     precondition(TurnResult.codex(quota).message.contains("额度"))

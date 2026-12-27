@@ -744,7 +744,89 @@ import SwiftUI
     }
     print("PASS queued and written timeouts, explicit start rejections, drafts and prior unknown result")
   }
+  @MainActor static func checkRecoveredReplay(accepted: Bool) async throws {
+    let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+    defer { chat.close() }
+    chat.ready = true
+    chat.attached = true
+    chat.draft = "first"
+    chat.submit()
+    try await waitFor("unacknowledged send") { chat.rpc.start != nil }
+    chat.rpc.start?.resume(throwing: RPCTimeout(method: "turn/start"))
+    try await waitFor("missing turn ID") { !chat.running }
+    precondition(chat.lastStatus == "unknown" && chat.draft == "first")
+    let history: RPC.Reader = { method, params in
+      switch method {
+      case "thread/turns/list":
+        let older = params.str("cursor") == "earlier"
+        let row: JSON = ["id": "q", "type": "userMessage",
+          "content": [["type": "text", "text": older ? "earlier" : "first"]]]
+        var page = HistoryPage([["id": older ? "prior" : "old", "status": older ? "completed" : "unknown",
+          "items": [row]]])
+        if !older { page.next = "earlier" }
+        return ["page": page]
+      case "thread/read": return ["thread": ["id": "demo"]]
+      case "model/list": return [:]
+      default: preconditionFailure("unexpected RPC \(method)")
+      }
+    }
+    RPC.nextReader = history
+    chat.retryReading()
+    try await waitFor("reconnect after unknown start") { chat.ready }
+    let rpc = chat.rpc
+    rpc.read = nil
+    chat.draft = "second"
+    chat.submit()
+    try await waitFor("resume after unknown start") { rpc.resume != nil }
+    rpc.resume?.resume()
+    try await waitFor("second prompt written") { rpc.start != nil }
+    rpc.read = history
+    let loaded = await chat.older()
+    precondition(loaded && rpc.submitted == ["second"])
+    chat.draft = "next"
+    // A replay between write and receipt cannot enable steering, retire
+    // the new request, or silence a rejection of the new request.
+    for id in ["old", "prior"] {
+      rpc.onEvent?("turn/started", ["threadId": "demo", "turnId": id], nil)
+      precondition(chat.activeTurn.isEmpty && !chat.canSupplement)
+      rpc.onEvent?("turn/completed", ["threadId": "demo", "turn": ["id": id, "status": "completed"]], nil)
+      precondition(chat.running && chat.lastStatus.isEmpty)
+    }
+    guard accepted else {
+      rpc.start?.resume(throwing: Issue("second refused"))
+      try await waitFor("second rejection") { !chat.running }
+      precondition(chat.draft == "second\nnext" && chat.error.contains("second refused"))
+      precondition(chat.lines.map(\.id) == ["prior/q", "old/q"])
+      return
+    }
+    rpc.start?.resume()
+    try await waitFor("second accepted") { chat.activeTurn == "t" }
+    precondition(chat.draft == "next" && chat.canSupplement)
+    var steered = [String]()
+    rpc.read = { method, params in
+      precondition(method == "turn/steer")
+      steered.append(params.str("expectedTurnId"))
+      return ["turnId": "t"]
+    }
+    chat.draft = "extra"
+    chat.supplement()
+    chat.draft = "next"
+    try await waitFor("steer accepted") { !chat.awaitingSupplement }
+    precondition(steered == ["t"] && chat.supplementNotice.isEmpty)
+    rpc.read = nil
+    chat.stop()
+    try await waitFor("interrupt new turn") { !rpc.interrupts.isEmpty }
+    precondition(rpc.interrupts == ["t"])
+    rpc.emit("item/completed", ["item": ["type": "agentMessage", "id": "r", "text": "answer"]])
+    rpc.emit("turn/completed", ["turn": ["id": "t", "status": "interrupted"]])
+    precondition(!chat.running && chat.lastStatus == "interrupted" && chat.draft == "next")
+    precondition(chat.lines.suffix(2).map(\.text) == ["second", "answer"])
+    precondition(chat.lines.last?.id == "t/r" && chat.error.isEmpty)
+  }
   @MainActor static func checkConnections() async throws {
+    try await checkRecoveredReplay(accepted: false)
+    try await checkRecoveredReplay(accepted: true)
+    print("PASS reconnect ignores prior turns, restores a rejected send and steers or stops only its successor")
     enum Scenario: CaseIterable {
       case invalid, occupied, busyLater, timeout, obsoleteTimeout, recovered, resumeTimeout, resumeBusy
     }
