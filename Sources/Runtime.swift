@@ -143,8 +143,23 @@ extension Line {
       text = old.text
     }
   }
-  mutating func inheritMissingImages(from old: Line) {
-    guard photos.isEmpty else { return }
+  mutating func reconcileImages(with old: Line, unique: @autoclosure () -> Bool = true) {
+    // Replayed user images get new transport UUIDs. Keep the thumbnails
+    // and distinct occurrences only for the same ordered bytes.
+    if !photos.isEmpty {
+      guard kind == .user, old.kind == .user, photos.count == old.photos.count else { return }
+      // A zero-byte slot alone is not evidence. Only fill it for the same
+      // item and source, with at least one matching nonempty slot.
+      let gaps = photos.contains { $0.data.isEmpty } && photos.contains { !$0.data.isEmpty }
+        && old.photos.allSatisfy { !$0.data.isEmpty }
+        && SourceText.identical(id, old.id) && SourceText.identical(text, old.text)
+        && !turnKey.isEmpty && id.utf8.count > turnKey.utf8.count + 1
+        && !id.hasSuffix("/pending") && unique()
+      if photos.elementsEqual(old.photos, by: { (gaps && $0.data.isEmpty) || $0.data == $1.data }) {
+        photos = old.photos
+      }
+      return
+    }
     if kind == .tool, label == "imageGeneration" {
       // An explicit savedPath replaces the embedded payload. Only an
       // incomplete replay inherits the previous source for this item.
@@ -226,7 +241,7 @@ extension HistoryPage {
         let live = old[start + i]
         var row = lines[i]
         if edits.isEmpty { edits.reserveCapacity(lines.count - i) }
-        row.inheritMissingImages(from: live)
+        row.reconcileImages(with: live)
         row.reconcileText(with: live, final: terminal)
         if !changed { changed = !live.sameContent(as: row) }
         edits.append(row)
@@ -342,11 +357,14 @@ extension HistoryPage {
           if live.sameContent(as: row) {
             row = live
           } else {
-            if photos?.source != index { row.inheritMissingImages(from: live) }
+            if photos?.source != index {
+              row.reconcileImages(with: live,
+                unique: seen.count == lines.count && (aligned || byID.count == previous.count))
+            }
             row.reconcileText(with: live, final: terminal)
           }
         } else if let photos, photos.target == current {
-          row.inheritMissingImages(from: old[photos.source])
+          row.reconcileImages(with: old[photos.source])
         }
         merged.append(row)
       }

@@ -1192,15 +1192,22 @@ struct HistoryPage: Sendable {
     switch type {
     case "agentMessage": return Line(id: id, kind: .agent, text: item.str("text"))
     case "userMessage":
-      let pics = item.rows("content").compactMap { entry -> Attachment? in
+      let content = item.rows("content")
+      var incomplete = false
+      var pics = content.compactMap { entry -> Attachment? in
+        guard entry.str("type") == "image" else { return nil }
         let url = entry.str("url")
-        guard entry.str("type") == "image", url.hasPrefix("data:image/"),
-          let comma = url.firstIndex(of: ","),
+        guard url.hasPrefix("data:image/"), let comma = url.firstIndex(of: ","),
           let data = Data(base64Encoded: String(url[url.index(after: comma)...]))
-        else { return nil }
+        else { incomplete = true; return nil }
+        let png = "data:image/png;base64,"
+        if !(data.isEmpty ? url == png : url.hasPrefix(png)) { incomplete = true }
         return Attachment(data: data)
       }
-      let text = item.rows("content").filter { pics.isEmpty || $0.str("type") != "image" }.map {
+      // A foreign URL or malformed item can shift slot positions. Do not
+      // let a mixed batch inherit old images at those uncertain offsets.
+      if incomplete, pics.contains(where: { !$0.data.isEmpty }) { pics.removeAll { $0.data.isEmpty } }
+      let text = content.filter { pics.isEmpty || $0.str("type") != "image" }.map {
         $0.str("text").isEmpty ? "[\($0.str("type"))]" : $0.str("text")
       }.joined(separator: "\n")
       return Line(id: id, kind: .user, text: text, photos: pics)
@@ -1381,7 +1388,7 @@ struct HistoryPage: Sendable {
       if final && !repeated { finalized.insert(row.id) }
       if row.kind == .user, !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }),
         lines[i].kind == .user, confirmsPrompt(&row, at: i) {
-        if row.photos.isEmpty { row.photos = lines[i].photos }
+        row.reconcileImages(with: lines[i])
         if row.text.isEmpty { row.text = lines[i].text }
         promptReceipt?.confirm(promptID, as: row.id, revision: revision &+ 1)
         // Only an immediately echoed local prompt is known to own its
@@ -1401,14 +1408,15 @@ struct HistoryPage: Sendable {
         }
         if let index {
           let old = lines[index]
+          row.reconcileImages(with: old,
+            unique: verifiedUniqueRows || !lines[..<index].contains { $0.id == old.id })
           row.reconcileText(with: old, final: final)
-          row.inheritMissingImages(from: old)
           // The accumulator may already contain the entire reply. Keep the
           // finalization barrier above without invalidating its append range.
           // A started/completed pair can repeat the same server echo.
           // Finalization above still closes its event stream. Retain the
           // exact append boundary only when all source and attachment IDs agree.
-          if final, row.kind == .user, promptReceipt?.echo?.id == row.id,
+          if row.kind == .user, promptReceipt?.echo?.id == row.id,
             SourceText.identical(old.id, row.id), old.photos.elementsEqual(row.photos, by: { $0.id == $1.id }),
             old.sameContent(as: row) { return }
           let reply = final && row.kind == .agent && SourceText.identical(old.id, row.id)

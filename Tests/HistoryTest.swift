@@ -82,12 +82,46 @@ import Glibc
       chat.lines = live
       precondition(chat.accept(page))
       precondition(chat.lines.map(\.id) == fresh.map(\.id))
+      precondition(chat.lines.map(\.text).elementsEqual(fresh.map(\.text), by: SourceText.identical))
       precondition(chat.lines.map { $0.photos.map(\.id) } == expected.map { $0.map(\.id) })
       let stamp = chat.revision
       precondition(chat.accept(page) && chat.revision == stamp)
     }
     // The attachment ID changes on the wire, but the bytes identify the original photo.
     let wire = Attachment(data: a.data)
+    // A corrected caption can arrive without changing the images.
+    check([user("q", [a, b])], [user("q", [wire, b], text: "updated")], [[a, b]])
+    check([user("q", [a, b])], [user("q", [b, wire])], [[b, wire]])
+    let gap = Attachment(data: Data())
+    let prior = [user("q", [a, b])]
+    check(prior, [user("q", [wire, gap])], [[a, b]])
+    check(prior, [user("q", [wire, gap], text: "é")], [[wire, gap]])
+    check(prior, [user("other", [wire, gap])], [[wire, gap]])
+    check(prior, [user("q", [b, gap])], [[b, gap]])
+    check([user("q", [a, b, a])], [user("q", [wire, gap, b])], [[wire, gap, b]])
+    check(prior, [user("q", [gap])], [[gap]])
+    let blank = Attachment(data: Data())
+    check(prior, [user("q", [gap, blank])], [[gap, blank]])
+    for key in ["", "pending"] {
+      check([user(key, [a, b])], [user(key, [wire, gap])], [[wire, gap]])
+    }
+    let duplicate = user("q", [a, a]), partial = user("q", [wire, gap])
+    check(prior + [duplicate], [partial], [[wire, gap]])
+    var repeated = HistoryPage([["id": "t", "status": "completed"]])
+    repeated.lines = [partial, duplicate]
+    chat.lines = prior
+    precondition(chat.accept(repeated) && chat.lines.count == 1)
+    precondition(chat.lines[0].photos.map(\.id) == [wire.id, gap.id])
+    for prefix: [JSON] in [
+      [wire.input(codex: true), ["type": "image", "url": "https://image.invalid"]],
+      [["type": "image", "url": "data:image/png,AQ=="]],
+    ] {
+      let mixed = prefix + [gap.input(codex: true), ["type": "text", "text": prior[0].text]]
+      let item: JSON = ["type": "userMessage", "id": "q", "content": mixed]
+      let parsed = Chat.line(item, turn: "t")!
+      check(prior, [parsed], [parsed.photos])
+      precondition(parsed.photos.map(\.data) == [a.data])
+    }
     let live = [user("z", [a]), user("q")]
     check(live, [user("q", [wire]), user("z")], [[wire], []])
     check(live, [user("z"), user("q", [wire])], [[], [wire]], status: "interrupted")

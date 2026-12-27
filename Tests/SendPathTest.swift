@@ -236,6 +236,44 @@ import SwiftUI
       precondition(chat.lines.dropFirst().allSatisfy { $0.photos.isEmpty })
       if different { precondition(chat.lines[0].photos.first?.id == photo.id) }
     }
+    // A wire echo has no local UUIDs. Keep distinct equal attachments in
+    // position, including when a start and a completion repeat the same item.
+    for missingMiddle in [false, true] {
+      let chat = fixture(), rpc = chat.rpc
+      defer { chat.close() }
+      chat.running = false
+      chat.activeTurn = ""
+      chat.draft = "base"
+      let originals = [1, 2, 1].map { Attachment(data: Data([UInt8($0)])) }
+      chat.photos = originals
+      let content = chat.payload(chat.draft, originals)
+      rpc.read = { method, _ in
+        precondition(method == "turn/start")
+        return ["turn": ["id": "t", "status": "inProgress"]]
+      }
+      chat.submit()
+      try await waitFor("prompt with equal photos") { chat.activeTurn == "t" && !chat.promptID.isEmpty }
+      let before = chat.revision
+      for event in ["item/started", "item/started", "item/completed"] {
+        var echo = content
+        if missingMiddle && event == "item/completed" { echo[1]["url"] = "data:image/png;base64," }
+        rpc.emit(event, ["item": ["type": "userMessage", "id": "q", "content": echo]])
+        precondition(chat.lines[0].text == "base")
+        precondition(chat.lines[0].photos.map(\.id) == originals.map(\.id))
+        precondition(chat.lines[0].id == "t/q" && chat.revision == before + 1)
+      }
+    }
+    // A duplicate ID cannot identify which original supplied an empty slot.
+    do {
+      let chat = fixture()
+      defer { chat.close() }
+      let a = Attachment(data: Data([1])), b = Attachment(data: Data([2]))
+      chat.lines = [Line(id: "t/q", kind: .user, text: "base", photos: [a, a]),
+        Line(id: "t/q", kind: .user, text: "base", photos: [a, b])]
+      let echo = chat.payload("base", [a, Attachment(data: Data())])
+      chat.rpc.emit("item/completed", ["item": ["type": "userMessage", "id": "q", "content": echo]])
+      precondition(chat.lines[1].photos.map(\.data) == [a.data, Data()])
+    }
     // Only a timeout still in the writer queue proves that the single
     // matching echo is the question. A partially written request can arrive.
     for (unsent, finishedFirst) in [(true, false), (true, true), (false, false), (false, true)] {
