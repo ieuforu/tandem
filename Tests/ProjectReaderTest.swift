@@ -121,6 +121,7 @@ import Glibc
     try await cancelBlockedGit(root, fifo)
     print("PASS partial status retains complete paths and total, directory and blocked Git cancellation")
     try checkRenames(tmp.appendingPathComponent("renames"))
+    try checkExactPatches(tmp.appendingPathComponent("replacements"))
     try checkSubmodule(tmp.appendingPathComponent("parent"))
   }
 
@@ -128,6 +129,55 @@ import Glibc
     _ = try ProjectReader.git(root, ["add", "-A"])
     _ = try ProjectReader.git(root, ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
       "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"])
+  }
+
+  static func checkExactPatches(_ root: URL) throws {
+    let fs = FileManager.default
+    let folder = root.appendingPathComponent("内 层")
+    let leaf = ":(exclude)*", branch = "目录[1]", old = "旧文件", new = "重命名"
+    func write(_ name: String, _ value: String) throws {
+      try Data(value.utf8).write(to: folder.appendingPathComponent(name))
+    }
+    try fs.createDirectory(at: folder.appendingPathComponent(branch), withIntermediateDirectories: true)
+    _ = try ProjectReader.git(root, ["init", "--quiet"])
+    try write(leaf, "old file\n")
+    try write(branch + "/child", "old child\n")
+    let big = String(repeating: "unchanged line\n", count: 150_000)
+    try write(old, big)
+    try snapshot(root)
+
+    // Replace a file with a tree and a tree with a file in one index.
+    for name in [leaf, branch] { try fs.removeItem(at: folder.appendingPathComponent(name)) }
+    try fs.createDirectory(at: folder.appendingPathComponent(leaf), withIntermediateDirectories: false)
+    try write(leaf + "/nested", "new child\n")
+    try write(branch, "new file\n")
+    try write(old, big + "staged edit\n")
+    _ = try ProjectReader.git(root, ["add", "-A"])
+    try write(leaf + "/nested", "new child\nlater child edit\n")
+    try write(branch, "new file\nlater file edit\n")
+    try fs.moveItem(at: folder.appendingPathComponent(old), to: folder.appendingPathComponent(new))
+    _ = try ProjectReader.git(folder, ["add", "-N", "--", new])
+
+    for dir in [root, folder] {
+      let prefix = dir == root ? "内 层/" : ""
+      let rows = try ProjectReader.changes(dir).items
+      func patch(_ name: String, _ status: String) throws -> String {
+        guard let row = rows.first(where: { $0.path == prefix + name && $0.status == status })
+        else { preconditionFailure("Missing \(status) \(prefix)\(name)") }
+        return try ProjectReader.patch(dir, row)
+      }
+      let removed = try patch(leaf, "D ")
+      let added = try patch(branch, "AM")
+      let child = try patch(leaf + "/nested", "AM")
+      precondition(removed.contains("-old file") && !removed.contains("child"))
+      precondition(added.contains("+new file") && added.contains("+later file edit") && !added.contains("old child"))
+      precondition(child.contains("+new child") && child.contains("+later child edit"))
+      let edit = try patch(old, "M ")
+      let moved = try patch(new, " R")
+      precondition(edit.contains("+staged edit") && !edit.contains("未暂存"))
+      precondition(moved.hasPrefix("未暂存") && moved.contains("100%") && moved.utf8.count < 1000)
+    }
+    print("PASS exact file and tree replacements, distinct staged edits and large unstaged renames")
   }
 
   static func checkSubmodule(_ root: URL) throws {

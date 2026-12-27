@@ -557,13 +557,23 @@ enum ProjectReader {
       return try preview(root.path + "/" + change.path, addition: true)
     }
     let flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+    // Even a literal Git pathspec recurses into a replacement directory.
+    // Keep the exact name and exclude everything deeper. A trailing slash
+    // on a literal exclusion would match a submodule itself as well.
+    let depth = change.path.utf8.split(separator: slash).count
+    let deeper = ":(exclude,glob)" + String(repeating: "*/", count: depth) + "**"
     var output = [String]()
     for cached in [true, false] {
+      let status = cached ? change.status.first : change.status.last
+      // A rename in the other column may be a separate row with this
+      // path as its source. Do not preview that move as a deletion.
+      guard status != " " else { continue }
+      let mode = cached ? "--cached" : "--ignore-submodules=none"
       let delta: String
-      if cached, change.status.first == "R", let source = change.originalPath {
+      if status == "R", let source = change.originalPath {
         // Check the exact pair from the same diff. The old path may have
         // been recreated or the rename undone since the last refresh.
-        let raw = try git(root, flags + ["--cached", "--relative", "--find-renames",
+        let raw = try git(root, flags + [mode, "--relative", "--find-renames",
           "--diff-filter=R", "--raw", "-z", "-p", "--", source, change.path])
         let parts = raw.utf8.split(separator: 0, maxSplits: 4, omittingEmptySubsequences: false)
         guard parts.count == 5, parts[1].elementsEqual(source.utf8),
@@ -571,9 +581,9 @@ enum ProjectReader {
         else { return "文件状态已改变，请刷新。" }
         delta = String(decoding: parts[4], as: UTF8.self)
       } else {
-        // Status also counts submodules with only untracked files.
-        let mode = cached ? "--cached" : "--ignore-submodules=none"
-        delta = try git(root, flags + ["--no-renames", mode, "--", change.path])
+        delta = try git(root, ["--no-literal-pathspecs"] + flags + [
+          "--no-renames", mode, "--", ":(literal)" + change.path, deeper,
+        ])
       }
       if !delta.isEmpty { output.append((cached ? "已暂存" : "未暂存") + "\n" + delta) }
     }
