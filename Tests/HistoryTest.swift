@@ -46,6 +46,40 @@ import Glibc
     print("PASS async questions, exact draft choices, ordinary Markdown and metadata-only corrections")
   }
 
+  @MainActor static func checkReviewReplay() {
+    // A reconnect can assign a stored item ID to a different event.
+    // Blank review snapshots are authoritative, even after a full report.
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    let prompt: JSON = ["id": "1", "type": "userMessage", "content": [
+      ["type": "text", "text": "原始提问"], ["type": "image", "url": "data:image/png;base64,AQID"],
+    ]]
+    let generated: JSON = ["id": "2", "type": "imageGeneration", "status": "completed", "result": "BAUG"]
+    let entry: JSON = ["id": "1", "type": "enteredReviewMode", "review": ""]
+    let report: JSON = ["id": "2", "type": "exitedReviewMode", "review": "报告\n[P1] 路径检查"]
+    func accept(_ items: [JSON]) {
+      let page = HistoryPage([["id": "t", "status": "completed", "items": items]])
+      precondition(chat.accept(page))
+      precondition(chat.lines.elementsEqual(page.lines) { $0.sameContent(as: $1) })
+    }
+    accept([prompt, generated])
+    precondition(chat.lines.allSatisfy { $0.photos.count == 1 })
+    accept([entry, report])
+    precondition(chat.lines[0].text.isEmpty && chat.lines[1].text == "报告\n[P1] 路径检查")
+    precondition(chat.lines.allSatisfy { $0.photos.isEmpty && $0.activity?.kind == .review })
+    let revision = chat.revision
+    accept([entry, report])
+    precondition(chat.revision == revision)
+    var corrected = report
+    corrected["review"] = ""
+    accept([corrected, entry])
+    precondition(chat.lines.allSatisfy { $0.text.isEmpty })
+    accept([report, entry])
+    accept([["type": "agentMessage", "id": "2", "text": ""], entry])
+    precondition(chat.lines[0].kind == .agent && chat.lines[0].text.isEmpty)
+    print("PASS review correction, renumbered messages and images stay with their owners")
+  }
+
   @MainActor static func checkPreparedHistory() async {
     var page = HistoryPage([["id": "t", "status": "completed"]])
     page.lines = (0..<4096).map { Line(id: "t/\($0)", kind: .agent, text: "正文 \($0)") }
@@ -528,6 +562,7 @@ import Glibc
     }
     #endif
     checkAsyncQuestions()
+    checkReviewReplay()
     checkUnsentResume()
     try await checkImageImports()
     checkInterruptedCommand()

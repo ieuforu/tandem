@@ -1540,6 +1540,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
     case "webSearch":
       label = activity.webAction?.label ?? "网页搜索"
       text = activity.title
+    case "enteredReviewMode", "exitedReviewMode":
+      // The server supplies a user-facing target or report. Review
+      // boundaries are neither assistant replies nor turn outcomes.
+      label = activity.title
+      text = item.str("review")
     case "plan":
       label = "执行计划"
       text = item.str("text")

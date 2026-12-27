@@ -101,6 +101,9 @@ extension Line {
       && text.utf8.prefix(n).elementsEqual(other.text.utf8.prefix(n))
   }
   mutating func reconcileText(with old: Line, final: Bool) {
+    // A replay can renumber items. Never fill a different message type
+    // from the old occupant. A review is a snapshot, never a delta.
+    guard kind == old.kind, activity?.kind != .review, old.activity?.kind != .review else { return }
     if activity?.external != nil || old.activity?.external != nil {
       // The rollout can still list a completed call as active, even in
       // an interrupted turn. An explicit final snapshot always replaces it,
@@ -160,10 +163,11 @@ extension Line {
     }
   }
   mutating func reconcileImages(with old: Line, unique: @autoclosure () -> Bool = true) {
+    guard kind == old.kind else { return }
     // Replayed user images get new transport UUIDs. Keep the thumbnails
     // and distinct occurrences only for the same ordered bytes.
     if !photos.isEmpty {
-      guard kind == .user, old.kind == .user, photos.count == old.photos.count else { return }
+      guard kind == .user, photos.count == old.photos.count else { return }
       // A zero-byte slot alone is not evidence. Only fill it for the same
       // item and source, with at least one matching nonempty slot.
       let gaps = photos.contains { $0.data.isEmpty } && photos.contains { !$0.data.isEmpty }
@@ -176,10 +180,11 @@ extension Line {
       }
       return
     }
-    if kind == .tool, label == "imageGeneration" {
+    if kind != .user {
       // An explicit savedPath replaces the embedded payload. Only an
       // incomplete replay inherits the previous source for this item.
-      guard activity?.paths.isEmpty == true, old.kind == .tool, old.label == label else { return }
+      guard kind == .tool, label == "imageGeneration", old.label == label,
+        activity?.paths.isEmpty == true, SourceText.identical(id, old.id) else { return }
       if let paths = old.activity?.paths, !paths.isEmpty {
         activity?.paths = paths
         return
