@@ -280,7 +280,10 @@ enum ProjectReader {
     let file = URL(
       fileURLWithPath: path, relativeTo: base.appendingPathComponent("", isDirectory: true)
     ).standardizedFileURL.resolvingSymlinksInPath()
-    guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/") else { return nil }
+    // A combining mark can join the slash into one Character, and two
+    // distinct directory names can compare equal as Swift strings.
+    let prefix = base.path == "/" ? "/" : base.path + "/"
+    guard file.path.utf8.starts(with: prefix.utf8) else { return nil }
     return file
   }
   // The browser starts at a resolved root. A listed item or its parent

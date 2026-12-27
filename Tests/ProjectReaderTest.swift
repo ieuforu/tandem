@@ -31,10 +31,22 @@ import Glibc
     try write("tracked.txt", "second\n")
     try write("odd.txt", "plain")
     try write("\u{301}odd.txt", "accent")
+    let accent = ProjectReader.local("\u{301}odd.txt", root: root)
+    precondition(accent?.path.utf8.elementsEqual((root.path + "/\u{301}odd.txt").utf8) == true)
     try write("小 目录/\u{301}file", "nested")
     try write("space \t#%\n.txt", "odd")
     try write("bad\u{fffd}", "valid")
     #if os(Linux)
+      // These are distinct sibling directories on a byte-sensitive volume.
+      let project = tmp.appendingPathComponent("café")
+      let sibling = tmp.appendingPathComponent("cafe\u{301}")
+      for folder in [project, sibling] {
+        try fs.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data().write(to: folder.appendingPathComponent("image.png"))
+      }
+      precondition(ProjectReader.local("image.png", root: project) != nil)
+      precondition(ProjectReader.local("../cafe\u{301}/image.png", root: project) == nil)
+      precondition(ProjectReader.local(sibling.appendingPathComponent("image.png").path, root: project) == nil)
       // Invalid bytes must never select the file with a literal U+FFFD.
       let bytes = Array((root.path + "/bad").utf8CString.dropLast()) + [-1, 0]
       let fd = open(bytes, O_WRONLY | O_CREAT | O_EXCL, 0o600)
