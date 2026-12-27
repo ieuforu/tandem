@@ -16,7 +16,7 @@ extension Model {
     guard directory.hasPrefix("/") else { return }
     if let blank = tabs.first(where: {
       $0.codex && $0.cwd == directory && $0.sessionID.isEmpty && !$0.running && !$0.ended
-        && $0.lines.isEmpty && $0.draft.isEmpty && $0.photos.isEmpty
+        && $0.lines.isEmpty && !$0.hasDraft
         && ($0.ready || ($0.opened && $0.link == .normal && $0.error.isEmpty))
     }) {
       focus(blank)
@@ -175,7 +175,7 @@ extension Model {
       }
       for tab in model.tabs where tab.engine == e && tab.sessionID == id {
         guard !tab.running, tab.requests.isEmpty else { throw Issue("请等待任务结束后再归档。") }
-        guard tab.draft.isEmpty && tab.photos.isEmpty else { throw Issue("请先处理该会话的草稿和图片。") }
+        guard !tab.hasDraft else { throw Issue("请先处理该会话的草稿和图片。") }
       }
     }
     do {
@@ -236,7 +236,7 @@ extension Model {
       case .archive:
         rows?.removeAll { $0.id == id }
         if let tab, model.tabs.contains(where: { $0 === tab }),
-          !tab.running, tab.requests.isEmpty, tab.draft.isEmpty, tab.photos.isEmpty
+          !tab.running, tab.requests.isEmpty, !tab.hasDraft
         {
           if archive && current && model.chat === tab { model.newHomeChat() }
           model.dismiss(tab)
@@ -1379,7 +1379,7 @@ struct RecentCache: Codable, Equatable {
       model.register(c)
     }
     if let previous = model.chat, previous !== c, !previous.opened, !previous.sessionID.isEmpty,
-      !previous.running, previous.draft.isEmpty, previous.photos.isEmpty, previous.lines.isEmpty,
+      !previous.running, !previous.hasDraft, previous.lines.isEmpty,
       opened.contains(previous.id), model.alerts[previous.id] == nil
     {
       model.chat = c

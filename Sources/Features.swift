@@ -332,7 +332,7 @@ extension Model {
   private func snapshot() -> [SavedChat] {
     readingStore.flush()
     return tabs.filter {
-      !$0.codex || $0 === chat || $0.running || !$0.draft.isEmpty || !$0.photos.isEmpty ||
+      !$0.codex || $0 === chat || $0.running || $0.hasDraft ||
         $0.sessionID.isEmpty || alerts[$0.id] != nil
     }.map { c in
       let draft = c.workspaceDraft
@@ -388,7 +388,7 @@ extension Model {
   }
   func dismiss(_ c: Chat) {
     guard !c.running else { return }
-    if !c.draft.isEmpty || !c.photos.isEmpty {
+    if c.hasDraft {
       let alert = NSAlert()
       alert.messageText = "关闭会话并丢弃草稿？"
       alert.addButton(withTitle: "取消")

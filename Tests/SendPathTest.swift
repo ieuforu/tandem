@@ -73,6 +73,205 @@ import SwiftUI
     for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
     guard ready() else { throw Issue("timeout: " + note) }
   }
+  @MainActor static func checkSupplements() async throws {
+    func fixture() -> Chat {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      chat.ready = true
+      chat.attached = true
+      chat.running = true
+      chat.activeTurn = "t"
+      chat.draft = "\t补充 e\u{301}\r\n"
+      return chat
+    }
+    enum Outcome: CaseIterable { case stop, lost, wrongID, acceptedLate, rejectFirst, rejectLast }
+    for outcome in Outcome.allCases {
+      let chat = fixture(), first = chat.draft, rpc = chat.rpc
+      defer { chat.close() }
+      var replies = [String: CheckedContinuation<String, Error>]()
+      var sent = [String](), preparing: CheckedContinuation<Void, Never>?
+      if outcome == .stop {
+        rpc.duringPreparation = { await withCheckedContinuation { preparing = $0 } }
+      }
+      rpc.read = { method, params in
+        if method == "turn/interrupt" { return [:] }
+        precondition(method == "turn/steer" && params.str("threadId") == "demo")
+        let id = params.str("expectedTurnId")
+        let text = params.rows("input").first?.str("text") ?? ""
+        precondition(!sent.contains(id) && text.utf8.elementsEqual((id == "t" ? first : "next").utf8))
+        sent.append(id)
+        let reply: String = try await withCheckedThrowingContinuation { replies[id] = $0 }
+        return ["turnId": reply]
+      }
+      chat.supplement()
+      try await waitFor("steer") { replies["t"] != nil || preparing != nil }
+      precondition(chat.draft.isEmpty && chat.hasDraft && chat.awaitingSupplement)
+      // Discarding an inactive timeline must not reset in-flight ownership.
+      Timeline.trim([])
+      chat.draft = "next"
+      chat.supplement()
+      precondition(chat.draft == "next" && !chat.canSupplement)
+      let next = Attachment(data: Data([5]))
+      chat.photos = [next]
+      precondition(chat.workspaceDraft.text.utf8.elementsEqual((first + "\nnext").utf8))
+      precondition(chat.workspaceDraft.photos.map(\.id) == [next.id])
+      var expected = first + "\nnext"
+      switch outcome {
+      case .stop:
+        chat.stop()
+        preparing?.resume()
+      case .lost:
+        rpc.onLoss?("offline")
+        replies["t"]?.resume(throwing: CancellationError())
+      case .wrongID:
+        replies["t"]?.resume(returning: "other")
+      case .acceptedLate, .rejectFirst, .rejectLast:
+        rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+        precondition(!chat.running && chat.awaitingSupplement)
+        if outcome == .acceptedLate {
+          expected = "next"
+          replies["t"]?.resume(returning: "t")
+        } else {
+          chat.running = true
+          chat.activeTurn = "new"
+          chat.error = "new warning"
+          chat.photos = []
+          precondition(chat.canSupplement)
+          chat.supplement()
+          try await waitFor("next steer") { replies["new"] != nil }
+          chat.draft = "third"
+          chat.photos = [next]
+          expected += "\nthird"
+          precondition(chat.workspaceDraft.text.utf8.elementsEqual(expected.utf8))
+          let order = outcome == .rejectFirst ? ["t", "new"] : ["new", "t"]
+          replies[order[0]]?.resume(throwing: Issue("late rejection"))
+          await Task.yield()
+          replies[order[1]]?.resume(throwing: RPCTimeout(method: "turn/steer"))
+        }
+      }
+      try await waitFor("settle supplements") { !chat.awaitingSupplement }
+      precondition(chat.draft.utf8.elementsEqual(expected.utf8) && chat.photos.map(\.id) == [next.id])
+      precondition(chat.supplementNotice.isEmpty == (outcome == .acceptedLate))
+      switch outcome {
+      case .stop: precondition(sent.isEmpty && chat.stopping)
+      case .lost: precondition(chat.lastStatus == "unknown" && chat.error.contains("offline"))
+      case .acceptedLate: precondition(chat.lastStatus == "completed" && chat.error.isEmpty)
+      case .wrongID: precondition(sent == ["t"] && chat.error.isEmpty && chat.running)
+      case .rejectFirst, .rejectLast:
+        precondition(sent == ["t", "new"] && chat.error == "new warning" && chat.activeTurn == "new")
+      }
+    }
+    enum Echo: CaseIterable {
+      case additional, delayedOriginal, sameOnly, sameThenPhoto, photoOnCompletion, sameNoPhoto
+      case rejectBeforeFinish, rejectAfterFinish
+    }
+    for order in Echo.allCases {
+      let chat = fixture(), rpc = chat.rpc
+      defer { chat.close() }
+      chat.running = false
+      chat.activeTurn = ""
+      chat.draft = "  base\r\n"
+      let photo = Attachment(data: Data([1]))
+      if order != .sameNoPhoto { chat.photos = [photo] }
+      let different = order == .additional || order == .delayedOriginal
+      let rejected = order == .rejectBeforeFinish || order == .rejectAfterFinish
+      let extra = different ? "additional" : "base"
+      let raw = order == .sameThenPhoto ? "  base\r\n" : extra
+      var reject: CheckedContinuation<Void, Error>?
+      rpc.read = { method, params in
+        if method == "turn/start" { return ["turn": ["id": "t", "status": "inProgress"]] }
+        precondition(method == "turn/steer")
+        precondition(params.rows("input").first?.str("text") == raw)
+        if rejected { try await withCheckedThrowingContinuation { reject = $0 } }
+        return ["turnId": "t"]
+      }
+      chat.submit()
+      try await waitFor("initial prompt") { chat.activeTurn == "t" && !chat.promptID.isEmpty }
+      chat.draft = raw
+      chat.supplement()
+      try await waitFor("steer receipt") { !chat.awaitingSupplement || reject != nil }
+      func echo(_ id: String, _ text: String, image: Bool = false) {
+        var body: [JSON] = [["type": "text", "text": text]]
+        var item: JSON = ["type": "userMessage", "id": id, "content": body]
+        if image {
+          body.insert(photo.input(codex: true), at: 0)
+          if order != .photoOnCompletion { item["content"] = body }
+        }
+        rpc.emit("item/started", ["item": item])
+        item["content"] = body
+        rpc.emit("item/completed", ["item": item])
+        rpc.emit("item/completed", ["item": item])
+      }
+      if order == .sameNoPhoto || rejected { echo("q", "base") }
+      if order == .photoOnCompletion { echo("q", "base", image: true) }
+      if !rejected { echo("extra", extra) }
+      if order == .delayedOriginal || order == .sameThenPhoto {
+        echo("q", "base", image: order == .sameThenPhoto)
+      }
+      if order == .rejectBeforeFinish {
+        reject?.resume(throwing: Issue("rejected"))
+        try await waitFor("rejected steer before completion") { !chat.awaitingSupplement }
+      }
+      rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+      if order == .rejectAfterFinish {
+        reject?.resume(throwing: Issue("rejected"))
+        try await waitFor("rejected steer after completion") { !chat.awaitingSupplement }
+      }
+      let first = order == .additional || order == .sameOnly ? "t/pending" : "t/q"
+      precondition(chat.promptReceipt?.echo?.id == first && chat.draft == (rejected ? raw : ""))
+      precondition(chat.lines.map(\.text) == (rejected ? ["base"] : ["base", extra]))
+      precondition(chat.lines.map(\.id) == (rejected ? [first] : [first, "t/extra"]))
+      precondition(chat.lines[0].photos.map(\.data) == (order == .sameNoPhoto ? [] : [photo.data]))
+      precondition(chat.lines.dropFirst().allSatisfy { $0.photos.isEmpty })
+      if different { precondition(chat.lines[0].photos.first?.id == photo.id) }
+    }
+    print("PASS supplements across timeline eviction, stop, disconnect, delayed replies and out-of-order echoes")
+  }
+  @MainActor static func checkSupplementDuringResume() async throws {
+    enum Outcome: CaseIterable { case stop, reject, begin }
+    for outcome in Outcome.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      let earlier = "  A e\u{301}\r\n", question = "  B 🗒️\n", next = "\tC"
+      chat.ready = true
+      chat.running = true
+      chat.activeTurn = "t"
+      chat.draft = earlier
+      var steer: CheckedContinuation<Void, Error>?, resume: CheckedContinuation<Void, Never>?
+      chat.rpc.read = { method, params in
+        switch method {
+        case "turn/steer":
+          try await withCheckedThrowingContinuation { steer = $0 }
+          return ["turnId": "t"]
+        case "thread/resume":
+          await withCheckedContinuation { resume = $0 }
+          return ["thread": ["id": "demo"]]
+        case "turn/start":
+          precondition(outcome != .stop && params.rows("input").last?.str("text") == "B 🗒️")
+          if outcome == .reject { throw Issue("new rejection") }
+          return ["turn": ["id": "new", "status": "inProgress"]]
+        default: preconditionFailure("unexpected call")
+        }
+      }
+      chat.supplement()
+      try await waitFor("outstanding supplement") { steer != nil }
+      chat.rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+      chat.draft = question
+      chat.submit()
+      try await waitFor("second resume") { resume != nil }
+      chat.draft = next
+      steer?.resume(throwing: Issue("earlier rejection"))
+      try await waitFor("earlier reply") { !chat.awaitingSupplement }
+      let all = [earlier, question, next].joined(separator: "\n")
+      precondition(chat.workspaceDraft.text.utf8.elementsEqual(all.utf8))
+      if outcome == .stop { chat.stop() }
+      resume?.resume()
+      try await waitFor("new result") { !chat.running || chat.activeTurn == "new" }
+      let expected = outcome == .begin ? earlier + "\n" + next : all
+      precondition(chat.draft.utf8.elementsEqual(expected.utf8) && !chat.supplementNotice.isEmpty)
+      if outcome == .reject { precondition(chat.error == "new rejection") }
+    }
+    print("PASS old supplement and newer pending question retain order on cancel, rejection and start")
+  }
   @MainActor static func checkPromptPreparation() async throws {
     enum Change: CaseIterable { case stop, permissions, proceed }
     for change in Change.allCases {
@@ -502,6 +701,36 @@ import SwiftUI
     }
     print("PASS idle CLI cleanup, occupied threads, in-flight pages, timeouts and read-only reconnect")
   }
+  @MainActor static func checkSupplementSave(_ root: String) async throws {
+    let model = Model()
+    model.storage = URL(fileURLWithPath: root).appendingPathComponent("pending-supplement.plist")
+    let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: root), root)
+    model.register(chat)
+    defer { chat.close(); model.pendingSave?.cancel() }
+    chat.changed = nil // No alert should be needed to keep this inactive tab in the snapshot.
+    chat.ready = true
+    chat.running = true
+    chat.activeTurn = "t"
+    let text = "  这一条补充\r\n"
+    chat.draft = text
+    var waiting: CheckedContinuation<Void, Never>?
+    chat.rpc.read = { method, _ in
+      precondition(method == "turn/steer")
+      await withCheckedContinuation { waiting = $0 }
+      return ["turnId": "t"]
+    }
+    chat.supplement()
+    try await waitFor("steer before saving") { waiting != nil }
+    chat.rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+    precondition(!chat.running && chat.draft.isEmpty && model.save())
+    var file = WorkspaceFile(model.storage)
+    let rows = file.read()
+    precondition(rows.count == 1 && rows[0].restoredDraft.utf8.elementsEqual(text.utf8))
+    waiting?.resume()
+    try await waitFor("clear confirmed supplement") { !chat.hasDraft }
+    precondition(model.pendingSave != nil && model.save() && file.read().isEmpty)
+    print("PASS inactive supplement saved while waiting and removed on late receipt")
+  }
   @MainActor static func checkWorkspaceBytes(_ root: String) {
     // This model has no selected tab, so restoring cannot start any agent.
     let model = Model()
@@ -568,6 +797,9 @@ import SwiftUI
   }
   @MainActor static func run() async throws {
     let root = CommandLine.arguments[1]
+    try await checkSupplements()
+    try await checkSupplementDuringResume()
+    try await checkSupplementSave(root)
     try await checkPromptPreparation()
     try await checkCancelledModelChange()
     try await checkStopOrder()

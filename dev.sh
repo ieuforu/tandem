@@ -35,6 +35,7 @@ swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name 
 touch "$run/workspace-suspension" "$run/workspace-commands" "$run/bookmarks" "$run/scoped-search" "$run/fence-boundary" "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend" "$run/transcript" "$run/command-output" "$run/source-text"
 touch "$run/chat-find" "$run/navigation" "$run/reply-batches" "$run/tool-replies" "$run/reply-revisions"
 touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/active-page" "$run/tool-page" "$run/tail-page"
+touch "$run/supplement"
 touch "$run/workspace-recovery"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"

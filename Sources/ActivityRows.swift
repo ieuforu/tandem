@@ -414,7 +414,9 @@ struct ActivityStatus: View {
 }
 
 @MainActor final class RowMemory {
-  var steering = false
+  #if LEGACY_SUPPLEMENT
+    var steering = false
+  #endif
   var expanded = Set<String>()
   var collapsed = Set<String>()
   var details = Set<String>()

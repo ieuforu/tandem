@@ -5,6 +5,7 @@ flags=(-DLIVE)
 if [[ ! -f "$1/workspace-recovery" ]]; then flags+=(-DLEGACY_WORKSPACE_RECOVERY); fi
 if [[ ! -f "$1/chat-find" ]]; then flags+=(-DLEGACY_CHAT_FIND); fi
 if [[ ! -f "$1/navigation" ]]; then flags+=(-DLEGACY_NAVIGATION); fi
+if [[ ! -f "$1/supplement" ]]; then flags+=(-DLEGACY_SUPPLEMENT); fi
 if [[ ! -f "$1/workspace-suspension" ]]; then flags+=(-DLEGACY_SUSPENSION); fi
 if [[ ! -f "$1/workspace-commands" ]]; then flags+=(-DLEGACY_WORKSPACE); fi
 if [[ ! -f "$1/bookmarks" ]]; then flags+=(-DLEGACY_BOOKMARKS); fi

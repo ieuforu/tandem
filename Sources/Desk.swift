@@ -44,7 +44,7 @@ private struct SessionIndicator: View {
         Image(systemName: "exclamationmark.circle").foregroundStyle(.red).sessionStatus("执行失败或连接错误")
       } else if unread {
         Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
-      } else if !chat.draft.isEmpty || !chat.photos.isEmpty {
+      } else if chat.hasDraft {
         Image(systemName: "pencil").sessionStatus("有草稿")
       }
     }.font(.system(size: 12)).foregroundStyle(.secondary)
@@ -803,7 +803,7 @@ private struct Recents: View {
     let local = tabs.filter { c in
       (!c.codex || c.sessionID != store.archivingID) && (!c.codex || c.sessionID.isEmpty
         || (index[c.sessionID] == nil
-          && (c.running || c.id == selected || !c.draft.isEmpty || !c.photos.isEmpty
+          && (c.running || c.id == selected || c.hasDraft
             || alerts[c.id] != nil)))
         && (filter == "全部" || (filter == "运行中" ? c.running : alerts[c.id] != nil))
         && matches(c.title, c.cwd)

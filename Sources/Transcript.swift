@@ -775,7 +775,10 @@ struct OutgoingBubble: View {
       }
   }
 }
+#if LEGACY_SUPPLEMENT
+// Hot-reloaded UI can still be hosted by a core predating tracked supplements.
 extension Chat {
+  var hasDraft: Bool { !draft.isEmpty || !photos.isEmpty }
   var canSupplement: Bool {
     codex && running && !stopping && !ended && ready && !Timeline.memory(id).steering && !activeTurn.isEmpty
       && !sessionID.isEmpty && photos.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -804,6 +807,7 @@ extension Chat {
     }
   }
 }
+#endif
 
 struct Conversation: View {
   static let findSpace: CGFloat = 88
@@ -936,8 +940,20 @@ struct Conversation: View {
       InspectorButtons(selection: $inspector)
     }.frame(height: 52).padding(.leading, collapsed ? 140 : 16).padding(.trailing, 16)
   }
+  private var placeholder: String {
+    #if !LEGACY_SUPPLEMENT
+      if chat.awaitingSupplement { return "正在确认补充消息…" }
+    #endif
+    return chat.running && chat.codex ? "补充当前任务…" : "输入任务…"
+  }
   private var composer: some View {
     VStack(spacing: 8) {
+      #if !LEGACY_SUPPLEMENT
+        if !chat.supplementNotice.isEmpty {
+          Label(chat.supplementNotice, systemImage: "exclamationmark.triangle")
+            .font(.callout).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
+        }
+      #endif
       if !chat.error.isEmpty || chat.requests.first != nil {
         VStack(spacing: 5) {
           if !chat.error.isEmpty {
@@ -1007,7 +1023,7 @@ struct Conversation: View {
               commandReturn: commandReturn, sender: sender, send: sendMessage)
               .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
                 if chat.draft.isEmpty {
-                  Text(chat.running && chat.codex ? "补充当前任务…" : "输入任务…").font(.system(size: 14)).lineLimit(1).foregroundStyle(
+                  Text(placeholder).font(.system(size: 14)).lineLimit(1).foregroundStyle(
                     Color(nsColor: .placeholderTextColor)
                   )
                   .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)

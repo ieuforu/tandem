@@ -687,7 +687,11 @@ struct HistoryPage: Sendable {
     }
   }
 
-  @Published var draft = ""
+  @Published var draft = "" {
+    didSet {
+      if draft.isEmpty && !supplementNotice.isEmpty { supplementNotice = "" }
+    }
+  }
   @Published var ready = false
   var opened = false
   var changed: ((String) -> Void)?
@@ -773,7 +777,17 @@ struct HistoryPage: Sendable {
     return result
   }
   @Published var requests: [Consent] = []
-  var activeTurn = "", promptID = "", agyStream = "", agyConfigKey = ""
+  var activeTurn = "" {
+    willSet {
+      // A user may already have typed a supplement by the time the CLI
+      // supplies the first turn ID. No other view update is guaranteed.
+      if activeTurn.isEmpty && !newValue.isEmpty && !draft.isEmpty { objectWillChange.send() }
+    }
+    didSet {
+      if oldValue.isEmpty && !activeTurn.isEmpty { restoreFailedSupplements() }
+    }
+  }
+  var promptID = "", agyStream = "", agyConfigKey = ""
   var attached = false, ended = false, appliedModel = ""
   var codex: Bool { engine == .codex }
   init(_ engine: Engine, _ session: Session?, _ path: String) {
@@ -1277,6 +1291,47 @@ struct HistoryPage: Sendable {
       lines.append(row)
     }
   }
+  // A steer may echo before the original question, or in its place.
+  // Keep an indistinguishable text-only echo separate until a second
+  // user item arrives. Only the original can carry a photo.
+  private enum PromptSteer { case none, different, matching }
+  private var promptSteer = PromptSteer.none
+  private func confirmsPrompt(_ row: inout Line, at index: Int) -> Bool {
+    guard promptSteer != .none else { return true }
+    let later = (index + 1)..<lines.endIndex
+    if !row.photos.isEmpty {
+      // A started item without photos can acquire them on completion.
+      if let i = later.first(where: { lines[$0].kind == .user && lines[$0].id == row.id }) {
+        lines.remove(at: i)
+      }
+      return true
+    }
+    let original = lines[index].text
+    if promptSteer == .matching {
+      guard let first = later.first(where: { lines[$0].kind == .user }), lines[first].id != row.id
+      else { return false }
+      // With two identical text-only items, keep their arrival order.
+      if SourceText.identical(lines[first].text, original) { swap(&row, &lines[first]) }
+    }
+    return SourceText.identical(row.text, original)
+  }
+
+  // An explicit rejection disambiguates a lone echo, even when the turn
+  // has just finished. Do not infer rejection from a timeout or disconnect.
+  private func rejectMatchingSteer(_ local: String, turn: String) {
+    guard !ended, let receipt = promptReceipt, receipt.local == local else { return }
+    if promptID == local { promptSteer = .different }
+    let key = receipt.surrogate ?? local
+    guard let i = lines.lastIndex(where: { $0.id == key && $0.kind == .user }),
+      let j = lines[(i + 1)...].firstIndex(where: { $0.kind == .user }),
+      lines[j].id.hasPrefix(turn + "/"), lines[j].photos.isEmpty,
+      SourceText.identical(lines[j].text, lines[i].text) else { return }
+    let id = lines.remove(at: j).id
+    promptReceipt?.echo = (id, revision &+ 1, false)
+    lines[i].id = id
+    if promptID == local { promptID = "" }
+  }
+
   // Both protocols feed the same text accumulator and terminal-state handler.
   private func receive(_ event: AgentEvent) {
     guard !ended else { return }
@@ -1292,7 +1347,7 @@ struct HistoryPage: Sendable {
       flushText()
       if final && !repeated { finalized.insert(row.id) }
       if row.kind == .user, !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }),
-        lines[i].kind == .user {
+        lines[i].kind == .user, confirmsPrompt(&row, at: i) {
         if row.photos.isEmpty { row.photos = lines[i].photos }
         if row.text.isEmpty { row.text = lines[i].text }
         promptReceipt?.confirm(promptID, as: row.id, revision: revision &+ 1)
@@ -1394,8 +1449,80 @@ struct HistoryPage: Sendable {
   // The editor clears before thread/resume finishes. Quitting or an
   // autosave in that interval must preserve the still-unsent prompt.
   var workspaceDraft: (text: String, photos: [Attachment]) {
-    guard running, !sent, let user = pendingUser else { return (draft, photos) }
-    return recoveredDraft(user)
+    var snapshot = (text: draft, photos: photos)
+    if running, !sent, let user = pendingUser { snapshot = recoveredDraft(user) }
+    if !supplements.isEmpty {
+      snapshot.text = (supplements.map(\.text) + [snapshot.text]).filter { !$0.isEmpty }
+        .joined(separator: "\n")
+    }
+    return snapshot
+  }
+
+  // A turn can finish before the reply to turn/steer. Keep each original
+  // until its own acknowledgement, independently of the visible timeline.
+  private struct Supplement {
+    let ticket: Int
+    let text: String
+    var failed = false
+  }
+  @Published private var supplements = [Supplement]()
+  @Published private(set) var supplementNotice = ""
+  var hasDraft: Bool { !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty }
+  var awaitingSupplement: Bool { supplements.contains { !$0.failed } }
+  var canSupplement: Bool {
+    codex && running && !stopping && !ended && ready && !activeTurn.isEmpty
+      && !sessionID.isEmpty && photos.isEmpty && !supplements.contains { $0.ticket == submission }
+      && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  func supplement() {
+    guard canSupplement else { return }
+    let turn = activeTurn, thread = sessionID, source = rpc, text = draft, ticket = submission
+    let matching = !promptID.isEmpty && pendingUser?.text == text.trimmingCharacters(in: .whitespacesAndNewlines)
+      ? promptID : nil
+    supplements.append(Supplement(ticket: ticket, text: text))
+    draft = ""
+    Task {
+      @MainActor func checkTurn() throws {
+        guard !ended, ready, running, !stopping, ticket == submission,
+          turn == activeTurn, thread == sessionID, rpc === source else { throw CancellationError() }
+      }
+      do {
+        try checkTurn()
+        let response = try await source.call("turn/steer", timeout: 15, prepare: {
+          ["threadId": thread, "expectedTurnId": turn, "input": Self.payload(text, [], codex: true)]
+        }, willSend: {
+          try checkTurn()
+          if !promptID.isEmpty { promptSteer = matching == nil ? .different : .matching }
+        })
+        settleSupplement(ticket, accepted: response.str("turnId") == turn)
+      } catch {
+        if let matching, error is Issue { rejectMatchingSteer(matching, turn: turn) }
+        settleSupplement(ticket, accepted: false)
+      }
+    }
+  }
+
+  private func settleSupplement(_ ticket: Int, accepted: Bool) {
+    guard !ended, let index = supplements.firstIndex(where: { $0.ticket == ticket }) else { return }
+    if accepted { supplements.remove(at: index) }
+    else { supplements[index].failed = true }
+    restoreFailedSupplements()
+    // A successful receipt can change the saved draft without changing
+    // anything currently in the editor.
+    workspace?.scheduleSave()
+  }
+
+  private func restoreFailedSupplements() {
+    // A newer prompt can still return to the draft. Keep the earlier
+    // supplement in workspaceDraft until that prompt starts or rolls back.
+    guard supplements.last?.failed == true, pendingUser == nil || !activeTurn.isEmpty else { return }
+    // Prepend failures from newest to oldest even if replies arrive out
+    // of order. Never replace the current turn's error or recovery status.
+    var recovered = [String]()
+    while supplements.last?.failed == true { recovered.append(supplements.removeLast().text) }
+    draft = (recovered.reversed() + [draft]).filter { !$0.isEmpty }.joined(separator: "\n")
+    supplementNotice = "补充消息未获确认，已放回草稿。请核对会话记录后再发送。"
   }
 
   private func restorePrompt() {
@@ -1426,6 +1553,8 @@ struct HistoryPage: Sendable {
     pendingDraft = ""
     requests = []
     promptID = ""
+    promptSteer = .none
+    restoreFailedSupplements()
     finalized.removeAll(keepingCapacity: true)
   }
 

@@ -580,7 +580,7 @@ import UniformTypeIdentifiers
     race.activeTurn = "new"
     race.draft = "保留新输入"
     try await Task.sleep(for: .milliseconds(70))
-    precondition(race.draft == "保留补充\n保留新输入" && race.running && !race.error.isEmpty)
+    precondition(race.draft == "保留补充\n保留新输入" && race.running && !race.supplementNotice.isEmpty)
     print("PASS stale steering preserves drafts")
     w.orderOut(nil)
   }
