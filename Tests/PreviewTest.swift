@@ -291,7 +291,8 @@ import SwiftUI
       try await wait("Esc returns from Find") { window.firstResponder === composer }
       guard chat.draft == draft + "保留我的草稿", model.chat === chat, store.query.isEmpty, !chat.running
       else { throw Issue("Find changed the conversation, sent a message or lost a draft") }
-      chat.lines = [Line(id: "selected/code", kind: .agent, text: "```swift\nlet 值 = 1\nprint(值)\n```")]
+      let selectedCode = Line(id: "selected/code", kind: .agent, text: "```swift\nlet 值 = 1\nprint(值)\n```")
+      chat.lines = [selectedCode]
       try await wait("selectable code") {
         feed.stamp == chat.revision && numbered(host)?.string.contains("print(值)") == true
       }
@@ -306,6 +307,28 @@ import SwiftUI
       }
       try invoke("l")
       try await wait("Focus command closes Find") { window.firstResponder === composer }
+      // With Find closed, Next from the last occurrence and Previous
+      // from the first code occurrence should both reach the earlier row.
+      let gap = (0..<40).map { Line(id: "gap/\($0)", kind: .agent, text: "正文 \($0)") }
+      chat.lines = [Line(id: "prior/q", kind: .user, text: "这个值是什么？")] + gap + [selectedCode]
+      try await wait("long selection fixture") { feed.stamp == chat.revision && feed.maximum > 600 }
+      for previous in [false, true] {
+        guard feed.returnToLatest() else { throw Issue("Cannot show selected code") }
+        try await wait("visible code before Find command") {
+          !feed.visibleIDs.contains("m/prior/q") && numbered(host)?.string.contains("print(值)") == true
+        }
+        guard let source = numbered(host), window.makeFirstResponder(source) else {
+          throw Issue("Cannot focus code before Find command")
+        }
+        source.setSelectedRange((source.string as NSString).range(of: "值", options: previous ? [] : .backwards))
+        try invoke("g", previous ? [.command, .shift] : .command)
+        try await wait("Find command steps from selected code") {
+          (window.firstResponder as? NSTextView)?.isFieldEditor == true && feed.visibleIDs.contains("m/prior/q")
+        }
+        try invoke("l")
+        try await wait("Focus command after stepping") { window.firstResponder === composer }
+      }
+      precondition(feed.returnToLatest())
       chat.draft = draft
       print("PASS local Find menu, immediate Return, next, previous, IME, draft and focus")
     }

@@ -782,6 +782,23 @@ import SwiftUI
 
       let finder = ChatFinder(chat, model: model)
       defer { finder.stop() }
+      // Send all keys before the first detached scan can report its hits.
+      finder.query = "历史 2"
+      for step in [1, 1, -1, 1] { finder.move(step) }
+      try await wait { !finder.searching }
+      precondition(finder.status == "2/11" && finder.matches.selected?.id == "t20/reply")
+      finder.query = "历史 3"
+      for step in [-1, -1] { finder.move(step) }
+      try await wait { !finder.searching }
+      precondition(finder.status == "10/11" && finder.matches.selected?.id == "t38/reply")
+      finder.query = "历史 4"
+      for step in [1, 1] { finder.move(step) }
+      finder.query = "历史 5"
+      finder.move(1)
+      try await wait { !finder.searching }
+      precondition(finder.status == "1/11" && finder.matches.selected?.id == "t5/reply")
+      print("PASS rapid next and previous commands during a scan and replacement of the query")
+
       // Move during the initial debounce. Results should refresh without
       // scrolling away again. A subsequent explicit Next can still jump.
       finder.query = "历史 1"
@@ -826,6 +843,12 @@ import SwiftUI
         precondition(scroll.returnToLatest())
       }
       precondition(scroll.reading == nil && model.readingStore.position(key) == nil)
+      try await page("更早丁") {
+        finder.move(-1)
+        finder.move(-1)
+      }
+      precondition(finder.status == "1/2" && finder.matches.selected?.id == "更早丁0/reply")
+      precondition(scroll.returnToLatest())
       print("PASS manual scroll and return during local find, followed by explicit next and previous")
     }
 

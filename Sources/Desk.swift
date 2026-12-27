@@ -422,7 +422,7 @@ private struct SessionSearchField: NSViewRepresentable {
       matches = TranscriptMatches()
       selection = nil
       revision = -1
-      direction = 0
+      movement = nil
       page = nil
       revealNext = Timeline.FindPosition(chat)
       schedule(after: 110)
@@ -431,8 +431,8 @@ private struct SessionSearchField: NSViewRepresentable {
   private var work: Task<Void, Never>?
   private var selection: TranscriptMatches.Selection?
   private var revealNext: Timeline.FindPosition?
-  private var page: (id: UUID, target: Timeline.FindPosition, step: Int)?
-  private var direction = 0
+  private var page: (id: UUID, target: Timeline.FindPosition, step: Int?)?
+  private var movement: (revision: Int, step: Int)?
   private var revision = -1
   private var active: Bool {
     !chat.ended && model?.chat === chat && model?.workspaceSuspended == false
@@ -455,13 +455,13 @@ private struct SessionSearchField: NSViewRepresentable {
     focused = true
     selectRequest &+= 1
   }
-  func useSelection(_ selected: TranscriptMatches.Selection) {
+  func useSelection(_ selected: TranscriptMatches.Selection, step: Int = 0) {
     query = selected.term
     cancelScan()
     selection = selected
     page = nil
-    revealNext = nil
-    direction = 0
+    revealNext = step == 0 ? nil : Timeline.FindPosition(chat)
+    movement = (chat.toolBarrier, step)
     searching = true
     schedule(after: 0)
     refocus()
@@ -481,7 +481,7 @@ private struct SessionSearchField: NSViewRepresentable {
     if suspended {
       cancelScan()
       revision = -1
-      direction = 0
+      movement = nil
       page = nil
       revealNext = nil
     } else if revision != chat.toolBarrier { schedule(after: 0) }
@@ -489,7 +489,7 @@ private struct SessionSearchField: NSViewRepresentable {
   func loadEarlier(_ read: @escaping @MainActor (Chat) async -> Bool = { await $0.older() }) {
     guard active, !chat.loadingOlder, page == nil else { return }
     let id = UUID()
-    page = (id, Timeline.FindPosition(chat), direction)
+    page = (id, Timeline.FindPosition(chat), movement?.step)
     Task { [weak self, chat] in
       guard self?.page?.id == id else { return }
       let loaded = self?.active == true ? await read(chat) : false
@@ -499,7 +499,7 @@ private struct SessionSearchField: NSViewRepresentable {
       self.cancelScan()
       if self.matches.selected == nil && self.selection == nil {
         self.revealNext = request.target
-        self.direction = request.step
+        self.movement = request.step.map { (self.chat.toolBarrier, $0) }
       }
       self.schedule(after: 0)
     }
@@ -516,13 +516,19 @@ private struct SessionSearchField: NSViewRepresentable {
       // hit in the new order before stepping, including at either end.
       // Return immediately after paste opens the first result.
       let target = Timeline.FindPosition(chat)
+      let scanning = movement?.revision == chat.toolBarrier && work != nil
+      let delta: Int
       if matches.hits.isEmpty && selection == nil {
-        direction = step < 0 ? -1 : 0
-        // An empty scan can finish before an older page arrives.
+        // Only the first command chooses an edge. Retain later steps even
+        // if an empty scan finishes before an older page arrives.
+        let previous = movement?.step ?? page?.step
+        delta = previous.map { $0 &+ step } ?? (step < 0 ? -1 : 0)
         page?.target = target
-        page?.step = direction
-      } else { direction &+= step }
+        page?.step = delta
+      } else { delta = (movement?.step ?? 0) &+ step }
+      movement = (chat.toolBarrier, delta)
       revealNext = target
+      if scanning { return }
       cancelScan()
       schedule(after: 0)
       return
@@ -579,8 +585,8 @@ private struct SessionSearchField: NSViewRepresentable {
         next.select(selection)
         self.selection = nil
       } else { next.restore(self.matches.selected) }
-      next.move(self.direction)
-      self.direction = 0
+      next.move(self.movement?.step ?? 0)
+      self.movement = nil
       self.matches = next
       self.revision = version
       // A prepend may have moved the target during this scan. Retry a
@@ -1334,7 +1340,7 @@ struct Desk: View {
         finder?.stop()
         let next = ChatFinder(chat, model: model)
         finder = next
-        if let selection { next.useSelection(selection) }
+        if let selection { next.useSelection(selection, step: direction) }
       }
     }
   #endif
