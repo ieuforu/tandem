@@ -1,7 +1,16 @@
+#if os(Linux)
+import Foundation
+#else
 import Combine
 import SwiftUI
+#endif
 
 @main struct Bench {
+  #if os(Linux)
+  @MainActor static func main() async {
+    do { try await run() } catch { print("FAIL", error); exit(1) }
+  }
+  #else
   @MainActor static func main() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -10,6 +19,27 @@ import SwiftUI
     }
     app.run()
   }
+  #endif
+
+  @MainActor static func run() async throws {
+    guard let path = CommandLine.arguments.dropFirst().first else { throw Issue("Missing test directory") }
+    let dir = URL(fileURLWithPath: path)
+    let root = dir.appendingPathComponent("fixture")
+    guard let home = ProcessInfo.processInfo.environment["CODEX_HOME"],
+      URL(fileURLWithPath: home).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path,
+      try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty
+    else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
+    if CommandLine.arguments.dropFirst(2).first == "--search" {
+      try await testHistorySearch(in: root)
+      return
+    }
+    #if os(Linux)
+      throw Issue("Linux only supports --search")
+    #else
+      try await runNative(in: dir, root: root)
+    #endif
+  }
+
   // Populate only the temporary home created by recents.sh, before the CLI
   // has built its first local history index. Never use a developer's account.
   @MainActor static func testHistorySearch(in root: URL) async throws {
@@ -100,22 +130,32 @@ import SwiftUI
     try await waitForSearch()
     guard search.number(false) == 1, search.pages[false]?.hits.map(\.id) == first.hits.map(\.id)
     else { throw Issue("Search back failed") }
-    let index = RecentStore()
-    let changes = index.archiveChanged.sink { change in
-      search.archiveChanged(change.id, archived: change.archived)
-    }
-    defer { changes.cancel() }
+    #if os(Linux)
+      // Inject the same confirmed changes without the Combine sidebar.
+      func confirm(_ hit: HistorySearch.Hit, archived: Bool) {
+        search.archiveChanged(hit.id, archived: archived)
+      }
+    #else
+      let index = RecentStore()
+      let changes = index.archiveChanged.sink { change in
+        search.archiveChanged(change.id, archived: change.archived)
+      }
+      defer { changes.cancel() }
+      func confirm(_ hit: HistorySearch.Hit, archived: Bool) {
+        index.didChange(archived ? .archive : .library, row: index.session(for: hit))
+      }
+    #endif
     let shown = first.hits[0], pending = second.hits[0], restored = archived.hits[0]
     search.page(archived: false, forward: true)
     precondition(search.busy && search.contains(shown, for: query))
-    index.didChange(.archive, row: index.session(for: shown))
-    index.didChange(.archive, row: index.session(for: pending))
+    confirm(shown, archived: true)
+    confirm(pending, archived: true)
     precondition(!search.contains(shown, for: query) && search.number(false) == 1)
     try await waitForSearch()
     precondition(!search.contains(pending, for: query) && search.number(false) == 2)
     precondition(search.contains(second.hits[1], for: query) && search.contains(restored, for: query))
     let revision = search.archivePageRevision
-    index.didChange(.library, row: index.session(for: restored))
+    confirm(restored, archived: false)
     precondition(!search.contains(restored, for: query) && search.archivePageRevision == revision)
     search.start(query)
     precondition(search.archivePageRevision != revision)
@@ -125,18 +165,20 @@ import SwiftUI
     precondition(search.contains(shown, for: query) && search.contains(restored, for: query))
     print("PASS confirmed archive and restore remove stale hits, including late pages, until a fresh search")
 
-    let current = Session(id: shown.id, title: "新标题", cwd: root.path, updated: Date(timeIntervalSince1970: 20))
-    index.rows = [RecentEntry(current)]
-    func metadata(_ path: String, date: Int) -> Session {
-      let thread: JSON = ["id": shown.id, "name": "正文标题", "cwd": path, "updatedAt": date]
-      let hit = HistorySearch.Hit(thread: thread, body: needle, query: needle, archived: false)!
-      return index.session(for: hit)
-    }
-    let missing = metadata("", date: 10)
-    precondition(missing.cwd == root.path && missing.title == current.title && missing.updated == current.updated)
-    let newer = metadata("/other", date: 30)
-    precondition(newer.cwd == "/other" && newer.title == "正文标题")
-    print("PASS opening a body result uses the known project without replacing a newer result")
+    #if !os(Linux)
+      let current = Session(id: shown.id, title: "新标题", cwd: root.path, updated: Date(timeIntervalSince1970: 20))
+      index.rows = [RecentEntry(current)]
+      func metadata(_ path: String, date: Int) -> Session {
+        let thread: JSON = ["id": shown.id, "name": "正文标题", "cwd": path, "updatedAt": date]
+        let hit = HistorySearch.Hit(thread: thread, body: needle, query: needle, archived: false)!
+        return index.session(for: hit)
+      }
+      let missing = metadata("", date: 10)
+      precondition(missing.cwd == root.path && missing.title == current.title && missing.updated == current.updated)
+      let newer = metadata("/other", date: 30)
+      precondition(newer.cwd == "/other" && newer.title == "正文标题")
+      print("PASS opening a body result uses the known project without replacing a newer result")
+    #endif
     search.start(.init("hiddenprobe", includeArchived: true, generation: 3))
     try await waitForSearch()
     guard search.pages.count == 2, search.pages.values.allSatisfy({ $0.hits.isEmpty }) else {
@@ -338,6 +380,7 @@ import SwiftUI
     print("PASS sparse archived titles, bounded scan, cycle rejection and back navigation")
   }
 
+  #if !os(Linux)
   @MainActor static func testSidebarLifecycle(in dir: URL) async throws {
     let model = Model()
     model.storage = dir.appendingPathComponent("lifecycle.plist")
@@ -924,16 +967,10 @@ import SwiftUI
     print("PASS pin recovery, peer refresh, archive, unpin, account changes and private backup")
   }
 
-  @MainActor static func run() async throws {
-    let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+  @MainActor static func runNative(in dir: URL, root: URL) async throws {
     let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
     let functional = suite == "functional"
     let performance = suite == "performance"
-    let root = dir.appendingPathComponent("fixture")
-    guard let home = ProcessInfo.processInfo.environment["CODEX_HOME"],
-      URL(fileURLWithPath: home).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path,
-      try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty
-    else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
     if !performance {
       try testRecentCache(in: dir)
       testScopeChanges()
@@ -1307,4 +1344,5 @@ import SwiftUI
     w.orderOut(nil)
     if misses + crossed + overlaps > 0 { exit(3) }
   }
+  #endif
 }
