@@ -18,6 +18,7 @@ if [[ ! -f "$1/workspace-suspension" ]]; then flags+=(-DLEGACY_SUSPENSION); fi
 if [[ ! -f "$1/workspace-commands" ]]; then flags+=(-DLEGACY_WORKSPACE); fi
 if [[ ! -f "$1/bookmarks" ]]; then flags+=(-DLEGACY_BOOKMARKS); fi
 if [[ ! -f "$1/scoped-search" ]]; then flags+=(-DLEGACY_SEARCH); fi
+if [[ ! -f "$1/included-ids" ]]; then flags+=(-DLEGACY_INCLUDED_IDS); fi
 if [[ ! -f "$1/command-output" ]]; then flags+=(-DLEGACY_COMMAND_OUTPUT); fi
 if [[ ! -f "$1/transcript" ]]; then flags+=(-DLEGACY_TRANSCRIPT); fi
 if [[ ! -f "$1/prepend" ]]; then flags+=(-DLEGACY_PREPEND); fi

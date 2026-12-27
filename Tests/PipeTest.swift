@@ -25,6 +25,7 @@ struct HistoryPage {
       return
     }
     try checkLaunchers()
+    checkListCapabilities()
     for id in [0, 1, -1, Int.max] { precondition(WireJSON.integerID(id) == id) }
     for invalid in [false, true, "1", 1.25, NSNull()] as [Any] {
       precondition(WireJSON.integerID(invalid) == nil)
@@ -40,6 +41,26 @@ struct HistoryPage {
     #endif
     try await timeoutAndClose()
     try await peerLifecycle()
+  }
+
+  static func checkListCapabilities() {
+    for (token, scoped, included) in [
+      ("tandem/0.130.0", false, false), ("tandem/0.146.0", false, false),
+      ("tandem/0.168.0-alpha.1", false, false), ("tandem/0.168.0", true, false),
+      ("tandem/0.170.5", true, false), ("tandem/0.171.0-alpha.3", true, false),
+      ("tandem/0.171.0", true, true), ("tandem/0.172.0-alpha.1", true, true),
+      ("tandem/1.0.0", true, true),
+    ] {
+      let agent = token + " (Mac OS; arm64) unknown (tandem; 0.16.0)"
+      precondition(RPC.supportsScopedSearch(agent) == scoped)
+      precondition(RPC.supportsIncludedThreadIDs(agent) == included)
+    }
+    for token in ["", "other/0.180.0", "tandem/0.180", "tandem/0.180.0x", "tandem/0.0180.0",
+      "tandem/0.180.0-alpha..1", "tandem/0.999999999999999999999.0"] {
+      let agent = token + " (tandem; 0.180.0)"
+      precondition(!RPC.supportsScopedSearch(agent) && !RPC.supportsIncludedThreadIDs(agent))
+    }
+    print("PASS separate Codex account and thread ID filter version gates")
   }
 
   static func checkEscapes() {
@@ -137,16 +158,20 @@ struct HistoryPage {
       bytes.append(10)
       try FileHandle.standardOutput.write(contentsOf: bytes)
     }
-    precondition(packet()?.str("method") == "initialize")
+    let hello = packet()
+    precondition(hello?.str("method") == "initialize")
     if gate == "reject" {
       try reply(["id": 1, "error": ["message": "fixture rejected"]])
       precondition(readLine() == nil)
       return
     }
-    try reply(["id": 1, "result": ["userAgent": "tandem/0.180.0"]])
+    let ordinary = gate.hasPrefix("tandem/")
+    if ordinary { precondition(hello?.obj("params").obj("capabilities").isEmpty == true) }
+    try reply(["id": 1, "result": ["userAgent": ordinary ? gate : "tandem/0.180.0"]])
     precondition(packet()?.str("method") == "initialized")
     precondition(packet()?.str("method") == "fixture/pause")
     try reply(["id": 2, "result": JSON()])
+    if ordinary { precondition(readLine() == nil); return }
     while !FileManager.default.fileExists(atPath: gate) { usleep(5_000) }
     var late = false, bulk = false, answered = false, received = false
     var pageID: Int?
@@ -184,13 +209,14 @@ struct HistoryPage {
     let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: dir, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: dir) }
-    for mode in ["reject", dir.appendingPathComponent("go").path] {
+    for mode in ["reject", "tandem/0.170.0", "tandem/0.171.0", dir.appendingPathComponent("go").path] {
       let rpc = RPC(), child = Process()
+      precondition(!rpc.supportsIncludedThreadIDs)
       defer { rpc.close() }
       child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
       child.arguments = ["--peer", mode]
       child.environment = [:]
-      rpc.experimentalSearch = true
+      rpc.experimentalSearch = !mode.hasPrefix("tandem/")
       if mode == "reject" {
         do {
           try await rpc.launch(child, engine: .codex, useRust: true)
@@ -198,9 +224,15 @@ struct HistoryPage {
         } catch let error as Issue {
           precondition(error.message == "fixture rejected" && !rpc.connected)
         }
+      } else if mode.hasPrefix("tandem/") {
+        try await rpc.launch(child, engine: .codex, useRust: false)
+        precondition(rpc.connected && !rpc.experimentalSearch)
+        precondition(rpc.supportsIncludedThreadIDs == (mode == "tandem/0.171.0"))
+        _ = try await rpc.call("fixture/pause", [:], timeout: 3)
+        rpc.close()
       } else {
         try await rpc.launch(child, engine: .codex, useRust: true)
-        precondition(rpc.connected && rpc.experimentalSearch)
+        precondition(rpc.connected && rpc.experimentalSearch && rpc.supportsIncludedThreadIDs)
         _ = try await rpc.call("fixture/pause", [:], timeout: 3)
         var writes = 0
         let upload = Task {

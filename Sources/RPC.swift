@@ -53,14 +53,24 @@ struct WireUserMessage: Sendable {
   // Requested before initialize, negotiated afterward. Older Codex builds
   // accept currentAccountOnly as an unknown field and silently ignore it.
   var experimentalSearch = false
+  // Older CLIs also ignore includedThreadIds and return the first page.
+  // This filter is available on ordinary connections starting in 0.171.
+  private(set) var supportsIncludedThreadIDs = false
+
   static func supportsScopedSearch(_ userAgent: String) -> Bool {
+    cliVersion(userAgent, atLeast: (0, 168, 0))
+  }
+  static func supportsIncludedThreadIDs(_ userAgent: String) -> Bool {
+    cliVersion(userAgent, atLeast: (0, 171, 0))
+  }
+  private static func cliVersion(_ userAgent: String, atLeast minimum: (Int, Int, Int)) -> Bool {
     // The first token identifies the CLI. A trailing "(tandem; …)" is our
-    // own client version and must never be used to authorize search.
+    // own client version and must never be used to infer CLI capabilities.
     let token = userAgent.prefix { !$0.isWhitespace }
     guard let v = token.wholeMatch(of: /tandem\/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?/),
       let major = Int(v.1), let minor = Int(v.2), let patch = Int(v.3) else { return false }
-    if (major, minor, patch) == (0, 168, 0) { return v.4 == nil }
-    return (major, minor, patch) > (0, 168, 0)
+    if (major, minor, patch) == minimum { return v.4 == nil }
+    return (major, minor, patch) > minimum
   }
   private(set) var process = Process()
   // Restored chats can remain unopened for an entire session. Allocate
@@ -154,9 +164,9 @@ struct WireUserMessage: Sendable {
       close()
       throw error
     }
-    if experimentalSearch {
-      experimentalSearch = engine == .codex && Self.supportsScopedSearch(info.str("userAgent"))
-    }
+    let userAgent = info.str("userAgent")
+    supportsIncludedThreadIDs = engine == .codex && Self.supportsIncludedThreadIDs(userAgent)
+    experimentalSearch = experimentalSearch && engine == .codex && Self.supportsScopedSearch(userAgent)
     images = info.obj("agentCapabilities").obj("promptCapabilities")["image"] as? Bool == true
     if engine == .codex { send(["method": "initialized"]) }
   }
