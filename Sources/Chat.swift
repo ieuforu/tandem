@@ -1531,6 +1531,12 @@ enum InspectorTab: String, CaseIterable, Sendable {
     case "imageView":
       label = "查看图片"
       text = item.str("path")
+    case "mcpToolCall", "dynamicToolCall":
+      label = type == "mcpToolCall" ? "MCP 工具" : "动态工具"
+      // An active MCP row holds only the latest progress message. Its
+      // service and tool are already in the searchable activity title.
+      text = activity.external == .mcp && activity.state == .active
+        ? "" : ToolActivity.externalText(item)
     case "webSearch":
       label = activity.webAction?.label ?? "网页搜索"
       text = activity.title
@@ -2184,6 +2190,25 @@ enum InspectorTab: String, CaseIterable, Sendable {
       return
     }
     guard running, p.str("threadId") == sessionID else { return }
+    if method == "item/mcpToolCall/progress" {
+      // A progress report is neither a turn receipt nor a text delta. An
+      // orphan must not acquire an ID or bring back a completed tool.
+      let item = p.str("itemId")
+      guard !sessionID.isEmpty, !activeTurn.isEmpty, !item.isEmpty,
+        SourceText.identical(p.str("threadId"), sessionID),
+        SourceText.identical(p.str("turnId"), activeTurn),
+        let message = p["message"] as? String else { return }
+      let key = activeTurn + "/" + item
+      guard !finalized.contains(key),
+        let i = lines.lastIndex(where: { SourceText.identical($0.id, key) }),
+        lines[i].kind == .tool, lines[i].activity?.external == .mcp,
+        lines[i].activity?.state == .active,
+        !SourceText.identical(lines[i].text, message) else { return }
+      var row = lines[i]
+      row.text = message
+      upsert(row, at: i)
+      return
+    }
     if method == "turn/plan/updated" || method == "turn/diff/updated" {
       // An unsolicited snapshot cannot confirm a pending turn or claim
       // the next prompt after a cancelled send.

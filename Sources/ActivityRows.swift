@@ -155,7 +155,18 @@ extension Line {
     #if !LEGACY_COLLABORATION
     case .collaboration: return a.title
     #endif
-    case .other: return a.title.isEmpty ? "调用工具" : a.title
+    case .other:
+      #if !LEGACY_EXTERNAL_TOOLS
+        if let tool = a.external {
+          let title = a.title.isEmpty ? label : a.title
+          if tool == .mcp, a.state == .active, !text.isEmpty {
+            let message = text.prefix(80).prefix { !$0.isNewline }
+            if !message.isEmpty { return title + " · " + message }
+          }
+          return title
+        }
+      #endif
+      return a.title.isEmpty ? "调用工具" : a.title
     }
   }
 }
@@ -178,17 +189,31 @@ struct ActivityFilter {
         && a.records.reversed().elementsEqual(b.records.reversed(), by: unchanged)))
     }
 
+    // A metadata hit remains valid across replacement progress messages.
+    // Derived titles (such as the executable in a command) can depend on
+    // the text, so only cache hits guaranteed by sameRow.
+    private func matchesMetadata(_ row: Line) -> Bool {
+      if row.label.localizedCaseInsensitiveContains(query) { return true }
+      #if !LEGACY_EXTERNAL_TOOLS
+        if let activity = row.activity, activity.external != nil {
+          return activity.title.localizedCaseInsensitiveContains(query)
+        }
+      #endif
+      return false
+    }
+
     func scan(after previous: Matches?) throws -> Matches {
-      var hits = [String: Int]()
+      var hits = [String: Matches.Hit]()
       let old = previous?.request.query == query ? previous : nil
       for (i, row) in records.enumerated() {
         try Task.checkCancellation()
         if let old, i < old.request.records.count, Self.unchanged(row, old.request.records[i]) {
-          if old.hits[row.id] == i { hits[row.id] = i }
-        } else if row.label.localizedCaseInsensitiveContains(query)
-          || row.activityTitle.localizedCaseInsensitiveContains(query)
+          if let hit = old.hits[row.id], hit.index == i { hits[row.id] = hit }
+        } else if matchesMetadata(row) {
+          hits[row.id] = .init(index: i, metadata: true)
+        } else if row.activityTitle.localizedCaseInsensitiveContains(query)
           || row.text.localizedCaseInsensitiveContains(query) {
-          hits[row.id] = i
+          hits[row.id] = .init(index: i, metadata: false)
         }
       }
       return Matches(request: self, hits: hits)
@@ -200,15 +225,19 @@ struct ActivityFilter {
       // Use current rows for display and copy, including newer stdout.
       // Never show a replaced item while its new result is in flight.
       return records.reversed().filter { row in
-        guard let i = matches.hits[row.id] else { return false }
-        let old = matches.request.records[i]
-        return Self.sameRow(row, old) && SourceText.starts(row.text, with: old.text)
+        guard let hit = matches.hits[row.id] else { return false }
+        let old = matches.request.records[hit.index]
+        return Self.sameRow(row, old) && (hit.metadata || SourceText.starts(row.text, with: old.text))
       }
     }
   }
   struct Matches: Sendable {
+    struct Hit: Sendable {
+      let index: Int
+      let metadata: Bool
+    }
     let request: Request
-    let hits: [String: Int]
+    let hits: [String: Hit]
   }
   private(set) var pending: Request?
   private(set) var matches: Matches?

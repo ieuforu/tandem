@@ -623,5 +623,21 @@ import SwiftUI
     item("wait", type: "collabAgentToolCall", final: true)
     checkWaiting(.question, live: false)
     print("PASS agent status and question or approval badges update independently")
+
+    chat.event("serverRequest/resolved", ["threadId": "demo", "requestId": "next"], nil)
+    item("mcp", type: "mcpToolCall")
+    feed.update(state) { _ in }
+    for message in ["第 1 步", "第 2 步", "第 2", ""] {
+      chat.event("item/mcpToolCall/progress", ["threadId": "demo", "turnId": "t",
+        "itemId": "mcp", "message": message], nil)
+      feed.update(state) { _ in }
+      let full = FeedScroll(chat, saved: nil)
+      full.update(state) { _ in }
+      precondition(feed.matchesProjection(full) && feed.projectedLive("m/t/mcp"))
+    }
+    item("mcp", type: "mcpToolCall", final: true)
+    feed.update(state) { _ in }
+    precondition(!feed.projectedLive("m/t/mcp"))
+    print("PASS same-length, shortened and cleared MCP progress match a fresh projection")
   }
 }

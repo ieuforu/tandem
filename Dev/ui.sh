@@ -36,6 +36,7 @@ if [[ ! -f "$1/prompt-receipt" ]]; then flags+=(-DLEGACY_PROMPT); fi
 if [[ ! -f "$1/source-text" ]]; then flags+=(Sources/Streaming.swift); fi
 if [[ -f "$1/stream" && ! -f "$1/fence-boundary" ]]; then flags+=(-DLEGACY_FENCE_BOUNDARY); fi
 if [[ ! -f "$1/activity" ]]; then flags+=(-DLEGACY_ACTIVITY Sources/Activity.swift); fi
+if [[ -f "$1/activity" && ! -f "$1/external-tools" ]]; then flags+=(-DLEGACY_EXTERNAL_TOOLS); fi
 if [[ -f "$1/activity" && ! -f "$1/web-search" ]]; then flags+=(-DLEGACY_WEB_SEARCH); fi
 if [[ ! -f "$1/turn-diff" ]]; then flags+=(-DLEGACY_TURN_DIFF); fi
 if [[ ! -f "$1/turn-plan" ]]; then flags+=(-DLEGACY_TURN_PLAN); fi

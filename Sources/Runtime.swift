@@ -101,6 +101,16 @@ extension Line {
       && text.utf8.prefix(n).elementsEqual(other.text.utf8.prefix(n))
   }
   mutating func reconcileText(with old: Line, final: Bool) {
+    if activity?.external != nil || old.activity?.external != nil {
+      // A duplicate start or an active history snapshot lacks progress.
+      // Never carry a previous tool's output into an empty final result.
+      if !final, activity?.external == .mcp, old.activity?.external == .mcp,
+        activity?.state == .active, old.activity?.state == .active, text.isEmpty,
+        SourceText.identical(id, old.id), SourceText.identical(activity?.title ?? "", old.activity?.title ?? "") {
+        text = old.text
+      }
+      return
+    }
     guard commandOutput != .none else {
       if old.commandOutput == .none,
         text.isEmpty || (!final && SourceText.replaysPrefix(text, of: old.text))
