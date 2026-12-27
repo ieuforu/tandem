@@ -76,6 +76,7 @@ import Glibc
     precondition(damaged.clear() && damaged.clear() && damaged.position("Codex/pending") == nil)
     print("PASS bookmark reset preserves directories, symbolic links and pending edits on failure")
     try checkRowIDs(root)
+    try await checkReturnToLatest(root)
     try await checkPeers(root)
     try checkBackupNotice(root)
   }
@@ -143,6 +144,62 @@ import Glibc
     try fs.createSymbolicLink(at: first, withDestinationURL: newer)
     precondition(reopened.pending == nil)
     print("PASS quit-time recovery notice, dismissal, newer backup, missing file and redirected path")
+  }
+
+  private static func checkReturnToLatest(_ root: URL) async throws {
+    let fs = FileManager.default
+    let url = root.appendingPathComponent("latest.plist")
+    let current = ReadingStore(url)
+    let key = "Codex/shared", other = "Codex/other"
+    func records() throws -> [String: ReadingStore.Position] {
+      try PropertyListDecoder().decode([String: ReadingStore.Position].self, from: Data(contentsOf: current.file))
+    }
+    // Visiting a conversation at the bottom should not create any records.
+    for i in 0..<300 { current.set(nil, for: "Codex/\(i)") }
+    current.set(.init(row: "m/ignored", offset: 1), for: "")
+    current.flush()
+    precondition(!fs.fileExists(atPath: current.file.path))
+
+    for checkpoint in [true, false] {
+      current.set(.init(row: "m/original", offset: 1), for: key)
+      if checkpoint { current.flush() }
+      let delayed = ReadingStore(url)
+      delayed.set(.init(row: "m/older", offset: 2), for: key)
+      delayed.set(.init(row: "m/other", offset: 3), for: other)
+      try await Task.sleep(for: .milliseconds(2))
+      current.set(.init(row: "", offset: 0), for: key)
+      precondition(current.position(key)?.offset == 1)
+      current.set(nil, for: key)
+      current.flush()
+      delayed.flush()
+      let reopened = ReadingStore(url)
+      precondition(delayed.position(key) == nil && reopened.position(key) == nil)
+      precondition(reopened.position(other)?.offset == 3)
+      let saved = try records()
+      precondition(saved[key]?.valid == false && saved[key]?.row.isEmpty == true)
+
+      delayed.set(.init(row: "m/newer", offset: 4), for: key)
+      delayed.flush()
+      precondition(ReadingStore(url).position(key)?.offset == 4)
+      // In the opposite order, a delayed removal must not erase a newer read.
+      delayed.set(nil, for: key)
+      try await Task.sleep(for: .milliseconds(2))
+      current.set(.init(row: "m/resumed", offset: 5), for: key)
+      current.flush()
+      delayed.flush()
+      precondition(ReadingStore(url).position(key)?.offset == 5)
+      current.set(nil, for: key)
+      current.flush()
+      precondition(current.clear() && !fs.fileExists(atPath: current.file.path))
+    }
+    // Legacy readers reject the entire file if it has more than 256 keys.
+    current.set(.init(row: "m/old", offset: 1), for: key)
+    current.set(nil, for: key)
+    for i in 0..<256 { current.set(.init(row: "m/\(i)", offset: 1), for: "Codex/\(i)") }
+    current.flush()
+    let full = try records()
+    precondition(full.count == 256 && full.values.allSatisfy(\.valid))
+    print("PASS return to latest across delayed peer saves, newer reads, reset and legacy capacity")
   }
 
   private static func checkPeers(_ root: URL) async throws {

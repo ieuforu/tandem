@@ -231,6 +231,9 @@ struct WorkspaceRecoveryHint {
     let row: String
     let offset: Double
     var touched = Date()
+    // A return to the latest message has no readable row. Keep its time
+    // for the next merge, in a form older readers already ignore.
+    var removed: Bool { row.isEmpty && offset == 0 }
     var valid: Bool {
       offset.isFinite && (-512...10_000_000).contains(offset)
         && row.utf8.count <= 1024
@@ -269,12 +272,15 @@ struct WorkspaceRecoveryHint {
     return info.st_size
   }
 
-  private func disk() throws -> [String: Position] {
+  private func disk(includingRemovals: Bool = false) throws -> [String: Position] {
     guard let size = try fileSize(), size <= 2_000_000 else { return [:] }
     let bytes = try Data(contentsOf: file)
     guard let saved = try? PropertyListDecoder().decode([String: Position].self, from: bytes),
       saved.count <= Self.limit else { return [:] }
-    return saved.filter { $0.key.utf8.count <= 512 && $0.value.valid }
+    return saved.filter {
+      !$0.key.isEmpty && $0.key.utf8.count <= 512 &&
+        ($0.value.valid || (includingRemovals && $0.value.removed))
+    }
   }
 
   private func load() {
@@ -366,19 +372,24 @@ struct WorkspaceRecoveryHint {
       try locked { _, cleared in
         // Merge per conversation. A stale process must not undo a reset
         // or replace a more recent position saved by another instance.
-        var merged = try disk()
+        var merged = try disk(includingRemovals: true)
         let now = Date()
         var changed = false
         // Ignore dates from a clock that was subsequently set back.
         for (key, time) in dirty where time > cleared || cleared > now {
           if let saved = merged[key], saved.touched > time && saved.touched <= now { continue }
-          if merged[key] == nil && entries[key] == nil { continue }
-          merged[key] = entries[key]
+          // A peer may still have an older scroll pending, even if neither
+          // instance has checkpointed the first bookmark yet.
+          merged[key] = entries[key] ?? Position(row: "", offset: 0, touched: time)
           changed = true
         }
         if changed {
           if merged.count > Self.limit {
-            let oldest = merged.sorted { $0.value.touched < $1.value.touched }.dropLast(Self.limit)
+            // Preserve the legacy file limit without displacing live bookmarks.
+            let oldest = merged.sorted {
+              if $0.value.removed != $1.value.removed { return $0.value.removed }
+              return $0.value.touched < $1.value.touched
+            }.dropLast(Self.limit)
             for (key, _) in oldest { merged[key] = nil }
           }
           // PropertyListEncoder can coalesce canonically equal row strings.
@@ -389,7 +400,7 @@ struct WorkspaceRecoveryHint {
           try bytes.write(to: file, options: .atomic)
           try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
-        entries = merged
+        entries = merged.filter { !$0.value.removed }
         dirty.removeAll()
       }
     } catch is Busy where !retried {
