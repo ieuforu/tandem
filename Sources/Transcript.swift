@@ -267,34 +267,43 @@ struct RichReply: View {
     }
     return result
   }
-  nonisolated static func codeParts(_ s: String, incomplete: Bool = false) -> (name: String, body: String) {
+  enum CodeEnd: Sendable {
+    case closed, streaming, unterminated
+    init(last: Bool, streaming: Bool) {
+      // A closing marker always leaves a prose section, even when empty.
+      if !last { self = .closed }
+      else { self = streaming ? .streaming : .unterminated }
+    }
+  }
+  nonisolated static func codeParts(_ s: String, end: CodeEnd = .closed) -> (name: String, body: String) {
     guard let newline = s.firstIndex(where: \.isNewline) else {
-      // While the opener is arriving, its language isn't part of the code.
-      return incomplete && !s.isEmpty ? (s, "") : ("代码", s)
+      // Stopping during the opening line must not turn its label into code.
+      return end != .closed && !s.isEmpty ? (s, "") : ("代码", s)
     }
     let name = newline == s.startIndex ? "代码" : String(s[..<newline])
     var raw = s[s.index(after: newline)...]
     // A closing run of any width may arrive one tick at a time, optionally
     // indented. Inspect only the pending suffix. A literal run is restored
     // once its line continues, ends, or the message settles.
-    if incomplete, raw.last == "`" || raw.last == " " {
+    if end == .streaming, raw.last == "`" || raw.last == " " {
       var prefix = raw
       while prefix.last == "`" { prefix.removeLast() }
       for _ in 0..<3 where prefix.last == " " { prefix.removeLast() }
       if prefix.isEmpty || prefix.last?.isNewline == true { raw = prefix }
     }
-    if raw.last?.isNewline == true { raw.removeLast() }
+    // Without a closing marker the final newline belongs to the code.
+    if end != .unterminated, raw.last?.isNewline == true { raw.removeLast() }
     return (name, String(raw))
   }
 
   private struct CodeBlock: View {
     let source: String
-    let incomplete: Bool
+    let end: CodeEnd
     let listIndent: CGFloat
     @AppStorage("Tandem.showCodeNumbers") private var showNumbers = false
 
     var body: some View {
-      let (name, body) = RichReply.codeParts(source, incomplete: incomplete)
+      let (name, body) = RichReply.codeParts(source, end: end)
       let language =
         [
           "cpp": "C++", "c++": "C++", "swift": "Swift", "typescript": "TypeScript",
@@ -318,7 +327,7 @@ struct RichReply: View {
             .labelStyle(.iconOnly).frame(width: 22, height: 18)
         }
         OverflowScroll {
-          CodeDocument(text: body, closed: !incomplete, showNumbers: showNumbers).fixedSize()
+          CodeDocument(text: body, closed: end != .streaming, showNumbers: showNumbers).fixedSize()
         }
       }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14).background(
         .primary.opacity(0.046), in: RoundedRectangle(cornerRadius: 13)
@@ -387,7 +396,7 @@ struct RichReply: View {
         if i % 2 == 1 {
           let preceding = parts[i - 1].split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
           let inset = ListItem(preceding).map { $0.inset + 23 } ?? 0
-          CodeBlock(source: s, incomplete: streaming && i == parts.count - 1, listIndent: inset)
+          CodeBlock(source: s, end: .init(last: i == parts.count - 1, streaming: streaming), listIndent: inset)
         } else {
           let lines = Self.parse(s)
           VStack(alignment: .leading, spacing: 8) {

@@ -12,6 +12,7 @@ import SwiftUI
     try replyLinks(in: dir)
     copyLinks()
     checkCodeSelection()
+    checkInterruptedCode()
     let source = """
       ## 标题
       你好，**世界** [链接](https://example.org)
@@ -463,6 +464,41 @@ import SwiftUI
     print("PASS live CJK paragraph, emoji, Markdown closure, links and in-place correction")
   }
 
+  @MainActor static func checkInterruptedCode() {
+    let ticks = String(repeating: "`", count: 3)
+    let opening = ticks + "sh\r\n  echo OK  \r\n" + ticks + "\r\n  " + ticks + "swift"
+    let code = "  let 数据_A = 1  \r\n\tprint(数据_A)\t"
+    let board = NSPasteboard.withUniqueName()
+    let view = SelectableRun.makeTextView()
+    view.isCode = true
+    let document = CodeDocument.Coordinator()
+    defer { board.releaseGlobally(); document.highlight?.cancel() }
+    func check(_ tail: String, streaming: Bool, expected: String) {
+      let parts = ReplyMarkdown.sections(opening + tail)
+      let first = RichReply.codeParts(parts[1])
+      precondition(first == ("sh", "  echo OK  "))
+      let end = RichReply.CodeEnd(last: parts.count == 4, streaming: streaming)
+      let block = RichReply.codeParts(parts[3], end: end)
+      precondition(block.name == "swift" && block.body.utf8.elementsEqual(expected.utf8))
+      document.update(block.body, closed: end != .streaming, view: view)
+      precondition(view.string.utf8.elementsEqual(expected.utf8))
+      guard !expected.isEmpty else { return }
+      precondition(MessageClipboard.copy(block.body, to: board))
+      precondition(board.string(forType: .string)?.utf8.elementsEqual(expected.utf8) == true)
+      view.setSelectedRange(NSRange(location: 0, length: expected.utf16.count))
+      precondition(view.writeSelection(to: board, types: [.string]))
+      precondition(board.string(forType: .string)?.utf8.elementsEqual(expected.utf8) == true)
+    }
+    let tail = "\r\n" + code + "\r\n"
+    check("", streaming: true, expected: "")
+    check("", streaming: false, expected: "")
+    check(tail, streaming: true, expected: code)
+    check(tail, streaming: false, expected: code + "\r\n")
+    check(tail + "  ``", streaming: true, expected: code)
+    check(tail + "  " + ticks + "\r\n后记", streaming: false, expected: code)
+    print("PASS interrupted code retains its final CRLF and excludes the header before and after resume")
+  }
+
   @MainActor static func codeDocuments() async {
     let ticks = String(repeating: "`", count: 3)
     let mixed = "说明\r\n\r\n| A | B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n"
@@ -477,19 +513,19 @@ import SwiftUI
     }
     let embedded = "swift\nlet x = \"```\"\n"
     precondition(ReplyMarkdown.sections(ticks + embedded + ticks) == ["", embedded, ""])
-    precondition(RichReply.codeParts("swift", incomplete: true) == ("swift", ""))
+    precondition(RichReply.codeParts("swift", end: .streaming) == ("swift", ""))
     precondition(RichReply.codeParts("fallback") == ("代码", "fallback"))
     precondition(RichReply.codeParts("swift\n`").body == "`")
-    precondition(RichReply.codeParts("swift\n`\n", incomplete: true).body == "`")
-    precondition(RichReply.codeParts("swift\nlet s = `", incomplete: true).body == "let s = `")
-    precondition(RichReply.codeParts("swift\n`value`", incomplete: true).body == "`value`")
+    precondition(RichReply.codeParts("swift\n`\n", end: .streaming).body == "`")
+    precondition(RichReply.codeParts("swift\nlet s = `", end: .streaming).body == "let s = `")
+    precondition(RichReply.codeParts("swift\n`value`", end: .streaming).body == "`value`")
     for width in [3, 4, 7] {
       let marker = String(repeating: "`", count: width)
       var input = marker + "swift\r\nprint(x)\r\n"
       for ch in "   " + marker {
         input.append(ch)
         let sections = ReplyMarkdown.sections(input)
-        let result = RichReply.codeParts(sections[1], incomplete: sections.count == 2)
+        let result = RichReply.codeParts(sections[1], end: .init(last: sections.count == 2, streaming: true))
         precondition(result == ("swift", "print(x)"))
       }
     }
