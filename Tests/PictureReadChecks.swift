@@ -59,6 +59,17 @@ enum PictureReadChecks {
     try blue.write(to: file, options: .atomic)
     let retried = try ProjectReader.picture(file)
     precondition(retried.data == blue && retried.key == edited.key)
+    // Include the first byte after a full block in both the result and cache key.
+    let block = Data(repeating: 1, count: 512 * 1024)
+    var previous: String?
+    for tail: UInt8 in [2, 3] {
+      let bytes = block + Data([tail])
+      try bytes.write(to: file)
+      try stamp(file)
+      let current = try await readProject { try ProjectReader.picture(file) }
+      precondition(current.data == bytes && current.key != previous)
+      previous = current.key
+    }
 
     // A previously resolved Markdown URL must be checked again on open.
     let moved = tmp.appendingPathComponent("moved-pictures")

@@ -45,6 +45,16 @@ enum GitChangeFilterChecks {
     }
     let newline = Change(path: "old\nfile", status: "??")
     precondition(!newline.displayPath.contains("\n") && newline.path.contains("\n"))
+    let ordinary = "中文/עברית/ملف-👨‍👩‍👧.txt"
+    precondition(Change(path: ordinary, status: "??").displayPath.utf8.elementsEqual(ordinary.utf8))
+    let disguised = "中文\u{202e}txt\u{2028}line\u{2029}👨‍👩‍👧"
+    let entry = Change(path: disguised, status: "R ", originalPath: "a\u{2066}b")
+    precondition(entry.path.utf8.elementsEqual(disguised.utf8) && entry.originalPath == "a\u{2066}b")
+    precondition(!entry.displayPath.unicodeScalars.contains {
+      $0.properties.isBidiControl || CharacterSet.newlines.contains($0)
+    })
+    precondition(entry.displayPath.contains("\\u{") && entry.displayPath.contains("中文")
+      && entry.displayPath.contains("👨‍👩‍👧"))
     print("PASS rename filtering, old paths, source changes and visible line breaks")
 
     let start = AsyncStream.makeStream(of: Void.self)

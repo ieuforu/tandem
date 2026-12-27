@@ -238,7 +238,13 @@ struct Change: Identifiable, Sendable {
   }
   var displayPath: String {
     func label(_ name: String) -> String {
-      name.rangeOfCharacter(from: .controlCharacters) == nil ? name : String(reflecting: name)
+      func hidden(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isBidiControl || scalar.properties.generalCategory == .control
+          || scalar == "\u{2028}" || scalar == "\u{2029}"
+      }
+      guard name.unicodeScalars.contains(where: hidden) else { return name }
+      let escaped = name.unicodeScalars.map { $0.escaped(asASCII: hidden($0)) }.joined()
+      return "\"" + escaped + "\""
     }
     guard let originalPath else { return label(path) }
     return label(originalPath) + " → " + label(path)
@@ -375,22 +381,34 @@ enum ProjectReader {
       guard info.st_size > 0 else { throw Issue("图片文件为空") }
       guard info.st_size < pictureLimit else { throw Issue("图片过大") }
       let size = Int(info.st_size)
-      var current = stat()
-      guard let data = try handle.read(upToCount: size + 1), data.count == size,
-        fstat(handle.fileDescriptor, &current) == 0, current.st_size == info.st_size
-      else { throw Issue("图片已变化，请重试") }
-      #if canImport(Darwin)
-        let before = info.st_ctimespec, after = current.st_ctimespec
-      #else
-        let before = info.st_ctim, after = current.st_ctim
-      #endif
-      guard before.tv_sec == after.tv_sec, before.tv_nsec == after.tv_nsec
-      else { throw Issue("图片已变化，请重试") }
-      try Task.checkCancellation()
-      // Editors can preserve both size and modification time. Data.hashValue
+      var data = Data()
+      data.reserveCapacity(size)
+      // Editors can preserve size and modification time. Data.hashValue
       // can sample only a prefix, so include every byte in the thumbnail key.
       var hash = Hasher()
-      data.withUnsafeBytes { hash.combine(bytes: $0) }
+      while data.count < size {
+        try Task.checkCancellation()
+        let amount = min(512 * 1024, size - data.count)
+        guard let chunk = try handle.read(upToCount: amount), !chunk.isEmpty
+        else { throw Issue("图片已变化，请重试") }
+        chunk.withUnsafeBytes { hash.combine(bytes: $0) }
+        data.append(chunk)
+      }
+      var current = stat()
+      guard data.count == size, fstat(handle.fileDescriptor, &current) == 0,
+        current.st_size == info.st_size
+      else { throw Issue("图片已变化，请重试") }
+      func same(_ a: timespec, _ b: timespec) -> Bool {
+        a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec
+      }
+      #if canImport(Darwin)
+        let stable = same(info.st_mtimespec, current.st_mtimespec)
+          && same(info.st_ctimespec, current.st_ctimespec)
+      #else
+        let stable = same(info.st_mtim, current.st_mtim) && same(info.st_ctim, current.st_ctim)
+      #endif
+      guard stable else { throw Issue("图片已变化，请重试") }
+      try Task.checkCancellation()
       return (data, "picture\0" + file.path + "\0" + String(hash.finalize()))
     }
   }
@@ -525,12 +543,16 @@ enum ProjectReader {
   }
   static func patch(_ root: URL, _ change: Change) throws -> String {
     guard change.readable else { throw Issue("文件名不是 UTF-8，请在 Git 客户端中查看") }
+    let slash = UInt8(ascii: "/")
+    let directory = change.status == "??" && change.path.utf8.last == slash
     for path in [change.path, change.originalPath].compactMap({ $0 }) {
-      let parts = path.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
-      guard !path.utf8.contains(0), parts.allSatisfy({
+      var parts = path.utf8.split(separator: slash, omittingEmptySubsequences: false)
+      if directory && parts.last?.isEmpty == true { parts.removeLast() }
+      guard !parts.isEmpty, !path.utf8.contains(0), parts.allSatisfy({
         !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8)
       }) else { throw Issue("文件不在当前目录内") }
     }
+    if directory { throw Issue("Git 将此目录列为未跟踪。可用“选择仓库”查看目录内的改动。") }
     if change.status == "??" {
       return try preview(root.path + "/" + change.path, addition: true)
     }
@@ -549,7 +571,9 @@ enum ProjectReader {
         else { return "文件状态已改变，请刷新。" }
         delta = String(decoding: parts[4], as: UTF8.self)
       } else {
-        delta = try git(root, flags + ["--no-renames"] + (cached ? ["--cached"] : []) + ["--", change.path])
+        // Status also counts submodules with only untracked files.
+        let mode = cached ? "--cached" : "--ignore-submodules=none"
+        delta = try git(root, flags + ["--no-renames", mode, "--", change.path])
       }
       if !delta.isEmpty { output.append((cached ? "已暂存" : "未暂存") + "\n" + delta) }
     }

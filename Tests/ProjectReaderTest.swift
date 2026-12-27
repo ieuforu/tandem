@@ -121,6 +121,38 @@ import Glibc
     try await cancelBlockedGit(root, fifo)
     print("PASS partial status retains complete paths and total, directory and blocked Git cancellation")
     try checkRenames(tmp.appendingPathComponent("renames"))
+    try checkSubmodule(tmp.appendingPathComponent("parent"))
+  }
+
+  static func snapshot(_ root: URL) throws {
+    _ = try ProjectReader.git(root, ["add", "-A"])
+    _ = try ProjectReader.git(root, ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"])
+  }
+
+  static func checkSubmodule(_ root: URL) throws {
+    let child = root.appendingPathComponent("lib project")
+    try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+    for dir in [root, child] { _ = try ProjectReader.git(dir, ["init", "--quiet"]) }
+    try Data("tracked".utf8).write(to: child.appendingPathComponent("tracked"))
+    try snapshot(child)
+    let embedded = try ProjectReader.changes(root).items[0]
+    precondition(embedded.status == "??" && embedded.path == "lib project/")
+    do {
+      _ = try ProjectReader.patch(root, embedded)
+      preconditionFailure("read a nested repository as a file")
+    } catch let error as Issue {
+      precondition(error.localizedDescription.contains("选择仓库"))
+    }
+    let config = "[submodule \"lib\"]\npath = lib project\nurl = ./offline\n"
+    try Data(config.utf8).write(to: root.appendingPathComponent(".gitmodules"))
+    try snapshot(root)
+    try Data().write(to: child.appendingPathComponent("new"))
+    let dirty = try ProjectReader.changes(root).items[0]
+    let patch = try ProjectReader.patch(root, dirty)
+    precondition(dirty.path == "lib project" && dirty.status == " M")
+    precondition(patch.contains("-dirty") || patch.contains("untracked content"))
+    print("PASS embedded repository guidance and submodule with only untracked files")
   }
 
   static func checkRenames(_ root: URL) throws {
@@ -150,9 +182,7 @@ import Glibc
       try handle.write(contentsOf: Data("unreadable name".utf8))
       try handle.close()
     #endif
-    try git("add", "-A")
-    try git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
-      "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture")
+    try snapshot(root)
     try write("00", "modified")
     for (a, b) in [(old, new), ("内 层/旧", "内 层/新"), ("内 层/out", "outside"), ("incoming", "内 层/in")] {
       try git("mv", "--", a, b)
