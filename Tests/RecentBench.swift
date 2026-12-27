@@ -58,13 +58,13 @@ import SwiftUI
       try data.write(to: file)
     }
     var archiveReads = 0
-    let search = HistoryLookup { source, params in
+    let search = HistoryLookup(searchThreads: { source, params in
       if params["archived"] as? Bool == true {
         archiveReads += 1
         if archiveReads == 1 { throw Issue("Archive offline") }
       }
       return try await source.call("thread/search", params)
-    }
+    })
     defer { search.stop() }
     func waitForSearch(failure: Bool = false) async throws {
       for _ in 0..<600 where search.busy { try await Task.sleep(for: .milliseconds(50)) }
@@ -146,6 +146,7 @@ import SwiftUI
     guard search.query == nil, search.pages.isEmpty, !search.busy else { throw Issue("Search retained snippets") }
     print("PASS local history search 52 active, 1 archived, body-only Unicode, page forward/back, cancellation, hidden text excluded")
     try await testLoadedSearch(in: root)
+    try await testArchiveTitles(in: root)
   }
 
   @MainActor static func testLoadedSearch(in root: URL) async throws {
@@ -173,11 +174,11 @@ import SwiftUI
     defer { for tab in store.tabs { tab.close() } }
     let current = store.tabs[0]
     var attempts = 0
-    let history = HistoryLookup { rpc, params in
+    let history = HistoryLookup(searchThreads: { rpc, params in
       attempts += 1
       if attempts == 1 { throw Issue("Initial search offline") }
       return try await rpc.call("thread/search", params)
-    }
+    })
     defer { history.stop() }
     func waitForPage(failure: Bool = false) async throws {
       for _ in 0..<600 where history.busy { try await Task.sleep(for: .milliseconds(50)) }
@@ -210,6 +211,91 @@ import SwiftUI
     store.generation += 1
     precondition(!history.contains(fresh, for: query) && history.displayedPages[false]?.hits.isEmpty == true)
     print("PASS loaded search retry, scoped tab validation, pending archive, transcript and login changes")
+  }
+
+  @MainActor static func testArchiveTitles(in root: URL) async throws {
+    let term = "问题 52", fixture = "019b5e88-5123-751b-8de8-123456780052"
+    let query = HistorySearch.Query(term, includeArchived: true, generation: 5)
+    let shared = UUID().uuidString, last = UUID().uuidString
+    func thread(_ id: String) -> JSON { ["id": id, "name": term, "cwd": root.path] }
+    var titles = [String](), bodies = [String]()
+    var failOnce = true
+    let history = HistoryLookup(searchTitles: { rpc, params in
+      precondition(params["archived"] as? Bool == true && params["currentAccountOnly"] as? Bool == true)
+      precondition(params["searchTerm"] == nil)
+      let cursor = params.str("cursor")
+      titles.append(cursor)
+      switch cursor {
+      case "":
+        // Start with the CLI's real archived preview. Add synthetic pages
+        // without changing the index used by the other history tests.
+        let reply = try await rpc.call("thread/list", params)
+        let rows = reply.rows("data")
+        precondition(rows.map { $0.str("id") } == [fixture])
+        return ["data": rows + [thread(shared), thread(shared)], "nextCursor": "titles-2"]
+      case "titles-2":
+        if failOnce { failOnce = false; throw Issue("Archive titles offline") }
+        return ["data": [thread(shared)], "nextCursor": "titles-3"]
+      case "titles-3":
+        return ["data": [thread(fixture), thread(last)]]
+      default: throw Issue("Unexpected title cursor")
+      }
+    }, searchThreads: { _, params in
+      guard params["archived"] as? Bool == true else { return ["data": [JSON]()] }
+      let cursor = params.str("cursor")
+      bodies.append(cursor)
+      let id = cursor.isEmpty ? shared : fixture
+      let row: JSON = ["thread": thread(id), "snippet": term + " 的正文"]
+      return ["data": [row], "nextCursor": cursor.isEmpty ? "body-2" : ""]
+    })
+    defer { history.stop() }
+    func waitForPage(failure: Bool = false) async throws {
+      for _ in 0..<600 where history.busy { try await Task.sleep(for: .milliseconds(50)) }
+      guard !history.busy, history.failure == failure else { throw Issue("Unexpected archive title status") }
+    }
+    let regular = HistorySearch.Query(term, includeArchived: false, generation: 5)
+    history.start(regular)
+    try await waitForPage()
+    precondition(titles.isEmpty && bodies.isEmpty && history.displayedPage(.titles) == nil)
+
+    history.start(query)
+    try await waitForPage()
+    guard let body = history.pages[true]?.hits.first, body.bodyMatch, body.id == shared,
+      let title = history.displayedPage(.titles)?.hits.first, title.archived, !title.bodyMatch,
+      title.id == fixture, history.contains(title, for: query), !history.contains(title, for: regular),
+      history.displayedPages[true]?.hits.map(\.id) == [shared, fixture]
+    else { throw Issue("Archived titles did not supplement body matches") }
+    let revision = history.revision(for: title)
+    history.page(.archived, forward: true)
+    try await waitForPage()
+    precondition(history.displayedPages[true]?.hits.map(\.id) == [fixture, shared])
+    precondition(!history.contains(title, for: query) && !history.contains(body, for: query))
+    precondition(history.number(.titles) == 1 && history.revision(for: title) == revision)
+    history.page(.archived, forward: false)
+    try await waitForPage()
+    precondition(history.contains(title, for: query) && history.contains(body, for: query))
+
+    let bodyRevision = history.revision(for: body)
+    history.page(.titles, forward: true)
+    try await waitForPage(failure: true)
+    precondition(history.number(.titles) == 1 && history.revision(for: title) == revision)
+    precondition(history.contains(title, for: query) && history.contains(body, for: query))
+    history.retry(query)
+    try await waitForPage()
+    guard history.number(.titles) == 2, history.revision(for: title) != revision,
+      let empty = history.displayedPage(.titles), empty.hits.isEmpty, empty.next == "titles-3"
+    else { throw Issue("A duplicate-only title page lost its next cursor") }
+
+    history.page(.titles, forward: true)
+    precondition(history.busy)
+    history.archiveChanged(fixture, archived: false)
+    try await waitForPage()
+    precondition(history.number(.titles) == 3 && history.number(.archived) == 1)
+    precondition(history.displayedPages[true]?.hits.map(\.id) == [shared, last])
+    precondition(!history.contains(title, for: query) && history.revision(for: body) == bodyRevision)
+    precondition(history.pages[true]?.next == "body-2" && bodies == ["", "body-2", ""])
+    precondition(titles == ["", "titles-2", "titles-2", "titles-3"])
+    print("PASS independent archived title and body pages, retry, duplicate precedence and late restore")
   }
 
   @MainActor static func testSidebarLifecycle(in dir: URL) async throws {
