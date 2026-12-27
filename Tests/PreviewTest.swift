@@ -451,6 +451,37 @@ import SwiftUI
     try await WindowTest.run(delegate, chat: other, feed: second, root: root)
     guard oldBlank.sessionID.isEmpty, oldBlank.lines.isEmpty, !oldBlank.hasDraft, model.chat !== oldBlank
     else { throw Issue("new project action reused a previous account's connection") }
+    // Select from outside the sidebar, first off the bottom of the
+    // recent list and then back to a local draft above the viewport.
+    guard let local = model.chat else { throw Issue("missing local project tab") }
+    let distant = (0..<90).map { i in
+      Session(id: "long-list-\(i)", title: "会话 \(i)", cwd: root.path)
+    }
+    store.rows = distant.map { RecentEntry($0) }
+    let far = Chat(.codex, distant.last!, root.path)
+    far.opened = true
+    far.ready = true
+    model.register(far)
+    func visibleRow(_ view: NSView, _ id: UUID) -> NSView? {
+      guard !view.isHiddenOrHasHiddenAncestor else { return nil }
+      if view.identifier?.rawValue == "Tandem.Tab.\(id)", view.visibleRect.height > 20 { return view }
+      for child in view.subviews { if let row = visibleRow(child, id) { return row } }
+      return nil
+    }
+    try await wait("initial project row") { visibleRow(host, local.id) != nil }
+    model.chat = far
+    try await wait("distant selected row") { visibleRow(host, far.id) != nil }
+    if let scroll = visibleRow(host, far.id)?.enclosingScrollView {
+      scroll.contentView.scroll(to: .zero)
+      scroll.reflectScrolledClipView(scroll.contentView)
+      try await wait("manual sidebar scroll") { visibleRow(host, local.id) != nil }
+      store.rows[0].title = "后台更新"
+      try await Task.sleep(for: .milliseconds(150))
+      guard visibleRow(host, local.id) != nil else { throw Issue("refresh reset manual sidebar scroll") }
+    }
+    model.chat = local
+    try await wait("local project row") { visibleRow(host, local.id) != nil }
+    print("PASS sidebar follows tab changes across a long list and respects manual scroll")
     window.styleMask.remove(.fullSizeContentView)
     for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display),
                          ("preferences-reading", .reading), ("updates", .updates)] {

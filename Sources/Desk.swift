@@ -51,6 +51,7 @@ private struct SessionIndicator: View {
   }
 }
 private struct RowHitArea: NSViewRepresentable {
+  let tab: UUID?
   var buttons: Int
   var tap: (Int) -> Void
   final class Hit: NSView {
@@ -75,6 +76,7 @@ private struct RowHitArea: NSViewRepresentable {
   }
   func makeNSView(context: Context) -> Hit { Hit() }
   func updateNSView(_ v: Hit, context: Context) {
+    v.identifier = tab.map { NSUserInterfaceItemIdentifier("Tandem.Tab.\($0)") }
     v.tap = tap
     v.buttons = buttons
   }
@@ -183,7 +185,7 @@ private struct RecentRow: View, Equatable {
       )
       .contentShape(Rectangle())
       .overlay {
-        RowHitArea(buttons: hover && canManage ? (engine == .codex ? 2 : 1) : 0) { n in
+        RowHitArea(tab: chat?.id, buttons: hover && canManage ? (engine == .codex ? 2 : 1) : 0) { n in
           // Closing a search can put another row beneath the second click.
           if n == 2 {
             if canManage, model.chat?.engine == engine, model.chat?.sessionID == item.id { action(.rename) }
@@ -794,11 +796,13 @@ private struct Recents: View {
       .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.top, 13)
       .padding(.bottom, 4).accessibilityAddTraits(.isHeader)
   }
-  private func sessionList<Content: View>(highlight: HistorySearch.Row?,
+  private func sessionList<Content: View>(reveal: HistorySearch.Row?,
     @ViewBuilder content: @escaping () -> Content) -> some View {
     ScrollViewReader { proxy in
       ScrollView { content() }.scrollIndicators(.hidden)
-        .onChange(of: highlight) { _, next in if let next { proxy.scrollTo(next) } }
+        // Reveal a selection only when its identity changes. A refresh,
+        // live status or manual scroll must not recenter the sidebar.
+        .onChange(of: reveal, initial: true) { _, next in if let next { proxy.scrollTo(next) } }
     }
   }
   func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?) -> some View {
@@ -854,6 +858,15 @@ private struct Recents: View {
     let highlight = searching ? results?.target(preferred) : nil
     func titleID(_ id: String) -> HistorySearch.Row {
       .title(id, tab: showSearch ? opened[id]?.id : nil)
+    }
+    func reveal() -> HistorySearch.Row? {
+      if showSearch { return highlight }
+      guard let selected else { return nil }
+      if local.contains(where: { $0.id == selected }) { return .local(selected) }
+      guard let tab = tabs.first(where: { $0.id == selected }), opened[tab.sessionID] === tab,
+        pinned.contains(where: { $0.id == tab.sessionID }) || recents.contains(where: { $0.id == tab.sessionID })
+      else { return nil }
+      return titleID(tab.sessionID)
     }
     // The field editor may deliver ↓ or Return immediately after pasting,
     // before SwiftUI updates its rows. Reuse the same filtering and order,
@@ -921,7 +934,7 @@ private struct Recents: View {
             .frame(width: 32, height: 32).contentShape(Rectangle())
         }.help("选择文件夹新建对话  ⇧⌘N").accessibilityLabel("选择文件夹新建对话")
       }.buttonStyle(.plain).font(.system(size: 15, weight: .regular))
-      sessionList(highlight: highlight) {
+      sessionList(reveal: reveal()) {
         LazyVStack(spacing: 1) {
           if !local.isEmpty {
             label("工作中")
