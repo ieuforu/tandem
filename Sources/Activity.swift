@@ -75,6 +75,14 @@ struct TurnPlan: Sendable, Equatable {
 // creates extra transcript items or replaces the original command/output.
 struct ToolActivity: Sendable, Equatable {
   enum Kind: Sendable { case shell, image, edit, web, plan, collaboration, other }
+  enum External: String, Sendable, Equatable {
+    case mcp = "mcpToolCall", dynamic = "dynamicToolCall"
+
+    func title(_ item: JSON) -> String {
+      [item.str(self == .mcp ? "server" : "namespace"), item.str("tool")]
+        .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+  }
   enum Action: Sendable, Equatable {
     case read(String)
     case search(String)
@@ -132,6 +140,7 @@ struct ToolActivity: Sendable, Equatable {
   }
   var kind: Kind
   var state: State
+  var external: External?
   var webAction: WebAction?
   var actions: [Action] = []
   var paths: [String] = []
@@ -215,6 +224,28 @@ struct ToolActivity: Sendable, Equatable {
       details.filter { !$0.isEmpty }.joined(separator: "\n"))
   }
 
+  static func externalText(_ item: JSON) -> String {
+    guard let source = External(rawValue: item.str("type")) else { return "" }
+    let header = [source.title(item), item.str("status")].filter { !$0.isEmpty }.joined(separator: " · ")
+    var lines = [header, item.obj("error").str("message")].filter { !$0.isEmpty }
+    // MCP tool errors can have a failed status and ordinary result text
+    // with no error object. Only project displayable text from either API.
+    let content = source == .mcp ? item.obj("result")["content"] : item["contentItems"]
+    let type = source == .mcp ? "text" : "inputText"
+    for case let block as JSON in content as? [Any] ?? [] {
+      guard block.str("type") == type, let text = block["text"] as? String else { continue }
+      if let value = block["annotations"] {
+        guard let annotations = value as? JSON else { continue }
+        if let audience = annotations["audience"] {
+          guard let roles = audience as? [String], roles.contains("user"),
+            roles.allSatisfy({ $0 == "user" || $0 == "assistant" }) else { continue }
+        }
+      }
+      lines.append(text)
+    }
+    return lines.joined(separator: "\n")
+  }
+
   static func codex(_ item: JSON, started: Bool) -> Self {
     var status = State(item.str("status"))
     if status == .unspecified && item.str("status").isEmpty {
@@ -223,6 +254,12 @@ struct ToolActivity: Sendable, Equatable {
     let type = item.str("type")
     var record = Self(kind: .other, state: status, title: type)
     record.durationMs = item["durationMs"] as? Int
+    if let source = External(rawValue: type) {
+      record.external = source
+      record.title = source.title(item)
+      if item["success"] as? Bool == false || item["error"] is JSON { record.state = .failed }
+      return record
+    }
     switch type {
     case "commandExecution":
       record.kind = .shell
@@ -254,10 +291,6 @@ struct ToolActivity: Sendable, Equatable {
       record.kind = .web
       (record.webAction, record.title) = WebAction.read(item)
     case "plan": record.kind = .plan
-    case "mcpToolCall", "dynamicToolCall":
-      record.title = [item.str("server"), item.str("tool")].filter { !$0.isEmpty }.joined(
-        separator: " · ")
-      if item["success"] as? Bool == false || item["error"] is JSON { record.state = .failed }
     case "functionCallOutput": record.title = item.str("name")
     case "contextCompaction": record.title = "压缩上下文"
     case "imageGeneration": record.title = "生成图片"
