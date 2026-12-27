@@ -18,6 +18,16 @@ import Foundation
       let locator = TranscriptLocator(term, snippet: excerpt)
       precondition(locator.match(excerpt)?.preferred == true && locator.match("其他 \(term)")?.preferred == false)
     }
+    for (term, snippet, text) in [
+      ("…", "目标 …", "前面 …，目标 …"),
+      ("…内容", "…内容 目标", "…内容 其他，…内容 目标"),
+      ("命中", "目标 命中 Café", "前面 命中，目标 命中 Cafe\u{301}"),
+      ("命中", "…Cafe\u{301} 命中…", "前面 命中，Café\n  命中"),
+      ("命中", "目标éé命中", "前面命中，目标ée\u{301}命中"),
+    ] {
+      let found = TranscriptLocator(term, snippet: snippet).match(text)
+      precondition(found?.preferred == true && found?.range == (text as NSString).range(of: term, options: .backwards))
+    }
     print("PASS literal history jumps across collapsed whitespace, punctuation and combining marks")
   }
 
@@ -39,6 +49,16 @@ import Foundation
     let clipped = finger.selected?.excerpt(in: long, query: "👉🏾")
     precondition(clipped?.before == "…" + String(repeating: "🎈", count: 12))
     precondition(clipped?.match == "👉🏾" && clipped?.after == String(repeating: "中", count: 24) + "…")
+    for (term, whole) in [("💻", "👩🏽‍💻"), ("🇨", "🇨🇳"), ("🇳", "🇨🇳")] {
+      let source = "前缀" + whole + "后缀"
+      let result = try TranscriptMatches.scan(term, count: 1) { _ in ("emoji", source) }
+      let hit = result.selected!
+      let excerpt = hit.excerpt(in: source, query: term)
+      precondition(excerpt?.before == "前缀" && excerpt?.match == whole && excerpt?.after == "后缀")
+      let literal = (source as NSString).range(of: term)
+      let prefix = (source as NSString).substring(to: literal.location)
+      precondition(hit.range == literal && hit.byteOffset(in: source, query: term) == prefix.utf8.count)
+    }
     let mid = TranscriptMatches.Hit(id: "text", row: 0, range: NSRange(location: 1, length: 1))
     precondition(mid.byteOffset(in: "🙂", query: "b") == nil)
     precondition(first.byteOffset(in: "短", query: "a+b") == nil)

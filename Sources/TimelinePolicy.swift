@@ -136,7 +136,10 @@ struct TranscriptMatches: Sendable {
       return start..<String.Index(utf16Offset: NSMaxRange(range), in: text)
     }
     func excerpt(in text: String, query: String) -> Excerpt? {
-      guard let found = verified(in: text, query: query) else { return nil }
+      guard let literal = verified(in: text, query: query) else { return nil }
+      // The three labels render independently. Keep a flag or a joined
+      // emoji in one label without changing the search or reveal offsets.
+      let found = text.rangeOfComposedCharacterSequences(for: literal)
       func flatten(_ part: Substring) -> String {
         String(part.map { $0.isWhitespace ? " " : $0 })
       }
@@ -263,19 +266,36 @@ struct TranscriptLocator: Sendable {
   static func excerptTerm(_ query: String) -> String {
     query.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
   }
+  // NSString matches canonical spellings, but ICU regex literals do not.
+  // Expand only the small excerpt, never the transcript or its UTF-16 offsets.
+  private static func pattern(_ word: Substring) -> String {
+    let escape = NSRegularExpression.escapedPattern(for:)
+    let text = String(word)
+    guard !text.precomposedStringWithCanonicalMapping.utf8.elementsEqual(
+      text.decomposedStringWithCanonicalMapping.utf8) else { return escape(text) }
+    return text.map { character in
+      let original = String(character)
+      let composed = original.precomposedStringWithCanonicalMapping
+      let decomposed = original.decomposedStringWithCanonicalMapping
+      if composed.utf8.elementsEqual(decomposed.utf8) { return escape(original) }
+      return "(?:" + escape(composed) + "|" + escape(decomposed) + ")"
+    }.joined()
+  }
   init(_ query: String, snippet: String = "") {
     self.query = query
     guard !snippet.isEmpty else { context = nil; return }
     // Only the excerpt collapses whitespace. Keep literal punctuation at
     // either end of a query such as ".git" or "config.".
     let term = Self.excerptTerm(query)
-    let marks = term.hasPrefix(".") || term.hasSuffix(".") ? "…" : "…."
-    let body = String(snippet.prefix(224)).trimmingCharacters(in: CharacterSet(charactersIn: marks)
-      .union(.whitespacesAndNewlines))
+    var trim = CharacterSet.whitespacesAndNewlines
+    for mark in ["…", "."] where !term.hasPrefix(mark) && !term.hasSuffix(mark) {
+      trim.insert(charactersIn: mark)
+    }
+    let body = String(snippet.prefix(224)).trimmingCharacters(in: trim)
     if let match = body.range(of: term, options: .caseInsensitive, locale: .current),
       match != body.startIndex..<body.endIndex {
       let parts = body.split(whereSeparator: { $0.isWhitespace })
-      let pattern = parts.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "\\s+")
+      let pattern = parts.map(Self.pattern).joined(separator: "\\s+")
       context = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
     } else { context = nil }
   }
