@@ -583,6 +583,14 @@ import Foundation
     print("PASS stop before dispatch, early turn events, single interrupt and late acknowledgements")
   }
   @MainActor static func checkQuestions() {
+    func checkRetired(_ card: Consent, line: UInt = #line) {
+      // A retained view can still receive an option click or final field edit.
+      let form = card.form!, question = form.questions[0]
+      precondition(!form.active && form.answers.isEmpty && form.unanswered.isEmpty, line: line)
+      form.answers[question.id] = .text("迟到的编辑")
+      form.answers[question.id] = .option("临时目录")
+      precondition(form.answers.isEmpty && form.answer(for: question) == nil && form.result == nil, line: line)
+    }
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
     defer { chat.close() }
     chat.running = true
@@ -604,23 +612,28 @@ import Foundation
     ask(1)
     let card = chat.requests[0], form = card.form!
     precondition(!form.blocking && form.result == nil && card.yes == nil)
+    precondition(form.active && form.unanswered.map(\.id) == ["path", "note"])
     precondition(form.questions[0].options[1].detail == "保留结果")
     form.answers["path"] = .text("临时目录")
     form.answers["note"] = .text("   ")
     chat.answer(card)
-    precondition(replies.isEmpty && chat.requests.count == 1)
+    precondition(replies.isEmpty && chat.requests.count == 1 && form.unanswered.map(\.id) == ["path", "note"])
     form.answers["note"] = .text("   保留换行\n")
-    precondition(form.result == nil)
+    precondition(form.result == nil && form.unanswered.map(\.id) == ["path"])
+    precondition(form.answer(for: form.questions[1]) == "   保留换行\n")
     form.answers["path"] = .option("未提供的选项")
-    precondition(form.result == nil)
+    precondition(form.result == nil && form.unanswered.map(\.id) == ["path"])
     form.answers["path"] = .option("临时目录")
+    precondition(form.unanswered.isEmpty && form.result != nil)
     chat.event("item/commandExecution/requestApproval",
       ["threadId": "demo", "turnId": "t", "command": "test"], "1")
     precondition(chat.requests.first?.detail == "test" && chat.requests.last?.form === form)
     chat.answer(chat.requests[0])
     precondition(replies.isEmpty)
     chat.respond(chat.requests[0], allow: false)
+    precondition(form.active && form.unanswered.isEmpty && form.result != nil)
     chat.answer(card)
+    checkRetired(card)
     chat.answer(card)
     precondition(chat.requests.isEmpty && replies.count == 2 && chat.draft == "别动草稿")
     precondition(replies[0].obj("result").str("decision") == "decline" && replies[1]["id"] as? Int == 1)
@@ -637,11 +650,16 @@ import Foundation
     stale.form!.answers["path"] = .text("另一个地方")
     precondition(stale.form!.result != nil)
     ask("next")
+    checkRetired(stale)
     chat.answer(stale)
     precondition(replies.count == 2 && chat.requests[0].form!.result == nil)
     let replacement = chat.requests[0]
     replacement.form!.answers["path"] = .option("项目目录")
+    chat.event("serverRequest/resolved", ["threadId": "foreign", "requestId": "next"], nil)
+    chat.event("serverRequest/resolved", ["threadId": "demo", "turnId": "old", "requestId": "next"], nil)
+    precondition(replacement.form!.result != nil)
     chat.event("serverRequest/resolved", ["threadId": "demo", "requestId": "next"], nil)
+    checkRetired(replacement)
     chat.answer(replacement)
     precondition(chat.requests.isEmpty && replies.count == 2)
 
@@ -650,6 +668,7 @@ import Foundation
     retired.form!.answers["path"] = .text("不要提交")
     params["questions"] = [choice, choice]
     ask("invalid")
+    checkRetired(retired)
     chat.answer(retired)
     params["questions"] = [note]
     params["turnId"] = "other"
@@ -657,20 +676,48 @@ import Foundation
     precondition(chat.requests.isEmpty && replies.count == 4)
     params["turnId"] = "t"
     ask("skip")
-    chat.respond(chat.requests[0], allow: false)
+    let skipped = chat.requests[0]
+    skipped.form!.answers["note"] = .text("跳过时丢弃")
     var secret = note
     secret["isSecret"] = true
     params["questions"] = [secret]
     ask("stop")
-    precondition(chat.requests[0].form?.questions.first?.secret == true)
-    chat.requests[0].form?.answers["note"] = .text("不发送")
+    let stopped = chat.requests[1]
+    precondition(stopped.form?.questions.first?.secret == true)
+    stopped.form?.answers["note"] = .text("不发送")
+    chat.respond(skipped, allow: false)
+    checkRetired(skipped)
+    precondition(chat.requests.first?.form === stopped.form && stopped.form?.answers["note"] == .text("不发送"))
     chat.stop()
+    checkRetired(stopped)
     precondition(chat.requests.isEmpty && replies.count == 6 && chat.draft == "别动草稿")
     for packet in replies.dropFirst(2) {
       let result = packet.obj("result")
       precondition(result.count == 1 && (result["answers"] as? JSON)?.isEmpty == true)
     }
-    print("PASS question replies, approval priority, draft isolation, replacement, resolution, skip and stop")
+    for end in ["completed", "interrupted", "disconnect", "close"] {
+      let tab = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { tab.close() }
+      tab.running = true
+      tab.draft = "原稿"
+      for key in [1, 2] {
+        tab.event("item/tool/requestUserInput", params, key)
+        tab.requests.last!.form!.answers["note"] = .text("仅当前请求可见")
+      }
+      let held = tab.requests
+      precondition(held.count == 2 && held.allSatisfy { $0.form?.result != nil })
+      switch end {
+      case "disconnect": tab.rpc.onLoss?("fixture")
+      case "close": tab.close()
+      default: tab.rpc.emit("turn/completed", ["turn": ["id": "t", "status": end]])
+      }
+      precondition(tab.requests.isEmpty && tab.workspaceDraft.text == "原稿" && tab.lines.isEmpty)
+      for pending in held {
+        checkRetired(pending)
+        tab.answer(pending)
+      }
+    }
+    print("PASS question progress, replies, queue order, draft isolation and stale edits after every exit")
   }
   @MainActor static func checkApprovals() {
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")

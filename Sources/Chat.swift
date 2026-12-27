@@ -219,7 +219,15 @@ struct PromptReceipt {
   }
   let questions: [Question]
   let blocking: Bool
-  @Published var answers = [String: Answer]()
+  // A field editor may commit once more after its card leaves the queue.
+  // nil discards the answers and makes that transition irreversible.
+  @Published private var storage: [String: Answer]? = [:]
+  var active: Bool { storage != nil }
+  var answers: [String: Answer] {
+    get { storage ?? [:] }
+    set { if active { storage = newValue } }
+  }
+  fileprivate func invalidate() { storage = nil }
 
   init?(_ params: JSON) {
     let rows = params.rows("questions")
@@ -247,20 +255,26 @@ struct PromptReceipt {
     blocking = params["isBlocking"] as? Bool ?? true
   }
 
+  func answer(for question: Question) -> String? {
+    switch storage?[question.id] {
+    case .option(let label):
+      return question.options.first(where: { $0.id == label })?.id
+    case .text(let text):
+      guard question.acceptsText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      else { return nil }
+      return text
+    case nil: return nil
+    }
+  }
+
+  var unanswered: [Question] {
+    active ? questions.filter { answer(for: $0) == nil } : []
+  }
+
   var result: JSON? {
     var values = JSON()
     for question in questions {
-      let value: String
-      switch answers[question.id] {
-      case .option(let label):
-        guard let option = question.options.first(where: { $0.id == label }) else { return nil }
-        value = option.id
-      case .text(let text):
-        guard question.acceptsText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return nil }
-        value = text
-      case nil: return nil
-      }
+      guard let value = answer(for: question) else { return nil }
       values[question.id] = ["answers": [value]]
     }
     return ["answers": values]
@@ -980,7 +994,17 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if !question.isEmpty { result.append(["type": "text", "text": question]) }
     return result
   }
-  @Published var requests: [Consent] = []
+  @Published var requests: [Consent] = [] {
+    didSet {
+      // Reordering requests preserves their forms. Reusing a wire ID can
+      // replace a card, so only the same form instance keeps its answers.
+      for request in oldValue {
+        if let form = request.form, !requests.contains(where: { $0.form === form }) {
+          form.invalidate()
+        }
+      }
+    }
+  }
   var activeTurn = "" {
     willSet {
       // A user may already have typed a supplement by the time the CLI
@@ -2062,6 +2086,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   func close() {
     ended = true
+    if !requests.isEmpty { requests = [] }
     turnPlan = nil
     turnDiff.replace("")
     cancelImageImports()
