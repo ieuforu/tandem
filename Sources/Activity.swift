@@ -81,7 +81,7 @@ struct ToolActivity: Sendable, Equatable {
     }
     // listAgents may supply just the map. Use a stable order for history replays.
     targets += states.keys.filter { !$0.isEmpty && !seen.contains($0) }.sorted()
-    let agents = targets.count > 1 ? "\(targets.count) 个子代理" : "子代理"
+    let agents = targets.count > 1 ? " \(targets.count) 个子代理" : "子代理"
     let tool = item.str("tool")
     var title = switch tool {
     case "spawnAgent": "启动" + agents
