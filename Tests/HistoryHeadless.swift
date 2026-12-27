@@ -1,6 +1,6 @@
 #if os(Linux)
-// Only the window, view notifications and quota sidebar are absent from the
-// Linux harness. Chat, history, the fallback clock and the CLI pipe are real.
+// Share the production Chat, history and fallback clock on Linux. The
+// history suite links the CLI pipe and SendPathTest supplies its own RPC.
 @propertyWrapper struct Published<Value> { var wrappedValue: Value }
 protocol ObservableObject: AnyObject {}
 struct ChangeNotification { func send() {} }

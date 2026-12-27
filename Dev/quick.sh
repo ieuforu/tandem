@@ -32,7 +32,15 @@ swiftc "${flags[@]}" -D DRAFT_TEST Sources/Composer.swift Tests/DraftTest.swift 
 "$tmp/draft"
 bash Tests/usage.sh --logs
 bash Tests/project-reader.sh
+# Separate executables and temporary homes. The send suite replaces the
+# process-backed RPC, while history still compiles the real transport.
+send_job=
+if [[ $(uname -s) == Linux ]]; then
+  bash Tests/send-path.sh &
+  send_job=$!
+fi
 TANDEM_RUST=0 bash Tests/history.sh --offline
+if [[ -n $send_job ]]; then wait "$send_job"; fi
 
 # The 0.15 branch predates both modules. If any part of the new suite is
 # present, require all of it so deleting one source/test cannot hide a failure.

@@ -1,4 +1,8 @@
+#if canImport(AppKit)
 import SwiftUI
+#else
+import Foundation
+#endif
 
 // In-memory double. Sending is impossible outside this process, even on a failed assertion.
 @MainActor final class RPC {
@@ -74,6 +78,7 @@ import SwiftUI
 }
 
 @main struct SendPathTest {
+  #if canImport(AppKit)
   @MainActor static func main() {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
@@ -82,6 +87,9 @@ import SwiftUI
     }
     app.run()
   }
+  #else
+  @MainActor static func main() async throws { try await run() }
+  #endif
   @MainActor static func waitFor(_ note: String, _ ready: () -> Bool) async throws {
     for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
     guard ready() else { throw Issue("timeout: " + note) }
@@ -118,8 +126,10 @@ import SwiftUI
       chat.supplement()
       try await waitFor("steer") { replies["t"] != nil || preparing != nil }
       precondition(chat.draft.isEmpty && chat.hasDraft && chat.awaitingSupplement)
-      // Discarding an inactive timeline must not reset in-flight ownership.
-      Timeline.trim([])
+      #if canImport(AppKit)
+        // Discarding an inactive timeline must not reset in-flight ownership.
+        Timeline.trim([])
+      #endif
       chat.draft = "next"
       chat.supplement()
       precondition(chat.draft == "next" && !chat.canSupplement)
@@ -362,7 +372,7 @@ import SwiftUI
       precondition(chat.lines[0].photos.map(\.data) == (order == .partial ? [] : [photo.data]))
       precondition(chat.lines.dropFirst().allSatisfy { $0.photos.isEmpty })
     }
-    print("PASS supplements across timeline eviction, stop, disconnect, delayed replies and out-of-order echoes")
+    print("PASS supplements across stop, disconnect, delayed replies and out-of-order echoes")
   }
   @MainActor static func checkSupplementDuringResume() async throws {
     enum Outcome: CaseIterable { case stop, reject, begin }
@@ -921,6 +931,7 @@ import SwiftUI
     }
     print("PASS idle CLI cleanup, occupied threads, in-flight pages, timeouts and read-only reconnect")
   }
+  #if canImport(AppKit)
   @MainActor static func checkSupplementSave(_ root: String) async throws {
     let model = Model()
     model.storage = URL(fileURLWithPath: root).appendingPathComponent("pending-supplement.plist")
@@ -1116,18 +1127,22 @@ import SwiftUI
     }
     print("PASS rejected photo send, repeated paste and grouped quote redo around editor sync")
   }
+  #endif
   @MainActor static func run() async throws {
-    let root = CommandLine.arguments[1]
     try await checkSupplements()
     try await checkSupplementDuringResume()
-    try await checkSupplementSave(root)
-    try await checkWriterSave(root)
+    #if canImport(AppKit)
+      let root = CommandLine.arguments[1]
+      try await checkSupplementSave(root)
+      try await checkWriterSave(root)
+    #endif
     try await checkPromptPreparation()
     try await checkCancelledModelChange()
     try await checkStopOrder()
     checkApprovals()
     try await checkStartFailure()
     try await checkConnections()
+    #if canImport(AppKit)
     checkWorkspaceBytes(root)
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: root), root)
     checkDraftImages(chat)
@@ -1516,5 +1531,6 @@ import SwiftUI
     guard visible == batches && deferred == batches && catchup == 1 && tools == batches
     else { throw Issue("composer send did not use all three fast paths") }
     print("PASS native composer, streaming, offscreen catch-up and tool output")
+    #endif
   }
 }
