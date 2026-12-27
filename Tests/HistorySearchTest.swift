@@ -94,9 +94,33 @@ import Foundation
     print("PASS open tab order, wraparound, welcome view, closure, login change and explicit reselection")
     print("PASS numbered shortcuts, last tab past nine, empty positions and retained account tabs")
   }
+  static func checkExcerpts() {
+    let before = String(repeating: "旧消息", count: 80)
+    let after = String(repeating: "新", count: 150)
+    func check(_ query: String, in body: String, showing expected: String) {
+      let snippet = HistorySearch.excerpt(before + body + after, matching: query)
+      precondition(snippet.contains(expected) && snippet.count <= 114)
+      precondition(snippet.hasPrefix("…") && snippet.hasSuffix("…"))
+    }
+    // A pasted term that fits takes priority over the 14 characters of context.
+    for size in [98, 99, 111, 112] {
+      let term = "首" + String(repeating: "🧑🏽‍💻", count: size - 2) + "尾"
+      check(term, in: term, showing: term)
+    }
+    let padding = String(repeating: "x", count: 111)
+    check("💻" + padding, in: "🧑🏽‍💻" + padding, showing: "🧑🏽‍💻" + padding)
+    check(padding + "🧑🏽", in: padding + "🧑🏽‍💻", showing: padding + "🧑🏽‍💻")
+    let term = "alpha\t  \nbeta"
+    check(term, in: "Alpha Beta", showing: "Alpha Beta")
+    check(term, in: "alpha beta" + before + "ALPHA\t  \nBETA", showing: "ALPHA BETA")
+    let indented = "开始\n" + String(repeating: " ", count: 200) + "结束"
+    check(indented, in: indented, showing: "开始 结束")
+    print("PASS complete long keywords, collapsed CLI snippets and literal whitespace priority")
+  }
   static func main() throws {
     checkConversationHistory()
     checkTabOrder()
+    checkExcerpts()
     for raw in ["  café", "café\r\n", "\tcafé  ", "　café　"] {
       let term = HistorySearch.Term(raw)
       precondition(term.text == HistorySearch.Query(raw, includeArchived: false, generation: 1).text)
@@ -115,7 +139,8 @@ import Foundation
     precondition(legacy["currentAccountOnly"] as? Bool == true && legacy["searchTerm"] == nil && legacy["cursor"] == nil)
     let body = String(repeating: "旧消息\n", count: 5000) + "子串🧑🏽‍💻AbC\t继续" + String(repeating: "中", count: 350)
     let row: [String: Any] = ["thread": ["id": "t1", "name": "会话\n摘要", "cwd": "/Demo"], "snippet": body]
-    let page = try HistorySearch.Page(["data": [row, row], "nextCursor": "page-3"],
+    let duplicate: [String: Any] = ["thread": ["id": "t1", "name": "重复会话"], "snippet": "后续命中"]
+    let page = try HistorySearch.Page(["data": [row, duplicate], "nextCursor": "page-3"],
       query: query.text, archived: true, cursor: "page-2")
     let hit = page.hits[0]
     precondition(page.hits.count == 1 && page.next == "page-3" && hit.archived && hit.title == "会话")

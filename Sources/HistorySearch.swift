@@ -198,11 +198,35 @@ enum HistorySearch {
   // survives truncation. Swift indices keep emoji and combining marks intact.
   static func excerpt(_ source: String, matching query: String) -> String {
     guard !query.isEmpty, !source.isEmpty else { return "" }
-    let start = source.range(of: query, options: .caseInsensitive, locale: .current)?.lowerBound
-      ?? source.startIndex
-    let lo = source.index(start, offsetBy: -14, limitedBy: source.startIndex) ?? source.startIndex
-    let hi = source.index(lo, offsetBy: 112, limitedBy: source.endIndex) ?? source.endIndex
-    let body = source[lo..<hi].split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    func collapsed(_ text: Substring) -> String {
+      text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+    var match = source.range(of: query, options: .caseInsensitive, locale: .current)
+    if match == nil {
+      // The CLI can return an already flattened snippet. Prefer a literal
+      // match when the same words also appear with different indentation.
+      let term = collapsed(query[...])
+      if term != query { match = source.range(of: term, options: .caseInsensitive, locale: .current) }
+    }
+    let width = 112
+    let start = match?.lowerBound ?? source.startIndex
+    var lo = source.index(start, offsetBy: -14, limitedBy: source.startIndex) ?? source.startIndex
+    var hi = source.index(lo, offsetBy: width, limitedBy: source.endIndex) ?? source.endIndex
+    if let match, match.upperBound > hi {
+      // Give up context before clipping the keyword. Long indentation
+      // within a pasted code fragment takes just one space on screen.
+      // Foundation can match just the laptop within 🧑🏽‍💻. Keep the
+      // original character intact even when no context fits beside it.
+      let whole = source.rangeOfComposedCharacterSequences(for: match)
+      let term = collapsed(source[whole])
+      let spare = width - term.count
+      if spare < 0 { return (whole.lowerBound == source.startIndex ? "" : "…") + term.prefix(width) + "…" }
+      let left = source[..<whole.lowerBound].suffix(min(14, spare))
+      lo = left.startIndex
+      hi = source.index(whole.upperBound, offsetBy: spare - left.count, limitedBy: source.endIndex)
+        ?? source.endIndex
+    }
+    let body = collapsed(source[lo..<hi])
     return (lo == source.startIndex ? "" : "…") + body + (hi == source.endIndex ? "" : "…")
   }
 
@@ -220,11 +244,14 @@ enum HistorySearch {
       guard let rows = result["data"] as? [[String: Any]], rows.count <= 50 else { throw Invalid.response }
       var seen = Set<String>()
       for row in rows {
-        guard let thread = row["thread"] as? [String: Any],
-          let hit = Hit(thread: thread, body: row["snippet"] as? String ?? "", query: query,
-            archived: archived, fromFullTextSearch: true)
+        guard let thread = row["thread"] as? [String: Any], let id = thread["id"] as? String
         else { throw Invalid.response }
-        if seen.insert(hit.id).inserted { hits.append(hit) }
+        // Keep the first hit and avoid scanning discarded snippets on the main actor.
+        guard seen.insert(id).inserted else { continue }
+        guard let hit = Hit(thread: thread, body: row["snippet"] as? String ?? "", query: query,
+          archived: archived, fromFullTextSearch: true)
+        else { throw Invalid.response }
+        hits.append(hit)
       }
       next = try Self.nextCursor(in: result)
       guard next.isEmpty || next != cursor else { throw Invalid.cursor }
