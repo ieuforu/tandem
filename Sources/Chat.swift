@@ -1,5 +1,8 @@
+import Foundation
+#if canImport(AppKit)
 import SwiftUI
 import QuartzCore
+#endif
 
 // Only the display link consumes this policy. AppKit keeps control of
 // scrolling; a requested cadence is not a measurement of presented frames.
@@ -14,6 +17,10 @@ enum StreamRate {
 // One clock per chat. The visible transcript provides the clock source, not
 // ownership of the text. NSView's link follows the window between displays.
 @MainActor private final class DeltaClock {
+  private var fallback: Task<Void, Never>?
+  private var delivery: (() -> Void)?
+  weak private(set) var view: NSView?
+  #if canImport(AppKit)
   // The run loop retains a display link even while paused. Never let its
   // target hold the owner, and invalidate on detach as well as destruction.
   private final class Tick: NSObject {
@@ -24,13 +31,10 @@ enum StreamRate {
     }
   }
 
-  weak private(set) var view: NSView?
   private var link: CADisplayLink?
   private weak var lastScreen: NSScreen?
   private var nextPolicyCheck: CFTimeInterval = 0
   private var requestedRate = 0
-  private var fallback: Task<Void, Never>?
-  private var delivery: (() -> Void)?
 
   isolated deinit { link?.invalidate() }
 
@@ -83,20 +87,27 @@ enum StreamRate {
     }
     if delivery != nil { link?.isPaused = false }
   }
+  #else
+  func bind(_ next: NSView?) { view = next }
+  func prepare() {}
+  #endif
 
   func schedule(suspended: Bool, _ action: @escaping () -> Void) {
     guard delivery == nil else { return }
     delivery = action
-    if !suspended { armDisplay() }
     // A view may disappear, be occluded or change displays after arming.
     // Coalesce work on a cached, hidden tab without waking the display.
     // A headless transport still uses the original 16 ms deadline.
     // Count the batch from the first delta. Starting the sleep only when
     // this task gets a turn would add any backlog on the main actor.
-    let delay: Int
-    if suspended { delay = 100 }
-    else if link?.isPaused == false { delay = 40 }
-    else { delay = view?.isHiddenOrHasHiddenAncestor == true ? 32 : 16 }
+    var delay = suspended ? 100 : 16
+    #if canImport(AppKit)
+      if !suspended {
+        armDisplay()
+        if link?.isPaused == false { delay = 40 }
+        else if view?.isHiddenOrHasHiddenAncestor == true { delay = 32 }
+      }
+    #endif
     let deadline = ContinuousClock.now.advanced(by: .milliseconds(delay))
     fallback = Task { [weak self] in
       do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
@@ -116,7 +127,9 @@ enum StreamRate {
     delivery = nil
     fallback?.cancel()
     fallback = nil
-    link?.isPaused = true
+    #if canImport(AppKit)
+      link?.isPaused = true
+    #endif
   }
 }
 

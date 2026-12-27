@@ -1,5 +1,10 @@
+import Foundation
+#if canImport(AppKit)
 import AppKit
 import Combine
+#else
+import Glibc
+#endif
 
 @main struct HistoryTest {
   @MainActor static func checkPreparedHistory() async {
@@ -231,7 +236,12 @@ import Combine
   @MainActor static func main() async throws {
     signal(SIGPIPE, SIG_IGN)
     let old = ProcessInfo.processInfo.environment
-    guard let path = old["CODEX_HOME"], path.hasSuffix("/fixture") else { exit(1) }
+    guard CommandLine.arguments.count == 2, let path = old["CODEX_HOME"] else { exit(1) }
+    let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    let fixture = root.appendingPathComponent("fixture", isDirectory: true)
+    guard URL(fileURLWithPath: path).resolvingSymlinksInPath().path == fixture.resolvingSymlinksInPath().path,
+      try FileManager.default.contentsOfDirectory(atPath: path).isEmpty
+    else { throw Issue("History test requires an empty isolated CODEX_HOME") }
     checkUnsentResume()
     checkInterruptedCommand()
     checkOrderedHistory()
@@ -287,16 +297,22 @@ import Combine
     defer { c.close() }
     let start = DispatchTime.now().uptimeNanoseconds
     var elapsed = 0.0
+    #if canImport(Combine)
     let token = c.transcript.$value.sink { _ in
       if elapsed == 0 && !c.lines.isEmpty {
         elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
       }
     }
+    #endif
     await c.open()
+    #if canImport(Combine)
+      token.cancel()
+    #else
+      elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+    #endif
     print(
       "first page", c.ready, c.error, c.lines.count, c.lines.first?.text ?? "-",
       c.lines.last?.text ?? "-", elapsed, "ms", c.lastStatus)
-    token.cancel()
     guard c.ready, c.lines.count == 16, c.lines.first?.text == "Test 92",
       c.lines.last?.text == "Answer 99", !c.earlier.isEmpty
     else { exit(2) }
@@ -348,7 +364,15 @@ import Combine
         "threadId": id, "turnId": next, "itemId": "live", "delta": "10",
       ], nil)
     // Only the fixture app-server is interrupted. No prompts are sent.
-    oldRPC.process.terminate()
+    #if os(Linux)
+      // Linux Foundation can launch the server with SIGTERM blocked.
+      // Closing just this fixture's stdin exercises the real read-side EOF.
+      guard oldRPC.process.environment?["CODEX_HOME"] == path,
+        let input = oldRPC.process.standardInput as? Pipe else { throw Issue("Not the fixture CLI") }
+      try input.fileHandleForWriting.close()
+    #else
+      oldRPC.process.terminate()
+    #endif
     try await waitFor { !c.ready }
     precondition(c.lines.last?.text == "Answer 10" && c.lastStatus == "unknown")
     precondition(alerts == ["结果待确认"] && !c.canSend)

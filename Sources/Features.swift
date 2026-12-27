@@ -4,7 +4,7 @@ import Darwin
 #else
 import Glibc
 #endif
-#if !WORKSPACE_TEST && !USAGE_LOG_TEST
+#if !WORKSPACE_TEST && !USAGE_LOG_TEST && canImport(AppKit)
 import AppKit
 import Combine
 #endif
@@ -331,7 +331,7 @@ struct WorkspaceFile {
   }
 }
 
-#if !WORKSPACE_TEST && !USAGE_LOG_TEST
+#if !WORKSPACE_TEST && !USAGE_LOG_TEST && canImport(AppKit)
 extension Model {
   func register(_ c: Chat) {
     c.workspace = self

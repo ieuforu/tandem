@@ -1,15 +1,47 @@
 #!/bin/bash
-# CLI recovery and native timeline correctness. CI selects the short fixtures.
+# CLI recovery and native timeline correctness. Use --cli without a display.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ $# -gt 1 || ( $# == 1 && ${1:-} != --cli ) ]]; then
+  echo "Usage: bash Tests/history.sh [--cli]" >&2
+  exit 2
+fi
+native=1
+if [[ $(uname -s) == Linux ]]; then
+  native=0
+  if [[ ${TANDEM_CI_SUITE:-} == performance ]]; then
+    echo "需要在 Mac 上运行原生时间线性能测试。" >&2
+    exit 2
+  fi
+  export TANDEM_RUST="${TANDEM_RUST:-0}"
+fi
 d=$(mktemp -d)
 echo "Test artifacts: $d"
 export CODEX_HOME="$d/fixture"
+mkdir -p "$CODEX_HOME"
 source Dev/rust.sh
 # The release profile only measures the synthetic timeline, without a CLI.
-if [[ ${TANDEM_CI_SUITE:-} != performance ]]; then
-  swiftc -swift-version 6 ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} Sources/{Model,Chat,RPC,CodexWire,Features,Bridge,Attachment,Usage,Runtime,Streaming,Activity}.swift Tests/HistoryTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/history"
-  "$d/history"
+if [[ ${TANDEM_CI_SUITE:-} != performance || ${1:-} == --cli ]]; then
+  core=(Sources/{Chat,RPC,CodexWire,Features,Bridge,Attachment,Runtime,Streaming,Activity}.swift)
+  if (( native )); then core+=(Sources/{Model,Usage}.swift)
+  else core+=(Tests/HistoryHeadless.swift); fi
+  swiftc -swift-version 6 -whole-module-optimization ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
+    "${core[@]}" Tests/HistoryTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/history"
+  # Route the real RPC executable lookup through a temporary home. npm's
+  # Codex launcher also needs node when the user installed it via nvm.
+  bin="$d/home/.local/bin"
+  mkdir -p "$bin" "$d/xdg"
+  for tool in codex node; do
+    exe="$HOME/.local/bin/$tool"
+    if [[ ! -x $exe ]]; then exe=$(command -v "$tool" || true); fi
+    if [[ $exe == /* && -x $exe ]]; then ln -s "$exe" "$bin/$tool"; fi
+  done
+  [[ -x $bin/codex ]] || { echo "未找到 Codex CLI。请先安装 codex。" >&2; exit 2; }
+  HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" \
+    HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 NO_PROXY=localhost,127.0.0.1,::1 \
+    "$d/history" "$d"
 fi
+if [[ $native == 0 || ${1:-} == --cli ]]; then exit 0; fi
 swiftc -swift-version 6 ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/TimelineTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/timeline"
-"$d/timeline" "$d"
+mkdir -p "$d/home" "$d/xdg"
+HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" "$d/timeline" "$d"
