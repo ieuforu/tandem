@@ -1291,41 +1291,61 @@ struct HistoryPage: Sendable {
       lines.append(row)
     }
   }
-  // A steer may echo before the original question, or in its place.
-  // Keep an indistinguishable text-only echo separate until a second
-  // user item arrives. Only the original can carry a photo.
-  private enum PromptSteer { case none, different, matching }
-  private var promptSteer = PromptSteer.none
-  private func confirmsPrompt(_ row: inout Line, at index: Int) -> Bool {
-    guard promptSteer != .none else { return true }
-    let later = (index + 1)..<lines.endIndex
-    if !row.photos.isEmpty {
-      // A started item without photos can acquire them on completion.
-      if let i = later.first(where: { lines[$0].kind == .user && lines[$0].id == row.id }) {
-        lines.remove(at: i)
-      }
-      return true
-    }
+  // Several supplements can echo before the question, or in its place.
+  // Count only those that could pass for it, without keeping their payloads.
+  private struct PromptSteers {
+    var sent = false
+    var matching = 0
+  }
+  private var promptSteers = PromptSteers()
+
+  private func possibleEchoes(after index: Int, turn: String, excluding id: String? = nil) -> [Int] {
     let original = lines[index].text
-    if promptSteer == .matching {
-      guard let first = later.first(where: { lines[$0].kind == .user }), lines[first].id != row.id
-      else { return false }
-      // With two identical text-only items, keep their arrival order.
-      if SourceText.identical(lines[first].text, original) { swap(&row, &lines[first]) }
+    return ((index + 1)..<lines.endIndex).filter {
+      lines[$0].kind == .user && lines[$0].id != id && lines[$0].id.hasPrefix(turn + "/")
+        && lines[$0].text.trimmingCharacters(in: .whitespacesAndNewlines) == original
     }
-    return SourceText.identical(row.text, original)
   }
 
-  // An explicit rejection disambiguates a lone echo, even when the turn
-  // has just finished. Do not infer rejection from a timeout or disconnect.
-  private func rejectMatchingSteer(_ local: String, turn: String) {
+  private func confirmsPrompt(_ row: inout Line, at index: Int) -> Bool {
+    guard promptSteers.sent else { return true }
+    let existing = ((index + 1)..<lines.endIndex).first { lines[$0].kind == .user && lines[$0].id == row.id }
+    if row.photos.isEmpty {
+      let original = lines[index].text
+      if promptSteers.matching > 0 {
+        guard row.text.trimmingCharacters(in: .whitespacesAndNewlines) == original else { return false }
+        let others = possibleEchoes(after: index, turn: activeTurn, excluding: row.id)
+        guard others.count >= promptSteers.matching else { return false }
+        // Only the question can acquire images on completion.
+        guard lines[index].photos.isEmpty || (finalized.contains(row.id)
+          && others.allSatisfy({ finalized.contains(lines[$0].id) })) else { return false }
+        // Keep arrival order when all the echoes are text-only.
+        if let first = others.first(where: { SourceText.identical(lines[$0].text, original) }),
+          first < (existing ?? lines.endIndex) || !SourceText.identical(row.text, original) {
+          if let existing { lines[existing] = row } else { lines.append(row) }
+          row = lines.remove(at: first)
+          return true
+        }
+      }
+      guard SourceText.identical(row.text, original) else { return false }
+    }
+    if let existing { lines.remove(at: existing) }
+    return true
+  }
+
+  // Only explicit rejection rules out this particular supplement. The
+  // question may still be provisional or have a synthetic turn alias.
+  private func rejectSteer(_ local: String, turn: String, previous: PromptSteers) {
     guard !ended, let receipt = promptReceipt, receipt.local == local else { return }
-    if promptID == local { promptSteer = .different }
+    if promptID == local { promptSteers = previous }
     let key = receipt.surrogate ?? local
-    guard let i = lines.lastIndex(where: { $0.id == key && $0.kind == .user }),
-      let j = lines[(i + 1)...].firstIndex(where: { $0.kind == .user }),
-      lines[j].id.hasPrefix(turn + "/"), lines[j].photos.isEmpty,
-      SourceText.identical(lines[j].text, lines[i].text) else { return }
+    guard let i = lines.lastIndex(where: { $0.id == key && $0.kind == .user }) else { return }
+    let later = possibleEchoes(after: i, turn: turn)
+    if previous.matching > 0, promptID == local, !lines[i].photos.isEmpty,
+      later.contains(where: { !finalized.contains(lines[$0].id) }) { return }
+    guard later.count > previous.matching,
+      let j = later.first(where: { SourceText.identical(lines[$0].text, lines[i].text) }),
+      lines[j].photos.isEmpty else { return }
     let id = lines.remove(at: j).id
     promptReceipt?.echo = (id, revision &+ 1, false)
     lines[i].id = id
@@ -1480,8 +1500,8 @@ struct HistoryPage: Sendable {
   func supplement() {
     guard canSupplement else { return }
     let turn = activeTurn, thread = sessionID, source = rpc, text = draft, ticket = submission
-    let matching = !promptID.isEmpty && pendingUser?.text == text.trimmingCharacters(in: .whitespacesAndNewlines)
-      ? promptID : nil
+    let local = promptID, previous = promptSteers
+    let matching = !local.isEmpty && pendingUser?.text == text.trimmingCharacters(in: .whitespacesAndNewlines)
     supplements.append(Supplement(ticket: ticket, text: text))
     draft = ""
     Task {
@@ -1495,11 +1515,14 @@ struct HistoryPage: Sendable {
           ["threadId": thread, "expectedTurnId": turn, "input": Self.payload(text, [], codex: true)]
         }, willSend: {
           try checkTurn()
-          if !promptID.isEmpty { promptSteer = matching == nil ? .different : .matching }
+          if !promptID.isEmpty {
+            promptSteers.sent = true
+            if matching { promptSteers.matching += 1 }
+          }
         })
         settleSupplement(ticket, accepted: response.str("turnId") == turn)
       } catch {
-        if let matching, error is Issue { rejectMatchingSteer(matching, turn: turn) }
+        if !local.isEmpty, error is Issue { rejectSteer(local, turn: turn, previous: previous) }
         settleSupplement(ticket, accepted: false)
       }
     }
@@ -1555,7 +1578,7 @@ struct HistoryPage: Sendable {
     pendingDraft = ""
     requests = []
     promptID = ""
-    promptSteer = .none
+    promptSteers = PromptSteers()
     restoreFailedSupplements()
     finalized.removeAll(keepingCapacity: true)
   }

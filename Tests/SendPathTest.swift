@@ -172,6 +172,18 @@ import SwiftUI
         precondition(sent == ["t", "new"] && chat.error == "new warning" && chat.activeTurn == "new")
       }
     }
+    func echo(_ rpc: RPC, _ id: String, _ text: String, photo: Attachment? = nil, late: Bool = false) {
+      var body: [JSON] = [["type": "text", "text": text]]
+      var item: JSON = ["type": "userMessage", "id": id, "content": body]
+      if let photo {
+        body.insert(photo.input(codex: true), at: 0)
+        if !late { item["content"] = body }
+      }
+      rpc.emit("item/started", ["item": item])
+      item["content"] = body
+      rpc.emit("item/completed", ["item": item])
+      rpc.emit("item/completed", ["item": item])
+    }
     enum Echo: CaseIterable {
       case additional, delayedOriginal, sameOnly, sameThenPhoto, photoOnCompletion, sameNoPhoto
       case rejectBeforeFinish, rejectAfterFinish
@@ -201,23 +213,11 @@ import SwiftUI
       chat.draft = raw
       chat.supplement()
       try await waitFor("steer receipt") { !chat.awaitingSupplement || reject != nil }
-      func echo(_ id: String, _ text: String, image: Bool = false) {
-        var body: [JSON] = [["type": "text", "text": text]]
-        var item: JSON = ["type": "userMessage", "id": id, "content": body]
-        if image {
-          body.insert(photo.input(codex: true), at: 0)
-          if order != .photoOnCompletion { item["content"] = body }
-        }
-        rpc.emit("item/started", ["item": item])
-        item["content"] = body
-        rpc.emit("item/completed", ["item": item])
-        rpc.emit("item/completed", ["item": item])
-      }
-      if order == .sameNoPhoto || rejected { echo("q", "base") }
-      if order == .photoOnCompletion { echo("q", "base", image: true) }
-      if !rejected { echo("extra", extra) }
+      if order == .sameNoPhoto || rejected { echo(rpc, "q", "base") }
+      if order == .photoOnCompletion { echo(rpc, "q", "base", photo: photo, late: true) }
+      if !rejected { echo(rpc, "extra", extra) }
       if order == .delayedOriginal || order == .sameThenPhoto {
-        echo("q", "base", image: order == .sameThenPhoto)
+        echo(rpc, "q", "base", photo: order == .sameThenPhoto ? photo : nil)
       }
       if order == .rejectBeforeFinish {
         reject?.resume(throwing: Issue("rejected"))
@@ -235,6 +235,57 @@ import SwiftUI
       precondition(chat.lines[0].photos.map(\.data) == (order == .sameNoPhoto ? [] : [photo.data]))
       precondition(chat.lines.dropFirst().allSatisfy { $0.photos.isEmpty })
       if different { precondition(chat.lines[0].photos.first?.id == photo.id) }
+    }
+    enum Batch: CaseIterable { case missing, lateImage, partial, rejectLast, rejectDuringImage }
+    for order in Batch.allCases {
+      let chat = fixture(), rpc = chat.rpc
+      defer { chat.close() }
+      chat.running = false
+      chat.activeTurn = ""
+      chat.draft = "base"
+      let photo = Attachment(data: Data([7]))
+      if order != .partial { chat.photos = [photo] }
+      let rejected = order == .rejectLast || order == .rejectDuringImage
+      var count = 0
+      rpc.read = { [weak rpc] method, _ in
+        if method == "turn/start" { return ["turn": ["id": "t", "status": "inProgress"]] }
+        precondition(method == "turn/steer")
+        count += 1
+        if count == 3 && rejected {
+          if order == .rejectDuringImage {
+            rpc?.emit("item/started", ["item": ["id": "q", "type": "userMessage",
+              "content": [["type": "text", "text": "base"]]]])
+          }
+          throw Issue("rejected")
+        }
+        return ["turnId": "t"]
+      }
+      chat.submit()
+      try await waitFor("initial prompt") { chat.activeTurn == "t" && !chat.promptID.isEmpty }
+      for (id, text) in [("z", "other"), ("a", "base"), ("m", "base")] {
+        chat.draft = text
+        chat.supplement()
+        try await waitFor("batch steer") { !chat.awaitingSupplement }
+        if (order == .partial && id == "z") || (rejected && id == "m") { continue }
+        echo(rpc, id, text)
+      }
+      if order == .lateImage || order == .rejectDuringImage {
+        echo(rpc, "q", "base", photo: photo, late: true)
+      }
+      if order == .partial { echo(rpc, "q", "base") }
+      rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+      let expected: [String]
+      switch order {
+      case .missing: expected = ["t/pending", "t/z", "t/a", "t/m"]
+      case .lateImage: expected = ["t/q", "t/z", "t/a", "t/m"]
+      case .partial: expected = ["t/a", "t/m", "t/q"]
+      case .rejectLast: expected = ["t/pending", "t/z", "t/a"]
+      case .rejectDuringImage: expected = ["t/q", "t/z", "t/a"]
+      }
+      precondition(chat.lines.map(\.id) == expected && chat.promptReceipt?.echo?.id == expected.first)
+      precondition(count == 3 && chat.lines.first?.text == "base" && chat.draft == (rejected ? "base" : ""))
+      precondition(chat.lines[0].photos.map(\.data) == (order == .partial ? [] : [photo.data]))
+      precondition(chat.lines.dropFirst().allSatisfy { $0.photos.isEmpty })
     }
     print("PASS supplements across timeline eviction, stop, disconnect, delayed replies and out-of-order echoes")
   }
