@@ -58,5 +58,23 @@ import SwiftUI
     else { throw Issue("new chat menu did not reuse the empty home conversation") }
     chat.running = false
     print("PASS folder-specific reuse, protected text and image drafts, and the native New Chat menu")
+
+    // Save synchronously before the submit task has a chance to run.
+    let waiting = blank(root.path)
+    defer { waiting.close() }
+    waiting.sessionID = "waiting-for-resume"
+    let prompt = "  先检查代码\r\n", next = "继续写 e\u{301}"
+    waiting.draft = prompt
+    waiting.photos = [Attachment(data: Data([7]))]
+    waiting.submit()
+    waiting.draft = next
+    waiting.photos = [Attachment(data: Data([8]))]
+    guard model.save() else { throw Issue("could not save a pending submission") }
+    let pending = try PropertyListDecoder().decode([SavedChat].self, from: Data(contentsOf: model.storage))
+    guard let saved = pending.first(where: { $0.id == waiting.sessionID }),
+      saved.restoredDraft.utf8.elementsEqual((prompt + "\n" + next).utf8),
+      saved.images == [Data([7]), Data([8])], waiting.draft == next, waiting.photos.count == 1
+    else { throw Issue("save lost a pending prompt or mutated the next draft") }
+    print("PASS unsent prompt and new draft saved together without changing the editor")
   }
 }

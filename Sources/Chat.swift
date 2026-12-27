@@ -238,6 +238,7 @@ struct HistoryPage: Sendable {
 }
 
 @MainActor final class Chat: ObservableObject, Identifiable {
+  weak var workspace: Model?
   weak var readingStore: ReadingStore?
   let id = UUID()
   weak var meter: Meter?
@@ -444,7 +445,13 @@ struct HistoryPage: Sendable {
   // nil = no interruption. An empty ID means the start was never acknowledged.
   private var uncertainTurn: String?
   private(set) var pendingUser: Line?
+  // The outgoing line is trimmed. Restore the original source on failure,
+  // including leading indentation and trailing line breaks.
+  private var pendingDraft = ""
   private var sent = false
+  // Running includes thread/start and thread/resume. Until turn/start is
+  // sent, a replayed turn cannot own this draft or request its approval.
+  private var waitingToSend: Bool { !sent && pendingUser != nil }
   func setStreamingView(_ view: NSView?) {
     guard !ended else { return }
     awaitingFirstView = false
@@ -1331,10 +1338,22 @@ struct HistoryPage: Sendable {
     }
   }
 
+  private func recoveredDraft(_ user: Line) -> (text: String, photos: [Attachment]) {
+    ([pendingDraft, draft].filter { !$0.isEmpty }.joined(separator: "\n"), user.photos + photos)
+  }
+
+  // The editor clears before thread/resume finishes. Quitting or an
+  // autosave in that interval must preserve the still-unsent prompt.
+  var workspaceDraft: (text: String, photos: [Attachment]) {
+    guard running, !sent, let user = pendingUser else { return (draft, photos) }
+    return recoveredDraft(user)
+  }
+
   private func restorePrompt() {
     guard let user = pendingUser else { return }
-    draft = [user.text, draft].filter { !$0.isEmpty }.joined(separator: "\n")
-    photos.insert(contentsOf: user.photos, at: 0)
+    let recovered = recoveredDraft(user)
+    draft = recovered.text
+    photos = recovered.photos
   }
 
   private func clearTurn() {
@@ -1345,6 +1364,7 @@ struct HistoryPage: Sendable {
     stopping = false
     sent = false
     pendingUser = nil
+    pendingDraft = ""
     requests = []
     promptID = ""
     finalized.removeAll(keepingCapacity: true)
@@ -1364,6 +1384,7 @@ struct HistoryPage: Sendable {
     let ticket = submission
     uncertainTurn = nil
     pendingUser = user
+    pendingDraft = draft
     sent = false
     lastStatus = ""
     photos = []
@@ -1413,6 +1434,8 @@ struct HistoryPage: Sendable {
         }
         if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
         sent = true
+        // A slow resume may already have saved the provisional draft.
+        workspace?.scheduleSave()
         promptID = user.id
         promptReceipt = PromptReceipt(local: user.id, index: lines.count, base: revision)
         includeRowID(user, checked: false)
@@ -1506,6 +1529,7 @@ struct HistoryPage: Sendable {
     rpc.close()
   }
   private func acceptTurn(_ id: String, method: String) -> Bool {
+    guard !waitingToSend else { return false }
     guard !id.isEmpty else { return true }
     guard !settled.contains(id), activeTurn.isEmpty || activeTurn == id else { return false }
     if activeTurn.isEmpty && (method.hasPrefix("item/") || method.hasPrefix("turn/")) {
@@ -1647,7 +1671,7 @@ struct HistoryPage: Sendable {
     }
     if detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { yes = nil }
     guard running, !stopping,
-      codex ? p.str("threadId") == sessionID : p.str("sessionId") == sessionID
+      codex ? !waitingToSend && p.str("threadId") == sessionID : p.str("sessionId") == sessionID
     else {
       rpc.send(["id": key, "result": no])
       return

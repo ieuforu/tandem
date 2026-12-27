@@ -80,6 +80,20 @@ import UniformTypeIdentifiers
   }
 }
 
+// Send buttons and the keyboard must consult the same native editor,
+// including a draft restored between SwiftUI updates.
+@MainActor final class ComposerSender {
+  private weak var editor: MessageView?
+  func bind(_ input: MessageView, firstPhoto: UUID?) {
+    editor = input
+    if firstPhoto == input.submittedPhoto { input.submittedPhoto = nil }
+  }
+  func submit(_ chat: Chat) {
+    guard let editor, editor.chat === chat, !editor.isHiddenOrHasHiddenAncestor else { return }
+    editor.submitVisibleDraft()
+  }
+}
+
 final class MessageView: NSTextView {
   weak var chat: Chat?
   var send: (() -> Void)?
@@ -143,6 +157,22 @@ final class MessageView: NSTextView {
     didChangeText()
     if let chat { syncDraft(chat.draft) }
   }
+  // A failed send restores the same attachments ahead of any new ones.
+  // Newly pasted photos have fresh IDs and needn't wait for a render.
+  fileprivate var submittedPhoto: UUID?
+  fileprivate func submitVisibleDraft() {
+    guard let chat, !chat.ended else { return }
+    let restored = DraftRecovery.prompt(in: chat.draft, before: lastText) != nil
+    finishComposition()
+    let first = chat.photos.first?.id
+    if !restored && (first == nil || first != submittedPhoto) {
+      send?()
+      if let first, chat.photos.isEmpty { submittedPhoto = first }
+    }
+    // Display a recovered prompt before allowing the next send. On a
+    // successful send, clear the editor before the next keystroke.
+    syncDraft(chat.draft)
+  }
   // A deferred mount or page activation can run after the user starts
   // composing in another editor. Explicit search dismissal is separate.
   static func automaticFocusAllowed(in window: NSWindow) -> Bool {
@@ -178,10 +208,7 @@ final class MessageView: NSTextView {
         || (requireCommand && !event.modifierFlags.contains(.command)) {
         insertNewline(nil)
       } else if !event.isARepeat {
-        send?()
-        // Don't leave the submitted text in the editor for another
-        // keystroke while SwiftUI schedules its next update.
-        if let chat { syncDraft(chat.draft) }
+        submitVisibleDraft()
       }
       return
     }
@@ -278,7 +305,9 @@ final class MessageView: NSTextView {
 struct Composer: NSViewRepresentable {
   let chat: Chat
   let draft: String
+  let firstPhoto: UUID?
   let commandReturn: Bool
+  let sender: ComposerSender
   let send: () -> Void
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize?
   {
@@ -315,6 +344,7 @@ struct Composer: NSViewRepresentable {
     guard let view = scroll.documentView as? MessageView else { return }
     view.chat = chat
     view.send = send
+    sender.bind(view, firstPhoto: firstPhoto)
     let help = commandReturn ? "按 Command 和回车发送，按回车换行。"
       : "按回车发送，按 Shift 或 Option 和回车换行。"
     if view.accessibilityHelp() != help { view.setAccessibilityHelp(help) }

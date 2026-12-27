@@ -124,6 +124,7 @@ struct WorkspaceFile {
 #if !WORKSPACE_TEST
 extension Model {
   func register(_ c: Chat) {
+    c.workspace = self
     c.readingStore = readingStore
     if c.codex { c.meter = meter }
     tabs.append(c)
@@ -155,10 +156,11 @@ extension Model {
       let rows = tabs.filter {
         !$0.codex || $0 === chat || $0.running || !$0.draft.isEmpty || !$0.photos.isEmpty ||
           $0.sessionID.isEmpty || alerts[$0.id] != nil
-      }.map {
-        SavedChat(
-          engine: $0.engine.rawValue, id: $0.sessionID, title: $0.title, path: $0.cwd,
-          draft: $0.draft, images: $0.photos.map(\.data), active: $0 === chat)
+      }.map { c in
+        let draft = c.workspaceDraft
+        return SavedChat(
+          engine: c.engine.rawValue, id: c.sessionID, title: c.title, path: c.cwd,
+          draft: draft.text, images: draft.photos.map(\.data), active: c === chat)
       }
       try workspaceFile.write(rows)
       saveError = false

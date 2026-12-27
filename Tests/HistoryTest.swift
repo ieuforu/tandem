@@ -95,7 +95,10 @@ import Combine
         let prior = chat.lines[0], revision = chat.revision, barrier = chat.toolBarrier
         let outputs = chat.commandOutput.value
         precondition(prior.text == "read\n" + ((output as? String) ?? "A\nB\n"))
+        chat.draft = "next"
         chat.rpc.onLoss?("fixture")
+        event("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+        precondition(chat.lastStatus == "unknown" && chat.draft == "next")
         command["status"] = "inProgress"
         command["aggregatedOutput"] = "A\nB\n"
         for _ in 0..<2 {
@@ -148,10 +151,48 @@ import Combine
     print("PASS interrupted commands, stale pages, explicit corrections and command identity")
   }
 
+  // A resume can replay another turn before this prompt reaches turn/start.
+  // Exercise the waiting state synchronously, before the submit task can run.
+  @MainActor static func checkUnsentResume() {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.sessionID = "fixture"
+    chat.ready = true
+    var notices = [String]()
+    chat.changed = { notices.append($0) }
+    let photo = Attachment(data: Data([1, 2, 3])), nextPhoto = Attachment(data: Data([4]))
+    let original = "\t  first\r\n", next = "  next e\u{301}🙂\n"
+    chat.draft = original
+    chat.photos = [photo]
+    chat.submit()
+    chat.draft = next
+    chat.photos = [nextPhoto]
+    chat.rpc.onEvent?("item/commandExecution/requestApproval",
+      ["threadId": "fixture", "turnId": "old", "command": "pwd"], 1)
+    chat.rpc.onEvent?("item/agentMessage/delta",
+      ["threadId": "fixture", "turnId": "old", "itemId": "r", "delta": "old"], nil)
+    #if TANDEM_RUST
+      chat.rpc.onDelta?(.init(method: "item/agentMessage/delta", threadID: "fixture",
+        turnID: "old", itemID: "r", text: "old"))
+    #endif
+    chat.rpc.onEvent?("turn/completed",
+      ["threadId": "fixture", "turn": ["id": "old", "status": "completed"]], nil)
+    chat.rpc.onEvent?("thread/tokenUsage/updated",
+      ["threadId": "fixture", "tokenUsage": ["last": ["totalTokens": 32]]], nil)
+    precondition(chat.running && chat.activeTurn.isEmpty && chat.pendingUser?.text == "first")
+    precondition(chat.lines.isEmpty && chat.requests.isEmpty && notices.isEmpty && chat.contextUsed == 32)
+    chat.rpc.lost()
+    precondition(chat.draft.utf8.elementsEqual((original + "\n" + next).utf8))
+    precondition(chat.photos.map(\.id) == [photo.id, nextPhoto.id])
+    precondition(!chat.running && chat.lastStatus.isEmpty && notices == ["消息未发送"])
+    print("PASS stale turn ignored during resume, unsent draft and image restored on loss")
+  }
+
   @MainActor static func main() async throws {
     signal(SIGPIPE, SIG_IGN)
     let old = ProcessInfo.processInfo.environment
     guard let path = old["CODEX_HOME"], path.hasSuffix("/fixture") else { exit(1) }
+    checkUnsentResume()
     checkInterruptedCommand()
     checkOrderedHistory()
     await checkPreparedHistory()

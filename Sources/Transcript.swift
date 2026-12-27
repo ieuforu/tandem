@@ -822,6 +822,7 @@ struct Conversation: View {
   }
   @State var follow = true
   @State private var returnControl = ReturnControl()
+  @State private var sender = ComposerSender()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var outgoing: Outgoing?
   @State private var arrivingIndex: Int?
@@ -1000,7 +1001,8 @@ struct Conversation: View {
               ).contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
               "添加图片，也可拖到输入框或按 ⌘V 粘贴").accessibilityLabel("添加图片")
-            Composer(chat: chat, draft: chat.draft, commandReturn: commandReturn, send: sendMessage)
+            Composer(chat: chat, draft: chat.draft, firstPhoto: chat.photos.first?.id,
+              commandReturn: commandReturn, sender: sender, send: sendMessage)
               .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
                 if chat.draft.isEmpty {
                   Text(chat.running && chat.codex ? "补充当前任务…" : "输入任务…").font(.system(size: 14)).lineLimit(1).foregroundStyle(
@@ -1016,7 +1018,7 @@ struct Conversation: View {
             ModelControl(chat: chat)
             if chat.running {
               if chat.codex && !chat.draft.isEmpty {
-                Button(action: sendMessage) {
+                Button { sender.submit(chat) } label: {
                   Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
                 }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
                   .disabled(!chat.canSupplement)
@@ -1028,7 +1030,7 @@ struct Conversation: View {
                 Image(systemName: "stop.circle.fill").font(.system(size: 27))
               }.buttonStyle(.plain).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")
             } else {
-              Button(action: sendMessage) {
+              Button { sender.submit(chat) } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
               }.buttonStyle(.plain).foregroundStyle(
                 chat.canSend ? Color.accentColor : Color.secondary.opacity(0.5)

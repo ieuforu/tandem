@@ -242,6 +242,51 @@ import SwiftUI
     chat.draft = ""
     editor.syncDraft("")
     print("PASS restored prompt and marked text survive in one draft")
+    // Reject between edits without yielding a SwiftUI frame. The first
+    // send must reveal the restored prompt, even with a fresh keystroke.
+    do {
+      let original = editor.send
+      defer { editor.send = original }
+      let button = ComposerSender()
+      button.bind(editor, firstPhoto: nil)
+      var sent = [String]()
+      editor.send = {
+        sent.append(chat.draft)
+        chat.draft = ""
+        chat.photos = []
+      }
+      for mode in ["return", "command", "button"] {
+        func send() {
+          if mode == "button" { button.submit(chat) }
+          else { pressReturn(mode == "command" ? .command : []) }
+        }
+        type("下一段")
+        chat.draft = "\tfirst e\u{301}\r\n\n" + chat.draft
+        editor.insertText("🙂", replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
+        let expected = "\tfirst e\u{301}\r\n\n下一段🙂"
+        let count = sent.count
+        send()
+        precondition(sent.count == count && chat.draft.utf8.elementsEqual(expected.utf8))
+        precondition(editor.string.utf8.elementsEqual(expected.utf8) && !undo.canUndo)
+        send()
+        precondition(sent.count == count + 1 && sent.last!.utf8.elementsEqual(expected.utf8))
+        precondition(editor.string.isEmpty && chat.draft.isEmpty)
+      }
+      let photo = Attachment(data: Data([1]))
+      chat.photos = [photo]
+      pressReturn()
+      precondition(sent.count == 4 && chat.photos.isEmpty)
+      chat.photos = [photo]
+      button.submit(chat)
+      precondition(sent.count == 4 && chat.photos.first?.id == photo.id)
+      button.bind(editor, firstPhoto: photo.id)
+      button.submit(chat)
+      precondition(sent.count == 5 && chat.photos.isEmpty)
+      chat.photos = [Attachment(data: photo.data)]
+      pressReturn()
+      precondition(sent.count == 6 && chat.photos.isEmpty && rpc.submitted.isEmpty)
+    }
+    print("PASS Return, Command-Return and buttons reveal rejected drafts before resending")
     editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: 0, length: 0))
     editor.syncDraft("")
@@ -283,6 +328,9 @@ import SwiftUI
       let originalRevision = chat.revision
       precondition(user.text == phase && !user.id.isEmpty && chat.promptID.isEmpty)
       try await wait("waiting to resume") { rpc.resume != nil && editor.string.isEmpty }
+      rpc.emit("item/agentMessage/delta", ["itemId": "late", "delta": "old"])
+      rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+      precondition(chat.running && chat.activeTurn.isEmpty && chat.workspaceDraft.text == phase)
       precondition(!undo.canUndo && !undo.canRedo)
       try await Task.sleep(for: .milliseconds(550))
       try await wait("slow resume placeholder") { promptCount() == 1 }
@@ -307,6 +355,7 @@ import SwiftUI
           rpc.start != nil && projected() && promptCount() == 1 && chat.lines.count == 3001
         }
         precondition(chat.lines.last?.text == phase && rpc.submitted.last == phase)
+        precondition(chat.workspaceDraft.text.isEmpty && chat.workspaceDraft.photos.isEmpty)
         precondition(chat.promptID == user.id && chat.lines.last?.id == user.id)
         precondition(chat.promptReceipt?.local == user.id && chat.promptReceipt?.index == 3000)
         precondition(chat.promptReceipt?.base == originalRevision && chat.promptReceipt?.echo == nil)
