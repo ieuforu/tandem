@@ -165,6 +165,9 @@ private struct TimelineRow {
     case (.generated(let a, let b), .generated(let c, let d)): return a == c && b?.id == d?.id
     case (.badge(let a), .badge(let b)): return a == b
     case (.reply(let a, let q, let b, let c, let d), .reply(let x, let r, let y, let z, let w)):
+      #if !LEGACY_SUGGESTIONS
+        guard a.suggestions == x.suggestions else { return false }
+      #endif
       return c == z && d == w && q == r && SourceText.identical(b, y)
         && (!c || SourceText.identical(a.text, x.text))
     case (.group(let a, let b, let c), .group(let x, let y, let z)):

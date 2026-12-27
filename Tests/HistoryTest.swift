@@ -7,6 +7,45 @@ import Glibc
 #endif
 
 @main struct HistoryTest {
+  @MainActor static func checkAsyncQuestions() {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.running = true
+    chat.sessionID = "fixture"
+    chat.draft = "保留已有输入"
+    let question = "测试范围\r\n包含哪些场景？"
+    let text = question + "\n- 全部\n- 搜索"
+    var item: JSON = ["type": "agentMessage", "id": "ask", "delivery": "async", "text": text]
+    let ordinary = Chat.line(item, turn: "t")!
+    precondition(ordinary.suggestions.isEmpty)
+    item["questions"] = [
+      ["title": question, "options": ["全部", "搜索"]],
+      ["title": "还有其他要求吗？", "options": NSNull()],
+      ["title": "测试语言", "options": [" ", "e\u{301}"]],
+    ] as [JSON]
+    func emit(_ method: String) {
+      chat.event(method, ["threadId": "fixture", "turnId": "t", "item": item], nil)
+    }
+    emit("item/started")
+    emit("item/completed")
+    let row = chat.lines[0]
+    precondition(chat.lines.count == 1 && row.kind == .agent && row.text == text)
+    precondition(chat.requests.isEmpty && chat.draft == "保留已有输入")
+    precondition(row.suggestions.map(\.answer) == ["全部", "搜索", "e\u{301}"])
+    precondition(row.draftReply(row.suggestions[1], current: row) == "> 测试范围\n> 包含哪些场景？\n\n搜索")
+    precondition(row.draftReply(row.suggestions[2], current: row)?.utf8.elementsEqual("> 测试语言\n\ne\u{301}".utf8) == true)
+    let page = HistoryPage([["id": "t", "status": "inProgress", "items": [item]]])
+    precondition(page.lines[0].sameContent(as: row))
+    // Only metadata changed. An old open menu must not submit a withdrawn choice.
+    item["questions"] = [["title": question, "options": ["全部"]]]
+    let updated = HistoryPage([["id": "t", "status": "inProgress", "items": [item]]])
+    precondition(chat.accept(updated) && chat.lines[0].suggestions.count == 1)
+    precondition(row.draftReply(row.suggestions[1], current: chat.lines.first) == nil)
+    item["delivery"] = nil
+    precondition(Chat.line(item, turn: "t")!.sameContent(as: ordinary))
+    print("PASS async questions, exact draft choices, ordinary Markdown and metadata-only corrections")
+  }
+
   @MainActor static func checkPreparedHistory() async {
     var page = HistoryPage([["id": "t", "status": "completed"]])
     page.lines = (0..<4096).map { Line(id: "t/\($0)", kind: .agent, text: "正文 \($0)") }
@@ -376,6 +415,7 @@ import Glibc
     guard URL(fileURLWithPath: path).resolvingSymlinksInPath().path == fixture.resolvingSymlinksInPath().path,
       try FileManager.default.contentsOfDirectory(atPath: path).isEmpty
     else { throw Issue("History test requires an empty isolated CODEX_HOME") }
+    checkAsyncQuestions()
     checkUnsentResume()
     try await checkImageImports()
     checkInterruptedCommand()

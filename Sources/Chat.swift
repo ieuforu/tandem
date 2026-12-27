@@ -148,6 +148,38 @@ struct Line: Identifiable, Sendable {
   var label: String = ""
   var photos: [Attachment] = []
   var activity: ToolActivity?
+  // Async questions are ordinary assistant messages. They have no pending
+  // RPC request, so their suggestions can only be copied into a draft.
+  struct SuggestedAnswer: Equatable, Sendable {
+    let question: String
+    let answer: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+      SourceText.identical(lhs.question, rhs.question) && SourceText.identical(lhs.answer, rhs.answer)
+    }
+
+    static func read(_ item: JSON) -> [Self] {
+      guard item.str("delivery") == "async" else { return [] }
+      return item.rows("questions").flatMap { row -> [Self] in
+        let title = row.str("title")
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          let options = row["options"] as? [String] else { return [] }
+        return options.compactMap { option in
+          guard !option.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+          return Self(question: title, answer: option)
+        }
+      }
+    }
+  }
+  var suggestions: [SuggestedAnswer] = []
+
+  func draftReply(_ choice: SuggestedAnswer, current: Line?) -> String? {
+    guard let current, current.kind == .agent, SourceText.identical(id, current.id),
+      current.suggestions.contains(choice) else { return nil }
+    let quoted = choice.question.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+      .map { "> " + $0 }.joined(separator: "\n")
+    return quoted + "\n\n" + choice.answer
+  }
 }
 // One local send can be displayed before turn/start and acquire a server
 // ID later. Keep only IDs and revisions, never the question or its photos.
@@ -1329,7 +1361,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
     let type = item.str("type")
     let id = turn + "/" + item.str("id")
     switch type {
-    case "agentMessage": return Line(id: id, kind: .agent, text: item.str("text"))
+    case "agentMessage":
+      return Line(id: id, kind: .agent, text: item.str("text"), suggestions: Line.SuggestedAnswer.read(item))
     case "userMessage":
       let message = prepared ?? WireUserMessage(item.rows("content"))
       return Line(id: id, kind: .user, text: message.text,
@@ -1403,7 +1436,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if let i = index {
       if row.kind == .agent, lines[i].kind == .agent,
         SourceText.identical(row.id, lines[i].id), row.photos.isEmpty, lines[i].photos.isEmpty,
-        row.activity == nil, lines[i].activity == nil, row.label.isEmpty, lines[i].label.isEmpty {
+        row.activity == nil, lines[i].activity == nil, row.label.isEmpty, lines[i].label.isEmpty,
+        row.suggestions == lines[i].suggestions {
         if i == lines.count - 1 {
           nextEdit = .revisedReply
         } else {

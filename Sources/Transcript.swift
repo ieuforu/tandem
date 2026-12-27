@@ -817,6 +817,20 @@ struct OutgoingBubble: View {
       Label("引用到草稿", systemImage: "quote.opening")
     }
     .help("引用到草稿").accessibilityLabel("引用到草稿")
+    #if !LEGACY_SUGGESTIONS
+      if !row.suggestions.isEmpty {
+        Menu("选择回答并加入草稿") {
+          ForEach(Array(row.suggestions.enumerated()), id: \.offset) { _, choice in
+            Button {
+              guard let answer = row.draftReply(choice, current: current) else { NSSound.beep(); return }
+              insert(Line(kind: .user, text: answer), quoted: false)
+            } label: {
+              Text(verbatim: choice.question + " · " + choice.answer)
+            }
+          }
+        }
+      }
+    #endif
     if let questionID, row.canRetry(questionID, pending: chat.promptID) {
       Button {
         guard let source = row.retryQuestion(questionID, in: chat.lines, pending: chat.promptID)

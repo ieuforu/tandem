@@ -176,7 +176,7 @@ extension Line {
       && commandHeaderBytes == other.commandHeaderBytes
       && commandOutput.finished == other.commandOutput.finished
       && SourceText.identical(text, other.text)
-      && activity == other.activity
+      && activity == other.activity && suggestions == other.suggestions
       && photos.elementsEqual(other.photos) { $0.data == $1.data }
   }
 }
