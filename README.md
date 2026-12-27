@@ -132,7 +132,8 @@
 | `bash Tests/recents.sh` | 跨页搜索和恢复、索引超时重连、账号切换、未读提醒、空闲连接回收和草稿重连 |
 | `bash Tests/performance.sh` | 隔离的真实 Codex 进程、合成历史、断线恢复、后台切换与滚动 |
 | `bash Tests/sessions.sh` | 临时会话的改名、归档和恢复 |
-| `bash Tests/usage.sh` | 模拟额度推送、文件变化、反复打开弹窗、暂停刷新和切换账号 |
+| `bash Tests/usage.sh --logs` | Linux 和 Mac 均可离线验证跨日、夏令时、未写完的大记录、文件重写和归档用量 |
+| `bash Tests/usage.sh` | 在 Mac 上额外检查额度推送、文件监听、反复打开弹窗、暂停刷新和切换账号 |
 
 ### GitHub Actions 与成本控制
 

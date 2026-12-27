@@ -4,10 +4,12 @@ import Darwin
 #else
 import Glibc
 #endif
-#if !WORKSPACE_TEST
+#if !WORKSPACE_TEST && !USAGE_LOG_TEST
 import AppKit
 import Combine
+#endif
 
+#if !WORKSPACE_TEST
 struct WindowLimit: Identifiable, Sendable {
   let minutes: Int, used: Int
   var reset: Date?
@@ -283,7 +285,7 @@ struct WorkspaceFile {
   }
 }
 
-#if !WORKSPACE_TEST
+#if !WORKSPACE_TEST && !USAGE_LOG_TEST
 extension Model {
   func register(_ c: Chat) {
     c.workspace = self
@@ -403,7 +405,9 @@ extension Model {
     save()
   }
 }
+#endif
 
+#if !WORKSPACE_TEST
 struct HistoricUsage: Sendable {
   let used: Int?, limit: Int?, total: Int?
   static func latest(_ path: String) -> HistoricUsage? {

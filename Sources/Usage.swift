@@ -1,6 +1,14 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+#if !USAGE_LOG_TEST
 import AppKit
 import Combine
 import CoreServices
+#endif
 
 // The seven-day chart includes all local clients and archived sessions.
 // Keep only usage deltas and byte offsets. Never persist message content.
@@ -24,7 +32,11 @@ actor WeekIndex {
   private(set) var bytesRead = 0
   private(set) var verificationBytes = 0
   private static func changeTime(_ info: stat) -> (Int, Int) {
-    (Int(info.st_ctimespec.tv_sec), Int(info.st_ctimespec.tv_nsec))
+    #if canImport(Darwin)
+      (Int(info.st_ctimespec.tv_sec), Int(info.st_ctimespec.tv_nsec))
+    #else
+      (Int(info.st_ctim.tv_sec), Int(info.st_ctim.tv_nsec))
+    #endif
   }
   // A longer file can also be an in-place rewrite. Sample the previous
   // end before resuming. Only a process-local hash survives the read.
@@ -64,9 +76,9 @@ actor WeekIndex {
     if log.inode != statInfo.st_ino || size <= log.size
       || (log.size > 0 && (log.boundary == nil || boundary(fd, at: log.size) != log.boundary))
     {
-      log = Log(inode: statInfo.st_ino)
+      log = Log(inode: UInt64(statInfo.st_ino))
     }
-    guard fseeko(file, log.offset, SEEK_SET) == 0 else { return nil }
+    guard fseeko(file, off_t(log.offset), SEEK_SET) == 0 else { return nil }
     let capacity = min(Self.recordLimit, Int(size - log.offset))
     let ptr = UnsafeMutablePointer<CChar>.allocate(capacity: capacity + 1)
     defer { ptr.deallocate() }
@@ -92,8 +104,14 @@ actor WeekIndex {
       let skipping = log.skippingLongLine
       log.skippingLongLine = !complete
       log.offset = end
-      guard complete && !skipping, strnstr(ptr, "\"token_count\"", count) != nil else { continue }
+      guard complete && !skipping else { continue }
+      #if canImport(Darwin)
+        guard strnstr(ptr, "\"token_count\"", count) != nil else { continue }
+      #endif
       let bytes = Data(bytesNoCopy: ptr, count: count, deallocator: .none)
+      #if !canImport(Darwin)
+        guard bytes.range(of: Data("\"token_count\"".utf8)) != nil else { continue }
+      #endif
       guard let j = try? JSONSerialization.jsonObject(with: bytes) as? JSON,
         j.obj("payload").str("type") == "token_count"
       else { continue }
@@ -194,6 +212,7 @@ actor WeekIndex {
   }
 }
 
+#if !USAGE_LOG_TEST
 // FSEvents also sees writes from the official CLI, including moves into archive.
 private final class LogWatch {
   private var stream: FSEventStreamRef?
@@ -509,3 +528,4 @@ private final class LogWatch {
     pending?.cancel()
   }
 }
+#endif

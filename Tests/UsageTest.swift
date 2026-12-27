@@ -1,4 +1,13 @@
+#if USAGE_LOG_TEST
+import Foundation
+// The offline reader needs the shared RPC dictionary helpers only.
+struct HistoryPage {
+  var next = ""
+  init(_ rows: [JSON]) {}
+}
+#else
 import SwiftUI
+#endif
 
 @main struct UsageTest {
   private static func checkLargeRows(in root: URL) async throws {
@@ -142,7 +151,9 @@ import SwiftUI
     print("PASS custom Codex home, archived usage, reverse block boundary and rejected symlink escape")
   }
   @MainActor static func main() async throws {
-    _ = NSApplication.shared
+    #if !USAGE_LOG_TEST
+      _ = NSApplication.shared
+    #endif
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
     let dir = root.appendingPathComponent("sessions")
     let archive = root.appendingPathComponent("archived_sessions")
@@ -190,6 +201,9 @@ import SwiftUI
       root: root, now: Calendar.current.date(byAdding: .day, value: 7, to: today)!)
     precondition(week.total == 0)
     print("PASS incremental read, partial writes, duplicate archives and rollover")
+    try await checkLargeRows(in: root.appendingPathComponent("edge"))
+    try checkHistoricUsage(in: root)
+    #if !USAGE_LOG_TEST
     let crossing = Meter(root: root, snapshot: { preconditionFailure("local rollover requested an account") })
     let beforeMidnight = today.addingTimeInterval(-1)
     await crossing.readLocal(now: beforeMidnight)
@@ -199,8 +213,6 @@ import SwiftUI
     }
     precondition(crossing.week?.days[today] == 22 && crossing.week?.days.count == 7)
     print("PASS a scan across midnight advances the chart without a file event or account request")
-    try await checkLargeRows(in: root.appendingPathComponent("edge"))
-    try checkHistoricUsage(in: root)
     @MainActor final class Fixture {
       var calls = 0, fail = false
       var malformed = false
@@ -413,5 +425,6 @@ import SwiftUI
     precondition(m.limits.count == 1 && m.limits.first?.used == 12 &&
       m.limits.first?.reset == Date(timeIntervalSince1970: Double(f.reset)))
     print("PASS changed quota durations, delayed snapshot, sparse push, duplicate slots and malformed reply")
+    #endif
   }
 }
