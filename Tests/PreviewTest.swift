@@ -454,6 +454,26 @@ import SwiftUI
     let blue = png(.blue)
     let photos = [Attachment(data: png(.green)), Attachment(data: png(.red)), Attachment(data: blue)]
     let repeated = [Attachment(data: blue)] + photos
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let text = "保留原文 e\u{301}\r\n"
+    let captioned = Line(kind: .user, text: text, photos: photos)
+    guard MessageClipboard.copy(captioned, to: board),
+      let written = board.string(forType: .string), written.utf8.elementsEqual(text.utf8)
+    else { throw Issue("copy changed caption bytes") }
+    let baseline = board.changeCount
+    let invalid = Attachment(data: Data([0, 1, 2]))
+    guard !MessageClipboard.copy("", to: board),
+      !MessageClipboard.copy(Line(kind: .user, text: ""), to: board),
+      !MessageClipboard.copy([photos[0], invalid], to: board),
+      board.changeCount == baseline, board.string(forType: .string) == text
+    else { throw Issue("invalid copy replaced the existing clipboard") }
+    guard MessageClipboard.copy(Line(kind: .user, text: "", photos: repeated), to: board),
+      board.pasteboardItems?.count == repeated.count,
+      MessageClipboard.copy([photos[1]], to: board), board.pasteboardItems?.count == 1,
+      let image = (board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage])?.first,
+      image.isValid else { throw Issue("copy failed to preserve the requested attachments") }
+    print("PASS isolated clipboard, exact caption, empty and broken images, batch and single image")
     var selection = PhotoSelection(repeated, selecting: photos[2].id)!
     selection.next()
     guard selection.current.id == photos[2].id, PhotoSelection(photos, selecting: UUID()) == nil

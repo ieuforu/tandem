@@ -367,6 +367,7 @@ struct ImagePreview: View {
   let title: String
   var previous: (() -> Void)?
   var next: (() -> Void)?
+  var copyPhoto: (() -> Bool)?
   @Environment(\.dismiss) private var dismiss
   @State private var zoom: CGFloat = 1
   @GestureState private var pinch: CGFloat = 1
@@ -385,6 +386,11 @@ struct ImagePreview: View {
             .help("下一张  →").accessibilityLabel("下一张图片")
         }
         Spacer()
+        if let copyPhoto {
+          ClipboardButton(title: "复制图片", write: copyPhoto).keyboardShortcut("c")
+            .disabled(image == nil)
+          Divider().frame(height: 16)
+        }
         Button { zoom = bounded(zoom / 1.5) } label: { Image(systemName: "minus.magnifyingglass") }
           .keyboardShortcut("-").disabled(zoom <= 1).help("缩小  ⌘−").accessibilityLabel("缩小")
         Button("适应窗口") { zoom = 1 }.disabled(zoom <= 1)

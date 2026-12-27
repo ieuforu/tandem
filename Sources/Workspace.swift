@@ -424,10 +424,8 @@ struct ActivityFeed: View {
                       ).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(maxHeight: 280)
                   }
-                  Button("复制内容") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(row.text, forType: .string)
-                  }.controlSize(.small)
+                  ClipboardButton(title: "复制内容") { MessageClipboard.copy(row.text, to: .general) }
+                    .controlSize(.small).disabled(row.text.isEmpty)
                 } else if !row.text.isEmpty {
                   Text(String(row.text.prefix(240))).font(.system(size: 12, design: .monospaced))
                     .lineLimit(2).foregroundStyle(.secondary)

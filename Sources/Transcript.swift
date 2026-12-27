@@ -78,36 +78,60 @@ private struct OverflowScroll<Content: View>: View {
   }
 }
 
-// Materialize table text on demand. The confirmation stays local to the
-// control and does not replace the code document or change its selection.
+@MainActor enum MessageClipboard {
+  static func copy(_ text: String, to board: NSPasteboard) -> Bool {
+    guard !text.isEmpty else { return false }
+    board.clearContents()
+    return board.setString(text, forType: .string)
+  }
+  static func copy(_ photos: [Attachment], to board: NSPasteboard) -> Bool {
+    // A saved attachment may no longer decode. Prepare the entire batch
+    // before taking ownership of the pasteboard, including repeated images.
+    guard !photos.isEmpty else { return false }
+    var images = [NSImage]()
+    for photo in photos {
+      guard let image = photo.image, image.isValid else { return false }
+      images.append(image)
+    }
+    board.clearContents()
+    return board.writeObjects(images)
+  }
+  static func copy(_ row: Line, to board: NSPasteboard) -> Bool {
+    row.text.isEmpty ? copy(row.photos, to: board) : copy(row.text, to: board)
+  }
+}
+
+// Keep feedback local to the control, without replacing the document
+// or changing its selection. Materialize table text only on demand.
+struct ClipboardButton: View {
+  let title: String
+  let write: () -> Bool
+  @State private var copied: Bool?
+  var body: some View {
+    let name = copied.map { $0 ? "已复制" : "复制失败" } ?? title
+    Button { copied = write() } label: {
+      Label { Text(name) } icon: {
+        if let copied {
+          Group {
+            if copied { Image(systemName: "checkmark").foregroundStyle(.tint) }
+            else { Image(systemName: "exclamationmark.circle").foregroundStyle(.orange) }
+          }.task(id: copied) {
+            do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+            self.copied = nil
+          }
+        } else { Image(systemName: "doc.on.doc") }
+      }
+    }
+    .help(name).accessibilityLabel(name)
+    .onDisappear { copied = nil }
+  }
+}
 private struct CopyTextButton: View {
   let title: String
   let value: () -> String
-  @State private var copied = false
   var body: some View {
-    Button {
-      let text = value()
-      let board = NSPasteboard.general
-      board.clearContents()
-      copied = board.setString(text, forType: .string)
-    } label: {
-      Label {
-        Text(copied ? "已复制" : title)
-      } icon: {
-        if copied {
-          Image(systemName: "checkmark").foregroundStyle(.tint)
-            .task {
-              do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
-              copied = false
-            }
-        } else {
-          Image(systemName: "doc.on.doc")
-        }
-      }
-    }
-    .buttonStyle(.plain).foregroundStyle(.secondary)
-    .help(copied ? "已复制" : title).accessibilityLabel(copied ? "已复制" : title)
-    .onDisappear { copied = false }
+    ClipboardButton(title: title) { MessageClipboard.copy(value(), to: .general) }
+      .buttonStyle(.plain).foregroundStyle(.secondary)
   }
 }
 
@@ -456,7 +480,8 @@ private struct PhotoPreview: View {
     let title = count == 1 ? "图片预览" : "图片预览  \(selection.index + 1) / \(count)"
     ImagePreview(image: selection.current.image, title: title,
       previous: selection.hasPrevious ? { selection.previous() } : nil,
-      next: selection.hasNext ? { selection.next() } : nil)
+      next: selection.hasNext ? { selection.next() } : nil,
+      copyPhoto: { MessageClipboard.copy([selection.current], to: .general) })
       .id(selection.current.id)
   }
 }
@@ -699,7 +724,6 @@ struct OutgoingBubble: View {
   var finalBlock = true
   var sideCopy = false
   @State private var hover = false
-  @State private var copied = false
   @Environment(\.accessibilityReduceMotion) private var reduce
 
   static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat, window: NSWindow? = nil) {
@@ -753,19 +777,8 @@ struct OutgoingBubble: View {
     finalBlock ? row : chat.lines.last(where: { $0.id == row.id }) ?? row
   }
   private var copyButton: some View {
-    Button {
-      let board = NSPasteboard.general
-      board.clearContents()
-      if !row.text.isEmpty {
-        board.setString(current.text, forType: .string)
-      } else {
-        board.writeObjects(row.photos.compactMap { $0.image })
-      }
-      copied = true
-    } label: {
-      Label(copied ? "已复制" : "复制消息", systemImage: copied ? "checkmark" : "doc.on.doc")
-    }
-    .help("复制消息").accessibilityLabel("复制消息")
+    ClipboardButton(title: "复制消息") { MessageClipboard.copy(current, to: .general) }
+      .id(row.id)
   }
   @ViewBuilder private var buttons: some View {
     copyButton
@@ -805,20 +818,8 @@ struct OutgoingBubble: View {
           HoverRegion(inside: $hover.animation(reduce ? nil : .easeOut(duration: 0.12)), message: true)
         }
       }
-      .onChange(of: row.id) { _, _ in
-        hover = false
-        copied = false
-      }
-      .onChange(of: hover) { _, inside in
-        if !inside { copied = false }
-      }
+      .onChange(of: row.id) { _, _ in hover = false }
       .contextMenu { buttons }
-      .task(id: copied) {
-        if copied {
-          try? await Task.sleep(for: .seconds(1))
-          if !Task.isCancelled { copied = false }
-        }
-      }
   }
 }
 #if LEGACY_SUPPLEMENT
