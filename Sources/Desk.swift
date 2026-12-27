@@ -1220,16 +1220,25 @@ private extension Model {
       if !model.previousLoginTabs.isEmpty {
         history.resetAccount(excluding: model.previousLoginTabs)
       }
+      func available(_ tab: Chat, _ store: RecentStore) -> Bool {
+        !tab.ended && (!tab.codex || tab.sessionID != store.archivingID)
+      }
       model.adjacentTab = { [weak self, weak model, weak store] forward in
         guard let self, !self.observers.isEmpty, let model, let store else { return nil }
         let selected = model.chat
-        let open = model.tabs.filter {
-          $0 === selected || (!$0.ended && (!$0.codex || $0.sessionID != store.archivingID))
-        }
+        let open = model.tabs.filter { $0 === selected || available($0, store) }
         guard let id = self.history.adjacent(to: selected?.id, in: open.map(\.id), forward: forward)
         else { return nil }
         return open.first { $0.id == id }
       }
+      #if !LEGACY_NUMBERED_TABS
+        model.numberedTab = { [weak self, weak model, weak store] number in
+          guard let self, !self.observers.isEmpty, let model, let store else { return nil }
+          let open = model.tabs.filter { available($0, store) }
+          guard let id = self.history.numbered(number, in: open.map(\.id)) else { return nil }
+          return open.first { $0.id == id }
+        }
+      #endif
     #endif
     store.accountDidChange.sink { [weak self, weak model, weak store] _ in
       guard let self, let model else { return }
@@ -1670,6 +1679,12 @@ struct Desk: View {
               model.beginConversation(in: chat.cwd, store: store)
             case .adjacentTab(let forward):
               guard let tab = model.adjacentTab?(forward) else { return }
+              navigation.select(tab, model: model, store: store)
+          #endif
+          #if !LEGACY_NUMBERED_TABS
+            case .numberedTab(let number):
+              guard let tab = model.numberedTab?(number) else { return }
+              model.cancelProjectCheck()
               navigation.select(tab, model: model, store: store)
           #endif
           case .chooseFolder: chooseFolder()

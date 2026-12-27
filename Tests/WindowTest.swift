@@ -229,6 +229,29 @@ import SwiftUI
     else { throw Issue("project shortcuts replaced a draft or duplicated a blank page") }
     print("PASS Command-T reuses a blank project chat and shifted brackets cycle already open tabs")
 
+    guard let ordered = menu.items.compactMap(\.submenu).first(where: { $0.title == "按打开顺序切换" }),
+      let one = ordered.items.first(where: { $0.keyEquivalent == "1" }),
+      let two = ordered.items.first(where: { $0.keyEquivalent == "2" }),
+      let empty = ordered.items.first(where: { $0.keyEquivalent == "5" }),
+      let last = ordered.items.first(where: { $0.keyEquivalent == "9" }),
+      !delegate.validateMenuItem(empty), delegate.validateMenuItem(two),
+      two.title.contains(String((root.path as NSString).lastPathComponent.prefix(24))),
+      model.numberedTab?(1) === home, model.numberedTab?(9) === spare
+    else { throw Issue("numbered menu included an old login or unavailable tab") }
+    try open(two, expecting: work)
+    guard delegate.validateMenuItem(two), two.state == .on else { throw Issue("missing current tab mark") }
+    for (key, code, target) in [("1", UInt16(18), home), ("9", UInt16(25), spare)] {
+      guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code),
+        NSApp.mainMenu?.performKeyEquivalent(with: event) == true, model.chat === target
+      else { throw Issue("numbered shortcut missed the requested tab") }
+    }
+    guard model.tabs.count == count, work.draft == "未完成", image.photos.count == 1 else {
+      throw Issue("numbered tab shortcut disturbed a draft")
+    }
+    print("PASS direct conversation shortcuts use open order and skip retained tabs from another login")
+
     let items = NSApp.mainMenu!.items.compactMap { $0.submenu }.flatMap { $0.items }
     guard let settings = items.first(where: { $0.keyEquivalent == "," }), let settingsAction = settings.action,
       NSApp.sendAction(settingsAction, to: settings.target, from: settings) else { throw Issue("missing settings") }
@@ -238,6 +261,7 @@ import SwiftUI
     guard let panel = NSApp.keyWindow, panel !== window else { throw Issue("settings did not become key") }
     model.alerts[spare.id] = "回复完成"
     guard menu.items.filter({ $0.representedObject is Model.Command }).allSatisfy({ !delegate.validateMenuItem($0) }),
+      !delegate.validateMenuItem(one), !delegate.validateMenuItem(last),
       NSApp.sendAction(action, to: item.target, from: item), NSApp.keyWindow === panel,
       model.chat === spare, model.alerts[spare.id] != nil
     else { throw Issue("settings command exposed the workspace or acknowledged a hidden chat") }

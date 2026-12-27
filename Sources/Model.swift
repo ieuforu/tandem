@@ -15,6 +15,7 @@ import SwiftUI
   enum Command {
     case newChat, chooseFolder, search, focusComposer, goBack, goForward
     case newProjectChat, adjacentTab(forward: Bool)
+    case numberedTab(Int)
     case findInChat, findNext, findPrevious
     case inspector(InspectorTab)
   }
@@ -24,6 +25,7 @@ import SwiftUI
   var canGoForward = false
   // The sidebar owns the current account and pending archive exclusions.
   var adjacentTab: (@MainActor (Bool) -> Chat?)?
+  var numberedTab: (@MainActor (Int) -> Chat?)?
   // Keep this across Desk reloads. Even an empty page can own a live
   // connection to the login that created it.
   var previousLoginTabs = Set<UUID>()

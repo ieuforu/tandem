@@ -48,6 +48,23 @@ import SwiftUI
       return !closing && !installing && !updates.installing
     }
     guard let command = menuItem.representedObject as? Model.Command else { return true }
+    if case .numberedTab(let number) = command {
+      // Never retain a tab or show a previous account's title in a
+      // disabled slot. Resolve in the current opening order on each use.
+      let tab = model.numberedTab?(number)
+      menuItem.state = number != 9 && tab != nil && tab === model.chat ? .on : .off
+      if number == 9 {
+        menuItem.title = "最后一个会话"
+      } else if let tab {
+        let name = tab.title.prefix(40).prefix { !$0.isNewline }
+        let folder = (tab.cwd as NSString).lastPathComponent.prefix(24).prefix { !$0.isNewline }
+        let title = name.isEmpty ? "新对话" : String(name)
+        menuItem.title = "\(number)　" + title + (folder.isEmpty ? "" : " · " + folder)
+      } else {
+        menuItem.title = "第 \(number) 个会话"
+      }
+      guard tab != nil else { return false }
+    }
     guard !closing, !installing, let window, window.attachedSheet == nil, NSApp.modalWindow == nil,
       NSApp.keyWindow == nil || NSApp.keyWindow === window
     else { return false }
@@ -77,7 +94,7 @@ import SwiftUI
   @objc private func performCommand(_ item: NSMenuItem) {
     guard let command = item.representedObject as? Model.Command, validateMenuItem(item) else { return }
     switch command {
-    case .newChat, .newProjectChat, .chooseFolder, .goBack, .goForward, .adjacentTab:
+    case .newChat, .newProjectChat, .chooseFolder, .goBack, .goForward, .adjacentTab, .numberedTab:
       // Raising a hidden window marks its selection as read. Let Desk
       // select the requested conversation before that callback runs.
       model.commands.send(command)
@@ -203,6 +220,18 @@ import SwiftUI
     add(.goForward, "前进", "]")
     add(.adjacentTab(forward: false), "上一个打开的会话", "[", shift: true)
     add(.adjacentTab(forward: true), "下一个打开的会话", "]", shift: true)
+    let ordered = NSMenu(title: "按打开顺序切换")
+    for number in 1...9 {
+      if number == 9 { ordered.addItem(.separator()) }
+      let title = number == 9 ? "最后一个会话" : "第 \(number) 个会话"
+      let item = ordered.addItem(withTitle: title, action: #selector(performCommand(_:)), keyEquivalent: String(number))
+      item.keyEquivalentModifierMask = .command
+      item.target = self
+      item.representedObject = Model.Command.numberedTab(number)
+    }
+    let switcher = NSMenuItem(title: ordered.title, action: nil, keyEquivalent: "")
+    switcher.submenu = ordered
+    conversations.addItem(switcher)
     conversations.addItem(.separator())
     for tab in InspectorTab.allCases {
       let item = conversations.addItem(withTitle: tab.rawValue + "面板",

@@ -69,9 +69,17 @@ import Foundation
     precondition(history.adjacent(to: nil, in: tabs, forward: false) == c)
     precondition(history.adjacent(to: b, in: [b], forward: true) == nil)
     precondition(history.adjacent(to: a, in: [], forward: false) == nil)
+    let many = tabs + (0..<12).map { _ in UUID() }
+    for n in 1...8 { precondition(history.numbered(n, in: many) == many[n - 1]) }
+    precondition(history.numbered(9, in: many) == many.last)
+    precondition(history.numbered(9, in: tabs) == c && history.numbered(4, in: tabs) == nil)
+    precondition(history.numbered(1, in: []) == nil && history.numbered(9, in: []) == nil)
+    precondition(history.numbered(0, in: tabs) == nil && history.numbered(10, in: many) == nil)
     history.resetAccount(excluding: Set(tabs))
     history.visit(b, restoring: true)
     precondition(history.current == nil && !history.canGoBack)
+    precondition(history.numbered(1, in: tabs) == nil && history.numbered(9, in: tabs) == nil)
+    precondition(history.numbered(1, in: tabs + [d]) == d && history.numbered(9, in: [d] + tabs) == d)
     precondition(history.adjacent(to: b, in: [d, b, a, c], forward: false) == d)
     for forward in [true, false] {
       precondition(history.adjacent(to: c, in: tabs, forward: forward) == nil)
@@ -80,9 +88,11 @@ import Foundation
     history.visit(d)
     history.visit(b)
     precondition(history.adjacent(to: d, in: tabs + [d], forward: true) == b)
+    precondition(history.numbered(1, in: tabs + [d]) == b && history.numbered(2, in: tabs + [d]) == d)
     history.retain([a, c, d])
     precondition(history.adjacent(to: d, in: [a, c, d], forward: false) == nil)
     print("PASS open tab order, wraparound, welcome view, closure, login change and explicit reselection")
+    print("PASS numbered shortcuts, last tab past nine, empty positions and retained account tabs")
   }
   static func main() throws {
     checkConversationHistory()

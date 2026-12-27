@@ -28,6 +28,19 @@ struct ConversationHistory: Equatable {
     return nil
   }
 
+  // The first eight shortcuts are absolute positions. Nine always
+  // reaches the last open tab, including when more than nine are open.
+  func numbered(_ number: Int, in open: [UUID]) -> UUID? {
+    guard (1...9).contains(number) else { return nil }
+    if number == 9 { return open.last { !previousAccount.contains($0) } }
+    var remaining = number
+    for id in open where !previousAccount.contains(id) {
+      remaining -= 1
+      if remaining == 0 { return id }
+    }
+    return nil
+  }
+
   mutating func visit(_ id: UUID?, restoring: Bool = false) {
     guard id != current else { return }
     if let id {
