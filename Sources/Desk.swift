@@ -17,6 +17,15 @@ private extension View {
   func sessionStatus(_ value: String) -> some View {
     help(value).accessibilityLabel(value)
   }
+  func searchRow(_ id: HistorySearch.Row, highlight: HistorySearch.Row?) -> some View {
+    background {
+      if highlight == id {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        shape.fill(Color.accentColor.opacity(0.12))
+          .overlay(shape.strokeBorder(Color.accentColor.opacity(0.5)))
+      }
+    }.accessibilityAddTraits(highlight == id ? .isSelected : []).id(id)
+  }
 }
 private struct SessionIndicator: View {
   @ObservedObject var chat: Chat
@@ -80,6 +89,7 @@ private struct RowHitArea: NSViewRepresentable {
 private struct RecentRow: View, Equatable {
   let item: RecentEntry
   let query: String
+  let isSearchResult: Bool
   let chat: Chat?
   let selected: Bool
   let pinned: Bool
@@ -90,7 +100,7 @@ private struct RecentRow: View, Equatable {
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.query == rhs.query && lhs.item == rhs.item && lhs.chat === rhs.chat && lhs.selected == rhs.selected
-      && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread
+      && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.isSearchResult == rhs.isSearchResult
   }
   var engine: Engine { chat?.engine ?? .codex }
   var canManage: Bool { !item.id.isEmpty }
@@ -99,13 +109,20 @@ private struct RecentRow: View, Equatable {
     sessions.present(op, engine, item.session)
   }
   func select() {
+    guard query == store.query else { return }
     (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     store.choose(item, tab: chat)
+    if isSearchResult {
+      store.endSearch()
+      model.focusComposer()
+    }
   }
   var body: some View {
     HStack(spacing: 2) {
       if query.isEmpty {
-        Text(verbatim: item.title).font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
+        Text(verbatim: item.id.isEmpty && !item.cwd.isEmpty && item.cwd != NSHomeDirectory()
+          ? item.title + " · " + URL(fileURLWithPath: item.cwd).lastPathComponent : item.title)
+          .font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
           .frame(maxWidth: .infinity, alignment: .leading)
       } else {
         VStack(alignment: .leading, spacing: 3) {
@@ -155,7 +172,10 @@ private struct RecentRow: View, Equatable {
       .contentShape(Rectangle())
       .overlay {
         RowHitArea(buttons: hover && canManage ? (engine == .codex ? 2 : 1) : 0) { n in
-          if n == 2 && canManage { action(.rename) } else { select() }
+          // Closing a search can put another row beneath the second click.
+          if n == 2 {
+            if canManage, model.chat?.engine == engine, model.chat?.sessionID == item.id { action(.rename) }
+          } else { select() }
         }
       }
       .accessibilityElement(children: .combine)
@@ -179,7 +199,20 @@ private struct RecentRow: View, Equatable {
         if engine == .codex && canManage {
           Button(pinned ? "取消置顶" : "置顶", systemImage: "pin") { store.toggle(item.id) }
         }
-        SessionActions(sessions: sessions, engine: engine, row: item.session)
+        if item.cwd.hasPrefix("/") {
+          Button("在此目录新建对话", systemImage: "folder.badge.plus") {
+            model.beginConversation(in: item.cwd, store: store)
+          }
+          Button("在访达中显示目录", systemImage: "folder") {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.cwd, isDirectory: true)])
+          }
+          Button("复制目录路径", systemImage: "doc.on.doc") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(item.cwd, forType: .string)
+          }
+          Divider()
+        }
+        if canManage { SessionActions(sessions: sessions, engine: engine, row: item.session) }
         if canManage {
           Button("复制会话 ID", systemImage: "doc.on.doc") {
             NSPasteboard.general.clearContents()
@@ -214,6 +247,72 @@ private struct SidebarToggle: View {
   }
 }
 
+// Handle commands only in this field's editor. AppKit's input method gets
+// first use of ↑, ↓, Return and Escape while choosing a candidate.
+private struct SessionSearchField: NSViewRepresentable {
+  let prompt: String
+  @Binding var text: String
+  @Binding var focused: Bool
+  let move: (Int) -> Void
+  let submit: () -> Void
+  let cancel: () -> Void
+
+  @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
+    var parent: SessionSearchField
+    init(_ parent: SessionSearchField) { self.parent = parent }
+    func controlTextDidBeginEditing(_ notification: Notification) {
+      if !parent.focused { parent.focused = true }
+    }
+    func controlTextDidEndEditing(_ notification: Notification) {
+      if parent.focused { parent.focused = false }
+    }
+    func controlTextDidChange(_ notification: Notification) {
+      guard let field = notification.object as? NSTextField else { return }
+      parent.text = field.stringValue
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+      guard !textView.hasMarkedText() else { return false }
+      switch command {
+      case #selector(NSResponder.moveUp(_:)): parent.move(-1)
+      case #selector(NSResponder.moveDown(_:)): parent.move(1)
+      case #selector(NSResponder.insertNewline(_:)): parent.submit()
+      case #selector(NSResponder.cancelOperation(_:)): parent.cancel()
+      default: return false
+      }
+      return true
+    }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+  func makeNSView(context: Context) -> NSTextField {
+    let field = NSTextField(string: "")
+    field.delegate = context.coordinator
+    field.isBezeled = false
+    field.isBordered = false
+    field.drawsBackground = false
+    field.focusRingType = .none
+    field.usesSingleLineMode = true
+    field.font = .systemFont(ofSize: 14)
+    field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    field.setAccessibilityLabel("搜索会话")
+    return field
+  }
+  func updateNSView(_ field: NSTextField, context: Context) {
+    context.coordinator.parent = self
+    if field.placeholderString != prompt { field.placeholderString = prompt }
+    if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+      field.stringValue = text
+    }
+    if focused, field.currentEditor() == nil {
+      DispatchQueue.main.async { [weak field] in
+        guard let field, focused, !field.isHiddenOrHasHiddenAncestor, field.currentEditor() == nil else { return }
+        field.window?.makeFirstResponder(field)
+      }
+    }
+  }
+}
+
 private struct Recents: View {
   let model: Model
   let sessions: Sessions
@@ -223,9 +322,11 @@ private struct Recents: View {
   let alerts: [UUID: String]
   @Binding var focus: Int
   let newChat: () -> Void
+  let chooseFolder: () -> Void
   let collapse: () -> Void
   let compact: Bool
-  @FocusState var searching: Bool
+  @State private var searching = false
+  @State private var choice: HistorySearch.Row?
   @State private var showSearch = false
   @State private var filter = "全部"
   @StateObject private var history = HistoryLookup()
@@ -263,7 +364,8 @@ private struct Recents: View {
       }
     }
   }
-  @ViewBuilder private func searchPage(_ archived: Bool, _ query: HistorySearch.Query) -> some View {
+  @ViewBuilder private func searchPage(_ archived: Bool, _ query: HistorySearch.Query,
+    highlight: HistorySearch.Row?) -> some View {
     if let page = history.pages[archived] {
       let number = history.number(archived)
       if !page.hits.isEmpty || number > 1 || !page.next.isEmpty {
@@ -279,6 +381,7 @@ private struct Recents: View {
             .padding(.horizontal, 9).padding(.vertical, 6).contentShape(Rectangle())
           }.buttonStyle(.plain).disabled(store.archivingID == hit.id)
             .help(archived ? "恢复并打开会话" : "打开会话")
+            .searchRow(.history(hit.id, archived: archived), highlight: highlight)
         }
         if number > 1 || !page.next.isEmpty {
           HStack {
@@ -290,10 +393,11 @@ private struct Recents: View {
       }
     }
   }
-  @ViewBuilder private func historyContent(_ query: HistorySearch.Query, noLocal: Bool) -> some View {
+  @ViewBuilder private func historyContent(_ query: HistorySearch.Query, noLocal: Bool,
+    highlight: HistorySearch.Row?) -> some View {
     if history.query == query {
-      searchPage(false, query)
-      if query.includeArchived { searchPage(true, query) }
+      searchPage(false, query, highlight: highlight)
+      if query.includeArchived { searchPage(true, query, highlight: highlight) }
       if history.busy {
         ProgressView("正在搜索历史会话…").controlSize(.small).padding()
       } else if history.failure {
@@ -306,17 +410,36 @@ private struct Recents: View {
       }
     }
   }
+  private func submit(_ target: HistorySearch.Row?) {
+    switch target {
+    case .local(let id):
+      guard let c = tabs.first(where: { $0.id == id }) else { return }
+      store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+    case .recent(let id):
+      guard let r = store.rows.first(where: { $0.id == id }), id != store.archivingID else { return }
+      store.choose(r)
+    case .history(let id, let archived):
+      guard id != store.archivingID, let hit = history.pages[archived]?.hits.first(where: { $0.id == id })
+      else { return }
+      open(hit)
+      return
+    case nil: return // Keep editing if there are no results yet.
+    }
+    closeSearch()
+  }
   func beginSearch() {
     (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
     focus = 0
+    choice = nil
     showSearch = true
     searching = true
   }
-  func closeSearch() {
+  func closeSearch(restoreFocus: Bool = true) {
+    choice = nil
     store.query = ""
     searching = false
     showSearch = false
-    guard let chat = model.chat else { return }
+    guard restoreFocus, let chat = model.chat else { return }
     // The field editor relinquishes first responder when SwiftUI removes
     // the field. Restore the composer after that update has finished.
     DispatchQueue.main.async {
@@ -338,13 +461,21 @@ private struct Recents: View {
       .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.top, 13)
       .padding(.bottom, 4).accessibilityAddTraits(.isHeader)
   }
-  func row(_ entry: RecentEntry, _ c: Chat?) -> some View {
+  private func sessionList<Content: View>(highlight: HistorySearch.Row?,
+    @ViewBuilder content: @escaping () -> Content) -> some View {
+    ScrollViewReader { proxy in
+      ScrollView { content() }.scrollIndicators(.hidden)
+        .onChange(of: highlight) { _, next in if let next { proxy.scrollTo(next) } }
+    }
+  }
+  func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?) -> some View {
     RecentRow(
-      item: entry, query: store.query, chat: c, selected: selected != nil && c?.id == selected,
+      item: entry, query: store.query, isSearchResult: showSearch, chat: c,
+      selected: highlight == nil && selected != nil && c?.id == selected,
       pinned: store.pins.contains(entry.id),
       unread: store.unread.contains(entry.id) || c.map { alerts[$0.id] != nil } == true,
       store: store, sessions: sessions, model: model
-    ).equatable()
+    ).equatable().searchRow(id, highlight: highlight)
   }
   var body: some View {
     let index = Dictionary(store.rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -375,32 +506,24 @@ private struct Recents: View {
         && (filter == "全部" || (filter == "运行中" ? c.running : alerts[c.id] != nil))
         && matches(c.title, c.cwd)
     }
+    let resultQuery = store.query
+    let results = showSearch ? HistorySearch.Navigation(
+      local: local.map(\.id), recent: pinned.map(\.id) + recents.map(\.id),
+      pages: request != nil && history.query == request ? history.pages : [:],
+      archiving: store.archivingID) : nil
+    let highlight = searching ? results?.target(choice) : nil
     return VStack(spacing: 5) {
       HStack(spacing: 4) {
         if showSearch {
           Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-          TextField(fullText && filter == "全部" ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径", text: $store.query).textFieldStyle(.plain)
-            .accessibilityLabel("搜索会话")
-            .help("回车打开第一项，Esc 关闭搜索")
-            .focused($searching).onAppear { searching = true }
-            .onExitCommand { closeSearch() }
-            .onSubmit {
-              if let c = local.first {
-                store.choose(
-                  RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
-              } else if let r = pinned.first ?? recents.first {
-                store.choose(r)
-              } else if let request, history.query == request, let hit = history.pages[false]?.hits.first {
-                open(hit)
-                return
-              } else {
-                // AppKit may end editing after the submit handler returns.
-                DispatchQueue.main.async { if showSearch { searching = true } }
-                return
-              }
-              closeSearch()
-            }
-          Button(action: closeSearch) {
+          SessionSearchField(
+            prompt: fullText && filter == "全部" ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径",
+            text: $store.query, focused: $searching,
+            move: { if store.query == resultQuery { choice = results?.target(choice, step: $0) } },
+            submit: { if store.query == resultQuery { submit(results?.target(choice)) } },
+            cancel: { closeSearch() }
+          ).frame(maxWidth: .infinity).help("用 ↑ ↓ 选择会话，回车打开，Esc 关闭搜索")
+          Button { closeSearch() } label: {
             Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28).contentShape(Rectangle())
           }.help("关闭搜索  Esc").accessibilityLabel("关闭搜索")
         } else {
@@ -428,33 +551,39 @@ private struct Recents: View {
         }
         SidebarToggle(hidden: false, action: collapse)
       }.buttonStyle(.plain).font(.system(size: 14)).padding(.horizontal, 9).frame(height: 32)
-      Button(action: newChat) {
-        HStack(spacing: 10) {
-          Image(systemName: "square.and.pencil").frame(width: 17)
-          Text("新对话")
-          Spacer()
-          Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 9).frame(height: 32).contentShape(Rectangle())
-      }.buttonStyle(.plain).help("新对话  ⌘N").font(.system(size: 15, weight: .regular))
-      ScrollView {
+      HStack(spacing: 4) {
+        Button(action: newChat) {
+          HStack(spacing: 10) {
+            Image(systemName: "square.and.pencil").frame(width: 17)
+            Text("新对话")
+            Spacer()
+            Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+          }.padding(.leading, 9).frame(height: 32).contentShape(Rectangle())
+        }.help("在主目录新建对话  ⌘N")
+        Button(action: chooseFolder) {
+          Image(systemName: "folder.badge.plus").foregroundStyle(.secondary)
+            .frame(width: 32, height: 32).contentShape(Rectangle())
+        }.help("选择文件夹新建对话  ⇧⌘N").accessibilityLabel("选择文件夹新建对话")
+      }.buttonStyle(.plain).font(.system(size: 15, weight: .regular))
+      sessionList(highlight: highlight) {
         LazyVStack(spacing: 1) {
           if !local.isEmpty {
             label("工作中")
             ForEach(local) { c in
-              row(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), c)
+              row(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), c,
+                id: .local(c.id), highlight: highlight)
             }
           }
           if !pinned.isEmpty {
             label("置顶")
-            ForEach(pinned) { r in row(r, opened[r.id]) }
+            ForEach(pinned) { r in row(r, opened[r.id], id: .recent(r.id), highlight: highlight) }
           }
           if store.query.isEmpty {
             label(filter == "全部" ? "最近活跃" : filter)
           } else if !recents.isEmpty {
             label("匹配的最近会话 · \(recents.count)")
           }
-          ForEach(recents) { r in row(r, opened[r.id]) }
+          ForEach(recents) { r in row(r, opened[r.id], id: .recent(r.id), highlight: highlight) }
           if let request {
             // thread/search only covers message text. Keep metadata pages
             // accessible for renamed sessions and older project paths.
@@ -462,7 +591,8 @@ private struct Recents: View {
               Button("加载更多标题和路径") { store.refresh(more: true) }
                 .buttonStyle(.link).disabled(store.loading).padding(8)
             }
-            historyContent(request, noLocal: recents.isEmpty && pinned.isEmpty && local.isEmpty)
+            historyContent(request, noLocal: recents.isEmpty && pinned.isEmpty && local.isEmpty,
+              highlight: highlight)
           } else if recents.isEmpty && pinned.isEmpty && local.isEmpty {
             if store.loading {
               ProgressView().controlSize(.small).accessibilityLabel("正在加载会话").padding()
@@ -492,7 +622,7 @@ private struct Recents: View {
               .padding(8)
           }
         }
-      }.scrollIndicators(.hidden)
+      }
       if let failure = store.failure ?? model.errors[.codex] {
         Button {
           model.errors[.codex] = nil
@@ -530,6 +660,10 @@ private struct Recents: View {
         }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
+      .onChange(of: store.query) { _, _ in choice = nil }
+      .onReceive(store.cancelSearch) { _ in
+        if showSearch { closeSearch(restoreFocus: false) }
+      }
       .onChange(of: request, initial: true) { _, next in
         archivedHit = nil
         history.start(next)
@@ -548,6 +682,41 @@ private struct Recents: View {
       .onAppear { if focus > 0 || !store.query.isEmpty { beginSearch() } }
   }
 }
+private extension RecentStore {
+  func endSearch() {
+    cancelSearch.send()
+    // Collapsing the sidebar unmounts the field while retaining its query.
+    if !query.isEmpty { query = "" }
+  }
+}
+
+private extension Model {
+  func beginConversation(in path: String, store: RecentStore) {
+    var directory: ObjCBool = false
+    guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+      directory.boolValue else {
+      let alert = NSAlert()
+      alert.messageText = "无法打开工作目录"
+      alert.informativeText = path
+      alert.runModal()
+      return
+    }
+    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
+    store.endSearch()
+    newChat(in: path)
+    focusComposer()
+  }
+
+  func focusComposer() {
+    guard let chat, let window = NSApp.keyWindow else { return }
+    DispatchQueue.main.async {
+      guard self.chat === chat, window.isKeyWindow, window.attachedSheet == nil,
+        let root = window.contentView else { return }
+      _ = MessageView.focus(chat, in: root)
+    }
+  }
+}
+
 struct Desk: View {
   @ObservedObject var model: Model
   @StateObject private var sessions = Sessions()
@@ -580,8 +749,25 @@ struct Desk: View {
     store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
   }
   func newChat() {
-    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
-    model.newHomeChat()
+    model.beginConversation(in: NSHomeDirectory(), store: store)
+  }
+  func chooseFolder() {
+    let panel = NSOpenPanel()
+    panel.title = "选择新对话的工作目录"
+    panel.prompt = "新建对话"
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.canCreateDirectories = true
+    if let cwd = model.chat?.cwd, cwd.hasPrefix("/") {
+      panel.directoryURL = URL(fileURLWithPath: cwd, isDirectory: true)
+    }
+    if panel.runModal() == .OK, let url = panel.url {
+      model.beginConversation(in: url.path, store: store)
+    }
+  }
+  func searchConversations() {
+    visibility = 1
+    search += 1
   }
   private func welcome(hidden: Bool) -> some View {
     let latest = store.rows.first { $0.id != store.archivingID && !$0.id.isEmpty }
@@ -646,7 +832,7 @@ struct Desk: View {
         if !hidden {
           Recents(
             model: model, sessions: sessions, store: store, selected: model.chat?.id,
-            tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat,
+            tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat, chooseFolder: chooseFolder,
             collapse: { visibility = -1 }, compact: side < 254
           )
           .frame(width: side - 20)
@@ -725,7 +911,7 @@ struct Desk: View {
                   var remaining = 5
                   while remaining > 0 {
                     try await Task.sleep(for: .seconds(1))
-                    if NSApp.isActive && NSApp.keyWindow != nil { remaining -= 1 }
+                    if store.workspaceIsFront { remaining -= 1 }
                   }
                   store.notices.removeAll { $0.id == note.id }
                 } catch {}
@@ -764,10 +950,7 @@ struct Desk: View {
             Button("下一会话") { navigate(true) }.keyboardShortcut("]", modifiers: .command)
               .disabled(next.isEmpty)
             Button("新对话") { newChat() }.keyboardShortcut("n")
-            Button("搜索会话") {
-              visibility = 1
-              search += 1
-            }.keyboardShortcut("k")
+            Button("搜索会话", action: searchConversations).keyboardShortcut("k")
             Button("刷新") { store.refresh() }.keyboardShortcut("r")
           }.frame(width: 0, height: 0).opacity(0).allowsHitTesting(false).accessibilityHidden(true)
       }
@@ -782,6 +965,18 @@ struct Desk: View {
             && !CommandLine.arguments.contains("--check"))
       }
       .onDisappear { store.stop() }
+      #if !LEGACY_WORKSPACE
+        .onReceive(model.commands) { command in
+          switch command {
+          case .newChat: newChat()
+          case .chooseFolder: chooseFolder()
+          case .search: searchConversations()
+          case .focusComposer:
+            store.endSearch()
+            model.focusComposer()
+          }
+        }
+      #endif
       .onChange(of: model.chat?.id) { old, current in
         defer { navigating = nil }
         guard let current, current != navigating else { return }

@@ -10,6 +10,18 @@ import SwiftUI
   private let sampler = SessionSampler()
   private var closing = false
   private var installing = false
+  @objc private func showWorkspace(_ sender: Any?) {
+    guard !closing, !installing, let window else { return }
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    window.makeKeyAndOrderFront(nil)
+    readVisibleChat()
+  }
+  @objc private func performCommand(_ item: NSMenuItem) {
+    guard let command = item.representedObject as? Model.Command,
+      !closing, !installing, window?.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+    showWorkspace(nil)
+    model.commands.send(command)
+  }
   @objc private func preferencesAction(_ sender: Any?) { show(.general) }
   @objc private func updateAction(_ sender: Any?) {
     show(.updates)
@@ -30,7 +42,7 @@ import SwiftUI
       updates: updates, sampler: sampler, model: model) { [weak self] in
         guard let self else { return }
         self.preferences?.orderOut(nil)
-        self.window.makeKeyAndOrderFront(nil)
+        self.showWorkspace(nil)
         self.sampler.start(self.window) { [weak self] in
           guard let self, NSApp.isActive else { return }
           self.show(.display)
@@ -43,6 +55,52 @@ import SwiftUI
     TandemAppearance.apply(UserDefaults.standard.string(forKey: "Tandem.appearance") ?? "system")
     NotificationCenter.default.addObserver(self, selector: #selector(preferencesAction(_:)),
       name: Notification.Name("Tandem.openSettings"), object: nil)
+    installMenu()
+    window = TandemWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.titlebarSeparatorStyle = .none
+    window.title = "Tandem"
+    window.contentMinSize = NSSize(width: 760, height: 480)
+    window.isReleasedWhenClosed = false
+    model.workspaceWindow = window
+    #if LIVE
+      Live.shared.start(window, model)
+    #else
+      window.contentView = NSHostingView(rootView: Desk(model: model))
+    #endif
+    window.delegate = self
+    let frameName = "Tandem.Workspace"
+    if !window.setFrameUsingName(frameName) { window.center() }
+    window.setFrameAutosaveName(frameName)
+    showWorkspace(nil)
+    #if LIVE
+      if !Live.shared.checking { model.start() }
+    #else
+      model.start()
+    #endif
+    if model.workspaceFile.needsBackup {
+      let warning = NSAlert()
+      warning.messageText = "未能载入上次的工作区"
+      warning.informativeText = "原文件仍在。保存新会话前，Tandem 会先在同一目录保留一份 workspace.recovery 备份。"
+      warning.addButton(withTitle: "继续")
+      warning.addButton(withTitle: "在访达中显示")
+      if warning.runModal() == .alertSecondButtonReturn {
+        NSWorkspace.shared.activateFileViewerSelecting([model.storage])
+      }
+    }
+    updates.automatic()
+    let timer = Timer(timeInterval: 3600, target: self, selector: #selector(checkIfDue), userInfo: nil, repeats: true)
+    timer.tolerance = 300
+    RunLoop.main.add(timer, forMode: .default)
+    #if DEBUG
+      if let dir = ProcessInfo.processInfo.environment["TANDEM_CHECK"] { Task { await check(dir) } }
+    #endif
+  }
+  func installMenu() {
     let menu = NSMenu()
     let appItem = NSMenuItem()
     let sub = NSMenu()
@@ -56,6 +114,21 @@ import SwiftUI
       withTitle: "退出 Tandem", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = sub
     menu.addItem(appItem)
+    let conversations = NSMenu(title: "会话")
+    func add(_ command: Model.Command, _ title: String, _ key: String, shift: Bool = false) {
+      let item = conversations.addItem(withTitle: title, action: #selector(performCommand(_:)), keyEquivalent: key)
+      item.keyEquivalentModifierMask = shift ? [.command, .shift] : .command
+      item.target = self
+      item.representedObject = command
+    }
+    add(.newChat, "新对话", "n")
+    add(.chooseFolder, "选择文件夹新建对话…", "n", shift: true)
+    conversations.addItem(.separator())
+    add(.search, "搜索会话…", "k")
+    add(.focusComposer, "聚焦消息输入框", "l")
+    let conversationItem = NSMenuItem(title: conversations.title, action: nil, keyEquivalent: "")
+    conversationItem.submenu = conversations
+    menu.addItem(conversationItem)
     let edit = NSMenuItem()
     let editing = NSMenu(title: "编辑")
     editing.addItem(withTitle: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
@@ -68,6 +141,8 @@ import SwiftUI
     edit.submenu = editing
     menu.addItem(edit)
     let windows = NSMenu(title: "窗口")
+    windows.addItem(withTitle: "显示主窗口", action: #selector(showWorkspace(_:)), keyEquivalent: "0").target = self
+    windows.addItem(.separator())
     windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
     windows.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
     windows.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -76,47 +151,16 @@ import SwiftUI
     menu.addItem(windowItem)
     NSApp.mainMenu = menu
     NSApp.windowsMenu = windows
-    window = TandemWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-      backing: .buffered, defer: false)
-    window.titlebarAppearsTransparent = true
-    window.titleVisibility = .hidden
-    window.titlebarSeparatorStyle = .none
-    window.title = "Tandem"
-    window.contentMinSize = NSSize(width: 760, height: 480)
-    #if LIVE
-      Live.shared.start(window, model)
-    #else
-      window.contentView = NSHostingView(rootView: Desk(model: model))
-    #endif
-    window.delegate = self
-    window.center()
-    window.makeKeyAndOrderFront(nil)
-    #if LIVE
-      if !Live.shared.checking { model.start() }
-    #else
-      model.start()
-    #endif
-    updates.automatic()
-    let timer = Timer(timeInterval: 3600, target: self, selector: #selector(checkIfDue), userInfo: nil, repeats: true)
-    timer.tolerance = 300
-    RunLoop.main.add(timer, forMode: .default)
-    #if DEBUG
-      if let dir = ProcessInfo.processInfo.environment["TANDEM_CHECK"] { Task { await check(dir) } }
-    #endif
   }
-  private func mayClose(running: Bool) -> Bool {
-    if running {
-      let alert = NSAlert()
-      alert.messageText = "还有任务执行中，退出会断开连接。"
-      alert.addButton(withTitle: "取消")
-      alert.addButton(withTitle: "退出")
-      guard alert.runModal() == .alertSecondButtonReturn else { return false }
+  private func saveWorkspace(quitting: Bool) -> Bool {
+    // MessageView lives in a separate library in a hot-reload build.
+    if let editor = window?.firstResponder as? NSTextView, !editor.isFieldEditor, editor.hasMarkedText() {
+      editor.unmarkText()
+      editor.didChangeText()
     }
     guard model.save() else {
       let a = NSAlert()
-      a.messageText = "草稿保存失败，已取消退出"
+      a.messageText = quitting ? "草稿保存失败，已取消退出" : "草稿保存失败，已取消关闭窗口"
       a.runModal()
       return false
     }
@@ -131,21 +175,46 @@ import SwiftUI
   }
   func applicationDidBecomeActive(_ notification: Notification) {
     updates.automatic()
-    if let c = model.chat {
+    readVisibleChat()
+  }
+  func windowDidBecomeKey(_ notification: Notification) {
+    readVisibleChat()
+  }
+  private func readVisibleChat() {
+    if model.workspaceIsFront, let c = model.chat {
       model.clearAlert(c)
       c.reconcile()
     }
   }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    guard !closing, !installing else { return false }
+    if !flag || window?.isVisible != true || window?.isMiniaturized == true {
+      showWorkspace(nil)
+      return false
+    }
+    return true
+  }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if closing { return true }
-    if !installing { NSApp.terminate(nil) }
+    guard sender === window, !closing else { return true }
+    guard !installing, sender.attachedSheet == nil, saveWorkspace(quitting: false) else { return false }
+    sampler.stop()
+    // Keep the shelf, selections and active RPCs alive for Dock reopen.
+    sender.orderOut(nil)
     return false
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     if closing { return .terminateNow }
     if installing { return .terminateLater }
     let running = model.tabs.contains(where: { $0.running })
-    guard mayClose(running: running) else { return .terminateCancel }
+    if running {
+      let alert = NSAlert()
+      alert.messageText = "还有任务执行中，退出会断开连接。"
+      alert.informativeText = "只想收起主窗口时，可以按 ⌘W 保留后台任务。"
+      alert.addButton(withTitle: "取消")
+      alert.addButton(withTitle: "退出")
+      guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+    }
+    guard saveWorkspace(quitting: true) else { return .terminateCancel }
     guard !running, updates.shouldInstall else {
       closeWorkspace()
       return .terminateNow
@@ -165,7 +234,7 @@ import SwiftUI
     }
     return .terminateLater
   }
-  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   #if DEBUG
     func check(_ dir: String) async {
       let view = window.contentView!
@@ -278,6 +347,7 @@ import SwiftUI
     }
   #endif
 }
+#if !WINDOW_TEST
 @main struct Main {
   @MainActor static func main() {
     signal(SIGPIPE, SIG_IGN)
@@ -288,3 +358,4 @@ import SwiftUI
     withExtendedLifetime(delegate) { app.run() }
   }
 }
+#endif

@@ -19,7 +19,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
 <key>CFBundleShortVersionString</key><string>0.16.0</string>
-<key>CFBundleVersion</key><string>20</string>
+<key>CFBundleVersion</key><string>21</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST
@@ -32,7 +32,7 @@ swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name 
   -emit-module-path "$run/TandemCore.swiftmodule" ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
   Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift \
   ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$run/libTandemCore.dylib"
-touch "$run/bookmarks" "$run/scoped-search" "$run/fence-boundary" "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend" "$run/transcript" "$run/command-output" "$run/source-text"
+touch "$run/workspace-commands" "$run/bookmarks" "$run/scoped-search" "$run/fence-boundary" "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend" "$run/transcript" "$run/command-output" "$run/source-text"
 touch "$run/reply-batches" "$run/tool-replies" "$run/reply-revisions"
 touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/active-page" "$run/tool-page" "$run/tail-page"
 bash Dev/ui.sh "$run" 1

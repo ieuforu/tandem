@@ -9,15 +9,20 @@ import SwiftUI
 
 extension Model {
   func newHomeChat() {
-    let home = NSHomeDirectory()
+    newChat(in: NSHomeDirectory())
+  }
+
+  func newChat(in directory: String) {
+    guard directory.hasPrefix("/") else { return }
     if let blank = tabs.first(where: {
-      $0.codex && $0.cwd == home && $0.sessionID.isEmpty && !$0.running
-        && $0.lines.isEmpty && $0.draft.isEmpty && $0.photos.isEmpty && $0.ready
+      $0.codex && $0.cwd == directory && $0.sessionID.isEmpty && !$0.running && !$0.ended
+        && $0.lines.isEmpty && $0.draft.isEmpty && $0.photos.isEmpty
+        && ($0.ready || ($0.opened && $0.link == .normal && $0.error.isEmpty))
     }) {
       focus(blank)
       return
     }
-    let blank = Chat(.codex, nil, home)
+    let blank = Chat(.codex, nil, directory)
     register(blank)
     focus(blank)
   }
@@ -339,7 +344,7 @@ struct RecentCache: Codable, Equatable {
 
   func post(_ note: RecentStore.Notice) {
     guard (UserDefaults.standard.object(forKey: "Tandem.systemNotifications") as? Bool ?? true),
-      let center, let request = Self.request(note, foreground: NSApp.isActive && NSApp.keyWindow != nil)
+      let center, let request = Self.request(note, foreground: owner?.workspaceIsFront == true)
     else { return }
     Task {
       let settings = await center.notificationSettings()
@@ -347,6 +352,14 @@ struct RecentCache: Codable, Equatable {
       do { try await center.add(request) }
       catch { owner?.notificationError = error.localizedDescription }
     }
+  }
+
+  // The app can still be active with only Settings open. macOS would
+  // otherwise suppress the notification even though the chat is hidden.
+  nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+    let visible = await MainActor.run { self.owner?.workspaceIsFront ?? true }
+    return visible ? [] : [.banner, .list, .sound]
   }
 
   nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -358,12 +371,12 @@ struct RecentCache: Codable, Equatable {
   }
 
   func open(_ id: UUID) {
+    owner?.openNotice(id)
     NSApp.activate(ignoringOtherApps: true)
-    if let window = NSApp.windows.first(where: { $0.title == "Tandem" && $0.canBecomeMain }) {
+    if let window = owner?.workspaceWindow {
       if window.isMiniaturized { window.deminiaturize(nil) }
       window.makeKeyAndOrderFront(nil)
     }
-    owner?.openNotice(id)
   }
 }
 
@@ -599,10 +612,19 @@ struct RecentCache: Codable, Equatable {
   @Published var alertsAllowed = false
   @Published var notificationError: String?
 
+  #if LEGACY_WORKSPACE
+    var workspaceWindow: NSWindow? { NSApp.windows.first { $0.title == "Tandem" && $0.canBecomeMain } }
+    var workspaceIsFront: Bool { NSApp.isActive && workspaceWindow?.isKeyWindow == true }
+  #else
+    var workspaceWindow: NSWindow? { model?.workspaceWindow }
+    var workspaceIsFront: Bool { model?.workspaceIsFront == true }
+  #endif
+
   func openNotice(_ id: UUID) {
     guard let model, let c = model.tabs.first(where: { $0.id == id }) else { return }
     notices.removeAll { $0.chatID == id }
     if model.chat !== c {
+      (workspaceWindow?.firstResponder as? MessageView)?.finishComposition()
       choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
     }
   }
@@ -613,6 +635,7 @@ struct RecentCache: Codable, Equatable {
   @Published var failure: String?
   @Published var unread = Set<String>()
   @Published var query = ""
+  let cancelSearch = PassthroughSubject<Void, Never>()
   private weak var model: Model?
   private var rpc: RPC?
   private var lastSync = Date.distantPast

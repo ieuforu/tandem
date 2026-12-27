@@ -5,9 +5,9 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 export CODEX_HOME="$d/fixture"
 mkdir -p "$CODEX_HOME" "$d/shots"
-swiftc -whole-module-optimization -swift-version 6 \
+swiftc -D WINDOW_TEST -whole-module-optimization -swift-version 6 \
   Sources/{DisplaySampling,Settings,Updates,Features,Chat,Bridge,RPC,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
-  Tests/PreviewTest.swift -o "$d/test"
+  Sources/Tandem.swift Tests/{PreviewTest,WindowTest}.swift -o "$d/test"
 status=0
 "$d/test" "$d/shots" -Tandem.showCodeNumbers YES \
   -Tandem.recents.visibility 0 -Tandem.recents.width 290 || status=$?

@@ -1,9 +1,85 @@
+import Foundation
+
+// A rejected send or supplement prepends its original text to the draft.
+// Preserve that prefix across edits only if the remaining source bytes
+// still match what the editor last published.
+enum DraftRecovery {
+  static func prompt(in draft: String, before text: String) -> String? {
+    guard draft.utf8.count > text.utf8.count else { return nil }
+    if text.isEmpty { return draft }
+    let suffix = "\n" + text
+    guard draft.utf8.count > suffix.utf8.count,
+      draft.utf8.suffix(suffix.utf8.count).elementsEqual(suffix.utf8) else { return nil }
+    return String(decoding: draft.utf8.dropLast(suffix.utf8.count), as: UTF8.self)
+  }
+
+  static func merge(_ value: String, replacing previous: String, in draft: String) -> String? {
+    guard let recovered = prompt(in: draft, before: previous) else { return nil }
+    return value.isEmpty ? recovered : recovered + "\n" + value
+  }
+}
+
+#if canImport(AppKit) && !DRAFT_TEST
 import SwiftUI
 import UniformTypeIdentifiers
 
 #if LIVE
   @testable import TandemCore
 #endif
+// Finder can include a generic document icon alongside a file URL. Accept
+// a file batch only if *all* items are image files. Other drags keep the
+// standard NSTextView behavior, including moving text inside the editor.
+@MainActor enum ComposerImages {
+  case files([URL])
+  case clipboard(NSPasteboard)
+
+  static let fileOptions: [NSPasteboard.ReadingOptionKey: Any] = [
+    .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier],
+  ]
+  init?(from board: NSPasteboard) {
+    if board.types?.contains(.fileURL) == true {
+      guard let urls = board.readObjects(forClasses: [NSURL.self], options: Self.fileOptions) as? [URL],
+        !urls.isEmpty, urls.count == board.pasteboardItems?.count else { return nil }
+      self = .files(urls)
+    } else {
+      guard board.canReadObject(forClasses: [NSImage.self], options: [:]) else { return nil }
+      self = .clipboard(board)
+    }
+  }
+
+  // Stage the whole batch before publishing it. Release temporary TIFF
+  // representations between files, especially for Retina screenshots.
+  @discardableResult func add(to chat: Chat) -> Bool {
+    guard !chat.ended else { return false }
+    var pending: [Attachment] = []
+    func append(_ image: NSImage?) -> Bool {
+      guard let tiff = image?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
+        let png = bitmap.representation(using: .png, properties: [:]) else { return false }
+      pending.append(Attachment(data: png))
+      return true
+    }
+    switch self {
+    case .files(let urls):
+      for url in urls {
+        guard autoreleasepool(invoking: { append(NSImage(contentsOf: url)) }) else {
+          chat.error = "无法读取「\(url.lastPathComponent)」，本次未添加图片。"
+          return false
+        }
+      }
+    case .clipboard(let board):
+      guard let images = board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage],
+        !images.isEmpty, images.count == board.pasteboardItems?.count,
+        images.allSatisfy({ image in autoreleasepool { append(image) } }) else {
+        chat.error = "无法读取剪贴板中的图片，本次未添加图片。"
+        return false
+      }
+    }
+    guard !pending.isEmpty else { return false }
+    chat.photos.append(contentsOf: pending)
+    return true
+  }
+}
+
 final class MessageView: NSTextView {
   weak var chat: Chat?
   var send: (() -> Void)?
@@ -22,19 +98,40 @@ final class MessageView: NSTextView {
   @objc private func historyChanged(_ note: Notification) {
     publishDraft()
   }
-  // Canonically equivalent source code can still have different bytes.
-  // Use the same comparison for typing, history and external replacements.
+  // While the IME owns the marked range we cannot replace the NSTextView.
+  private var lastText = ""
   private func publishDraft() {
     guard let chat else { return }
     let value = string
-    if !SourceText.identical(chat.draft, value) { chat.draft = value }
+    let merged = DraftRecovery.merge(value, replacing: lastText, in: chat.draft)
+    lastText = value
+    if let merged {
+      if !SourceText.identical(chat.draft, merged) { chat.draft = merged }
+      // Confirming a candidate can leave the model unchanged. Synchronize
+      // once AppKit finishes the edit even if SwiftUI has no work to do.
+      if !hasMarkedText() {
+        DispatchQueue.main.async { [weak self, weak chat] in
+          guard let self, let chat, self.chat === chat else { return }
+          self.syncDraft(chat.draft)
+        }
+      }
+    } else if !SourceText.identical(chat.draft, value) { chat.draft = value }
   }
   override var undoManager: UndoManager? { edits }
   func syncDraft(_ draft: String) {
-    guard !hasMarkedText(), !SourceText.identical(string, draft) else { return }
+    guard !hasMarkedText() else { return }
+    lastText = draft
+    let old = string
+    guard !SourceText.identical(old, draft) else { return }
+    let range = selectedRange()
     breakUndoCoalescing()
     string = draft
     edits.removeAllActions()
+    if range.location != NSNotFound, DraftRecovery.prompt(in: draft, before: old) != nil {
+      let shift = draft.utf16.count - old.utf16.count
+      setSelectedRange(NSRange(location: range.location + shift, length: range.length))
+      scrollRangeToVisible(selectedRange())
+    }
   }
   override func didChangeText() {
     super.didChangeText()
@@ -44,6 +141,7 @@ final class MessageView: NSTextView {
     guard hasMarkedText() else { return }
     unmarkText()
     didChangeText()
+    if let chat { syncDraft(chat.draft) }
   }
   // A deferred mount or page activation can run after the user starts
   // composing in another editor. Explicit search dismissal is separate.
@@ -61,29 +159,41 @@ final class MessageView: NSTextView {
     }
     return view.subviews.contains { focus(chat, in: $0) }
   }
+  // Command-Return goes through key equivalents before keyDown. Keep both
+  // paths inside the focused editor so no cached page can consume a send.
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if event.type == .keyDown, [36, 76].contains(event.keyCode),
+      event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command {
+      guard window?.firstResponder === self, !isHiddenOrHasHiddenAncestor,
+        window?.attachedSheet == nil, !hasMarkedText() else { return false }
+      keyDown(with: event)
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
   override func keyDown(with event: NSEvent) {
     if [36, 76].contains(event.keyCode), !hasMarkedText() {
       let requireCommand = UserDefaults.standard.bool(forKey: "Tandem.commandReturn")
-      if event.modifierFlags.contains(.shift)
+      if !event.modifierFlags.isDisjoint(with: [.shift, .option])
         || (requireCommand && !event.modifierFlags.contains(.command)) {
         insertNewline(nil)
       } else if !event.isARepeat {
         send?()
+        // Don't leave the submitted text in the editor for another
+        // keystroke while SwiftUI schedules its next update.
+        if let chat { syncDraft(chat.draft) }
       }
       return
     }
     super.keyDown(with: event)
   }
-  private var fileOptions: [NSPasteboard.ReadingOptionKey: Any] {
-    [.urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier]]
-  }
   override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
-    let board = NSPasteboard.general
-    if item.action == #selector(paste(_:)),
-      board.canReadObject(forClasses: [NSImage.self], options: [:])
-        || board.canReadObject(forClasses: [NSURL.self], options: fileOptions)
-    {
-      return true
+    if item.action == #selector(paste(_:)) {
+      let board = NSPasteboard.general
+      let image = board.types?.contains(.fileURL) == true
+        ? board.canReadObject(forClasses: [NSURL.self], options: ComposerImages.fileOptions)
+        : board.canReadObject(forClasses: [NSImage.self], options: [:])
+      if image { return true }
     }
     return super.validateUserInterfaceItem(item)
   }
@@ -91,34 +201,52 @@ final class MessageView: NSTextView {
     if !attach(.general) { super.paste(sender) }
   }
   func attach(_ board: NSPasteboard) -> Bool {
-    guard let chat else { return false }
-    let images: [NSImage]
-    if board.types?.contains(.fileURL) == true {
-      // Finder can put a generic document icon in the TIFF representation.
-      // Load the selected image files, never the icon that accompanies them.
-      guard let urls = board.readObjects(forClasses: [NSURL.self], options: fileOptions) as? [URL],
-        !urls.isEmpty else { return false }
-      images = urls.compactMap { NSImage(contentsOf: $0) }
-      guard images.count == urls.count else {
-        chat.error = "无法读取复制的图片文件"
-        return true
-      }
-    } else {
-      guard let pasted = board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage],
-        !pasted.isEmpty else { return false }
-      images = pasted
+    guard let chat, let images = ComposerImages(from: board) else { return false }
+    images.add(to: chat)
+    // Consume failed image pastes too. Never insert the fallback filename.
+    return true
+  }
+
+  override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+    super.acceptableDragTypes + [.fileURL, .png, .tiff]
+  }
+  override func updateDragTypeRegistration() {
+    super.updateDragTypeRegistration()
+    // AppKit unregisters all types for a plain text view. The composer
+    // intentionally keeps rich text off, with pictures in a separate strip.
+    if isEditable && !isRichText { registerForDraggedTypes(acceptableDragTypes) }
+  }
+  private var imageDrag: (chatID: UUID, batch: ComposerImages)?
+  private func imageOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard let chat, imageDrag?.chatID == chat.id, !chat.ended, !isHiddenOrHasHiddenAncestor
+    else { return [] }
+    return sender.draggingSourceOperationMask.intersection(.copy)
+  }
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard let chat, let images = ComposerImages(from: sender.draggingPasteboard) else {
+      imageDrag = nil
+      return super.draggingEntered(sender)
     }
-    var pending = chat.photos
-    for image in images {
-      guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
-        let png = bitmap.representation(using: .png, properties: [:])
-      else {
-        chat.error = "无法读取剪贴板图片"
-        return true
-      }
-      pending.append(Attachment(data: png))
-    }
-    chat.photos = pending
+    imageDrag = (chat.id, images)
+    return imageOperation(sender)
+  }
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard imageDrag != nil else { return super.draggingUpdated(sender) }
+    return imageOperation(sender)
+  }
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    if imageDrag != nil { imageDrag = nil }
+    else { super.draggingExited(sender) }
+  }
+  override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard imageDrag != nil else { return super.prepareForDragOperation(sender) }
+    return imageOperation(sender) == .copy
+  }
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard let images = imageDrag?.batch else { return super.performDragOperation(sender) }
+    defer { imageDrag = nil }
+    guard imageOperation(sender) == .copy, let chat, images.add(to: chat) else { return false }
+    if let window, Self.automaticFocusAllowed(in: window) { window.makeFirstResponder(self) }
     return true
   }
   private var outsideClick: Any?
@@ -150,6 +278,7 @@ final class MessageView: NSTextView {
 struct Composer: NSViewRepresentable {
   let chat: Chat
   let draft: String
+  let commandReturn: Bool
   let send: () -> Void
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize?
   {
@@ -168,8 +297,8 @@ struct Composer: NSViewRepresentable {
     scroll.autohidesScrollers = true
     let view = MessageView(frame: scroll.contentView.bounds)
     view.setAccessibilityLabel("消息输入框")
-    view.setAccessibilityHelp("按回车发送，按 Shift 和回车换行。")
     view.isRichText = false
+    view.updateDragTypeRegistration()
     view.allowsUndo = true
     view.drawsBackground = false
     view.font = .systemFont(ofSize: 15)
@@ -186,6 +315,9 @@ struct Composer: NSViewRepresentable {
     guard let view = scroll.documentView as? MessageView else { return }
     view.chat = chat
     view.send = send
+    let help = commandReturn ? "按 Command 和回车发送，按回车换行。"
+      : "按回车发送，按 Shift 或 Option 和回车换行。"
+    if view.accessibilityHelp() != help { view.setAccessibilityHelp(help) }
     view.syncDraft(draft)
   }
 }
@@ -211,3 +343,4 @@ final class HoverEditorScroll: NSScrollView {
     hasVerticalScroller = false
   }
 }
+#endif

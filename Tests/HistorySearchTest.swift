@@ -39,5 +39,29 @@ import Foundation
       precondition((try? HistorySearch.Page(result, query: "测试", archived: false, cursor: "")) == nil)
     }
     print("PASS account scoping, archive cursors, duplicate rows, bounded Unicode search snippets and malformed replies")
+
+    let local = UUID()
+    let active = try HistorySearch.Page(["data": [row]], query: query.text, archived: false, cursor: "")
+    let pages = [false: active, true: page]
+    let results = HistorySearch.Navigation(
+      local: [local], recent: ["pinned", "t1"], pages: pages, archiving: nil)
+    let order: [HistorySearch.Row] = [
+      .local(local), .recent("pinned"), .recent("t1"),
+      .history("t1", archived: false), .history("t1", archived: true),
+    ]
+    precondition(results.target(nil) == order.first && results.target(nil, step: -1) == order.first)
+    for (i, item) in order.enumerated() {
+      precondition(results.target(item) == item)
+      precondition(results.target(item, step: 1) == order[min(i + 1, order.count - 1)])
+      precondition(results.target(item, step: -1) == order[max(0, i - 1)])
+    }
+    let reordered = HistorySearch.Navigation(
+      local: [], recent: ["t1", "pinned"], pages: pages, archiving: nil)
+    precondition(reordered.target(.recent("pinned")) == .recent("pinned"))
+    precondition(reordered.target(.recent("pinned"), step: -1) == .recent("t1"))
+    precondition(reordered.target(.local(local)) == .recent("t1"))
+    let unavailable = HistorySearch.Navigation(local: [], recent: [], pages: pages, archiving: "t1")
+    precondition(unavailable.target(nil) == nil && unavailable.target(order.last, step: 1) == nil)
+    print("PASS keyboard search order, title and message targets, bounds, reordering and pending archives")
   }
 }

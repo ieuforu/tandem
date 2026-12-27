@@ -425,6 +425,9 @@ struct RichReply: View {
         }
       }
     }.lineSpacing(8).textSelection(.enabled)
+      .environment(\.openURL, OpenURLAction { [project] url in
+        ReplyLink.open(url, project: project) ? .handled : .discarded
+      })
   }
 }
 private struct SentPhotos: View {
@@ -653,32 +656,52 @@ struct OutgoingBubble: View {
   @State private var copied = false
   @Environment(\.accessibilityReduceMotion) private var reduce
 
-  private func focus(_ view: NSView?) -> Bool {
-    guard let view else { return false }
-    if let editor = view as? MessageView, editor.chat === chat {
-      editor.window?.makeFirstResponder(editor)
-      editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
-      editor.scrollRangeToVisible(editor.selectedRange())
-      return true
+  static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat, window: NSWindow? = nil) {
+    guard !chat.ended else { return }
+    func editor(in node: NSView?) -> MessageView? {
+      guard let node, !node.isHidden else { return nil }
+      if let view = node as? MessageView, view.chat === chat { return view }
+      for child in node.subviews { if let result = editor(in: child) { return result } }
+      return nil
     }
-    return view.subviews.contains { focus($0) }
-  }
-  static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat) {
-    let prefix = chat.draft.isEmpty ? "" : "\n\n"
-    let body =
-      quoted
-      ? source.text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n") + "\n\n"
-      : source.text
-    chat.draft += prefix + body
+    let input = editor(in: window?.contentView)
+    input?.finishComposition()
+    if !source.text.isEmpty {
+      let body = quoted
+        ? source.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+          .map { "> " + $0 }.joined(separator: "\n") + "\n\n"
+        : source.text
+      let breaks = chat.draft.reversed().prefix(2).prefix(while: \.isNewline).count
+      let addition = String(repeating: "\n", count: chat.draft.isEmpty ? 0 : 2 - breaks) + body
+      if let input, source.photos.isEmpty {
+        // A model replacement clears typing history. Append text in one
+        // native edit without replacing any selected text in the draft.
+        input.syncDraft(chat.draft)
+        input.breakUndoCoalescing()
+        input.insertText(addition, replacementRange: NSRange(location: input.string.utf16.count, length: 0))
+        input.breakUndoCoalescing()
+      } else {
+        // TextKit cannot undo an accompanying change to the photo strip.
+        chat.draft += addition
+        input?.syncDraft(chat.draft)
+      }
+    }
     if !source.photos.isEmpty {
       // Each occurrence owns its thumbnail and removal ID. Keep the bytes
       // and their order, including intentionally repeated images.
       chat.photos.append(contentsOf: source.photos.map { Attachment(data: $0.data) })
     }
+    DispatchQueue.main.async { [weak input, weak chat] in
+      guard let input, let chat, !chat.ended, input.chat === chat, !input.isHiddenOrHasHiddenAncestor,
+        let window = input.window, window.isKeyWindow, MessageView.automaticFocusAllowed(in: window),
+        window.makeFirstResponder(input) else { return }
+      let end = NSRange(location: input.string.utf16.count, length: 0)
+      input.setSelectedRange(end)
+      input.scrollRangeToVisible(end)
+    }
   }
   private func insert(_ source: Line, quoted: Bool) {
-    Self.insertInDraft(source, quoted: quoted, chat: chat)
-    DispatchQueue.main.async { _ = focus(NSApp.keyWindow?.contentView) }
+    Self.insertInDraft(source, quoted: quoted, chat: chat, window: NSApp.keyWindow)
   }
   private var current: Line {
     finalBlock ? row : chat.lines.last(where: { $0.id == row.id }) ?? row
@@ -789,20 +812,13 @@ struct Conversation: View {
   @ObservedObject var chat: Chat
   let collapsed: Bool
   let meter: Meter
+  @AppStorage("Tandem.commandReturn") private var commandReturn = false
   private func addImage() {
     let panel = NSOpenPanel()
     panel.allowedContentTypes = [.image]
     panel.allowsMultipleSelection = true
     guard panel.runModal() == .OK else { return }
-    for url in panel.urls {
-      guard let data = NSImage(contentsOf: url)?.tiffRepresentation,
-        let bytes = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
-      else {
-        chat.error = "无法读取所选图片"
-        continue
-      }
-      chat.photos.append(Attachment(data: bytes))
-    }
+    ComposerImages.files(panel.urls).add(to: chat)
   }
   @State var follow = true
   @State private var returnControl = ReturnControl()
@@ -875,7 +891,8 @@ struct Conversation: View {
         HStack(spacing: 5) {
           Image(systemName: branch.isEmpty ? "folder" : "arrow.triangle.branch")
             .font(.system(size: 10))
-          Text(branch.isEmpty ? URL(fileURLWithPath: chat.cwd).lastPathComponent : branch)
+          let folder = chat.cwd == NSHomeDirectory() ? "~" : URL(fileURLWithPath: chat.cwd).lastPathComponent
+          Text(verbatim: branch.isEmpty ? folder : folder + " · " + branch)
             .font(.system(size: 11, design: .monospaced))
         }.foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
       }.contentShape(Rectangle())
@@ -982,8 +999,8 @@ struct Conversation: View {
                 width: 25, height: 30
               ).contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
-              "添加图片").accessibilityLabel("添加图片")
-            Composer(chat: chat, draft: chat.draft, send: sendMessage)
+              "添加图片，也可拖到输入框或按 ⌘V 粘贴").accessibilityLabel("添加图片")
+            Composer(chat: chat, draft: chat.draft, commandReturn: commandReturn, send: sendMessage)
               .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
                 if chat.draft.isEmpty {
                   Text(chat.running && chat.codex ? "补充当前任务…" : "输入任务…").font(.system(size: 14)).lineLimit(1).foregroundStyle(
@@ -1002,7 +1019,7 @@ struct Conversation: View {
                 Button(action: sendMessage) {
                   Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
                 }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
-                  .keyboardShortcut(.return, modifiers: .command).disabled(!chat.canSupplement)
+                  .disabled(!chat.canSupplement)
                   .help("补充到当前任务，不中断生成").accessibilityLabel("补充到当前任务")
               }
               Button {
@@ -1015,11 +1032,10 @@ struct Conversation: View {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
               }.buttonStyle(.plain).foregroundStyle(
                 chat.canSend ? Color.accentColor : Color.secondary.opacity(0.5)
-              ).keyboardShortcut(
-                .return, modifiers: .command
               ).disabled(
                 !chat.canSend
-              ).help("发送  ↩  ·  换行  ⇧↩").accessibilityLabel("发送")
+              ).help(commandReturn ? "发送  ⌘↩  ·  换行  ↩" : "发送  ↩  ·  换行  ⇧↩ 或 ⌥↩")
+                .accessibilityLabel("发送")
             }
           }
         }

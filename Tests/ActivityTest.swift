@@ -159,9 +159,9 @@ import UniformTypeIdentifiers
     let input = MessageView()
     let draft = Chat(.codex, nil, root.path)
     input.chat = draft
-    func copiedFile() -> NSPasteboardItem {
+    func copiedFile(_ url: URL? = nil) -> NSPasteboardItem {
       let item = NSPasteboardItem()
-      item.setString(temp.absoluteString, forType: .fileURL)
+      item.setString((url ?? temp).absoluteString, forType: .fileURL)
       item.setData(NSWorkspace.shared.icon(for: .png).tiffRepresentation!, forType: .tiff)
       return item
     }
@@ -177,7 +177,32 @@ import UniformTypeIdentifiers
     board.clearContents()
     board.setString("text", forType: .string)
     precondition(!input.attach(board))
-    print("PASS file paste over generic icons, multiple files, PNG and plain text")
+    input.isRichText = false
+    input.updateDragTypeRegistration()
+    precondition(input.registeredDraggedTypes.contains(.fileURL) && input.registeredDraggedTypes.contains(.png))
+    let existing = draft.photos.map(\.id)
+    let document = scratch.appendingPathComponent("notes.txt")
+    try Data("text".utf8).write(to: document)
+    board.clearContents()
+    board.writeObjects([copiedFile(), copiedFile(document)])
+    precondition(ComposerImages(from: board) == nil && !input.attach(board))
+    precondition(draft.photos.map(\.id) == existing && draft.error.isEmpty)
+    // A file disappearing between dragEntered and the drop must not leave
+    // half a batch in the draft or affect the text selection.
+    let removed = scratch.appendingPathComponent("removed.png")
+    try png.write(to: removed)
+    board.clearContents()
+    board.writeObjects([copiedFile(), copiedFile(removed)])
+    let drop = ComposerImages(from: board)!
+    try fs.removeItem(at: removed)
+    input.insertText("说明", replacementRange: NSRange(location: 0, length: 0))
+    input.setSelectedRange(NSRange(location: 0, length: 1))
+    precondition(!drop.add(to: draft) && draft.error.contains("removed.png"))
+    precondition(draft.photos.map(\.id) == existing && draft.draft == "说明")
+    precondition(ComposerImages.files([temp, temp]).add(to: draft))
+    precondition(draft.photos.count == existing.count + 2 && Set(draft.photos.map(\.id)).count == draft.photos.count)
+    precondition(input.selectedRange() == NSRange(location: 0, length: 1))
+    print("PASS image paste, drag and picker batches, mixed files, missing files and draft selection")
     emit(command("reading", [["type": "read", "path": "Test.swift"]]))
     for i in 0..<10 { emit(command("initial-\(i)", [["type": "unknown"]])) }
     emit(command("pending", [], status: "inProgress", command: "set -e; ./job"), true)

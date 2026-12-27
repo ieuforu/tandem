@@ -9,6 +9,8 @@ import SwiftUI
     app.setActivationPolicy(.prohibited)
     formulas()
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+    try replyLinks(in: dir)
+    copyLinks()
     let source = """
       ## 标题
       你好，**世界** [链接](https://example.org)
@@ -78,6 +80,72 @@ import SwiftUI
     try await preparedParagraph(in: window)
     try await tables(in: window, output: dir)
     print("PASS background prefetch, cancellation, cache reuse and Markdown layout")
+  }
+
+  static func replyLinks(in directory: URL) throws {
+    let project = directory.appendingPathComponent("link tests", isDirectory: true)
+    let fs = FileManager.default
+    try fs.createDirectory(at: project, withIntermediateDirectories: true)
+    let root = project.resolvingSymlinksInPath()
+    let swift = root.appendingPathComponent("Reply.swift")
+    let literal = root.appendingPathComponent("Reply.swift:3")
+    let spaces = root.appendingPathComponent("A B.swift")
+    let outside = directory.appendingPathComponent("other.swift")
+    for file in [swift, literal, spaces, outside] { try Data().write(to: file) }
+    try fs.createSymbolicLink(at: root.appendingPathComponent("alias.swift"), withDestinationURL: outside)
+    let linkedFolder = root.appendingPathComponent("linked", isDirectory: true)
+    try fs.createSymbolicLink(at: linkedFolder, withDestinationURL: root)
+    precondition(ProjectReader.canBrowse(root, root: root) && ProjectReader.canBrowse(spaces, root: root))
+    for rejected in [outside, root.appendingPathComponent("alias.swift"), linkedFolder,
+      linkedFolder.appendingPathComponent("Reply.swift"), root.appendingPathComponent("missing")] {
+      precondition(!ProjectReader.canBrowse(rejected, root: root))
+    }
+    func reveal(_ input: String, _ expected: URL) {
+      guard let url = URL(string: input), case .reveal(let file)? = ReplyLink(url, project: root.path),
+        file.path == expected.path else { preconditionFailure("wrong Finder target for " + input) }
+    }
+    reveal("Reply.swift:12:5", swift)
+    reveal("Reply.swift:3", literal)
+    reveal("./Reply.swift#L23", swift)
+    reveal("./A%20B.swift:8", spaces)
+    reveal(spaces.absoluteString + ":15:2", spaces)
+    let remote = swift.absoluteString.replacingOccurrences(of: "file://", with: "file://example.org")
+    for input in ["../other.swift:4", "alias.swift:5", "missing.md", "./Reply.swift:line", "foo:1",
+      remote, "custom://launch", "javascript:alert(1)"] {
+      precondition(ReplyLink(URL(string: input)!, project: root.path) == nil)
+    }
+    precondition(ReplyLink(swift, project: nil) == nil)
+    for input in ["https://example.org/a.swift:12", "http://localhost:3000", "mailto:a@example.org"] {
+      let link = URL(string: input)!
+      precondition(ReplyLink(link, project: nil) == .external(link))
+    }
+    print("PASS Finder links, source positions, literal names, project containment and web URLs")
+  }
+
+  @MainActor static func copyLinks() {
+    let view = SelectableRun.makeTextView()
+    let link = "[文件](https://example.org/Reply.swift#L2)"
+    let rich = ReplyTypography.prose("前🙂 \(link) $x$\u{2009}后")
+    let label = (rich.string as NSString).range(of: "文件")
+    precondition(rich.string.contains("\u{FFFC}\u{2009}文件"))
+    func copy(_ range: NSRange, _ expected: String) {
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      view.setSelectedRange(range)
+      precondition(view.writeSelection(to: board, types: [.string]))
+      precondition(board.string(forType: .string) == expected && view.quotedText(in: range) == expected)
+    }
+    view.textStorage!.setAttributedString(rich)
+    copy(NSRange(location: 0, length: rich.length), "前🙂 文件 $x$\u{2009}后")
+    copy(NSRange(location: label.location - 1, length: label.length + 1), "文件")
+    let literal = ReplyTypography.plain("原文\u{FFFC}\u{2009}保留")
+    view.textStorage!.setAttributedString(literal)
+    copy(NSRange(location: 0, length: literal.length), literal.string)
+    let table = ReplyTypography.table([["名称", "公式"], [link, "$x$"]], [.leading, .leading])
+    view.isTable = true
+    view.textStorage!.setAttributedString(table.text)
+    copy(NSRange(location: 0, length: table.text.length), "名称\t公式\n文件\t$x$")
+    print("PASS link decoration stays out of text and table selections, retaining TeX and literal spacing")
   }
 
   @MainActor static func formulas() {

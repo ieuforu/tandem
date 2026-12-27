@@ -65,6 +65,64 @@ private struct CommentPill: View {
   }
 }
 
+// SwiftUI draws short live lines, headings and quotes. TextKit draws the
+// rest. Both should reveal a project file in Finder without launching it.
+enum ReplyLink: Equatable {
+  case external(URL)
+  case reveal(URL)
+
+  private static func droppingLocation(_ path: String) -> String? {
+    guard path.contains(":"),
+      let suffix = path.range(of: #":[0-9]+(?::[0-9]+)?\z"#, options: .regularExpression)
+    else { return nil }
+    return String(path[..<suffix.lowerBound])
+  }
+
+  init?(_ url: URL, project: String?) {
+    if let scheme = url.scheme?.lowercased(), ["https", "http", "mailto"].contains(scheme) {
+      self = .external(url)
+      return
+    }
+    guard let project, project.hasPrefix("/"), url.user == nil, url.port == nil,
+      url.host?.isEmpty != false || (url.isFileURL && url.host?.lowercased() == "localhost")
+    else { return nil }
+    let path: String
+    if let scheme = url.scheme, !url.isFileURL {
+      // Foundation reads the name in "File.swift:12:3" as a URL scheme.
+      guard scheme.contains("."), Self.droppingLocation(url.absoluteString) == scheme else { return nil }
+      path = url.absoluteString
+    } else {
+      path = url.path
+    }
+    let root = URL(fileURLWithPath: project, isDirectory: true)
+    func existing(_ name: String) -> URL? {
+      guard !name.isEmpty, !name.contains("\0"), let file = ProjectReader.local(name, root: root),
+        FileManager.default.fileExists(atPath: file.path) else { return nil }
+      return file
+    }
+    // A real filename may end with a colon and digits. Give it priority.
+    guard let file = existing(path) ?? Self.droppingLocation(path).flatMap(existing) else { return nil }
+    self = .reveal(file)
+  }
+
+  @MainActor static func open(_ url: URL, project: String?) -> Bool {
+    switch Self(url, project: project) {
+    case .external(let link):
+      if NSWorkspace.shared.open(link) { return true }
+    case .reveal(let file):
+      NSWorkspace.shared.activateFileViewerSelecting([file])
+      return true
+    case nil: break
+    }
+    NSSound.beep()
+    return false
+  }
+}
+
+private extension NSAttributedString.Key {
+  static let linkDecoration = NSAttributedString.Key("Tandem.linkDecoration")
+}
+
 @MainActor final class SelectionView: NSTextView {
   // A view initialized with an external text container doesn't own its storage.
   fileprivate var preparedStorage: NSTextStorage?
@@ -252,17 +310,7 @@ private struct CommentPill: View {
   }
   override func clicked(onLink link: Any, at charIndex: Int) {
     guard let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:)) else { return }
-    if let scheme = url.scheme?.lowercased(), ["https", "http", "mailto"].contains(scheme) {
-      NSWorkspace.shared.open(url)
-    } else if let project, url.isFileURL || url.scheme == nil,
-      let file = ProjectReader.local(
-        url.path, root: URL(fileURLWithPath: project, isDirectory: true)),
-      FileManager.default.fileExists(atPath: file.path)
-    {
-      NSWorkspace.shared.activateFileViewerSelecting([file])
-    } else {
-      NSSound.beep()
-    }
+    _ = ReplyLink.open(url, project: project)
   }
   func presentSelection() {
     activeContainer?.accessory.dismiss(from: self)
@@ -282,11 +330,13 @@ private struct CommentPill: View {
     container.accessory.show(self, in: container, bounds: convert(rect, to: container))
   }
 
+  private static let inlineObjects = CharacterSet(charactersIn: "\u{FFFC}\u{2009}")
   override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
     let range = selectedRange()
     if type == .string, selectedRanges.count == 1, range.length > 0,
       range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count,
-      isTable || (string as NSString).range(of: "\u{FFFC}", options: [], range: range).location != NSNotFound
+      isTable || (string as NSString).rangeOfCharacter(from: Self.inlineObjects, options: [],
+        range: range).location != NSNotFound
     {
       return pasteboard.setString(quotedText(in: range), forType: type)
     }
@@ -299,13 +349,16 @@ private struct CommentPill: View {
     let source = string as NSString
     func original(_ span: NSRange) -> String {
       let raw = source.substring(with: span)
-      guard raw.contains("\u{FFFC}"), let store = textStorage else { return raw }
+      guard raw.rangeOfCharacter(from: Self.inlineObjects) != nil, let store = textStorage else { return raw }
       let value = NSMutableString(string: raw)
-      store.enumerateAttribute(.formulaSource, in: span, options: .reverse) { formula, part, _ in
-        guard let formula = formula as? String else { return }
-        // Two adjacent identical formulas may be merged into one attribute run.
-        value.replaceCharacters(in: NSRange(location: part.location - span.location, length: part.length),
-          with: String(repeating: formula, count: part.length))
+      store.enumerateAttributes(in: span, options: .reverse) { attrs, part, _ in
+        let local = NSRange(location: part.location - span.location, length: part.length)
+        if attrs[.linkDecoration] != nil {
+          value.deleteCharacters(in: local)
+        } else if let formula = attrs[.formulaSource] as? String {
+          // Two adjacent identical formulas may be merged into one attribute run.
+          value.replaceCharacters(in: local, with: String(repeating: formula, count: part.length))
+        }
       }
       return value as String
     }
@@ -341,27 +394,10 @@ private struct CommentPill: View {
       NSMaxRange(range) <= (string as NSString).length, let chat = activeContainer?.scroll?.chat,
       !chat.ended
     else { return }
-    let text = quotedText(in: range).replacingOccurrences(
-      of: "\u{FFFC}", with: "")
+    let text = quotedText(in: range)
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-    let quote = text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
-    chat.draft += (chat.draft.isEmpty ? "" : "\n\n") + quote + "\n\n"
     activeContainer?.accessory.dismiss(from: self)
-    DispatchQueue.main.async { [weak chat, weak window] in
-      guard let chat, !chat.ended, let root = window?.contentView else { return }
-      @MainActor func editor(_ node: NSView) -> MessageView? {
-        if node.isHidden { return nil }
-        if let view = node as? MessageView, view.chat === chat { return view }
-        for child in node.subviews { if let result = editor(child) { return result } }
-        return nil
-      }
-      if let input = editor(root) {
-        window?.makeFirstResponder(input)
-        let caret = NSRange(location: input.string.utf16.count, length: 0)
-        input.setSelectedRange(caret)
-        input.scrollRangeToVisible(caret)
-      }
-    }
+    MessageTools.insertInDraft(Line(kind: .agent, text: text), quoted: true, chat: chat, window: window)
   }
 }
 
@@ -989,9 +1025,11 @@ struct CodeDocument: NSViewRepresentable {
             attach.image = symbol
             attach.bounds = NSRect(x: 0, y: -1, width: 14, height: 12)
             let glyph = NSMutableAttributedString(attachment: attach)
-            glyph.addAttributes(attrs, range: NSRange(location: 0, length: glyph.length))
+            glyph.append(NSAttributedString(string: "\u{2009}"))
+            let range = NSRange(location: 0, length: glyph.length)
+            glyph.addAttributes(attrs, range: range)
+            glyph.addAttribute(.linkDecoration, value: true, range: range)
             output.append(glyph)
-            output.append(NSAttributedString(string: "\u{2009}", attributes: attrs))
           }
         }
       }

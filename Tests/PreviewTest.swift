@@ -13,7 +13,8 @@ import SwiftUI
   }
   @MainActor static func run() async throws {
     let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-    let model = Model()
+    let delegate = Delegate()
+    let model = delegate.model
     model.storage = root.appendingPathComponent("fixture.plist")
     let titles = ["整理本周的开发进展", "导出项目的更新记录", "检查同步逻辑", "配置新的工作区", "优化列表滚动", "整理快捷键"]
     let rows = titles.enumerated().map { i, title in
@@ -24,6 +25,8 @@ import SwiftUI
     let window = TandemWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
       styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
     window.titlebarAppearsTransparent = true
+    delegate.window = window
+    model.workspaceWindow = window
     window.titleVisibility = .hidden
     window.titlebarSeparatorStyle = .none
     window.appearance = NSAppearance(named: .aqua)
@@ -208,13 +211,19 @@ import SwiftUI
     try await wait("search query") { store.query == "整理" }
     let matches = store.rows.filter { $0.title.localizedCaseInsensitiveContains(store.query) }
     guard matches.map(\.id) == ["fixture-0", "fixture-5"] else { throw Issue("unexpected search results") }
+    func searchKey(_ text: String, _ code: UInt16) {
+      let flags: NSEvent.ModifierFlags = [125, 126].contains(code) ? [.function, .numericPad] : []
+      window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
+    }
     try await capture("search")
-    print("PASS native search for 整理 with two matching sessions")
-    window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-      context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
-      isARepeat: false, keyCode: 53)!)
-    store.query = ""
+    searchKey("\u{F701}", 125)
+    searchKey("\u{1b}", 53)
+    try await wait("Esc returns to the same composer") {
+      store.query.isEmpty && model.chat === chat && (window.firstResponder as? MessageView)?.chat === chat
+    }
+    print("PASS native search for 整理 and Esc without switching conversations")
     chat.lines = [
       Line(id: "q/math", kind: .user, text: "用公式说明一元二次方程的解，再给一个例子。"),
       Line(id: "a/math", kind: .agent, text: #"""
@@ -248,6 +257,28 @@ import SwiftUI
     guard !sample.active, window.recorder == nil, sample.report.contains("采样无效"),
       sample.report.contains("CPU") else { throw Issue("short sample must be rejected") }
     print("PASS in-app sampler finds the transcript and rejects incomplete sessions")
+    let other = Chat(.codex, rows[5], rows[5].cwd)
+    other.ready = true
+    other.opened = true
+    other.draft = "保留第二个会话的草稿"
+    model.register(other)
+    guard window.performKeyEquivalent(with: key) else { throw Issue("cannot reopen search") }
+    try await wait("search field again") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+    guard let editor = window.firstResponder as? NSTextView else { throw Issue("missing search editor") }
+    editor.insertText("整理", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+    try await wait("second search") { store.query == "整理" }
+    try await Task.sleep(for: .milliseconds(90))
+    searchKey("\u{F701}", 125)
+    try await Task.sleep(for: .milliseconds(90))
+    guard window.firstResponder === editor, model.chat === chat, editor.string == "整理"
+    else { throw Issue("arrow key left search or switched immediately") }
+    searchKey("\r", 36)
+    try await wait("Return opens the second match") {
+      model.chat === other && store.query.isEmpty && (window.firstResponder as? MessageView)?.chat === other
+    }
+    guard other.draft == "保留第二个会话的草稿" else { throw Issue("search changed the draft") }
+    print("PASS Down and Return open the selected conversation with its own draft")
+    try await WindowTest.run(delegate, chat: other, root: root)
     window.styleMask.remove(.fullSizeContentView)
     for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display),
                          ("preferences-reading", .reading), ("updates", .updates)] {

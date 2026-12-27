@@ -80,6 +80,14 @@ enum ProjectReader {
     guard file.path.hasPrefix(base.path == "/" ? "/" : base.path + "/") else { return nil }
     return file
   }
+  // The browser starts at a resolved root. A listed item or its parent
+  // may have become a symlink since the last directory refresh.
+  static func canBrowse(_ url: URL, root: URL) -> Bool {
+    let path = url.path
+    guard url.isFileURL, path == root.path || path.hasPrefix(root.path == "/" ? "/" : root.path + "/"),
+      url.resolvingSymlinksInPath().path == path else { return false }
+    return FileManager.default.fileExists(atPath: path)
+  }
   static func entries(_ dir: URL) throws -> [ProjectEntry] {
     let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
     return try FileManager.default.contentsOfDirectory(
@@ -443,8 +451,22 @@ struct FileBrowser: View {
   @State private var content = ""
   @State private var error = ""
   @State private var loading = false
+  @State private var imageKey = ""
   private var dir: URL { folder ?? root }
+  @ViewBuilder private func actions(_ url: URL) -> some View {
+    Button("在访达中显示", systemImage: "folder") {
+      guard ProjectReader.canBrowse(url, root: root) else { error = "项目内容已变化，请刷新"; return }
+      NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+    Button("复制路径", systemImage: "doc.on.doc") {
+      guard ProjectReader.canBrowse(url, root: root) else { error = "项目内容已变化，请刷新"; return }
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(url.path, forType: .string)
+    }
+  }
   var body: some View {
+    let target = selected ?? dir
+    let key = target.path + "#" + String(revision)
     VStack(alignment: .leading, spacing: 10) {
       HStack {
         if selected != nil || dir.path != root.path {
@@ -457,19 +479,21 @@ struct FileBrowser: View {
             }
           } label: {
             Image(systemName: "chevron.left")
-          }.buttonStyle(.plain).help("返回上一级")
+          }.buttonStyle(.plain).help("返回上一级").accessibilityLabel("返回上一级")
         }
         Text((selected ?? dir).lastPathComponent).lineLimit(1).truncationMode(.middle).font(
           .headline
         ).help((selected ?? dir).path)
         Spacer()
         if loading { ProgressView().controlSize(.small) }
+        Menu { actions(target) } label: { Image(systemName: "ellipsis.circle") }
+          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+          .help("在访达中显示或复制路径").accessibilityLabel("文件与目录操作")
       }
       if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
       if let selected {
         if Picture.extensions.contains(selected.pathExtension.lowercased()) {
-          Picture(url: selected, alt: selected.lastPathComponent).id(
-            selected.path + String(revision))
+          if imageKey == key { Picture(url: selected, alt: selected.lastPathComponent).id(key) }
         } else {
           ScrollView([.vertical, .horizontal]) {
             Text(content).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
@@ -477,14 +501,20 @@ struct FileBrowser: View {
           }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
       } else {
-        TextField("查找当前目录", text: $search).textFieldStyle(.roundedBorder)
+        let visible = search.isEmpty ? entries : entries.filter {
+          $0.url.lastPathComponent.localizedCaseInsensitiveContains(search)
+        }
+        HStack(spacing: 6) {
+          TextField("查找当前目录", text: $search).textFieldStyle(.roundedBorder)
+            .onExitCommand { search = "" }
+          if !search.isEmpty {
+            Button("清空筛选", systemImage: "xmark.circle.fill") { search = "" }
+              .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary).help("清空筛选  Esc")
+          }
+        }
         ScrollView {
           LazyVStack(spacing: 2) {
-            ForEach(
-              entries.filter {
-                search.isEmpty || $0.url.lastPathComponent.localizedCaseInsensitiveContains(search)
-              }
-            ) { entry in
+            ForEach(visible) { entry in
               Button {
                 if entry.directory {
                   folder = entry.url
@@ -504,30 +534,33 @@ struct FileBrowser: View {
                   }
                 }.padding(.vertical, 6).contentShape(Rectangle())
               }.buttonStyle(.plain).help(entry.url.path)
+                .contextMenu { actions(entry.url) }.accessibilityActions { actions(entry.url) }
             }
-            if entries.isEmpty && !loading && error.isEmpty {
-              Text("没有可见文件").foregroundStyle(.secondary)
+            if visible.isEmpty && !loading && error.isEmpty {
+              Text(search.isEmpty ? "没有可见文件" : "未找到匹配项").foregroundStyle(.secondary)
             }
           }
         }
       }
       Spacer(minLength: 0)
-    }.task(id: (selected ?? dir).path + "#" + String(revision)) {
+    }.task(id: key) {
       loading = true
       error = ""
       content = ""
       entries = []
       defer { if !Task.isCancelled { loading = false } }
-      let target = selected ?? dir
-      guard target.path == root.path || ProjectReader.local(target.path, root: root) != nil else {
-        error = "目录超出项目范围"
+      imageKey = ""
+      guard ProjectReader.canBrowse(target, root: root) else {
+        error = "项目内容已变化或超出项目范围，请刷新"
         return
       }
       do {
         if selected == nil {
           let list = try await Task.detached { try ProjectReader.entries(target) }.value
           if !Task.isCancelled { entries = list }
-        } else if !Picture.extensions.contains(target.pathExtension.lowercased()) {
+        } else if Picture.extensions.contains(target.pathExtension.lowercased()) {
+          imageKey = key
+        } else {
           let text = try await Task.detached { try ProjectReader.text(target) }.value
           if !Task.isCancelled { content = text }
         }

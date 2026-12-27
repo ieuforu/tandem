@@ -1,6 +1,7 @@
+import Foundation
+#if !WORKSPACE_TEST
 import AppKit
 import Combine
-import Foundation
 
 struct WindowLimit: Identifiable, Sendable {
   let minutes: Int, used: Int
@@ -29,6 +30,8 @@ struct Week: Sendable {
   var sessions = Set<String>()
   var total: Int { input + output }
 }
+#endif
+
 struct SavedChat: Codable {
   var engine: String, id: String, title: String, path: String, draft: String, images: [Data],
     active: Bool
@@ -72,6 +75,53 @@ struct SavedChat: Codable {
     return try encoder.encode(output)
   }
 }
+
+// A failed restore is not an empty workspace. Keep the original untouched
+// on an immediate quit, and preserve it once before the first replacement.
+struct WorkspaceFile {
+  let url: URL
+  private(set) var needsBackup = false
+
+  init(_ url: URL) { self.url = url }
+
+  mutating func read() -> [SavedChat] {
+    needsBackup = false
+    do {
+      let bytes = try Data(contentsOf: url)
+      return try PropertyListDecoder().decode([SavedChat].self, from: bytes)
+    } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+      return []
+    } catch {
+      needsBackup = true
+      return []
+    }
+  }
+
+  mutating func write(_ rows: [SavedChat]) throws {
+    if needsBackup && rows.isEmpty { return }
+    let bytes = try SavedChat.encoded(rows)
+    let fs = FileManager.default
+    try fs.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    if needsBackup {
+      // The user may already have moved the damaged file aside in Finder.
+      let attrs: [FileAttributeKey: Any]?
+      do { attrs = try fs.attributesOfItem(atPath: url.path) }
+      catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile { attrs = nil }
+      if let attrs {
+        guard attrs[.type] as? FileAttributeType == .typeRegular else { throw CocoaError(.fileReadUnknown) }
+        let backup = url.deletingPathExtension().appendingPathExtension("recovery-\(UUID().uuidString).plist")
+        try fs.copyItem(at: url, to: backup)
+        try fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+      }
+      needsBackup = false
+    }
+    try bytes.write(to: url, options: .atomic)
+    try fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+}
+
+#if !WORKSPACE_TEST
 extension Model {
   func register(_ c: Chat) {
     c.readingStore = readingStore
@@ -79,7 +129,7 @@ extension Model {
     tabs.append(c)
     c.changed = { [weak self, weak c] message in
       guard let self, let c else { return }
-      if self.chat !== c || !NSApp.isActive {
+      if self.chat !== c || !self.workspaceIsFront {
         self.alerts[c.id] = message
         NSApp.dockTile.badgeLabel = String(self.alerts.count)
         NSApp.requestUserAttention(.informationalRequest)
@@ -98,6 +148,8 @@ extension Model {
     }
   }
   @discardableResult func save() -> Bool {
+    pendingSave?.cancel()
+    pendingSave = nil
     readingStore.flush()
     do {
       let rows = tabs.filter {
@@ -108,12 +160,7 @@ extension Model {
           engine: $0.engine.rawValue, id: $0.sessionID, title: $0.title, path: $0.cwd,
           draft: $0.draft, images: $0.photos.map(\.data), active: $0 === chat)
       }
-      let bytes = try SavedChat.encoded(rows)
-      try FileManager.default.createDirectory(
-        at: storage.deletingLastPathComponent(), withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
-      try bytes.write(to: storage, options: .atomic)
-      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storage.path)
+      try workspaceFile.write(rows)
       saveError = false
       return true
     } catch {
@@ -122,11 +169,7 @@ extension Model {
     }
   }
   func restore() {
-    guard let bytes = try? Data(contentsOf: storage) else { return }
-    guard let rows = try? PropertyListDecoder().decode([SavedChat].self, from: bytes) else {
-      saveError = true
-      return
-    }
+    let rows = workspaceFile.read()
     var active: Chat?
     for row in rows {
       guard let e = Engine(rawValue: row.engine) else { continue }
@@ -213,3 +256,4 @@ struct HistoricUsage: Sendable {
     return nil
   }
 }
+#endif

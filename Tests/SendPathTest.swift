@@ -95,6 +95,12 @@ import SwiftUI
       }
       precondition(chat.draft.hasPrefix("草稿\n\n") && !chat.running && chat.rpc.submitted.isEmpty)
     }
+    chat.draft = "已有内容\n\n"
+    chat.photos = []
+    MessageTools.insertInDraft(Line(kind: .user, text: "", photos: [original]), quoted: true, chat: chat)
+    precondition(chat.draft == "已有内容\n\n" && chat.photos.count == 1)
+    MessageTools.insertInDraft(Line(kind: .agent, text: "下一段"), quoted: true, chat: chat)
+    precondition(chat.draft == "已有内容\n\n> 下一段\n\n")
     chat.draft = ""
     chat.photos = []
   }
@@ -137,6 +143,7 @@ import SwiftUI
     defer { defaults.set(old, forKey: "Tandem.commandReturn") }
     defaults.set(false, forKey: "Tandem.commandReturn")
     let editor = find(MessageView.self, in: host)!
+    precondition(!editor.isRichText && editor.registeredDraggedTypes.contains(.fileURL))
     let feed = find(FeedScroll.self, in: host)!
     func type(_ text: String) {
       editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
@@ -146,7 +153,12 @@ import SwiftUI
       let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
         windowNumber: window.windowNumber, context: nil, characters: "\r",
         charactersIgnoringModifiers: "\r", isARepeat: repeating, keyCode: 36)!
-      editor.keyDown(with: event)
+      if flags == .command {
+        precondition(window.makeFirstResponder(editor))
+        precondition(editor.performKeyEquivalent(with: event))
+      } else {
+        editor.keyDown(with: event)
+      }
     }
     func projected() -> Bool { (feed.deferredThrough ?? feed.stamp) == chat.revision }
     func promptCount() -> Int { feed.visibleIDs.filter { $0.hasPrefix("m/") || $0 == "landing" }.count }
@@ -173,6 +185,26 @@ import SwiftUI
     undo.undo()
     try checkHistory("", redo: true)
     print("PASS native undo and redo update only the active draft")
+    let initialDraft = "草稿🙂"
+    type(initialDraft)
+    editor.breakUndoCoalescing()
+    try await wait("close initial draft") { undo.groupingLevel == 0 }
+    editor.setSelectedRange(NSRange(location: 0, length: initialDraft.utf16.count))
+    window.makeFirstResponder(nil)
+    let excerpt = Line(kind: .agent, text: "第一行\r\n\r\n尾行")
+    MessageTools.insertInDraft(excerpt, quoted: true, chat: chat, window: window)
+    try await wait("close quote") { undo.groupingLevel == 0 }
+    let withQuote = initialDraft + "\n\n> 第一行\n> \n> 尾行\n\n"
+    try checkHistory(withQuote, redo: false)
+    undo.undo()
+    try checkHistory(initialDraft, redo: true)
+    undo.redo()
+    try checkHistory(withQuote, redo: false)
+    undo.undo()
+    undo.undo()
+    try checkHistory("", redo: true)
+    precondition(window.makeFirstResponder(editor))
+    print("PASS quoting appends after a selection, handles CRLF and preserves typing history")
     // Replace a whole selection in one edit. The two strings compare
     // equal in Swift, but both the source and undo history must change.
     for (oldText, newText) in [("é", "e\u{301}"), ("a\u{340}", "a\u{300}")] {
@@ -196,6 +228,20 @@ import SwiftUI
     chat.draft = ""
     editor.syncDraft("")
     print("PASS UTF8 replacement, undo, redo and external draft sync")
+    // Restoration can race the first uncommitted character in a new draft.
+    // Some input methods publish marked text eagerly, others only on commit.
+    editor.setMarkedText("明", selectedRange: NSRange(location: 1, length: 0),
+      replacementRange: NSRange(location: 0, length: 0))
+    let restored = "上个请求 e\u{301} 🙂"
+    chat.draft = [restored, chat.draft].filter { !$0.isEmpty }.joined(separator: "\n")
+    editor.syncDraft(chat.draft)
+    precondition(editor.hasMarkedText() && editor.string == "明")
+    editor.finishComposition()
+    precondition(chat.draft.utf8.elementsEqual((restored + "\n明").utf8))
+    precondition(editor.string.utf8.elementsEqual(chat.draft.utf8) && !undo.canUndo && !undo.canRedo)
+    chat.draft = ""
+    editor.syncDraft("")
+    print("PASS restored prompt and marked text survive in one draft")
     editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: 0, length: 0))
     editor.syncDraft("")
@@ -216,10 +262,15 @@ import SwiftUI
     pressReturn(.shift)
     pressReturn(repeating: true)
     precondition(chat.draft == "周末\n" && !chat.running && rpc.submitted.isEmpty)
-    print("PASS composing across focus changes, Shift-Return and repeated Return")
+    pressReturn(.option)
+    precondition(chat.draft == "周末\n\n" && !chat.running && rpc.submitted.isEmpty)
+    print("PASS composing across focus changes, Shift/Option-Return and repeated Return")
     defaults.set(true, forKey: "Tandem.commandReturn")
     pressReturn()
-    precondition(chat.draft == "周末\n\n" && !chat.running && rpc.submitted.isEmpty)
+    precondition(chat.draft == "周末\n\n\n" && !chat.running && rpc.submitted.isEmpty)
+    try await wait("send preference reaches accessibility hint") {
+      editor.accessibilityHelp()?.contains("Command") == true
+    }
     // The optimistic row must survive beyond the 420 ms arrival animation.
     for phase in ["resume", "start", "ok"] {
       type(phase)
@@ -227,7 +278,7 @@ import SwiftUI
       precondition(undo.canUndo)
       pressReturn(phase == "resume" ? .command : [])
       defaults.set(false, forKey: "Tandem.commandReturn")
-      precondition(chat.running && chat.draft.isEmpty)
+      precondition(chat.running && chat.draft.isEmpty && editor.string.isEmpty)
       guard let user = chat.pendingUser else { throw Issue("missing optimistic prompt") }
       let originalRevision = chat.revision
       precondition(user.text == phase && !user.id.isEmpty && chat.promptID.isEmpty)
@@ -241,7 +292,15 @@ import SwiftUI
       rpc.resume = nil
       if phase == "resume" {
         type("draft")
+        editor.setMarkedText("xin", selectedRange: NSRange(location: 3, length: 0),
+          replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
         resume.resume(throwing: Issue("resume rejected"))
+        try await wait("rejected resume during composition") { !chat.running && chat.draft.hasPrefix("resume\n") }
+        precondition(editor.hasMarkedText() && editor.string == "draftxin")
+        editor.setMarkedText("新", selectedRange: NSRange(location: 1, length: 0),
+          replacementRange: editor.markedRange())
+        editor.finishComposition()
+        precondition(editor.selectedRange().location == editor.string.utf16.count)
       } else {
         resume.resume()
         try await wait("one committed prompt") {
@@ -259,7 +318,7 @@ import SwiftUI
       }
       try await wait("restore draft and remove failed prompt") {
         !chat.running && chat.lines.count == 3000 && promptCount() == 0 &&
-          chat.draft == phase + "\ndraft" && editor.string == chat.draft
+          chat.draft == phase + (phase == "resume" ? "\ndraft新" : "\ndraft") && editor.string == chat.draft
       }
       print("PASS", phase, "failure restored both drafts, no ghost prompt")
     }

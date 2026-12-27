@@ -104,7 +104,7 @@ struct PreferencesPane: View {
         Text("回车 ↩").tag(false)
         Text("⌘↩").tag(true)
       }
-      Text(commandReturn ? "回车换行，⌘↩ 发送。" : "⇧↩ 换行，回车发送。").font(.caption).foregroundStyle(.secondary)
+      Text(commandReturn ? "回车换行，⌘↩ 发送。" : "⇧↩ 或 ⌥↩ 换行，回车发送。").font(.caption).foregroundStyle(.secondary)
     }
     Section("任务提醒") {
       Toggle("应用内完成提示", isOn: $banner)

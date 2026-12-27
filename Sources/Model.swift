@@ -3,6 +3,15 @@ import Combine
 import SwiftUI
 
 @MainActor final class Model: ObservableObject {
+  // The menu belongs to the app host. The current Desk (including a live
+  // reload) owns the search field, composer and sidebar state.
+  enum Command { case newChat, chooseFolder, search, focusComposer }
+  let commands = PassthroughSubject<Command, Never>()
+  weak var workspaceWindow: NSWindow?
+  var workspaceIsFront: Bool {
+    guard let window = workspaceWindow else { return false }
+    return NSApp.isActive && window.isKeyWindow && window.isVisible && !window.isMiniaturized
+  }
   @Published var selected: Engine = .codex
   @Published var snapshots: [Engine: Snapshot] = [:]
   @Published var errors: [Engine: String] = [:]
@@ -16,6 +25,7 @@ import SwiftUI
   var storage = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
     "Library/Application Support/Tandem/workspace.plist")
   lazy var readingStore = ReadingStore(storage)
+  lazy var workspaceFile = WorkspaceFile(storage)
   var pendingSave: Task<Void, Never>?
   var watchers = [UUID: AnyCancellable]()
   func leave() {

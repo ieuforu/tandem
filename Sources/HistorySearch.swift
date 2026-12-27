@@ -3,6 +3,36 @@ import Foundation
 // Keep search results ephemeral. Never put message bodies, snippets, or
 // queries into RecentCache. The CLI owns account isolation and pagination.
 enum HistorySearch {
+  // One conversation can appear both as a title match and a message match.
+  // Only the latter should jump to the matching text. Keep the row identity
+  // stable when a thread moves, gets pinned, or late search results arrive.
+  enum Row: Hashable, Sendable {
+    case local(UUID)
+    case recent(String)
+    case history(String, archived: Bool)
+  }
+
+  struct Navigation {
+    private let rows: [Row]
+
+    init(local: [UUID], recent: [String], pages: [Bool: Page], archiving: String?) {
+      var order = local.map(Row.local) + recent.map(Row.recent)
+      for archived in [false, true] {
+        guard let page = pages[archived] else { continue }
+        for hit in page.hits where hit.id != archiving {
+          order.append(.history(hit.id, archived: archived))
+        }
+      }
+      rows = order
+    }
+
+    func target(_ preferred: Row?, step: Int = 0) -> Row? {
+      guard !rows.isEmpty else { return nil }
+      let index = preferred.flatMap { rows.firstIndex(of: $0) } ?? 0
+      return rows[min(rows.count - 1, max(0, index + step))]
+    }
+  }
+
   struct Query: Equatable, Sendable {
     let text: String
     let includeArchived: Bool
