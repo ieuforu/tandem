@@ -345,6 +345,29 @@ import SwiftUI
     precondition(manager.failure != nil && manager.archived.isEmpty && !index.loading)
     print("PASS stale pin menu ignored, account change dismisses old archives before restore or paging")
   }
+  @MainActor static func testRecentCache(in dir: URL) throws {
+    let first = RecentEntry(Session(id: "first", title: "会话-é", cwd: dir.path + "/é"))
+    let next = RecentEntry(Session(id: "会话-e\u{301}", title: "会话-e\u{301}", cwd: dir.path + "/e\u{301}",
+      updated: Date(timeIntervalSince1970: 1234.125)))
+    let cache = RecentCache(rows: [first, next], pins: [next.id])
+    var changed = cache
+    changed.rows[1].cwd = first.cwd
+    precondition(changed != cache && RecentCache(rows: cache.rows, pins: [first.title]) != cache)
+
+    let url = dir.appendingPathComponent("exact-index.plist")
+    let bytes = try cache.encoded()
+    precondition(bytes.starts(with: Data("bplist00".utf8)))
+    try bytes.write(to: url)
+    let index = RecentStore()
+    index.restore(url)
+    guard index.rows == cache.rows, index.pins.elementsEqual(cache.pins, by: SourceText.identical),
+      index.rows[1].cwd.utf8.elementsEqual(next.cwd.utf8),
+      index.rows[1].title.utf8.elementsEqual(next.title.utf8),
+      index.rows[1].id.utf8.elementsEqual(next.id.utf8)
+    else { throw Issue("Recent index merged distinct project paths or metadata") }
+    print("PASS exact cached project paths, titles, IDs, pins and fractional timestamps")
+  }
+
   @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
@@ -356,6 +379,7 @@ import SwiftUI
       try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty
     else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
     if !performance {
+      try testRecentCache(in: dir)
       try await testHistorySearch(in: root)
       try await testSidebarLifecycle(in: dir)
     }

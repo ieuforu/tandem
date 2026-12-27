@@ -366,10 +366,42 @@ struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
     self.status = status
   }
   var session: Session { Session(id: id, title: title, cwd: cwd, updated: updated) }
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.updated == rhs.updated && SourceText.identical(lhs.id, rhs.id)
+      && SourceText.identical(lhs.cwd, rhs.cwd) && SourceText.identical(lhs.title, rhs.title)
+      && SourceText.identical(lhs.status, rhs.status)
+  }
 }
 struct RecentCache: Codable, Equatable {
   var rows: [RecentEntry]
   var pins: [String]
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.rows == rhs.rows && lhs.pins.elementsEqual(rhs.pins, by: SourceText.identical)
+  }
+
+  // PropertyListEncoder can intern canonically equivalent strings even
+  // across fields. Keep the existing binary schema and verify the cache
+  // before publishing a project path the user may open from the sidebar.
+  func encoded() throws -> Data {
+    let data = try PropertyListEncoder().encode(self)
+    let decoder = PropertyListDecoder()
+    if try decoder.decode(Self.self, from: data) == self { return data }
+
+    let entries = rows.map { row -> [String: Any] in
+      var entry: [String: Any] = [
+        "id": row.id, "title": row.title, "cwd": row.cwd, "status": row.status,
+      ]
+      if let date = row.updated { entry["updated"] = date }
+      return entry
+    }
+    let exact = try PropertyListSerialization.data(fromPropertyList: ["rows": entries, "pins": pins],
+      format: .binary, options: 0)
+    guard try decoder.decode(Self.self, from: exact) == self else {
+      throw CocoaError(.propertyListWriteInvalid)
+    }
+    return exact
+  }
 }
 
 // Attach only to the installed app, never command-line tests or isolated previews.
@@ -892,7 +924,7 @@ struct RecentCache: Codable, Equatable {
         try fm.createDirectory(
           at: disk.deletingLastPathComponent(), withIntermediateDirectories: true,
           attributes: [.posixPermissions: 0o700])
-        try PropertyListEncoder().encode(cache).write(to: disk, options: .atomic)
+        try cache.encoded().write(to: disk, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: disk.path)
       } catch { return }
     }
