@@ -278,7 +278,11 @@ import SwiftUI
     }
     guard other.draft == "保留第二个会话的草稿" else { throw Issue("search changed the draft") }
     print("PASS Down and Return open the selected conversation with its own draft")
-    try await WindowTest.run(delegate, chat: other, root: root)
+    try await wait("second timeline") {
+      activeFeed(host)?.chat === other && activeFeed(host)?.stamp == other.revision
+    }
+    guard let second = activeFeed(host) else { throw Issue("missing second timeline") }
+    try await WindowTest.run(delegate, chat: other, feed: second, root: root)
     window.styleMask.remove(.fullSizeContentView)
     for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display),
                          ("preferences-reading", .reading), ("updates", .updates)] {

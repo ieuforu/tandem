@@ -396,6 +396,33 @@ import SwiftUI
       Set(fields) == ["row", "offset", "touched"] else {
       throw Issue("Unexpected content in the reading store")
     }
+    #if SCROLL_TEST
+      // Finish an AppKit resize while suspended, without a content change
+      // or a second layout notification after reopening the workspace.
+      let frame = first.frame
+      guard let width = first.visibleHost(before.id)?.frame.width else { throw Issue("Missing reading row") }
+      let metrics = first.onMetrics
+      var passes = 0
+      first.onMetrics = { y, maximum, height in
+        passes += 1
+        metrics?(y, maximum, height)
+      }
+      model.setWorkspaceSuspended(true)
+      first.setFrameSize(NSSize(width: frame.width - 120, height: frame.height))
+      first.layoutSubtreeIfNeeded()
+      guard passes == 0, first.visibleHost(before.id)?.frame.width == width else {
+        throw Issue("Resized a suspended transcript")
+      }
+      model.setWorkspaceSuspended(false)
+      first.resumeDisplay()
+      guard passes == 1, first.visibleHost(before.id)?.frame.width == width - 120,
+        let resumed = first.reading, resumed.id == before.id, abs(resumed.offset - before.offset) < 2
+      else { throw Issue("Hidden resize failed to restore the row width and anchor in one layout") }
+      first.onMetrics = metrics
+      first.frame = frame
+      first.layoutSubtreeIfNeeded()
+      print("PASS hidden resize, single resume layout and preserved reading anchor")
+    #endif
     let restarted = Model()
     restarted.storage = model.storage
     restarted.restore()
@@ -415,6 +442,16 @@ import SwiftUI
     guard second.maximum == 0, second.visibleIDs.contains(before.id) else {
       throw Issue("Missing single-row bookmark preview")
     }
+    // Simulate the clip bounds while a trackpad pull is springing back.
+    // No real content moved, so neither edge can cancel the pending restore.
+    for y: CGFloat in [-24, -48, -10, 0, 32, 0] {
+      second.contentView.setBoundsOrigin(NSPoint(x: 0, y: y))
+      second.reflectScrolledClipView(second.contentView)
+      guard second.reading == nil, let pending = restarted.readingStore.position(key),
+        pending.row == mark.row, pending.offset == mark.offset else {
+        throw Issue("Elastic preview movement overwrote the pending bookmark")
+      }
+    }
     guard let end = chat.lines.firstIndex(where: { $0.id == preview.id }) else {
       throw Issue("Missing fixture row")
     }
@@ -422,6 +459,14 @@ import SwiftUI
     try await Task.sleep(for: .milliseconds(150))
     guard second.maximum > 0, second.visibleIDs.contains(before.id),
       second.reading?.id != before.id else { throw Issue("Expected a clamped partial preview") }
+    for y in [second.maximum + 24, second.maximum] {
+      second.contentView.setBoundsOrigin(NSPoint(x: 0, y: y))
+      second.reflectScrolledClipView(second.contentView)
+      guard let pending = restarted.readingStore.position(key),
+        pending.row == mark.row, pending.offset == mark.offset else {
+        throw Issue("Bottom bounce dropped the clamped bookmark")
+      }
+    }
     // Evict while the bookmark is clamped. A replacement feed must still
     // consult the disk bookmark instead of retaining the temporary top row.
     window.contentView = nil
@@ -435,6 +480,37 @@ import SwiftUI
     Timeline.find("#25!", in: reopened)
     try await Task.sleep(for: .milliseconds(200))
     precondition(second.visibleIDs.contains("a/t25/reply/0"))
+    #if SCROLL_TEST
+      // A scroll has already requested a page. Repeated presentation must
+      // not rescan the same lines or finish the query before that page.
+      let scans = second.searchScans
+      var failures = 0
+      reopened.earlier = "pending-page"
+      reopened.loadingOlder = true
+      Timeline.find("未加载的消息", in: reopened) { failures += 1 }
+      for _ in 0..<8 {
+        second.resumeDisplay()
+        await second.waitForSeek()
+      }
+      guard second.searchScans == scans + 1, failures == 0 else {
+        throw Issue("Repeated a pending search while waiting for history")
+      }
+      // A different query on that exact revision still gets a scan. Its
+      // literal fallback becomes eligible when the page returns no rows.
+      Timeline.find("#72!", in: reopened, snippet: "其他上下文 #72!") { failures += 1 }
+      await second.waitForSeek()
+      guard second.searchScans == scans + 2, !second.visibleIDs.contains("a/t72/reply/0") else {
+        throw Issue("Skipped a replacement query or used a fallback before paging finished")
+      }
+      reopened.earlier = ""
+      reopened.loadingOlder = false
+      second.resumeDisplay()
+      await second.waitForSeek()
+      guard failures == 0, second.visibleIDs.contains("a/t72/reply/0") else {
+        throw Issue("Search did not resume after an unchanged page")
+      }
+      print("PASS one scan per pending page revision, replacement and unchanged page completion")
+    #endif
     // Same word in two replies and twice in one fence. The excerpt must
     // select the earlier message and the actual line deep within the block.
     let source = (0..<120).map { i in
@@ -572,6 +648,19 @@ import SwiftUI
       precondition(second.returnToLatest() && second.reading == nil)
       reopened.lines.removeAll { $0.id == "split-fence/reply" }
       print("PASS repeated code literal in a middle piece and return to latest")
+
+      second.contentView.scroll(to: .zero)
+      second.reflectScrolledClipView(second.contentView)
+      guard let top = second.reading else { throw Issue("Missing top reading position") }
+      for y: CGFloat in [-16, -80, -32, 0] {
+        second.contentView.setBoundsOrigin(NSPoint(x: 0, y: y))
+        second.reflectScrolledClipView(second.contentView)
+        guard let current = second.reading, current.id == top.id, current.offset == top.offset,
+          let stored = restarted.readingStore.position(key), stored.row == top.id, stored.offset == top.offset
+        else { throw Issue("Rubber-banding changed the top reading position") }
+      }
+      precondition(second.returnToLatest() && second.reading == nil)
+      print("PASS preview and top bookmarks across elastic scrolling")
 
       // A new scroll schedules paging after this main-actor turn. Clear the
       // synthetic cursor before yielding even if the assertion would fail.

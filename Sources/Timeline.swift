@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 #if LIVE
@@ -297,7 +298,9 @@ private final class PageCanvas: NSView {
   #if SCROLL_TEST
     private var probe = ScrollProbe()
     private(set) var fullOffsetPasses = 0
+    private(set) var searchScans = 0
     var afterSearchScan: (@MainActor () -> Void)?
+    func waitForSeek() async { await seek?.value }
     var cachedSliceCount: Int { slices.count }
     var cachedHeightIDs: Set<String> { Set(heights.keys) }
     var hasQueuedOlder: Bool { queuedOlder != nil }
@@ -534,13 +537,18 @@ private final class PageCanvas: NSView {
   // scroll, explicit return, hidden page or newer request wins immediately.
   private func startSeek() {
     guard (restorePosition != nil || locateRequest != nil), !waitingForHistory, seek == nil, !chat.ended,
-      window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil,
+      window != nil, !presentationHidden, latestState != nil,
       viewport.width > 0, viewport.height > 0 else { return }
-    // During connection, the preview can be projected before the canonical
-    // page arrives. Never rescan the same preview on every prefetch pass.
-    if !chat.ready && chat.error.isEmpty {
-      guard locateRequest != nil, !chat.lines.isEmpty, checkedPreview != stamp else { return }
-      checkedPreview = stamp
+    // A preview or an in-flight page can span many layout passes. Search
+    // the actual lines once per revision, even if projection is deferred.
+    // An empty page may finish without changing the revision.
+    #if LEGACY_CORE
+      let waitingRevision = chat.ready ? nil : stamp
+    #else
+      let waitingRevision = chat.ready && !chat.loadingOlder ? nil : chat.revision
+    #endif
+    if let waitingRevision, chat.error.isEmpty {
+      guard locateRequest != nil, !chat.lines.isEmpty, checkedPreview != waitingRevision else { return }
     }
     seek = Task { @MainActor [weak self] in
       guard !Task.isCancelled, let self else { return }
@@ -553,7 +561,7 @@ private final class PageCanvas: NSView {
     let sid = chat.sessionID
     func current() -> Bool {
       !Task.isCancelled && !chat.ended && chat.sessionID == sid && window != nil
-        && !isHiddenOrHasHiddenAncestor && latestState != nil
+        && !presentationHidden && latestState != nil
     }
     var searchRevision: Int {
       #if LEGACY_CORE
@@ -606,6 +614,7 @@ private final class PageCanvas: NSView {
         }
         let match = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
         #if SCROLL_TEST
+          searchScans += 1
           let change = afterSearchScan
           afterSearchScan = nil
           change?()
@@ -658,6 +667,7 @@ private final class PageCanvas: NSView {
           if match.preferredRange != nil, show(id, at: i) { return }
           if nearest == nil { nearest = (id, match.byte, i) }
         }
+        checkedPreview = revision
       }
       #if !LEGACY_CORE
         // Preview data may arrive before the connection is ready. Wait for
@@ -963,6 +973,14 @@ private final class PageCanvas: NSView {
   }
 
   let chat: Chat
+  // orderOut and miniaturize leave the view hierarchy attached. Use the
+  // same presentation guards as cached tabs, without hiding the editor or
+  // forcing AppKit to abandon its first responder and text selection.
+  private var suspended = false
+  private var presentationHidden: Bool { suspended || isHiddenOrHasHiddenAncestor }
+  #if !LEGACY_SUSPENSION
+    private var workspaceVisibility: AnyCancellable?
+  #endif
   var reading: Anchor? { pinned ? nil : saved ?? anchor() }
   var visibleIDs: [String] {
     mounted.compactMap { $0.value.view.frame.intersects(contentView.bounds) ? $0.key : nil }
@@ -999,6 +1017,18 @@ private final class PageCanvas: NSView {
     canvas.wantsLayer = true
     documentView = canvas
     automaticallyAdjustsContentInsets = false
+    #if !LEGACY_SUSPENSION
+      workspaceVisibility = chat.workspace?.$workspaceSuspended.sink { [weak self] pause in
+        guard let self, self.suspended != pause else { return }
+        self.suspended = pause
+        if pause {
+          (self.superview as? FeedContainer)?.accessory.dismiss()
+          self.releasePresentation(preservingFind: true)
+        } else if self.window != nil {
+          self.resumeDisplay()
+        }
+      }
+    #endif
   }
   required init?(coder: NSCoder) { fatalError() }
   private func discardSpares() {
@@ -1041,13 +1071,17 @@ private final class PageCanvas: NSView {
     host.setFrameOrigin(NSPoint(x: -host.frame.width - 1, y: 0))
     spares.updateValue(host, forKey: kind)?.removeFromSuperview()
   }
-  private func releasePresentation() {
+  private func releasePresentation(preservingFind: Bool = false) {
     queuedOlder = nil
     returnMomentum = ReturnMomentum()
     seek?.cancel()
     seek = nil
-    locateRequest = nil
-    if restorePosition == nil { scannedPages.removeAll() }
+    if preservingFind {
+      checkedPreview = nil
+    } else {
+      locateRequest = nil
+      if restorePosition == nil { scannedPages.removeAll() }
+    }
     discardParagraph()
     discardSpares()
     #if !LEGACY_FRAME
@@ -1090,7 +1124,7 @@ private final class PageCanvas: NSView {
   }
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    if window != nil && !isHiddenOrHasHiddenAncestor {
+    if window != nil && !presentationHidden {
       bindClock()
       startSeek()
     }
@@ -1117,10 +1151,18 @@ private final class PageCanvas: NSView {
     resumeDisplay()
   }
   func resumeDisplay() {
-    guard !isHiddenOrHasHiddenAncestor else { return }
+    guard !presentationHidden else { return }
     bindClock()
     if !pendingSizes.isEmpty { submit(.measurement) }
-    defer { prepareNearby(); startSeek() }
+    defer {
+      // AppKit can finish resizing a hidden window without another layout
+      // on reveal. Content or measurements may already have caught up.
+      if latestState != nil, !rows.isEmpty, ready.isEmpty || viewport != contentView.bounds.size {
+        submit(.viewport)
+      }
+      prepareNearby()
+      startSeek()
+    }
     if let state = latestState, let report {
       let phase = ReplyState.current(chat, fallback: state.phase)
       let pending = chat.running && chat.promptID.isEmpty && chat.activeTurn.isEmpty ? state.pending : nil
@@ -1130,10 +1172,7 @@ private final class PageCanvas: NSView {
             || jumping != state.jump || arriving != state.arriving
             || footer != state.footer || settlingPreview
             || !samePager
-        else {
-          if ready.isEmpty && !rows.isEmpty { submit(.viewport) }
-          return
-        }
+        else { return }
       #endif
       let current = Timeline(
         chat: chat, pending: pending, arriving: state.arriving,
@@ -1151,7 +1190,7 @@ private final class PageCanvas: NSView {
     }
     report = notify
     latestState = state
-    guard !isHiddenOrHasHiddenAncestor else { return }
+    guard !presentationHidden else { return }
     submit(.content)
   }
 
@@ -1180,7 +1219,7 @@ private final class PageCanvas: NSView {
     while !pendingWork.isEmpty {
       let batch = pendingWork
       pendingWork = []
-      guard !isHiddenOrHasHiddenAncestor else { return }
+      guard !presentationHidden else { return }
       if batch.contains(.scroll) { applyScroll() }
       // The tail can enter the recovery range before we reach the bottom.
       // Project before mounting stale rows. Recheck after layout below,
@@ -2541,14 +2580,15 @@ private final class PageCanvas: NSView {
   }
   private func anchor() -> Anchor? {
     guard !rows.isEmpty else { return nil }
-    var i = index(at: y)
-    if i + 1 < rows.count && (offsets[i + 1] - gap(rows[i]) <= y || rows[i].id == "earlier") {
+    let top = StreamViewport.readingTop(y, maximum: maximum)
+    var i = index(at: top)
+    if i + 1 < rows.count && (offsets[i + 1] - gap(rows[i]) <= top || rows[i].id == "earlier") {
       i += 1
     }
-    return readingAnchor(at: i)
+    return readingAnchor(at: i, top: top)
   }
-  private func readingAnchor(at i: Int) -> Anchor {
-    var mark = Anchor(id: rows[i].id, offset: y - offsets[i], indexHint: i, distanceFromEnd: rows.count - i,
+  private func readingAnchor(at i: Int, top: CGFloat) -> Anchor {
+    var mark = Anchor(id: rows[i].id, offset: top - offsets[i], indexHint: i, distanceFromEnd: rows.count - i,
       owner: chat.id)
     if case .group(let group, _, let landing) = rows[i].content,
       group.userIndex != nil, let user = group.rows.first, user.kind == .user {
@@ -2941,7 +2981,7 @@ private final class PageCanvas: NSView {
     if viewport != contentView.bounds.size { submit(.viewport) }
   }
   private func layoutRows(anchor initial: Anchor?, ahead: Int? = nil) {
-    guard !layingOut, !isHiddenOrHasHiddenAncestor, contentView.bounds.width > 50,
+    guard !layingOut, !presentationHidden, contentView.bounds.width > 50,
       contentView.bounds.height > 1
     else { return }
     #if STREAM_TEST
@@ -3207,7 +3247,7 @@ private final class PageCanvas: NSView {
 
   private func prepareNearby() {
     guard preparing == nil || waitingForIdle, !ready.isEmpty, window != nil,
-      !isHiddenOrHasHiddenAncestor, candidate(moving: false) != nil
+      !presentationHidden, candidate(moving: false) != nil
     else { return }
     let moving = inMotion
     let wait = moving && candidate(moving: true) == nil
@@ -3227,7 +3267,7 @@ private final class PageCanvas: NSView {
       } catch { return }
       guard !Task.isCancelled, let self else { return }
       self.preparing = nil
-      guard self.window != nil, !self.isHiddenOrHasHiddenAncestor else { return }
+      guard self.window != nil, !self.presentationHidden else { return }
       if self.candidate(moving: self.inMotion) != nil {
         self.submit(.prefetch)
       } else if self.inMotion {
@@ -3263,7 +3303,7 @@ private final class PageCanvas: NSView {
     persistReading()
   }
   @discardableResult func returnToLatest() -> Bool {
-    guard window != nil, !isHiddenOrHasHiddenAncestor, !chat.ended,
+    guard window != nil, !presentationHidden, !chat.ended,
       let state = latestState, state.chat === chat, state.returnControl?.scroll === self
     else { return false }
     pinToLatest()
@@ -3277,9 +3317,20 @@ private final class PageCanvas: NSView {
   override func reflectScrolledClipView(_ clip: NSClipView) {
     super.reflectScrolledClipView(clip)
     guard !layingOut, clip === contentView, !rows.isEmpty, window != nil,
-      !isHiddenOrHasHiddenAncestor, abs(lastY - y) > 0.1
+      !presentationHidden, abs(lastY - y) > 0.1
     else { return }
-    submit(.scroll)
+    // Keep tracking the physical origin through rubber-banding. Only a
+    // change of reading position can cancel a seek or update the bookmark.
+    let action = StreamViewport.scrollAction(from: lastY, to: y, maximum: maximum,
+      canResumeFollowing: !pinned && restorePosition == nil && memoryPreview == nil && locateRequest == nil)
+    if action == .move {
+      submit(.scroll)
+    } else {
+      lastY = y
+      #if !LEGACY_CORE
+        if action == .pullEarlier { queueOlder() }
+      #endif
+    }
   }
   private func applyScroll() {
     guard !rows.isEmpty else { return }
@@ -3293,7 +3344,7 @@ private final class PageCanvas: NSView {
       pinned = bottom
       notify()
     }
-    let top = max(0, min(y, maximum))
+    let top = StreamViewport.readingTop(y, maximum: maximum)
     // Avoid writing a clamped origin back into AppKit during elastic scrolling.
     if !ready.isEmpty && viewport == contentView.bounds.size
       && ready.contains(index(at: top)) && ready.contains(index(at: top + viewport.height))
@@ -3309,39 +3360,41 @@ private final class PageCanvas: NSView {
         let i = ready.lowerBound
         let readable = StreamViewport.readableHeight(viewport.height, footer: footer)
         if y < offsets[i], offsets[i] < y + readable {
-          mark = readingAnchor(at: i)
+          mark = readingAnchor(at: i, top: top)
         }
       }
       invalidate(anchor: mark)
     }
     #if !LEGACY_CORE
-      if towardsTop && y < 260 && !pinned && !chat.earlier.isEmpty && chat.olderError.isEmpty
-        && !chat.loadingOlder && chat.ready && chat.historyReady
-      {
-        // A scroll burst may enqueue several callbacks before the first
-        // page starts. Keep just the most recent intent for this feed.
-        let scheduled = queuedOlder != nil
-        queuedOlder = (chat.sessionID, chat.earlier)
-        if !scheduled {
-          Task { [weak self] in
-            guard let owner = self?.takeOlderRequest() else { return }
-            _ = await owner.older()
-          }
-        }
-      } else if pinned || y >= 260 {
-        queuedOlder = nil
-      }
+      if pinned || y >= 260 { queuedOlder = nil }
+      else if towardsTop { queueOlder() }
     #endif
   }
 
   #if !LEGACY_CORE
+    private func queueOlder() {
+      guard locateRequest == nil, restorePosition == nil, memoryPreview == nil,
+        !chat.earlier.isEmpty, chat.olderError.isEmpty, !chat.loadingOlder, chat.ready, chat.historyReady
+      else { return }
+      // A scroll burst may enqueue several callbacks before the first
+      // page starts. Keep just the most recent intent for this feed.
+      let scheduled = queuedOlder != nil
+      queuedOlder = (chat.sessionID, chat.earlier)
+      if !scheduled {
+        Task { [weak self] in
+          guard let owner = self?.takeOlderRequest() else { return }
+          _ = await owner.older()
+        }
+      }
+    }
+
     // A jump, a search or a tab switch wins until the request starts.
     // Do not retain the view or cancel a page already accepted by Chat.
     private func takeOlderRequest() -> Chat? {
       guard let request = queuedOlder else { return nil }
       queuedOlder = nil
-      guard window != nil, !isHiddenOrHasHiddenAncestor, latestState != nil,
-        !pinned, y < 260, locateRequest == nil, restorePosition == nil,
+      guard window != nil, !presentationHidden, latestState != nil,
+        (!pinned || maximum == 0), y < 260, locateRequest == nil, restorePosition == nil,
         chat.olderError.isEmpty, !chat.loadingOlder,
         SourceText.identical(request.session, chat.sessionID),
         SourceText.identical(request.cursor, chat.earlier) else { return nil }

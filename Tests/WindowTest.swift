@@ -3,7 +3,7 @@ import SwiftUI
 // Run inside the offline preview app. The test never calls model.start(),
 // never opens a transport and uses only pre-registered synthetic chats.
 @MainActor enum WindowTest {
-  static func run(_ delegate: Delegate, chat: Chat, root: URL) async throws {
+  static func run(_ delegate: Delegate, chat: Chat, feed: FeedScroll, root: URL) async throws {
     let model = delegate.model
     guard let window = delegate.window, let editor = window.firstResponder as? MessageView,
       editor.chat === chat else { throw Issue("no active composer for close test") }
@@ -17,16 +17,43 @@ import SwiftUI
     window.performClose(nil)
     let bytes = try Data(contentsOf: model.storage)
     let saved = try PropertyListDecoder().decode([SavedChat].self, from: bytes)
-    guard !window.isVisible, !model.workspaceIsFront, !chat.ended, chat.running,
+    guard !window.isVisible, model.workspaceSuspended, !model.workspaceIsFront, !chat.ended, chat.running,
       !editor.hasMarkedText(), chat.draft == original + "中文",
       saved.first(where: { $0.active })?.restoredDraft == chat.draft
     else { throw Issue("closing must commit the IME and keep the running chat") }
+    let stamp = feed.stamp
+    for chunk in ["窗", "口", "已收起"] {
+      chat.event("item/agentMessage/delta", ["threadId": chat.sessionID, "turnId": "bg",
+        "itemId": "reply", "delta": chunk], nil)
+    }
+    for _ in 0..<100 where chat.lines.last?.text != "窗口已收起" {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    // A late callback from AppKit must not resume the closed workspace.
+    feed.resumeDisplay()
+    guard chat.lines.last?.text == "窗口已收起", stamp != chat.revision, feed.stamp == stamp
+    else { throw Issue("background text was dropped or laid out while closed") }
     chat.changed?("等待审批")
     guard model.alerts[chat.id] != nil else { throw Issue("hidden chat lost its alert") }
     _ = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
-    guard window.isVisible, model.chat === chat, !chat.ended, chat.running,
+    guard window.isVisible, !model.workspaceSuspended, model.chat === chat, !chat.ended, chat.running,
+      feed.stamp == chat.revision, feed.reading == nil,
       editor.string == chat.draft else { throw Issue("Dock reopen lost the active page") }
-    print("PASS close saves composition, preserves background tasks and reopens the same workspace")
+    print("PASS close saves composition, defers layout, keeps receiving text and catches up on reopen")
+
+    // Drive the delegate directly to avoid hiding the user's other windows.
+    let hidden = Notification(name: NSApplication.didHideNotification, object: NSApp)
+    let shown = Notification(name: NSApplication.didUnhideNotification, object: NSApp)
+    delegate.applicationDidHide(hidden)
+    guard model.workspaceSuspended else { throw Issue("hide did not suspend") }
+    delegate.applicationDidUnhide(shown)
+    guard !model.workspaceSuspended else { throw Issue("unhide did not resume") }
+    delegate.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
+    guard model.workspaceSuspended else { throw Issue("miniaturize did not suspend") }
+    delegate.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+    guard !model.workspaceSuspended, chat.running, editor.string == chat.draft
+    else { throw Issue("deminiaturize lost the composer") }
+    print("PASS workspace hide and minimize callbacks preserve the running chat")
 
     func blank(_ path: String) -> Chat {
       let c = Chat(.codex, nil, path)

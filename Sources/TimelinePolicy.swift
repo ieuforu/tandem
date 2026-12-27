@@ -8,6 +8,24 @@ enum StreamViewport {
     max(0, height - max(0, footer))
   }
 
+  static func readingTop(_ y: CGFloat, maximum: CGFloat) -> CGFloat {
+    max(0, min(y, maximum))
+  }
+
+  enum ScrollAction { case move, pullEarlier, bounce }
+
+  // AppKit reports every step of an elastic overscroll as a bounds change.
+  // A short preview can bounce at either end before its bookmark is loaded.
+  static func scrollAction(from previous: CGFloat, to y: CGFloat, maximum: CGFloat,
+    canResumeFollowing: Bool) -> ScrollAction {
+    if readingTop(previous, maximum: maximum) != readingTop(y, maximum: maximum) { return .move }
+    if y < 0 && y < previous { return .pullEarlier }
+    // A resize may have clamped an unpinned reader to the bottom. A
+    // deliberate push past that edge should still resume following.
+    if canResumeFollowing && maximum > 0 && y > maximum && y > previous { return .move }
+    return .bounce
+  }
+
   // Offsets are viewport top minus row top. A row starting at the
   // composer's upper edge is fully covered, even in a tall scroll view.
   static func neighborOffset(_ offset: CGFloat, height: CGFloat, footer: CGFloat) -> CGFloat {

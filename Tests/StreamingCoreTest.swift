@@ -95,6 +95,26 @@ import Foundation
     precondition(!StreamViewport.shouldDefer(distanceBelow: 999, following: true, deferred: true))
     print("PASS revision barriers and viewport thresholds")
 
+    // Rubber-banding a one-screen preview must not cancel the pending
+    // bookmark. A pull toward older turns is still a paging gesture.
+    func actions(_ trace: [CGFloat], maximum: CGFloat, canResume: Bool) -> [StreamViewport.ScrollAction] {
+      zip(trace, trace.dropFirst()).map {
+        StreamViewport.scrollAction(from: $0, to: $1, maximum: maximum, canResumeFollowing: canResume)
+      }
+    }
+    for canResume in [true, false] {
+      precondition(actions([0, -18, -46, -10, 0, 20, 0], maximum: 0, canResume: canResume)
+        == [.pullEarlier, .pullEarlier, .bounce, .bounce, .bounce, .bounce])
+    }
+    let overTop: [CGFloat] = [50, -12, -62, -45, 0, 9]
+    precondition(actions(overTop, maximum: 500, canResume: true)
+      == [.move, .pullEarlier, .bounce, .bounce, .move])
+    precondition(overTop.map { StreamViewport.readingTop($0, maximum: 500) } == [50, 0, 0, 0, 0, 9])
+    precondition(actions([500, 512, 530, 501, 500, 492], maximum: 500, canResume: false)
+      == [.bounce, .bounce, .bounce, .bounce, .move])
+    precondition(actions([500, 512], maximum: 500, canResume: true) == [.move])
+    print("PASS elastic scrolling, short preview, top paging and deliberate return")
+
     for old: CGFloat in [0, 88, 180] {
       for new: CGFloat in [0, 88, 180] {
         let edge = 720 - max(old, new)
