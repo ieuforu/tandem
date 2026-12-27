@@ -776,6 +776,8 @@ private struct Recents: View {
   private struct RestoreConfirmation {
     let hit: HistorySearch.Hit
     let query: HistorySearch.Query
+    let revision: Int
+    let selected: UUID?
   }
   @State private var archivedHit: RestoreConfirmation?
   @State private var searchError: String?
@@ -784,20 +786,24 @@ private struct Recents: View {
     let query = HistorySearch.Query(store.query, includeArchived: searchArchived, generation: generation)
     return query.text.isEmpty ? nil : query
   }
-  private func open(_ hit: HistorySearch.Hit, for request: HistorySearch.Query, confirmed: Bool = false) {
+  private func open(_ hit: HistorySearch.Hit, for request: HistorySearch.Query,
+    confirmation: RestoreConfirmation? = nil) {
     guard hit.id != store.archivingID, request == self.request,
       history.contains(hit, for: request), store.searchIsCurrent(request.generation)
     else { return }
-    if hit.archived && !confirmed {
-      archivedHit = RestoreConfirmation(hit: hit, query: request)
-      return
-    }
     let original = model.chat?.id
-    let page = history.archivePageRevision
+    let page = history.revision(for: hit)
+    if hit.archived {
+      guard let confirmation else {
+        archivedHit = RestoreConfirmation(hit: hit, query: request, revision: page, selected: original)
+        return
+      }
+      guard confirmation.revision == page, confirmation.selected == original else { return }
+    }
     Task { @MainActor in
       @MainActor func current(afterRestore: Bool = false) -> Bool {
         model.chat?.id == original && request == self.request && hit.id != store.archivingID
-          && (afterRestore ? history.archivePageRevision == page : history.contains(hit, for: request))
+          && history.revision(for: hit) == page && (afterRestore || history.contains(hit, for: request))
           && store.searchIsCurrent(request.generation)
       }
       guard current() else { return }
@@ -827,12 +833,16 @@ private struct Recents: View {
       }
     }
   }
-  @ViewBuilder private func searchPage(_ archived: Bool, _ query: HistorySearch.Query,
+  @ViewBuilder private func searchPage(_ section: HistoryLookup.Section, _ query: HistorySearch.Query,
     highlight: HistorySearch.Row?) -> some View {
-    if let page = history.displayedPages[archived] {
-      let number = history.number(archived)
+    if let page = history.displayedPage(section) {
+      let archived = section.isArchived
+      let number = history.number(section)
       if !page.hits.isEmpty || number > 1 || !page.next.isEmpty {
-        label(archived ? "已归档" : "全部历史")
+        label(section.label)
+        if page.hits.isEmpty {
+          Text("本页没有其他匹配项").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 9)
+        }
         let excerptTerm = TranscriptLocator.excerptTerm(query.text)
         ForEach(page.hits) { hit in
           Button { open(hit, for: query) } label: {
@@ -855,9 +865,9 @@ private struct Recents: View {
         }
         if number > 1 || !page.next.isEmpty {
           HStack {
-            Button("上一页") { history.page(archived: archived, forward: false) }.disabled(number == 1)
+            Button("上一页") { history.page(section, forward: false) }.disabled(number == 1)
             Text("第 \(number) 页").foregroundStyle(.secondary)
-            Button("下一页") { history.page(archived: archived, forward: true) }.disabled(page.next.isEmpty)
+            Button("下一页") { history.page(section, forward: true) }.disabled(page.next.isEmpty)
           }.buttonStyle(.link).disabled(history.busy).font(.caption).padding(.vertical, 5)
         }
       }
@@ -866,15 +876,16 @@ private struct Recents: View {
   @ViewBuilder private func historyContent(_ query: HistorySearch.Query, noLocal: Bool,
     highlight: HistorySearch.Row?) -> some View {
     if history.query == query {
-      searchPage(false, query, highlight: highlight)
-      if query.includeArchived { searchPage(true, query, highlight: highlight) }
+      searchPage(.current, query, highlight: highlight)
+      if query.includeArchived {
+        searchPage(.archived, query, highlight: highlight)
+        searchPage(.titles, query, highlight: highlight)
+      }
       if history.busy {
         ProgressView("正在搜索历史会话…").controlSize(.small).padding()
       } else if history.failure {
         Button(history.failureMessage) { history.retry(query) }.buttonStyle(.link).padding(.vertical, 12)
-      } else if noLocal && history.displayedPages.allSatisfy({
-        $0.value.hits.isEmpty && $0.value.next.isEmpty && history.number($0.key) == 1
-      }) {
+      } else if noLocal && !history.hasSearchRows {
         VStack(spacing: 8) {
           Text(store.cursor.isEmpty ? "没有匹配的会话" : "正文和已加载的标题、路径中没有匹配项").foregroundStyle(.secondary)
           Button("清空搜索") { store.query = ""; searching = true }.buttonStyle(.link)
@@ -1178,7 +1189,7 @@ private struct Recents: View {
         get: { archivedHit != nil }, set: { if !$0 { archivedHit = nil } }
       ), presenting: archivedHit) { target in
         Button("取消", role: .cancel) {}
-        Button("恢复并打开") { open(target.hit, for: target.query, confirmed: true) }
+        Button("恢复并打开") { open(target.hit, for: target.query, confirmation: target) }
       } message: { target in Text(verbatim: target.hit.title) }
       .alert("历史搜索", isPresented: Binding(
         get: { searchError != nil }, set: { if !$0 { searchError = nil } }
