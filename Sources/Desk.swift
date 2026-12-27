@@ -669,15 +669,20 @@ private struct Recents: View {
       return
     }
     let row = Session(id: hit.id, title: hit.title, cwd: hit.cwd, updated: hit.updated)
+    let original = model.chat?.id
     Task { @MainActor in
-      guard request == self.request, history.contains(hit, for: request), store.searchIsCurrent(request.generation)
-      else { return }
+      @MainActor func current() -> Bool {
+        model.chat?.id == original && request == self.request && history.contains(hit, for: request)
+          && store.searchIsCurrent(request.generation)
+      }
+      guard current() else { return }
       if hit.archived {
         guard !sessions.working else { searchError = "请等待当前会话操作完成。"; return }
         await sessions.apply(.init(engine: .codex, operation: .library), row: row, model: model,
           generation: request.generation)
-        guard request == self.request, request == history.query, store.searchIsCurrent(request.generation)
-        else { return }
+        // A notification, another selection or a page change can supersede
+        // the pending navigation while the restore itself still succeeds.
+        guard current() else { return }
         if let error = sessions.failure { searchError = error; return }
       }
       store.choose(RecentEntry(row))
@@ -798,7 +803,7 @@ private struct Recents: View {
       item: entry, query: store.query, generation: store.searchGeneration, isSearchResult: showSearch, chat: c,
       selected: highlight == nil && selected != nil && c?.id == selected,
       pinned: store.pins.contains(entry.id),
-      unread: store.unread.contains(entry.id) || c.map { alerts[$0.id] != nil } == true,
+      unread: store.isUnread(entry.id, tab: c, alerts: alerts),
       store: store, sessions: sessions, model: model
     ).equatable().searchRow(id, highlight: highlight)
   }
@@ -816,7 +821,7 @@ private struct Recents: View {
       switch filter {
       case "运行中":
         return c?.running == true || ["active", "waitingOnApproval"].contains(entry.status)
-      case "未读": return store.unread.contains(entry.id) || c.map { alerts[$0.id] != nil } == true
+      case "未读": return store.isUnread(entry.id, tab: c, alerts: alerts)
       default: return true
       }
     }
@@ -827,11 +832,10 @@ private struct Recents: View {
       included($0) && !store.pins.contains($0.id) && matches($0.title, $0.cwd)
     }
     let local = tabs.filter { c in
-      (!c.codex || c.sessionID != store.archivingID) && (!c.codex || c.sessionID.isEmpty
-        || (index[c.sessionID] == nil
-          && (c.running || c.id == selected || c.hasDraft
-            || alerts[c.id] != nil)))
-        && (filter == "全部" || (filter == "运行中" ? c.running : alerts[c.id] != nil))
+      let unread = store.isUnread(c.sessionID, tab: c, alerts: alerts)
+      return (!c.codex || c.sessionID != store.archivingID) && (!c.codex || c.sessionID.isEmpty
+        || (index[c.sessionID] == nil && (c.running || c.id == selected || c.hasDraft || unread)))
+        && (filter == "全部" || (filter == "运行中" ? c.running : unread))
         && matches(c.title, c.cwd)
     }
     let results = showSearch ? HistorySearch.Navigation(
@@ -1030,14 +1034,6 @@ private struct Recents: View {
       .onAppear { if focus > 0 || !store.query.isEmpty { beginSearch() } }
   }
 }
-private extension RecentStore {
-  func endSearch() {
-    cancelSearch.send()
-    // Collapsing the sidebar unmounts the field while retaining its query.
-    if !query.isEmpty { query = "" }
-  }
-}
-
 private extension Model {
   func beginConversation(in path: String, store: RecentStore) {
     var directory: ObjCBool = false

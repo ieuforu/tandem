@@ -57,32 +57,43 @@ import SwiftUI
       try emit("event_msg", ["type": "task_complete", "turn_id": id, "last_agent_message": reply])
       try data.write(to: file)
     }
-    let search = HistoryLookup()
+    var archiveReads = 0
+    let search = HistoryLookup { source, params in
+      if params["archived"] as? Bool == true {
+        archiveReads += 1
+        if archiveReads == 1 { throw Issue("Archive offline") }
+      }
+      return try await source.call("thread/search", params)
+    }
     defer { search.stop() }
-    func waitForSearch() async throws {
+    func waitForSearch(failure: Bool = false) async throws {
       for _ in 0..<600 where search.busy { try await Task.sleep(for: .milliseconds(50)) }
-      guard !search.busy, !search.failure else { throw Issue("Local thread/search failed or timed out") }
+      guard !search.busy, search.failure == failure else { throw Issue("Unexpected search status or timeout") }
     }
     search.start(.init("discard", includeArchived: false, generation: 1))
     let query = HistorySearch.Query(needle, includeArchived: true, generation: 2)
     search.start(query)
-    try await waitForSearch()
-    guard let first = search.pages[false], let archived = search.pages[true],
-      !first.next.isEmpty, first.hits.count == 50, archived.hits.count == 1,
-      archived.hits[0].archived, archived.hits[0].id.hasSuffix("0052"),
-      (first.hits + archived.hits).allSatisfy({ $0.snippet.contains(needle) && !$0.title.contains(needle) })
-    else { throw Issue("Full-text or archived fixture results missing") }
-    let expired = HistorySearch.Query(needle, includeArchived: true, generation: 1)
-    precondition(search.contains(archived.hits[0], for: query))
-    precondition(!search.contains(archived.hits[0], for: expired))
+    try await waitForSearch(failure: true)
+    guard let first = search.pages[false], !first.next.isEmpty, first.hits.count == 50,
+      search.pages[true] == nil, archiveReads == 1 else { throw Issue("Lost partial results") }
     search.page(archived: false, forward: true)
     guard search.busy, search.number(false) == 1, search.pages[false]?.hits.map(\.id) == first.hits.map(\.id)
     else { throw Issue("Page advanced before search results arrived") }
-    try await waitForSearch()
+    try await waitForSearch(failure: true)
     guard let second = search.pages[false], second.next.isEmpty, second.hits.count == 2,
       Set((first.hits + second.hits).map(\.id)).count == 52, search.number(false) == 2
     else { throw Issue("Search did not reach threads beyond the first 50") }
+    search.retry(query)
+    try await waitForSearch()
+    guard archiveReads == 2, let archived = search.pages[true], archived.hits.count == 1,
+      archived.hits[0].archived, archived.hits[0].id.hasSuffix("0052"),
+      (first.hits + archived.hits).allSatisfy({ $0.snippet.contains(needle) && !$0.title.contains(needle) }),
+      search.number(false) == 2, search.pages[false]?.hits.map(\.id) == second.hits.map(\.id)
+    else { throw Issue("Retry lost the current page or failed to recover archived results") }
+    let expired = HistorySearch.Query(needle, includeArchived: true, generation: 1)
+    precondition(!search.contains(archived.hits[0], for: expired))
     precondition(!search.contains(first.hits[0], for: query) && search.contains(archived.hits[0], for: query))
+    print("PASS partial search failure, independent archive retry and active page retention")
     search.page(archived: false, forward: false)
     guard search.busy, search.number(false) == 2, search.pages[false]?.hits.map(\.id) == second.hits.map(\.id)
     else { throw Issue("Page retreated before search results arrived") }
@@ -541,11 +552,22 @@ import SwiftUI
     model.didReadChat.send(current)
     precondition(index.notices.map(\.chatID) == [other.id])
     index.unread.insert(current.sessionID)
-    guard !index.openNotice(UUID()), model.alerts.count == 2, index.openNotice(current.id),
-      model.chat === current else { throw Issue("Stale or current notice misrouted") }
+    index.query = "整理"
+    guard !index.openNotice(UUID()), model.alerts.count == 2, index.query == "整理",
+      index.openNotice(current.id), model.chat === current, index.query.isEmpty
+    else { throw Issue("Stale or current notice misrouted") }
     precondition(index.unread == [other.sessionID] && model.alerts == [other.id: "回复完成"])
     index.choose(RecentEntry(rows[1]), tab: other)
     precondition(model.chat === other && index.notices.isEmpty && index.unread.isEmpty && model.alerts.isEmpty)
+    model.focus(current)
+    index.unread.insert(other.sessionID)
+    precondition(index.isUnread(other.sessionID, tab: other, alerts: [:]))
+    let agy = Chat(.agy, rows[1], dir.path)
+    precondition(!index.isUnread(other.sessionID, tab: agy, alerts: [:]))
+    precondition(index.isUnread(other.sessionID, tab: agy, alerts: [agy.id: "回复完成"]))
+    index.query = "整理"
+    guard index.openNotice(other.id), model.chat === other, index.query.isEmpty, index.unread.isEmpty
+    else { throw Issue("Notification left a pending search behind") }
     model.focus(current)
     print("PASS notice routing, foreground banner and per-chat unread state")
     let expandedWidth = feed(host)!.bounds.width

@@ -467,6 +467,13 @@ struct RecentCache: Codable, Equatable {
   private var failedMove: Move?
   private var source: RPC?
   private var task: Task<Void, Never>?
+  private let searchThreads: @MainActor (RPC, JSON) async throws -> JSON
+
+  init(searchThreads: @escaping @MainActor (RPC, JSON) async throws -> JSON = {
+    try await $0.call("thread/search", $1)
+  }) {
+    self.searchThreads = searchThreads
+  }
 
   func stop() {
     task?.cancel()
@@ -519,6 +526,10 @@ struct RecentCache: Codable, Equatable {
     guard request == query, failure, !busy else { return }
     if let failedMove {
       page(archived: failedMove.archived, forward: failedMove.forward)
+    } else if !pages.isEmpty {
+      // The open conversations may already be on a later page. Retry
+      // the missing archive without clearing those hits or their cursors.
+      run(request)
     } else {
       start(request)
     }
@@ -562,11 +573,12 @@ struct RecentCache: Codable, Equatable {
             return
           }
         #endif
-        let scopes = move.map { [$0.archived] } ?? (request.includeArchived ? [false, true] : [false])
+        let expected = request.includeArchived ? [false, true] : [false]
+        let scopes = move.map { [$0.archived] } ?? expected.filter { self.pages[$0] == nil }
         for archived in scopes {
           try Task.checkCancellation()
           let cursor = move?.cursor ?? ""
-          let page = try await Self.fetch(rpc, request, archived: archived, cursor: cursor)
+          let page = try await self.fetch(rpc, request, archived: archived, cursor: cursor)
           guard !Task.isCancelled, self.source === rpc else { return }
           if let move {
             // On back navigation, the discarded last cursor is a valid
@@ -580,6 +592,9 @@ struct RecentCache: Codable, Equatable {
           }
           self.pages[archived] = page
         }
+        // Turning a page in one section cannot resolve a failed initial
+        // search in another. Keep its retry action available.
+        if expected.contains(where: { self.pages[$0] == nil }) { self.failure = true }
       } catch {
         if !Task.isCancelled, self.source === rpc {
           self.failedMove = move
@@ -589,11 +604,11 @@ struct RecentCache: Codable, Equatable {
     }
   }
 
-  private static func fetch(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
+  private func fetch(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
     #if !LEGACY_SEARCH
       do {
         let params = query.parameters(archived: archived, cursor: cursor)
-        let result = try await rpc.call("thread/search", params)
+        let result = try await searchThreads(rpc, params)
         return try Page(result, query: query.text, archived: archived, cursor: cursor)
       } catch let error as Issue {
         // Older CLIs do not expose search. Never fall back to an unrestricted
@@ -603,7 +618,7 @@ struct RecentCache: Codable, Equatable {
           || reason.contains("not found") || reason.contains("experimental") else { throw error }
       }
     #endif
-    return try await scan(rpc, query, archived: archived, cursor: cursor)
+    return try await Self.scan(rpc, query, archived: archived, cursor: cursor)
   }
 
   private static func scan(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
@@ -697,8 +712,21 @@ struct RecentCache: Codable, Equatable {
       notices.removeAll { $0.chatID == c.id }
     }
   }
+  func isUnread(_ id: String, tab: Chat?, alerts: [UUID: String]) -> Bool {
+    if let tab {
+      if alerts[tab.id] != nil { return true }
+      if !tab.codex { return false }
+    }
+    return unread.contains(id)
+  }
+  func endSearch() {
+    cancelSearch.send()
+    // Collapsing the sidebar unmounts the field while retaining its query.
+    if !query.isEmpty { query = "" }
+  }
   @discardableResult func openNotice(_ id: UUID) -> Bool {
-    guard let model, let c = model.tabs.first(where: { $0.id == id }) else { return false }
+    guard let model, let c = model.tabs.first(where: { $0.id == id }), !c.ended,
+      !c.codex || c.sessionID != archivingID else { return false }
     if model.chat === c {
       if live && stamp != signature("auth.json") {
         restart()
@@ -710,7 +738,9 @@ struct RecentCache: Codable, Equatable {
       (workspaceWindow?.firstResponder as? MessageView)?.finishComposition()
       choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
     }
-    return model.chat === c
+    guard model.chat === c else { return false }
+    endSearch()
+    return true
   }
   @Published var rows = [RecentEntry]()
   @Published var pins = [String]()
