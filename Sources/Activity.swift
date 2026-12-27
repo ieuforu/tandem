@@ -178,20 +178,27 @@ struct ToolActivity: Sendable, Equatable {
   }
 
   private mutating func countDiff(_ diff: String, kind: String) {
-    // Add/delete can carry plain file contents. Updates use unified hunks.
     guard !diff.isEmpty else { return }
-    let hasHunks = diff.hasPrefix("@@") || diff.contains("\n@@")
-    var inHunk = !hasHunks
-    let lines = diff.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-    for line in lines.dropLast(diff.last?.isNewline == true ? 1 : 0) {
-      if !hasHunks && (kind == "add" || kind == "delete") {
-        if kind == "add" { additions += 1 } else { deletions += 1 }
-      } else if line.hasPrefix("@@") {
-        inHunk = true
-      } else if inHunk {
-        if line.hasPrefix("+") && (hasHunks || !line.hasPrefix("+++ ")) { additions += 1 }
-        if line.hasPrefix("-") && (hasHunks || !line.hasPrefix("--- ")) { deletions += 1 }
+    let bytes = diff.utf8
+    if kind == "add" || kind == "delete" {
+      // Codex supplies the entire file, even when it contains a patch.
+      // Match Rust str::lines(): each LF and a final unterminated line.
+      var count = bytes.last == 10 ? 0 : 1
+      for byte in bytes where byte == 10 { count += 1 }
+      if kind == "add" { additions += count } else { deletions += count }
+      return
+    }
+    // Unified diff signs are bytes. A combining mark at the start of
+    // changed text can form one Swift Character with the preceding sign.
+    var inHunk = false
+    for line in bytes.split(separator: 10) {
+      if !inHunk {
+        if line.starts(with: "@@ ".utf8) { inHunk = true; continue }
+        // Keep supporting headerless snippets from untyped older records.
+        if kind == "update" || line.starts(with: "+++ ".utf8) || line.starts(with: "--- ".utf8) { continue }
       }
+      if line.first == UInt8(ascii: "+") { additions += 1 }
+      if line.first == UInt8(ascii: "-") { deletions += 1 }
     }
   }
 

@@ -1,6 +1,44 @@
 import Foundation
 
 enum ActivityFilterChecks {
+  @MainActor private static func checkFileChanges() {
+    func change(_ kind: String, _ path: String, _ diff: String) -> JSON {
+      ["kind": ["type": kind], "path": path, "diff": diff]
+    }
+    func patch(_ changes: [JSON], status: String = "completed") -> JSON {
+      ["type": "fileChange", "id": "patch", "changes": changes, "status": status]
+    }
+    func counts(_ change: JSON) -> (Int, Int) {
+      let item = ToolActivity.codex(patch([change]), started: false)
+      return (item.additions, item.deletions)
+    }
+    // A Markdown file can itself contain an entire, valid unified diff.
+    let example = "# Patch\n\n" + "```diff\n--- a\n+++ b\n@@ -1 +1 @@\n-before\n+after\n```\n"
+    let add = change("add", "example.md", example.replacingOccurrences(of: "\n", with: "\r\n"))
+    let remove = change("delete", "removed.txt", "@@ heading\n- bullet\n+ bullet\n\nlast")
+    precondition(counts(add) == (9, 0) && counts(remove) == (0, 5))
+    precondition(counts(change("delete", "patch.md", example)) == (0, 9))
+    for (body, expected) in [("", 0), ("\n", 1), ("a\n\n", 2), ("a\u{2028}b\rc", 1)] {
+      precondition(counts(change("add", "raw", body)) == (expected, 0))
+    }
+    // Inside a hunk, +++ and --- can be changed lines. A leading
+    // combining mark in the source must not swallow the diff's sign.
+    let diff = "--- a\n+++ b\n@@ -1,2 +1,3 @@\n old\n-old\n+new\n+++ example\n"
+      + "@@ -9,2 +10,2 @@\n--- example\n+\u{301}\n end\n\n\nMoved to: new.md"
+    var update = change("update", "changed.md", diff)
+    update["kind"] = ["type": "update", "move_path": "new.md"]
+    precondition(counts(update) == (3, 2))
+    let changes = [update, add, remove]
+    let history = HistoryPage([["id": "t", "status": "completed", "items": [patch(changes)]]])
+    let summary = ActivityDigest(history.lines, running: false)
+    precondition(summary.additions == 12 && summary.deletions == 7)
+    for status in ["failed", "declined", "inProgress"] {
+      let skipped = ToolActivity.codex(patch(changes, status: status), started: status == "inProgress")
+      precondition(skipped.additions == 0 && skipped.deletions == 0)
+    }
+    print("PASS literal files containing patches, multi-hunk edits, line endings and completed totals")
+  }
+
   @MainActor private static func checkAgents() throws {
     let chat = Chat(.codex, nil, "/tmp")
     defer { chat.close() }
@@ -76,6 +114,7 @@ enum ActivityFilterChecks {
   }
 
   @MainActor static func run() async throws {
+    checkFileChanges()
     try checkAgents()
     typealias Request = ActivityFilter.Request
     let text = String(repeating: "compile\n", count: 225_000) + "café 🧪\r\n"
