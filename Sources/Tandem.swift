@@ -177,10 +177,24 @@ import SwiftUI
     updates.automatic()
     readVisibleChat()
   }
+  func applicationDidHide(_ notification: Notification) {
+    model.setWorkspaceSuspended(true)
+  }
+  func applicationDidUnhide(_ notification: Notification) {
+    readVisibleChat()
+  }
+  func windowDidMiniaturize(_ notification: Notification) {
+    model.setWorkspaceSuspended(true)
+  }
+  func windowDidDeminiaturize(_ notification: Notification) {
+    readVisibleChat()
+  }
   func windowDidBecomeKey(_ notification: Notification) {
     readVisibleChat()
   }
   private func readVisibleChat() {
+    guard !closing, let window, window.isVisible, !window.isMiniaturized, !NSApp.isHidden else { return }
+    model.setWorkspaceSuspended(false)
     if model.workspaceIsFront, let c = model.chat {
       model.clearAlert(c)
       c.reconcile()
@@ -200,6 +214,7 @@ import SwiftUI
     sampler.stop()
     // Keep the shelf, selections and active RPCs alive for Dock reopen.
     sender.orderOut(nil)
+    model.setWorkspaceSuspended(true)
     return false
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

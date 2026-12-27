@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 flags=(-DLIVE)
+if [[ ! -f "$1/workspace-suspension" ]]; then flags+=(-DLEGACY_SUSPENSION); fi
 if [[ ! -f "$1/workspace-commands" ]]; then flags+=(-DLEGACY_WORKSPACE); fi
 if [[ ! -f "$1/bookmarks" ]]; then flags+=(-DLEGACY_BOOKMARKS); fi
 if [[ ! -f "$1/scoped-search" ]]; then flags+=(-DLEGACY_SEARCH); fi

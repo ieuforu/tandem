@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 #if LIVE
@@ -824,6 +825,29 @@ struct Desk: View {
       }
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
+  private func expireNotice(_ id: UUID) async {
+    var remaining = 5
+    while remaining > 0 && !Task.isCancelled {
+      if !store.workspaceIsFront {
+        // Keep the remaining reading time without a one-second wakeup
+        // through the entire night. Check after AppKit's delegate callbacks.
+        let center = NotificationCenter.default
+        let changes = center.publisher(for: NSWindow.didBecomeKeyNotification)
+          .merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification),
+            center.publisher(for: NSApplication.didUnhideNotification),
+            center.publisher(for: NSWindow.didDeminiaturizeNotification))
+          .map { _ in () }
+          .receive(on: DispatchQueue.main)
+        for await _ in changes.values {
+          if store.workspaceIsFront { break }
+        }
+        continue
+      }
+      do { try await Task.sleep(for: .seconds(1)) } catch { return }
+      if store.workspaceIsFront { remaining -= 1 }
+    }
+    if !Task.isCancelled { store.notices.removeAll { $0.id == id } }
+  }
   var body: some View {
     GeometryReader { geo in
       let hidden = visibility == 0 ? geo.size.width < 940 : visibility < 0
@@ -906,16 +930,7 @@ struct Desk: View {
                   .shadow(color: .black.opacity(0.055), radius: 5, y: 2)
               }
               .padding(.top, 54).id(note.id)
-              .task(id: note.id) {
-                do {
-                  var remaining = 5
-                  while remaining > 0 {
-                    try await Task.sleep(for: .seconds(1))
-                    if store.workspaceIsFront { remaining -= 1 }
-                  }
-                  store.notices.removeAll { $0.id == note.id }
-                } catch {}
-              }
+              .task(id: note.id) { await expireNotice(note.id) }
           }
         }
       }.background {

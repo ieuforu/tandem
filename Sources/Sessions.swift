@@ -371,7 +371,10 @@ struct RecentCache: Codable, Equatable {
   }
 
   func open(_ id: UUID) {
-    owner?.openNotice(id)
+    // Select before raising the window. Otherwise its key-window callback
+    // acknowledges the previous chat, even for a notification from a closed tab.
+    guard owner?.openNotice(id) == true else { return }
+    if NSApp.isHidden { NSApp.unhide(nil) }
     NSApp.activate(ignoringOtherApps: true)
     if let window = owner?.workspaceWindow {
       if window.isMiniaturized { window.deminiaturize(nil) }
@@ -620,13 +623,26 @@ struct RecentCache: Codable, Equatable {
     var workspaceIsFront: Bool { model?.workspaceIsFront == true }
   #endif
 
-  func openNotice(_ id: UUID) {
-    guard let model, let c = model.tabs.first(where: { $0.id == id }) else { return }
-    notices.removeAll { $0.chatID == id }
-    if model.chat !== c {
+  private func markRead(_ c: Chat, dismissNotice: Bool) {
+    if c.codex, unread.contains(c.sessionID) { unread.remove(c.sessionID) }
+    if dismissNotice, notices.contains(where: { $0.chatID == c.id }) {
+      notices.removeAll { $0.chatID == c.id }
+    }
+  }
+  @discardableResult func openNotice(_ id: UUID) -> Bool {
+    guard let model, let c = model.tabs.first(where: { $0.id == id }) else { return false }
+    if model.chat === c {
+      if live && stamp != signature("auth.json") {
+        restart()
+        return false
+      }
+      markRead(c, dismissNotice: true)
+      model.clearAlert(c)
+    } else {
       (workspaceWindow?.firstResponder as? MessageView)?.finishComposition()
       choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
     }
+    return model.chat === c
   }
   @Published var rows = [RecentEntry]()
   @Published var pins = [String]()
@@ -646,6 +662,15 @@ struct RecentCache: Codable, Equatable {
   }
   private var revision = 0
   private var pending = false
+  private var indexedLogRevision: UInt64?
+  private var pendingLogCheck = false
+  private var logRevision: UInt64? {
+    #if !LEGACY_SUSPENSION
+      model?.meter.logRevision
+    #else
+      nil
+    #endif
+  }
   private var watches = [UUID: Set<AnyCancellable>]()
   private var lifecycle = Set<AnyCancellable>()
   private var connectTask: Task<Void, Never>?
@@ -656,7 +681,7 @@ struct RecentCache: Codable, Equatable {
   private var opened = [UUID]()
   private var suspended = Set<UUID>()
   private var scheduled: Task<Void, Never>?
-  private var stamp = ""
+  private var stamp: String?
   private var identified = false
   private var scope = ""
   private var validated = Set<String>()
@@ -665,13 +690,14 @@ struct RecentCache: Codable, Equatable {
   private var stale = Set<String>()
   func canManage(_ id: String) -> Bool { !live || validated.contains(id) }
   private func loginMarker(_ folder: URL) -> URL? {
-    guard !stamp.isEmpty else { return nil }
+    guard let stamp, !stamp.isEmpty else { return nil }
     let digest = SHA256.hash(data: Data(stamp.utf8)).map { String(format: "%02x", $0) }.joined()
     return folder.appendingPathComponent("login-" + digest)
   }
   private var lastCache: RecentCache?
   private var disk: URL? { didSet { if disk != oldValue { lastCache = nil } } }
   private var live = false
+  private var workspaceSuspended = false
   private var paged = false
   private var sessionIndexStamp = ""
   private var root: URL {
@@ -735,30 +761,82 @@ struct RecentCache: Codable, Equatable {
     self.model = model
     live = network
     observe(model.tabs)
+    // Folder drafts and restored tabs can be focused without going through choose().
+    model.$chat.sink { [weak self] chat in
+      guard let self else { return }
+      self.connectTask?.cancel()
+      guard let chat, chat.codex else { return }
+      self.opened.removeAll { $0 == chat.id }
+      self.opened.append(chat.id)
+      if self.opened.count > 3 { self.opened.removeFirst() }
+      if self.suspended.contains(chat.id) { self.connectAfterSelection(chat) }
+    }.store(in: &lifecycle)
+    #if !LEGACY_SUSPENSION
+      model.didReadChat.sink { [weak self] chat in
+        guard let self, let model = self.model, model.chat === chat else { return }
+        // A reply received in the foreground has no Dock alert. Let its
+        // banner finish its own countdown across brief focus changes.
+        self.markRead(chat, dismissNotice: model.alerts[chat.id] != nil)
+      }.store(in: &lifecycle)
+    #endif
     guard network else {
       rows = (model.snapshots[.codex]?.sessions ?? []).map { RecentEntry($0) }
       return
     }
+    #if !LEGACY_SUSPENSION
+      workspaceSuspended = model.workspaceSuspended
+      model.$workspaceSuspended.removeDuplicates().dropFirst().sink { [weak self] suspended in
+        guard let self else { return }
+        self.workspaceSuspended = suspended
+        if suspended {
+          self.scheduled?.cancel()
+          self.scheduled = nil
+          self.hover(nil)
+        } else {
+          self.check(active: true)
+        }
+      }.store(in: &lifecycle)
+    #endif
     completionAlerts.attach(self)
     NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
       .sink { [weak self] _ in
-        self?.completionAlerts.refresh()
-        self?.check(active: true)
+        guard let self else { return }
+        self.completionAlerts.refresh()
+        self.check(active: !self.loading)
       }.store(in: &lifecycle)
     NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
-      .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.restart() }.store(
-        in: &lifecycle)
-    model.meter.$localUpdated.dropFirst().sink { [weak self] _ in self?.schedule() }.store(
-      in: &lifecycle)
+      .receive(on: DispatchQueue.main).sink { [weak self] _ in
+        guard let self else { return }
+        self.check(active: !self.loading)
+      }.store(in: &lifecycle)
+    model.meter.$localUpdated.dropFirst().sink { [weak self] _ in
+      guard let self, !self.workspaceSuspended else { return }
+      // A scan deferred while hidden can finish after the resume list.
+      // If a list is still in flight, wait to see which writes it covers.
+      if let latest = self.logRevision {
+        guard latest != self.indexedLogRevision else { return }
+        if self.loading {
+          self.pendingLogCheck = true
+          return
+        }
+      }
+      self.schedule()
+    }.store(in: &lifecycle)
     Timer.publish(every: 5, on: .main, in: .common).autoconnect()
       .sink { [weak self] _ in self?.check(active: false) }.store(in: &lifecycle)
     restart()
   }
+  private func resetRefresh() {
+    scheduled?.cancel()
+    scheduled = nil
+    pending = false
+    pendingLogCheck = false
+    indexedLogRevision = nil
+  }
   func stop() {
     epoch += 1
     live = false
-    scheduled?.cancel()
-    scheduled = nil
+    resetRefresh()
     rpc?.close()
     rpc = nil
     hoverTask?.cancel()
@@ -769,17 +847,24 @@ struct RecentCache: Codable, Equatable {
   }
   func check(active: Bool) {
     guard live else { return }
-    let next = signature("session_index.jsonl")
-    if stamp != signature("auth.json") || (!loading && rpc?.connected != true) {
+    retireIdle()
+    // Keep account invalidation and live events working with the window closed.
+    // Only the visible sidebar needs a full index sync or an offline retry.
+    if stamp != signature("auth.json") {
       restart()
       return
     }
+    guard !workspaceSuspended else { return }
+    if !loading && rpc?.connected != true {
+      restart()
+      return
+    }
+    let next = signature("session_index.jsonl")
     let age = Date().timeIntervalSince(lastSync)
-    if next != sessionIndexStamp || active || (NSApp.isActive && age > 45) {
+    if next != sessionIndexStamp || active || (!loading && NSApp.isActive && age > 45) {
       sessionIndexStamp = next
       refresh()
     }
-    retireIdle()
   }
   func restart() {
     guard live, let model else { return }
@@ -787,9 +872,15 @@ struct RecentCache: Codable, Equatable {
     let ticket = epoch
     paged = false
     identified = false
+    let previous = stamp
     let current = signature("auth.json")
-    if stamp != current {
-      stamp = current
+    stamp = current
+    if (previous ?? "") != current {
+      #if !LEGACY_SUSPENSION
+        // The first observation only establishes the baseline. An external
+        // login change can happen even with no live chat to signal Meter.
+        if previous != nil { model.meter.invalidateAccount() }
+      #endif
       preview = nil
       rows = []
       pins = []
@@ -802,10 +893,16 @@ struct RecentCache: Codable, Equatable {
       stale.removeAll()
     }
     rpc?.close()
+    rpc = nil
+    resetRefresh()
+    guard !workspaceSuspended else {
+      loading = false
+      return
+    }
+    sessionIndexStamp = signature("session_index.jsonl")
     let source = RPC()
     rpc = source
     loading = true
-    pending = false
     source.onLoss = { [weak self] _ in
       guard let self, self.epoch == ticket else { return }
       self.failure = "已离线，保留最近会话"
@@ -840,11 +937,12 @@ struct RecentCache: Codable, Equatable {
       }
       if method == "thread/readState/changed" {
         let id = p.str("threadId")
-        if p.obj("readState")["firstUnread"] is JSON {
-          self.unread.insert(id)
-        } else {
-          self.unread.remove(id)
-        }
+        guard !id.isEmpty else { return }
+        let current = self.model?.chat
+        let visible = self.workspaceIsFront && current?.codex == true && current?.sessionID == id
+        let shouldShow = !visible && p.obj("readState")["firstUnread"] is JSON
+        guard self.unread.contains(id) != shouldShow else { return }
+        if shouldShow { self.unread.insert(id) } else { self.unread.remove(id) }
       }
       if [
         "thread/started", "thread/name/updated", "thread/archived", "thread/unarchived",
@@ -862,9 +960,15 @@ struct RecentCache: Codable, Equatable {
       restore(folder.appendingPathComponent(cached + ".plist"))
     }
     Task { [weak self] in
+      guard let self, self.epoch == ticket else { return }
+      guard !self.workspaceSuspended else {
+        source.close()
+        self.loading = false
+        return
+      }
       do {
         try await source.connect(.codex, cwd: NSHomeDirectory())
-        guard let self, self.epoch == ticket else {
+        guard self.epoch == ticket else {
           source.close()
           return
         }
@@ -907,9 +1011,10 @@ struct RecentCache: Codable, Equatable {
           try? account.write(to: marker, atomically: true, encoding: .utf8)
         }
         self.loading = false
+        self.pending = false
         self.refresh()
       } catch {
-        guard let self, self.epoch == ticket else { return }
+        guard self.epoch == ticket else { return }
         source.close()
         self.loading = false
         self.failure = "索引连接失败，点击重试"
@@ -917,9 +1022,10 @@ struct RecentCache: Codable, Equatable {
     }
   }
   func schedule() {
-    guard live, scheduled == nil else { return }
+    guard live, !workspaceSuspended, scheduled == nil else { return }
     scheduled = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+      guard !Task.isCancelled else { return }
       self?.scheduled = nil
       self?.refresh()
     }
@@ -931,7 +1037,7 @@ struct RecentCache: Codable, Equatable {
     ]
   }
   func refresh(more: Bool = false) {
-    guard live, archivingID == nil else { return }
+    guard live, !workspaceSuspended, archivingID == nil else { return }
     if loading {
       if !more { pending = true }
       return
@@ -942,6 +1048,7 @@ struct RecentCache: Codable, Equatable {
     }
     let ticket = epoch
     let version = revision
+    let requestedLogs = logRevision
     let after = more ? cursor : ""
     if more && after.isEmpty { return }
     loading = true
@@ -949,6 +1056,10 @@ struct RecentCache: Codable, Equatable {
       defer {
         if epoch == ticket {
           loading = false
+          if pendingLogCheck {
+            pendingLogCheck = false
+            if indexedLogRevision != logRevision { pending = true }
+          }
           if pending {
             pending = false
             schedule()
@@ -956,10 +1067,11 @@ struct RecentCache: Codable, Equatable {
         }
       }
       do {
+        guard !workspaceSuspended, epoch == ticket else { return }
         var params = Self.listParameters
         if more { params["cursor"] = after }
         let reply = try await source.call("thread/list", params, timeout: 12)
-        guard epoch == ticket, revision == version else { return }
+        guard !workspaceSuspended, epoch == ticket, revision == version else { return }
         let next = reply.str("nextCursor")
         var page = try Self.parse(reply)
         // Retain older pages and pins only if the server still considers them visible.
@@ -969,7 +1081,7 @@ struct RecentCache: Codable, Equatable {
           for start in stride(from: 0, to: prior.count, by: 50) {
             params["includedThreadIds"] = Array(prior.dropFirst(start).prefix(50))
             let extra = try await source.call("thread/list", params, timeout: 10)
-            guard epoch == ticket, revision == version else { return }
+            guard !workspaceSuspended, epoch == ticket, revision == version else { return }
             page += try Self.parse(extra)
           }
         }
@@ -983,6 +1095,7 @@ struct RecentCache: Codable, Equatable {
         let value = next == after ? "" : next
         if more { paged = true }
         if (more || !paged) && cursor != value { cursor = value }
+        if !more { indexedLogRevision = requestedLogs }
         lastSync = Date()
         failure = nil
       } catch {
@@ -1101,14 +1214,16 @@ struct RecentCache: Codable, Equatable {
   func hover(_ entry: RecentEntry?) {
     hovered = entry?.id
     hoverTask?.cancel()
-    guard let entry, validated.contains(entry.id), entry.id != preview?.id, let rpc, !fetching,
+    guard !workspaceSuspended, let entry, validated.contains(entry.id), entry.id != preview?.id,
+      let rpc, !fetching,
       model?.tabs.contains(where: { $0.codex && $0.sessionID == entry.id && !$0.lines.isEmpty })
         != true
     else { return }
     let ticket = epoch
     hoverTask = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-      guard let self, !self.fetching, self.epoch == ticket else { return }
+      guard !Task.isCancelled, let self, !self.workspaceSuspended, !self.fetching,
+        self.epoch == ticket else { return }
       self.fetching = true
       defer { self.fetching = false }
       guard let page = try? await HistoryPage.read(rpc, id: entry.id), !Task.isCancelled,
@@ -1147,12 +1262,10 @@ struct RecentCache: Codable, Equatable {
       self.preview = nil
     }
     hover(nil)
-    connectTask?.cancel()
-    if unread.contains(c.sessionID) { unread.remove(c.sessionID) }
-    opened.removeAll { $0 == c.id }
-    opened.append(c.id)
-    if c.opened && !suspended.contains(c.id) {
+    markRead(c, dismissNotice: true)
+    if c.opened {
       model.focus(c)
+      guard !suspended.contains(c.id) else { return }
       if stale.remove(c.sessionID) != nil { c.reconcile(force: true) }
       if !c.ready && !c.rpc.connected && c.link == .normal { c.retryReading() }
       return
@@ -1161,20 +1274,23 @@ struct RecentCache: Codable, Equatable {
     if model.chat !== c { model.chat = c }
     model.clearAlert(c)
     model.scheduleSave()
+    connectAfterSelection(c)
+  }
+  private func connectAfterSelection(_ c: Chat) {
+    connectTask?.cancel()
     connectTask = Task { [weak self, weak model] in
       do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
-      guard let self, let model, model.chat === c, !c.ended else { return }
+      guard !Task.isCancelled, let self, let model, model.chat === c, !c.ended else { return }
       if self.suspended.remove(c.id) != nil { c.retryReading() } else { model.focus(c) }
       self.retireIdle()
     }
   }
   private func retireIdle() {
     guard let model else { return }
-    let keep = Set(opened.suffix(3))
     for c in model.tabs
-    where c.codex && c !== model.chat && !keep.contains(c.id)
+    where c.codex && c !== model.chat && !opened.contains(c.id)
       && !c.running && c.ready && c.link == .normal && c.requests.isEmpty && !c.loadingOlder
-      && c.rpc.connected && !c.sessionID.isEmpty
+      && c.rpc.connected
     {
       c.rpc.close()
       c.ready = false

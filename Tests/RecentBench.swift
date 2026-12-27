@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 @main struct Bench {
@@ -92,6 +93,96 @@ import SwiftUI
     guard search.query == nil, search.pages.isEmpty, !search.busy else { throw Issue("Search retained snippets") }
     print("PASS local history search 52 active, 1 archived, body-only Unicode, page forward/back, cancellation, hidden text excluded")
   }
+  @MainActor static func testSidebarLifecycle(in dir: URL) async throws {
+    let model = Model()
+    model.storage = dir.appendingPathComponent("lifecycle.plist")
+    let index = RecentStore()
+    model.setWorkspaceSuspended(true)
+    // Start with a synthetic login file while no CLI is running. Removing it
+    // must clear quota even without a chat or a running Meter to send events.
+    let auth = dir.appendingPathComponent("fixture/auth.json")
+    try Data("{}".utf8).write(to: auth, options: .withoutOverwriting)
+    model.meter.updated = Date()
+    index.start(model, network: true)
+    defer {
+      index.stop()
+      for chat in model.tabs { chat.close() }
+    }
+    precondition(model.meter.updated != nil)
+    try FileManager.default.removeItem(at: auth)
+    index.check(active: false)
+    precondition(model.meter.updated == nil && !model.meter.loading && !index.loading)
+    let generation = index.searchGeneration
+    index.check(active: true)
+    index.schedule()
+    index.refresh()
+
+    // A real, unsent folder draft and three later selections. No prompts are sent.
+    model.newChat(in: dir.path)
+    guard let draft = model.chat else { throw Issue("No folder draft") }
+    func waitForDraft() async throws {
+      for _ in 0..<200 where !draft.ready { try await Task.sleep(for: .milliseconds(50)) }
+      guard draft.ready, draft.rpc.connected else { throw Issue("Draft connection: " + draft.error) }
+    }
+    try await waitForDraft()
+    draft.setEffort("high")
+    for i in 0..<3 {
+      let tab = Chat(.codex, nil, dir.appendingPathComponent("folder-\(i)").path)
+      tab.opened = true
+      model.register(tab)
+      model.focus(tab)
+      if i == 1 {
+        index.check(active: false)
+        precondition(draft.ready && draft.rpc.connected)
+      }
+    }
+    draft.running = true
+    index.check(active: false)
+    precondition(draft.ready && draft.rpc.connected)
+    draft.running = false
+    draft.requests = [Consent(key: 1, title: "approval", detail: "", no: [:])]
+    index.check(active: false)
+    precondition(draft.ready && draft.rpc.connected)
+    draft.requests = []
+    index.check(active: false)
+    precondition(!draft.ready && !draft.rpc.connected)
+    model.newChat(in: dir.path)
+    precondition(model.chat === draft && model.tabs.count == 4)
+    try await waitForDraft()
+    precondition(draft.sessionID.isEmpty && draft.effort == "high")
+    precondition(!index.loading && index.searchGeneration == generation)
+
+    model.setWorkspaceSuspended(false)
+    precondition(index.loading)
+    for _ in 0..<200 where index.loading { try await Task.sleep(for: .milliseconds(50)) }
+    guard !index.loading, !index.rows.isEmpty, index.failure == nil else {
+      throw Issue("Index resume: " + (index.failure ?? "missing local history"))
+    }
+    var lists = 0
+    let observer = index.$loading.removeDuplicates().dropFirst().sink { if $0 { lists += 1 } }
+    defer { observer.cancel() }
+    model.setWorkspaceSuspended(true)
+    model.meter.receive("turn/completed", [:])
+    index.check(active: true)
+    index.refresh()
+    precondition(!index.loading)
+    model.setWorkspaceSuspended(false)
+    precondition(index.loading)
+    // Deliver both an in-flight catch-up scan and a late scan of the same
+    // revision. Neither should start another list after a successful resume.
+    model.meter.localUpdated = Date()
+    for _ in 0..<200 where index.loading { try await Task.sleep(for: .milliseconds(50)) }
+    model.meter.localUpdated = Date()
+    try await Task.sleep(for: .milliseconds(700))
+    precondition(!index.loading && index.failure == nil && lists == 1)
+    index.refresh()
+    model.meter.receive("thread/tokenUsage/updated", [:])
+    model.meter.localUpdated = Date()
+    for _ in 0..<200 where lists < 3 || index.loading { try await Task.sleep(for: .milliseconds(50)) }
+    precondition(!index.loading && index.failure == nil && lists == 3)
+    print("PASS hidden sidebar, resume, three warm tabs, running and approval protection, draft reuse")
+    print("PASS external logout, one resume list and follow-up for a new log write")
+  }
   @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
@@ -102,7 +193,10 @@ import SwiftUI
       URL(fileURLWithPath: home).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path,
       try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty
     else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
-    if !performance { try await testHistorySearch(in: root) }
+    if !performance {
+      try await testHistorySearch(in: root)
+      try await testSidebarLifecycle(in: dir)
+    }
     let model = Model()
     model.storage = dir.appendingPathComponent("test.plist")
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
@@ -321,6 +415,25 @@ import SwiftUI
       guard index.notices.isEmpty, model.chat === chats[0] else { print("dismiss failed", i); exit(12) }
     }
     print("PASS notice dismissal")
+    let current = chats[0], other = chats[1]
+    index.notices = [current, other].map {
+      .init(chatID: $0.id, title: $0.title, result: .init(status: "completed"))
+    }
+    index.unread = [current.sessionID, other.sessionID]
+    model.alerts = [other.id: "回复完成"]
+    model.didReadChat.send(current)
+    precondition(index.notices.count == 2 && index.unread == [other.sessionID])
+    model.alerts[current.id] = "回复完成"
+    model.didReadChat.send(current)
+    precondition(index.notices.map(\.chatID) == [other.id])
+    index.unread.insert(current.sessionID)
+    guard !index.openNotice(UUID()), model.alerts.count == 2, index.openNotice(current.id),
+      model.chat === current else { throw Issue("Stale or current notice misrouted") }
+    precondition(index.unread == [other.sessionID] && model.alerts == [other.id: "回复完成"])
+    index.choose(RecentEntry(rows[1]), tab: other)
+    precondition(model.chat === other && index.notices.isEmpty && index.unread.isEmpty && model.alerts.isEmpty)
+    model.focus(current)
+    print("PASS notice routing, foreground banner and per-chat unread state")
     let expandedWidth = feed(host)!.bounds.width
     for collapsed in [true, false] {
       try await click(collapsed ? 248 : 108, collapsed ? 68 : 26)

@@ -196,6 +196,7 @@ extension Model {
     }
   }
   func clearAlert(_ c: Chat) {
+    if chat === c && workspaceIsFront { didReadChat.send(c) }
     guard alerts[c.id] != nil else { return }
     alerts[c.id] = nil
     NSApp.dockTile.badgeLabel = alerts.isEmpty ? nil : String(alerts.count)

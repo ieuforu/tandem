@@ -84,16 +84,19 @@ enum StreamRate {
     if delivery != nil { link?.isPaused = false }
   }
 
-  func schedule(_ action: @escaping () -> Void) {
+  func schedule(suspended: Bool, _ action: @escaping () -> Void) {
     guard delivery == nil else { return }
     delivery = action
-    armDisplay()
+    if !suspended { armDisplay() }
     // A view may disappear, be occluded or change displays after arming.
     // Coalesce work on a cached, hidden tab without waking the display.
     // A headless transport still uses the original 16 ms deadline.
     // Count the batch from the first delta. Starting the sleep only when
     // this task gets a turn would add any backlog on the main actor.
-    let delay = link?.isPaused == false ? 40 : (view?.isHiddenOrHasHiddenAncestor == true ? 32 : 16)
+    let delay: Int
+    if suspended { delay = 100 }
+    else if link?.isPaused == false { delay = 40 }
+    else { delay = view?.isHiddenOrHasHiddenAncestor == true ? 32 : 16 }
     let deadline = ContinuousClock.now.advanced(by: .milliseconds(delay))
     fallback = Task { [weak self] in
       do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
@@ -464,7 +467,7 @@ struct HistoryPage: Sendable {
   }
   private func enqueue(_ text: String, for key: String) {
     pendingText[key, default: ""] += text
-    flushClock.schedule { [weak self] in self?.flushText() }
+    flushClock.schedule(suspended: workspace?.workspaceSuspended == true) { [weak self] in self?.flushText() }
   }
   func flushText() {
     flushClock.cancel()

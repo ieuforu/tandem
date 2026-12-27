@@ -52,9 +52,12 @@ import SwiftUI
     print("PASS incremental read, partial writes, duplicate archives and rollover")
     @MainActor final class Fixture {
       var calls = 0, fail = false
+      var hold = false
+      var resume: CheckedContinuation<Void, Never>?
       let reset = Int(Date().timeIntervalSince1970) + 60 * 60 * 48
       func reply() async throws -> JSON {
         calls += 1
+        if hold { await withCheckedContinuation { resume = $0 } }
         try await Task.sleep(for: .milliseconds(100))
         if fail { throw Issue("offline") }
         return [
@@ -149,5 +152,48 @@ import SwiftUI
     try await Task.sleep(for: .milliseconds(250))
     precondition(f.calls == reads + 2 && m.limits.count == 2)
     print("PASS fallback and account change")
+
+    let beforePause = f.calls
+    m.receive("turn/completed", [:])  // Debounce already in flight.
+    m.setSuspended(true)
+    m.setSuspended(true)
+    push(17)
+    precondition(m.limits.last?.used == 17)
+    c.event("account/updated", ["authMode": "chatgpt"], nil)
+    precondition(m.limits.isEmpty && m.updated == nil)
+    try append(entry(4))
+    let logRevision = m.logRevision
+    for _ in 0..<50 { m.receive("thread/tokenUsage/updated", [:]) }
+    precondition(m.logRevision == logRevision + 50)
+    m.reconcile(now: Date().addingTimeInterval(910))
+    try await Task.sleep(for: .milliseconds(1600))
+    precondition(f.calls == beforePause && m.week?.total == 33)
+    m.setSuspended(false)
+    m.setSuspended(false)
+    for _ in 0..<80 where m.week?.total != 44 || m.limits.count != 2 {
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    precondition(f.calls == beforePause + 1 && m.week?.total == 44 && m.limits.count == 2)
+    print("PASS hidden workspace accepts pushes, defers log reads and refreshes the new account once")
+
+    // Simulate an external login while the previous snapshot is in flight.
+    let beforeLogin = f.calls
+    f.hold = true
+    let stale = Task { await m.refresh() }
+    for _ in 0..<100 where f.resume == nil { try await Task.sleep(for: .milliseconds(10)) }
+    guard let resume = f.resume else { throw Issue("missing held snapshot") }
+    f.resume = nil
+    f.hold = false
+    m.setSuspended(true)
+    m.invalidateAccount()
+    resume.resume()
+    await stale.value
+    precondition(f.calls == beforeLogin + 1 && m.limits.isEmpty && m.updated == nil)
+    m.setSuspended(false)
+    m.reconcile()
+    m.reconcile()
+    for _ in 0..<100 where m.limits.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(f.calls == beforeLogin + 2 && m.limits.first?.used == 13 + f.calls)
+    print("PASS late snapshot from the old login ignored and repeated wake events coalesced")
   }
 }

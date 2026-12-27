@@ -7,9 +7,18 @@ import SwiftUI
   // reload) owns the search field, composer and sidebar state.
   enum Command { case newChat, chooseFolder, search, focusComposer }
   let commands = PassthroughSubject<Command, Never>()
+  let didReadChat = PassthroughSubject<Chat, Never>()
   weak var workspaceWindow: NSWindow?
+  // An inactive window may still be visible on a second display. Only
+  // suspend presentation when the workspace itself has gone away.
+  @Published private(set) var workspaceSuspended = false
+  func setWorkspaceSuspended(_ suspended: Bool) {
+    guard workspaceSuspended != suspended else { return }
+    workspaceSuspended = suspended
+    meter.setSuspended(suspended)
+  }
   var workspaceIsFront: Bool {
-    guard let window = workspaceWindow else { return false }
+    guard !workspaceSuspended, let window = workspaceWindow else { return false }
     return NSApp.isActive && window.isKeyWindow && window.isVisible && !window.isMiniaturized
   }
   @Published var selected: Engine = .codex
@@ -53,7 +62,8 @@ import SwiftUI
   func start() {
     wakeObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
       .receive(on: DispatchQueue.main).sink { [weak self] _ in
-        self?.chat?.reconcile(force: true)
+        guard let self, !self.workspaceSuspended else { return }
+        self.chat?.reconcile(force: true)
       }
     meter.start()
     restore()

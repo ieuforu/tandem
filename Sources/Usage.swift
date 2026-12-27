@@ -186,6 +186,9 @@ private final class LogWatch {
   private var bucket = "codex"
   private var readingLocal = false
   private var dirty = false
+  // A resume can refresh the sidebar before the debounced log scan
+  // finishes. Count real input events, independent of scan scheduling.
+  private(set) var logRevision: UInt64 = 0
   private var lastRead: Date?
   private var lastWeekly: Date?
   private var revision = 0
@@ -193,6 +196,8 @@ private final class LogWatch {
   private var durations = [String: Int]()
   private var account = 0
   private var needsRead = false
+  private var accountQueued = false
+  private var suspended = false
   private var watch: LogWatch?
   private var changes = Set<AnyCancellable>()
   private var pending: Task<Void, Never>?
@@ -211,7 +216,7 @@ private final class LogWatch {
   }
 
   func start() {
-    guard timer == nil else { return }
+    guard watch == nil else { return }
     watch = LogWatch(root: root) { [weak self] in self?.logChanged() }
     NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
       .merge(
@@ -219,6 +224,29 @@ private final class LogWatch {
       )
       .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.reconcile() }.store(
         in: &changes)
+    guard !suspended else { return }
+    startTimer()
+    Task { if !suspended { await refresh() } }
+  }
+  func setSuspended(_ value: Bool) {
+    guard value != suspended else { return }
+    suspended = value
+    if value {
+      timer?.cancel()
+      timer = nil
+      // Leave FSEvents subscribed. A burst of writes, including one
+      // already waiting for debounce, only sets one bit while hidden.
+      if pending != nil {
+        pending?.cancel()
+        pending = nil
+        dirty = true
+      }
+    } else if watch != nil {
+      startTimer()
+      reconcile()
+    }
+  }
+  private func startTimer() {
     timer = Task { [weak self] in
       while !Task.isCancelled {
         do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -226,19 +254,19 @@ private final class LogWatch {
         self.reconcile()
       }
     }
-    Task { await refresh() }
   }
   func reconcile(now: Date = Date()) {
-    if now.timeIntervalSince(localUpdated ?? .distantPast) > 900
+    guard !suspended else { return }
+    if dirty || now.timeIntervalSince(localUpdated ?? .distantPast) > 900
       || !Calendar.current.isDateInToday(localUpdated ?? .distantPast)
     {
-      logChanged()
+      scheduleLocal()
     }
     let age = now.timeIntervalSince(lastWeekly ?? updated ?? .distantPast)
     let expired = limits.contains { ($0.reset ?? .distantFuture) <= now }
-    if age >= 900 || unavailable || expired, now.timeIntervalSince(lastRead ?? .distantPast) >= 120
-    {
-      Task { await readAccount() }
+    let due = age >= 900 || unavailable || expired
+    if needsRead || (due && now.timeIntervalSince(lastRead ?? .distantPast) >= 120) {
+      scheduleAccount()
     }
   }
   func receive(_ method: String, _ p: JSON) {
@@ -259,15 +287,29 @@ private final class LogWatch {
       unavailable = false
     case "account/updated":
       guard p.str("reason") != "workspaceRoutingReady" else { return }
-      account &+= 1
-      limits = []
-      bucket = "codex"
-      durations.removeAll()
-      updated = nil
-      lastWeekly = nil
-      if loading { needsRead = true } else { Task { await readAccount() } }
+      invalidateAccount()
     case "thread/tokenUsage/updated", "turn/completed": logChanged()
     default: break
+    }
+  }
+  func invalidateAccount() {
+    account &+= 1
+    limits = []
+    bucket = "codex"
+    durations.removeAll()
+    updated = nil
+    lastWeekly = nil
+    unavailable = false
+    needsRead = true
+    scheduleAccount()
+  }
+  private func scheduleAccount() {
+    guard watch != nil, !suspended, !loading, !accountQueued else { return }
+    accountQueued = true
+    Task { [weak self] in
+      guard let self, self.accountQueued else { return }
+      self.accountQueued = false
+      await self.readAccount()
     }
   }
   private func merge(_ incoming: [WindowLimit]) {
@@ -282,15 +324,14 @@ private final class LogWatch {
     }
     limits = combined.sorted { $0.minutes < $1.minutes }
   }
-  private func readAccount() async {
-    guard !loading else { return }
+  private func readAccount(explicit: Bool = false) async {
+    guard !loading, explicit || !suspended else { return }
+    accountQueued = false
+    needsRead = false
     loading = true
     defer {
       loading = false
-      if needsRead {
-        needsRead = false
-        Task { await readAccount() }
-      }
+      if needsRead { scheduleAccount() }
     }
     lastRead = Date()
     changedWindows.removeAll()
@@ -325,13 +366,18 @@ private final class LogWatch {
     }
   }
   private func logChanged() {
-    if readingLocal {
+    logRevision &+= 1
+    scheduleLocal()
+  }
+  private func scheduleLocal() {
+    if suspended || readingLocal {
       dirty = true
       return
     }
     guard pending == nil else { return }
     pending = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+      guard !Task.isCancelled else { return }
       self?.pending = nil
       await self?.readLocal()
     }
@@ -340,19 +386,17 @@ private final class LogWatch {
     guard !readingLocal else { return }
     pending?.cancel()
     pending = nil
+    dirty = false
     readingLocal = true
     let result = await index.read(root: root)
     week = result
     localUpdated = Date()
     readingLocal = false
-    if dirty {
-      dirty = false
-      logChanged()
-    }
+    if dirty { scheduleLocal() }
   }
   func refresh() async {
     async let local: Void = readLocal()
-    await readAccount()
+    await readAccount(explicit: true)
     await local
   }
   deinit {
