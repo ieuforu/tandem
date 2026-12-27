@@ -1,9 +1,9 @@
 #!/bin/bash
-# CLI recovery and native timeline correctness. --offline also skips the CLI.
+# CLI recovery and native timeline correctness. --paginated exercises Codex 0.180 cold indexes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# -gt 1 || ( $# == 1 && ${1:-} != --cli && ${1:-} != --offline ) ]]; then
-  echo "Usage: bash Tests/history.sh [--cli|--offline]" >&2
+if [[ $# -gt 1 || ( $# == 1 && ${1:-} != --cli && ${1:-} != --paginated && ${1:-} != --offline ) ]]; then
+  echo "Usage: bash Tests/history.sh [--cli|--paginated|--offline]" >&2
   exit 2
 fi
 native=1
@@ -47,11 +47,12 @@ if [[ ${TANDEM_CI_SUITE:-} != performance || $# == 1 ]]; then
     if [[ $exe == /* && -x $exe ]]; then ln -s "$exe" "$bin/$tool"; fi
   done
   [[ -x $bin/codex ]] || { echo "未找到 Codex CLI。请先安装 codex。" >&2; exit 2; }
+  if [[ ${1:-} == --paginated ]]; then export TANDEM_TEST_PAGINATED=1; fi
   HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" \
     HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 NO_PROXY=localhost,127.0.0.1,::1 \
     "$d/history" "$d"
 fi
-if [[ $native == 0 || ${1:-} == --cli ]]; then exit 0; fi
+if [[ $native == 0 || ${1:-} == --cli || ${1:-} == --paginated ]]; then exit 0; fi
 swiftc -swift-version 6 ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/TimelineTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/timeline"
 mkdir -p "$d/home" "$d/xdg"
 HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" "$d/timeline" "$d"

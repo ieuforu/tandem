@@ -406,6 +406,73 @@ import Glibc
     print("PASS per-chat image order, send guard, cancellation, late decoder and closed chat")
   }
 
+  #if !HISTORY_OFFLINE
+  // A copied paginated rollout has no thread_history database. Opening it
+  // must not silently present an empty conversation or submit the draft.
+  @MainActor static func checkPaginatedRestore(_ fixture: URL) async throws {
+    let id = "019b5e88-5123-751b-8de8-323456789010"
+    let turn = "019b5e88-5123-751b-8de8-323456789011"
+    let timestamp = "2026-12-25T10:00:00.000Z"
+    let folder = fixture.appendingPathComponent("sessions/2026/12/25")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let cwd = fixture.deletingLastPathComponent().path
+    let user: JSON = ["type": "UserMessage", "id": "uid", "content": [
+      ["type": "text", "text": "Test fixture", "text_elements": []] as JSON,
+    ]]
+    let reply: JSON = ["type": "AgentMessage", "id": "end",
+      "content": [["type": "Text", "text": "Done"]]]
+    let records: [(String, JSON)] = [
+      ("session_meta", ["id": id, "timestamp": timestamp, "cwd": cwd, "originator": "codex_cli_rs",
+        "cli_version": "0.180.0", "source": "cli", "model_provider": "openai", "history_mode": "paginated"]),
+      ("event_msg", ["type": "task_started", "turn_id": turn]),
+      ("response_item", ["type": "message", "role": "user",
+        "content": [["type": "input_text", "text": "Test fixture"]]]),
+      ("event_msg", ["type": "item_completed", "thread_id": id, "turn_id": turn, "item": user]),
+      ("event_msg", ["type": "item_completed", "thread_id": id, "turn_id": turn, "item": reply]),
+      ("event_msg", ["type": "task_complete", "turn_id": turn, "last_agent_message": "Done"]),
+    ]
+    var data = Data()
+    for (ordinal, record) in records.enumerated() {
+      data.append(try JSONSerialization.data(withJSONObject: [
+        "ordinal": ordinal, "timestamp": timestamp, "type": record.0, "payload": record.1,
+      ] as JSON))
+      data.append(10)
+    }
+    try data.write(to: folder.appendingPathComponent("rollout-2026-12-25T10-00-00-\(id).jsonl"))
+
+    let session = Session(id: id, title: "Test fixture", cwd: cwd)
+    let draft = "  未发送 e\u{301}\r\n"
+    @MainActor func checkUnsent(_ chat: Chat, _ expected: String) {
+      precondition(chat.draft.utf8.elementsEqual(expected.utf8))
+      precondition(!chat.running && chat.activeTurn.isEmpty && chat.pendingUser == nil)
+      precondition(chat.promptReceipt == nil && chat.promptID.isEmpty)
+    }
+    @MainActor func checkMessages(_ chat: Chat) {
+      precondition(chat.ready && !chat.needsHistoryRestore && chat.historyReady, chat.error)
+      precondition(chat.lines.map(\.id) == [turn + "/uid", turn + "/end"])
+      precondition(chat.lines.map(\.text) == ["Test fixture", "Done"])
+      precondition(chat.lines[0].kind == .user && chat.lines[1].kind == .agent)
+    }
+    let chat = Chat(.codex, session, cwd)
+    chat.draft = draft
+    await chat.open()
+    precondition(chat.needsHistoryRestore && !chat.ready && !chat.canSend, chat.error)
+    precondition(chat.lines.isEmpty && !chat.attached)
+    checkUnsent(chat, draft)
+    await chat.restoreHistory()
+    checkMessages(chat)
+    checkUnsent(chat, draft)
+    chat.close()
+
+    let reopened = Chat(.codex, session, cwd)
+    defer { reopened.close() }
+    await reopened.open()
+    checkMessages(reopened)
+    checkUnsent(reopened, "")
+    print("PASS cold paginated history, explicit restore, unsent draft and ordinary reopen")
+  }
+  #endif
+
   @MainActor static func main() async throws {
     signal(SIGPIPE, SIG_IGN)
     let old = ProcessInfo.processInfo.environment
@@ -415,6 +482,12 @@ import Glibc
     guard URL(fileURLWithPath: path).resolvingSymlinksInPath().path == fixture.resolvingSymlinksInPath().path,
       try FileManager.default.contentsOfDirectory(atPath: path).isEmpty
     else { throw Issue("History test requires an empty isolated CODEX_HOME") }
+    #if !HISTORY_OFFLINE
+    if old["TANDEM_TEST_PAGINATED"] == "1" {
+      try await checkPaginatedRestore(fixture)
+      return
+    }
+    #endif
     checkAsyncQuestions()
     checkUnsentResume()
     try await checkImageImports()
@@ -492,24 +565,31 @@ import Glibc
     print(
       "first page", c.ready, c.error, c.lines.count, c.lines.first?.text ?? "-",
       c.lines.last?.text ?? "-", elapsed, "ms", c.lastStatus)
-    guard c.ready, c.lines.count == 16, c.lines.first?.text == "Test 92",
-      c.lines.last?.text == "Answer 99", !c.earlier.isEmpty
-    else { exit(2) }
-    guard await c.older() else { exit(3) }
-    let cursor = c.earlier
-    precondition(!cursor.isEmpty && c.lines.count == 48)
-    let latest = try await HistoryPage.read(c.rpc, id: id)
-    c.accept(latest)
-    precondition(c.earlier == cursor && c.lines.count == 48)
-    var n = 1
-    while !c.earlier.isEmpty && n < 9 {
-      guard await c.older(), c.olderError.isEmpty else {
-        print(c.olderError)
-        exit(3)
+    if c.usesFullHistory {
+      // Codex 0.130 gates turns/list on experimentalApi. Keep checking the
+      // complete transcript and recovery below when using thread/read.
+      guard c.ready, c.lines.count == 200, c.earlier.isEmpty else { exit(2) }
+      print("PASS full history fallback", c.lines.count)
+    } else {
+      guard c.ready, c.lines.count == 16, c.lines.first?.text == "Test 92",
+        c.lines.last?.text == "Answer 99", !c.earlier.isEmpty
+      else { exit(2) }
+      guard await c.older() else { exit(3) }
+      let cursor = c.earlier
+      precondition(!cursor.isEmpty && c.lines.count == 48)
+      let latest = try await HistoryPage.read(c.rpc, id: id)
+      c.accept(latest)
+      precondition(c.earlier == cursor && c.lines.count == 48)
+      var n = 1
+      while !c.earlier.isEmpty && n < 9 {
+        guard await c.older(), c.olderError.isEmpty else {
+          print(c.olderError)
+          exit(3)
+        }
+        n += 1
       }
-      n += 1
+      print("history", c.lines.count, n)
     }
-    print("history", c.lines.count, n)
     guard c.lines.count == 200, Set(c.lines.map(\.id)).count == 200 else { exit(4) }
     for i in 0..<100 {
       precondition(c.lines[i * 2].text == "Test \(i)" && c.lines[i * 2 + 1].text == "Answer \(i)")
@@ -598,7 +678,8 @@ import Glibc
       precondition(c.lines[2 * i].text == "Test \(i)" && c.lines[2 * i + 1].text == "Answer \(i)")
     }
     precondition(c.draft == preservedDraft && c.lastStatus == "completed")
-    print("PASS four-page refresh, original order, draft and completion")
+    print(c.usesFullHistory ? "PASS full refresh, original order, draft and completion"
+      : "PASS four-page refresh, original order, draft and completion")
     let oldRevision = c.revision
     c.reconcile(force: true)
     try await waitFor { c.link != .refreshing }
