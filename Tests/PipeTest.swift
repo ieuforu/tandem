@@ -25,6 +25,10 @@ struct HistoryPage {
       return
     }
     try checkLaunchers()
+    for id in [0, 1, -1, Int.max] { precondition(WireJSON.integerID(id) == id) }
+    for invalid in [false, true, "1", 1.25, NSNull()] as [Any] {
+      precondition(WireJSON.integerID(invalid) == nil)
+    }
     checkEscapes()
     unusedDrafts()
     try await idleConnections()

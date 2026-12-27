@@ -265,12 +265,17 @@ struct Bridge {
 // each actual scalar with one extra ASCII space. Removing exactly that
 // space is reversible even for repeated markers and existing spaces.
 enum WireJSON {
-  // We issue only numeric IDs. Foundation also bridges JSON true to
-  // Int(1), which must never satisfy the first call (initialize).
-  static func replyID(_ packet: [String: Any]) -> Int? {
-    guard packet["method"] == nil, let number = packet["id"] as? NSNumber,
+  // Foundation also bridges JSON true to Int(1). A boolean must never
+  // acknowledge a numeric call or resolve an approval with the same ID.
+  static func integerID(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
       CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
     return number as? Int
+  }
+
+  static func replyID(_ packet: [String: Any]) -> Int? {
+    guard packet["method"] == nil else { return nil }
+    return integerID(packet["id"])
   }
 
   private enum Markers { case firstHalf, secondHalf, multiple }
