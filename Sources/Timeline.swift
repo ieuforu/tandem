@@ -728,6 +728,35 @@ private final class PageCanvas: NSView {
     cancelSeek()
     failed?()
   }
+  fileprivate func findSelection(_ view: SelectionView) -> TranscriptMatches.Selection? {
+    let range = view.selectedRange()
+    guard !presentationHidden, !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty,
+      view.selectedRanges.count == 1, (1...4096).contains(range.length), range.location != NSNotFound,
+      NSMaxRange(range) <= view.string.utf16.count,
+      let entry = mounted.values.first(where: { view.isDescendant(of: $0.view) }),
+      case .reply(let line, _, let piece, _, _) = entry.row.content else { return nil }
+    let term = view.quotedText(in: range).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !term.isEmpty, term.utf8.count <= 4096, !term.contains(where: \.isNewline) else { return nil }
+    // Prefer the selected occurrence in a plain paragraph or code fence.
+    // Formatted selections can still seed Find without borrowing an offset.
+    var offset: Int?
+    let literal = (view.string as NSString).range(of: term, options: .literal, range: range)
+    if literal.location != NSNotFound, sameRun(view.string, as: piece) {
+      offset = literal.location
+    } else if literal.location != NSNotFound, piece.utf8.count <= 131_072 {
+      let raw = piece as NSString
+      let span = raw.range(of: view.string, options: .literal)
+      if span.location != NSNotFound, span == raw.range(of: view.string, options: [.literal, .backwards]) {
+        offset = span.location + literal.location
+      }
+    }
+    if let parts = slices[line.id]?.pieces, let i = entry.row.id.split(separator: "/").last.flatMap({ Int($0) }),
+      parts.indices.contains(i), let local = offset {
+      offset = parts.prefix(i).reduce(local) { $0 + $1.utf16.count }
+    }
+    return .init(term: term, id: line.id, offset: offset)
+  }
+
   fileprivate func reveal(_ hit: TranscriptMatches.Hit, query: String) -> Bool {
     guard !presentationHidden, window != nil, latestState != nil, !chat.ended, !query.isEmpty,
       chat.lines.indices.contains(hit.row) else { return false }
@@ -3574,6 +3603,10 @@ struct Timeline: NSViewRepresentable {
   }
   private static var pendingFind = [UUID: FindRequest]()
   private static let feeds = NSMapTable<NSUUID, FeedScroll>(keyOptions: .strongMemory, valueOptions: .weakMemory)
+  static func findSelection(_ view: SelectionView, in chat: Chat) -> TranscriptMatches.Selection? {
+    guard let feed = feeds.object(forKey: chat.id as NSUUID), feed.chat === chat else { return nil }
+    return feed.findSelection(view)
+  }
   static func reveal(_ hit: TranscriptMatches.Hit, query: String, in chat: Chat) -> Bool {
     guard let feed = feeds.object(forKey: chat.id as NSUUID), feed.chat === chat else { return false }
     return feed.reveal(hit, query: query)

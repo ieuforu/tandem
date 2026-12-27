@@ -268,6 +268,21 @@ import SwiftUI
       try await wait("Esc returns from Find") { window.firstResponder === composer }
       guard chat.draft == draft + "保留我的草稿", model.chat === chat, store.query.isEmpty, !chat.running
       else { throw Issue("Find changed the conversation, sent a message or lost a draft") }
+      chat.lines = [Line(id: "selected/code", kind: .agent, text: "```swift\nlet 值 = 1\nprint(值)\n```")]
+      try await wait("selectable code") {
+        feed.stamp == chat.revision && numbered(host)?.string.contains("print(值)") == true
+      }
+      guard let document = numbered(host), window.makeFirstResponder(document) else {
+        throw Issue("Missing selectable code for Find")
+      }
+      document.setSelectedRange((document.string as NSString).range(of: "值", options: .backwards))
+      try invoke("f")
+      try await wait("Find starts with selected code") {
+        guard let field = window.firstResponder as? NSTextView else { return false }
+        return field.isFieldEditor && field.string == "值" && field.selectedRange() == NSRange(location: 0, length: 1)
+      }
+      try invoke("l")
+      try await wait("Focus command closes Find") { window.firstResponder === composer }
       chat.draft = draft
       print("PASS local Find menu, immediate Return, next, previous, IME, draft and focus")
     }

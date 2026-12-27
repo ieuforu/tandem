@@ -367,6 +367,7 @@ private struct SessionSearchField: NSViewRepresentable {
       guard !SourceText.identical(query, oldValue) else { return }
       cancelScan()
       matches = TranscriptMatches()
+      selection = nil
       revision = -1
       direction = 0
       revealNext = true
@@ -374,6 +375,7 @@ private struct SessionSearchField: NSViewRepresentable {
     }
   }
   private var work: Task<Void, Never>?
+  private var selection: TranscriptMatches.Selection?
   private var revealNext = false
   private var direction = 0
   private var revision = -1
@@ -397,6 +399,16 @@ private struct SessionSearchField: NSViewRepresentable {
   func refocus() {
     focused = true
     selectRequest &+= 1
+  }
+  func useSelection(_ selected: TranscriptMatches.Selection) {
+    query = selected.term
+    cancelScan()
+    selection = selected
+    revealNext = false
+    direction = 0
+    searching = true
+    schedule(after: 0)
+    refocus()
   }
   private func cancelScan() {
     work?.cancel()
@@ -434,11 +446,11 @@ private struct SessionSearchField: NSViewRepresentable {
   }
   func move(_ step: Int) {
     guard active, !composing, !term.isEmpty else { return }
-    if matches.hits.isEmpty || revision != chat.toolBarrier {
+    if matches.hits.isEmpty || revision != chat.toolBarrier || selection != nil {
       // A page can arrive between two key presses. Restore the original
       // hit in the new order before stepping, including at either end.
       // Return immediately after paste opens the first result.
-      if matches.hits.isEmpty { direction = step < 0 ? -1 : 0 }
+      if matches.hits.isEmpty && selection == nil { direction = step < 0 ? -1 : 0 }
       else { direction &+= step }
       revealNext = true
       cancelScan()
@@ -493,7 +505,10 @@ private struct SessionSearchField: NSViewRepresentable {
       }
       guard !Task.isCancelled else { return }
       guard self.active else { self.cancelScan(); return }
-      next.restore(self.matches.selected)
+      if let selection = self.selection {
+        next.select(selection)
+        self.selection = nil
+      } else { next.restore(self.matches.selected) }
       next.move(self.direction)
       self.direction = 0
       self.matches = next
@@ -1126,12 +1141,18 @@ struct Desk: View {
       }
       model.finishComposition()
       store.endSearch()
+      let selection = (model.workspaceWindow?.firstResponder as? SelectionView).flatMap {
+        Timeline.findSelection($0, in: chat)
+      }
       if let finder, finder.chat === chat {
-        if direction == 0 { finder.refocus() }
+        if direction == 0, let selection { finder.useSelection(selection) }
+        else if direction == 0 { finder.refocus() }
         else { finder.move(direction) }
       } else {
         finder?.stop()
-        finder = ChatFinder(chat, model: model)
+        let next = ChatFinder(chat, model: model)
+        finder = next
+        if let selection { next.useSelection(selection) }
       }
     }
   #endif

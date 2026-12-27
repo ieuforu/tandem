@@ -541,6 +541,13 @@ import SwiftUI
         return (line.id, line.text)
       }
       precondition(hits.hits.count == 3)
+      let selectedWord = (text.string as NSString).range(of: "repeatedHit", options: .backwards)
+      text.setSelectedRange(selectedWord)
+      guard let seed = Timeline.findSelection(text, in: reopened), seed.term == "repeatedHit",
+        seed.offset == hits.hits[1].range.location else { throw Issue("Find lost the selected code occurrence") }
+      hits.select(seed)
+      precondition(hits.index == 1)
+      hits.move(-1)
       let responder = window.firstResponder
       let selection = text.selectedRange()
       for (i, expected) in [3, 96, 3].enumerated() {

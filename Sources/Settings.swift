@@ -129,7 +129,7 @@ struct PreferencesPane: View {
     Section("搜索") {
       Toggle("搜索历史会话正文", isOn: $fullText)
       Toggle("包含已归档的会话", isOn: $archived).disabled(!fullText)
-      Text("按 ⌘K 搜索。通过本机 Codex 读取当前账号可用的历史，不额外保存正文索引。")
+      Text("⌘F 查找当前对话中已加载的消息。⌘K 通过本机 Codex 搜索当前账号的历史，不额外保存正文索引。")
         .font(.caption).foregroundStyle(.secondary)
     }
     Section("本机存储") {

@@ -109,6 +109,10 @@ extension StreamViewport {
 // The in-conversation finder searches loaded messages only. Retain ranges
 // and row identities, never snapshots of the transcript between scans.
 struct TranscriptMatches: Sendable {
+  struct Selection: Sendable {
+    let term: String, id: String
+    let offset: Int?
+  }
   struct Excerpt {
     let before: String, match: String, after: String
   }
@@ -185,6 +189,15 @@ struct TranscriptMatches: Sendable {
     result.hits.append(contentsOf: latest.hits.map { Hit(id: id, row: row, range: $0.range) })
     result.firstOmittedRow = latest.clipped ? row : nil
     return result
+  }
+
+  mutating func select(_ selection: Selection) {
+    var first: Int?
+    for i in hits.indices where hits[i].id.utf8.elementsEqual(selection.id.utf8) {
+      if first == nil { first = i }
+      if hits[i].range.location == selection.offset { index = i; return }
+    }
+    if let first { index = first }
   }
 
   // Paging can insert hundreds of rows before the current result.
