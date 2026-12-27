@@ -1,7 +1,64 @@
 import Foundation
 
 @main struct HistorySearchTest {
+  static func checkConversationHistory() {
+    let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+    var history = ConversationHistory()
+    precondition(!history.canGoBack && !history.canGoForward)
+    for id in [a, b, c, c] { history.visit(id) }
+    // A rejected selection does not consume its entry.
+    let proposal = history.moving(forward: false)!
+    precondition(proposal.current == b && history.current == c && !history.canGoForward)
+    history = history.moving(forward: false)!
+    precondition(history.current == b && history.canGoForward)
+    history = history.moving(forward: false)!
+    precondition(history.current == a && !history.canGoBack)
+    history = history.moving(forward: true)!
+    history.visit(b)
+    precondition(history.current == b && history.moving(forward: true)?.current == c)
+    history.visit(d)
+    precondition(!history.canGoForward && history.moving(forward: false)?.current == b)
+    history.visit(b)
+    history.retain([a, b])
+    precondition(history.moving(forward: false)?.current == a)
+    history = history.moving(forward: false)!
+    history.retain([a])
+    precondition(!history.canGoBack && !history.canGoForward)
+    history.visit(b)
+    history.visit(nil)
+    history.retain([a])
+    history.visit(a)
+    precondition(history.current == a && !history.canGoBack)
+    history.visit(b)
+    history.visit(c)
+    history = history.moving(forward: false)!
+    history.retain([a, c])
+    precondition(history.current == nil && history.moving(forward: false)?.current == a &&
+      history.moving(forward: true)?.current == c)
+    history = ConversationHistory()
+    for id in [a, b, a] { history.visit(id) }
+    history = history.moving(forward: false)!
+    history.retain([a])
+    for direction in [true, false] {
+      let selected = history.moving(forward: direction)!
+      precondition(selected.current == a && !selected.canGoForward && !selected.canGoBack)
+    }
+    let ids = (0..<2048).map { _ in UUID() }
+    for id in ids { history.visit(id) }
+    for id in ids.suffix(51).dropLast().reversed() {
+      history = history.moving(forward: false)!
+      precondition(history.current == id)
+    }
+    precondition(!history.canGoBack)
+    for id in ids.suffix(50) {
+      history = history.moving(forward: true)!
+      precondition(history.current == id)
+    }
+    precondition(!history.canGoForward)
+    print("PASS immediate selections, rejected navigation, branching, tab closure and bounded history")
+  }
   static func main() throws {
+    checkConversationHistory()
     let query = HistorySearch.Query("  子串🧑🏽‍💻abc\n", includeArchived: true, generation: 3)
     let params = query.parameters(archived: true, cursor: "page-2")
     precondition(params["currentAccountOnly"] as? Bool == true && params["archived"] as? Bool == true)
@@ -60,6 +117,12 @@ import Foundation
     precondition(reordered.target(.recent("pinned")) == .recent("pinned"))
     precondition(reordered.target(.recent("pinned"), step: -1) == .recent("t1"))
     precondition(reordered.target(.local(local)) == .recent("t1"))
+    let promoted = HistorySearch.Navigation(local: [], recent: ["pinned", "t1"], pages: pages,
+      archiving: nil, opened: ["t1": local])
+    precondition(promoted.target(.local(local)) == .local(local))
+    precondition(promoted.target(.recent("t1")) == .local(local))
+    precondition(promoted.target(.local(local), step: -1) == .recent("pinned"))
+    precondition(promoted.target(.local(local), step: 1) == .history("t1", archived: false))
     let unavailable = HistorySearch.Navigation(local: [], recent: [], pages: pages, archiving: "t1")
     precondition(unavailable.target(nil) == nil && unavailable.target(order.last, step: 1) == nil)
     print("PASS keyboard search order, title and message targets, bounds, reordering and pending archives")

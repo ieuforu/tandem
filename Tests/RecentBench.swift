@@ -64,13 +64,17 @@ import SwiftUI
       guard !search.busy, !search.failure else { throw Issue("Local thread/search failed or timed out") }
     }
     search.start(.init("discard", includeArchived: false, generation: 1))
-    search.start(.init(needle, includeArchived: true, generation: 2))
+    let query = HistorySearch.Query(needle, includeArchived: true, generation: 2)
+    search.start(query)
     try await waitForSearch()
     guard let first = search.pages[false], let archived = search.pages[true],
       !first.next.isEmpty, first.hits.count == 50, archived.hits.count == 1,
       archived.hits[0].archived, archived.hits[0].id.hasSuffix("0052"),
       (first.hits + archived.hits).allSatisfy({ $0.snippet.contains(needle) && !$0.title.contains(needle) })
     else { throw Issue("Full-text or archived fixture results missing") }
+    let expired = HistorySearch.Query(needle, includeArchived: true, generation: 1)
+    precondition(search.contains(archived.hits[0], for: query))
+    precondition(!search.contains(archived.hits[0], for: expired))
     search.page(archived: false, forward: true)
     guard search.busy, search.number(false) == 1, search.pages[false]?.hits.map(\.id) == first.hits.map(\.id)
     else { throw Issue("Page advanced before search results arrived") }
@@ -78,6 +82,7 @@ import SwiftUI
     guard let second = search.pages[false], second.next.isEmpty, second.hits.count == 2,
       Set((first.hits + second.hits).map(\.id)).count == 52, search.number(false) == 2
     else { throw Issue("Search did not reach threads beyond the first 50") }
+    precondition(!search.contains(first.hits[0], for: query) && search.contains(archived.hits[0], for: query))
     search.page(archived: false, forward: false)
     guard search.busy, search.number(false) == 2, search.pages[false]?.hits.map(\.id) == second.hits.map(\.id)
     else { throw Issue("Page retreated before search results arrived") }
@@ -96,7 +101,26 @@ import SwiftUI
   @MainActor static func testSidebarLifecycle(in dir: URL) async throws {
     let model = Model()
     model.storage = dir.appendingPathComponent("lifecycle.plist")
-    let index = RecentStore()
+    var stalls = 0, malformed = false
+    var timedOut = [RPC]()
+    let index = RecentStore { source, params, timeout in
+      // Fault injection leaves the real CLI process running. This is the
+      // difference between a stalled pipe on wake and an ordinary EOF.
+      if stalls > 0 {
+        stalls -= 1
+        precondition(source.connected)
+        timedOut.append(source)
+        throw RPCTimeout(method: "thread/list")
+      }
+      if malformed {
+        malformed = false
+        return ["data": [JSON](), "nextCursor": 17]
+      }
+      return try await source.call("thread/list", params, timeout: timeout)
+    }
+    var accountChanges = 0
+    let changes = index.accountDidChange.sink { accountChanges += 1 }
+    defer { changes.cancel() }
     model.setWorkspaceSuspended(true)
     // Start with a synthetic login file while no CLI is running. Removing it
     // must clear quota even without a chat or a running Meter to send events.
@@ -108,10 +132,10 @@ import SwiftUI
       index.stop()
       for chat in model.tabs { chat.close() }
     }
-    precondition(model.meter.updated != nil)
+    precondition(model.meter.updated != nil && accountChanges == 0)
     try FileManager.default.removeItem(at: auth)
     index.check(active: false)
-    precondition(model.meter.updated == nil && !model.meter.loading && !index.loading)
+    precondition(model.meter.updated == nil && !model.meter.loading && !index.loading && accountChanges == 1)
     let generation = index.searchGeneration
     index.check(active: true)
     index.schedule()
@@ -182,6 +206,96 @@ import SwiftUI
     precondition(!index.loading && index.failure == nil && lists == 3)
     print("PASS hidden sidebar, resume, three warm tabs, running and approval protection, draft reuse")
     print("PASS external logout, one resume list and follow-up for a new log write")
+
+    func settle() async throws {
+      for _ in 0..<400 where index.loading { try await Task.sleep(for: .milliseconds(50)) }
+      guard !index.loading else { throw Issue("Index did not settle") }
+    }
+    let after = index.cursor
+    precondition(!after.isEmpty)
+    malformed = true
+    index.refresh(more: true)
+    try await settle()
+    precondition(index.cursor == after && index.failure != nil)
+    index.refresh(more: true)
+    try await settle()
+    let displayed = Set(index.rows.map(\.id)), chatSource = draft.rpc
+    precondition(displayed.count == 52 && index.cursor.isEmpty && index.failure == nil)
+    draft.running = true
+    stalls = 2
+    index.refresh()
+    try await settle()
+    guard let first = timedOut.first, !first.connected, index.failure != nil else {
+      throw Issue("A stalled sidebar connection was reused")
+    }
+    let stalled = index.searchGeneration
+    for _ in 0..<20 { index.check(active: true); index.refresh() }
+    model.setWorkspaceSuspended(true)
+    index.check(active: true, now: .now.advanced(by: .seconds(300)))
+    precondition(!index.loading && index.searchGeneration == stalled)
+    model.setWorkspaceSuspended(false)
+    index.check(active: false, now: .now.advanced(by: .seconds(6)))
+    try await settle()
+    guard timedOut.count == 2, !timedOut[1].connected, index.failure != nil else {
+      throw Issue("First automatic index retry did not retire a second stall")
+    }
+    let retry = index.searchGeneration
+    index.check(active: true, now: .now.advanced(by: .seconds(6)))
+    precondition(!index.loading && index.searchGeneration == retry)
+    index.check(active: false, now: .now.advanced(by: .seconds(11)))
+    try await settle()
+    first.onLoss?("late")
+    guard index.failure == nil, Set(index.rows.map(\.id)) == displayed, index.cursor.isEmpty, accountChanges == 1,
+      chatSource === draft.rpc, chatSource.connected, draft.running else {
+      throw Issue("Index recovery lost loaded pages or interrupted the running chat")
+    }
+    draft.running = false
+    print("PASS cursor retry, bounded index reconnect after wake, retained pages and live chat")
+
+    let manager = Sessions()
+    manager.recent = index
+    let old = index.rows[0].session
+    // A peer can begin work after the initial archive checks but before
+    // initialize returns. A pending approval must survive that race.
+    let previousStatus = index.rows[0].status
+    let peer = index.$archivingID.sink { id in
+      if id == old.id { index.rows[0].status = "waitingOnApproval" }
+    }
+    await manager.apply(.init(engine: .codex, operation: .archive), row: old, model: model)
+    peer.cancel()
+    guard manager.failure?.contains("任务结束") == true, index.archivingID == nil,
+      Set(index.rows.map(\.id)) == displayed else {
+      throw Issue("Archive ignored a new approval while the CLI initialized")
+    }
+    index.rows[0].status = previousStatus
+    print("PASS pending approval arriving between archive confirmation and dispatch")
+
+    let menuGeneration = index.searchGeneration
+    index.toggle(old.id, generation: menuGeneration)
+    precondition(index.pins.contains(old.id))
+    index.toggle(old.id, generation: menuGeneration)
+    precondition(!index.pins.contains(old.id))
+    manager.operationNotice = nil
+    manager.present(.library, .codex)
+    guard let sheet = manager.selection else { throw Issue("Missing archive selection") }
+    manager.archived = [old]
+    manager.cursor = "old-page"
+    model.setWorkspaceSuspended(true)
+    index.restart()
+    index.toggle(old.id, generation: menuGeneration)
+    precondition(!index.pins.contains(old.id))
+    index.accountDidChange.send()
+    guard manager.selection == nil, manager.archived.isEmpty, manager.cursor.isEmpty else {
+      throw Issue("The archive sheet kept displaying the previous account")
+    }
+    await manager.apply(sheet, row: old, model: model)
+    guard manager.failure?.contains("账号") == true, manager.archived.isEmpty,
+      manager.cursor.isEmpty, Set(index.rows.map(\.id)) == displayed else {
+      throw Issue("An expired archive sheet was allowed to restore a thread")
+    }
+    await manager.load(.codex, generation: sheet.generation)
+    precondition(manager.failure != nil && manager.archived.isEmpty && !index.loading)
+    print("PASS stale pin menu ignored, account change dismisses old archives before restore or paging")
   }
   @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])

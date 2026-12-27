@@ -90,6 +90,7 @@ private struct RowHitArea: NSViewRepresentable {
 private struct RecentRow: View, Equatable {
   let item: RecentEntry
   let query: String
+  let generation: Int?
   let isSearchResult: Bool
   let chat: Chat?
   let selected: Bool
@@ -100,20 +101,32 @@ private struct RecentRow: View, Equatable {
   let model: Model
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.query == rhs.query && lhs.item == rhs.item && lhs.chat === rhs.chat && lhs.selected == rhs.selected
+    lhs.query == rhs.query && lhs.generation == rhs.generation && lhs.item == rhs.item
+      && lhs.chat === rhs.chat && lhs.selected == rhs.selected
       && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.isSearchResult == rhs.isSearchResult
   }
   var engine: Engine { chat?.engine ?? .codex }
   var canManage: Bool { !item.id.isEmpty }
   func action(_ op: Sessions.Operation) {
-    guard canManage else { return }
+    guard canManage, generation == store.searchGeneration else { return }
+    if engine == .codex, let generation, !store.searchIsCurrent(generation) { return }
     sessions.present(op, engine, item.session)
   }
+  func togglePin() {
+    store.toggle(item.id, generation: generation)
+  }
   func select() {
-    guard query == store.query else { return }
-    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
+    guard query == store.query, generation == store.searchGeneration,
+      engine != .codex || item.id != store.archivingID else { return }
+    if let chat {
+      guard !chat.ended, model.tabs.contains(where: { $0 === chat }) else { return }
+    } else if !store.rows.contains(where: { $0.id == item.id }) { return }
+    model.finishComposition()
     store.choose(item, tab: chat)
     if isSearchResult {
+      if let chat {
+        guard model.chat === chat else { return }
+      } else if model.chat?.sessionID != item.id { return }
       store.endSearch()
       model.focusComposer()
     }
@@ -137,9 +150,7 @@ private struct RecentRow: View, Equatable {
       if hover && canManage {
         HStack(spacing: 0) {
           if engine == .codex {
-            Button {
-              store.toggle(item.id)
-            } label: {
+            Button(action: togglePin) {
               Image(systemName: pinned ? "pin.slash" : "pin").frame(width: 22, height: 27)
                 .contentShape(Rectangle())
             }.help(pinned ? "取消置顶" : "置顶")
@@ -185,7 +196,7 @@ private struct RecentRow: View, Equatable {
       .accessibilityActions {
         if canManage {
           if engine == .codex {
-            Button(pinned ? "取消置顶" : "置顶") { store.toggle(item.id) }
+            Button(pinned ? "取消置顶" : "置顶", action: togglePin)
           }
           Button("重命名") { action(.rename) }
           Button("归档") { action(.archive) }
@@ -198,7 +209,7 @@ private struct RecentRow: View, Equatable {
       .help(item.title + "\n" + item.cwd)
       .contextMenu {
         if engine == .codex && canManage {
-          Button(pinned ? "取消置顶" : "置顶", systemImage: "pin") { store.toggle(item.id) }
+          Button(pinned ? "取消置顶" : "置顶", systemImage: "pin", action: togglePin)
         }
         if item.cwd.hasPrefix("/") {
           Button("在此目录新建对话", systemImage: "folder.badge.plus") {
@@ -213,7 +224,7 @@ private struct RecentRow: View, Equatable {
           }
           Divider()
         }
-        if canManage { SessionActions(sessions: sessions, engine: engine, row: item.session) }
+        if canManage { SessionActions(action: action) }
         if canManage {
           Button("复制会话 ID", systemImage: "doc.on.doc") {
             NSPasteboard.general.clearContents()
@@ -327,38 +338,47 @@ private struct Recents: View {
   let collapse: () -> Void
   let compact: Bool
   @State private var searching = false
-  @State private var choice: HistorySearch.Row?
+  @State private var choice: (query: String, row: HistorySearch.Row)?
+  private var preferred: HistorySearch.Row? { choice?.query == store.query ? choice?.row : nil }
   @State private var showSearch = false
   @State private var filter = "全部"
   @StateObject private var history = HistoryLookup()
   @AppStorage("Tandem.search.fullText") private var fullText = true
   @AppStorage("Tandem.search.archived") private var searchArchived = true
-  @State private var archivedHit: HistorySearch.Hit?
+  private struct RestoreConfirmation {
+    let hit: HistorySearch.Hit
+    let query: HistorySearch.Query
+  }
+  @State private var archivedHit: RestoreConfirmation?
   @State private var searchError: String?
   private var request: HistorySearch.Query? {
     guard showSearch, fullText, filter == "全部", let generation = store.searchGeneration else { return nil }
     let query = HistorySearch.Query(store.query, includeArchived: searchArchived, generation: generation)
     return query.text.isEmpty ? nil : query
   }
-  private func open(_ hit: HistorySearch.Hit, confirmed: Bool = false) {
-    guard let request, request == history.query, store.searchIsCurrent(request.generation) else { return }
+  private func open(_ hit: HistorySearch.Hit, for request: HistorySearch.Query, confirmed: Bool = false) {
+    guard request == self.request, history.contains(hit, for: request), store.searchIsCurrent(request.generation)
+    else { return }
     if hit.archived && !confirmed {
-      archivedHit = hit
+      archivedHit = RestoreConfirmation(hit: hit, query: request)
       return
     }
     let row = Session(id: hit.id, title: hit.title, cwd: hit.cwd, updated: hit.updated)
     Task { @MainActor in
-      guard request == history.query, store.searchIsCurrent(request.generation) else { return }
+      guard request == self.request, history.contains(hit, for: request), store.searchIsCurrent(request.generation)
+      else { return }
       if hit.archived {
         guard !sessions.working else { searchError = "请等待当前会话操作完成。"; return }
         await sessions.apply(.init(engine: .codex, operation: .library), row: row, model: model,
           generation: request.generation)
+        guard request == self.request, request == history.query, store.searchIsCurrent(request.generation)
+        else { return }
         if let error = sessions.failure { searchError = error; return }
-        guard request == history.query, store.searchIsCurrent(request.generation) else { return }
       }
       store.choose(RecentEntry(row))
+      guard let chat = model.chat, chat.codex, chat.sessionID == hit.id else { return }
       closeSearch()
-      if hit.bodyMatch, let chat = model.chat, chat.codex, chat.sessionID == hit.id {
+      if hit.bodyMatch {
         Timeline.find(request.text, in: chat, snippet: hit.snippet) { [weak chat] in
           if let chat, chat === model.chat { searchError = "已打开会话，但在加载的消息中未找到该内容。" }
         }
@@ -372,7 +392,7 @@ private struct Recents: View {
       if !page.hits.isEmpty || number > 1 || !page.next.isEmpty {
         label(archived ? "已归档" : "全部历史")
         ForEach(page.hits) { hit in
-          Button { open(hit) } label: {
+          Button { open(hit, for: query) } label: {
             VStack(alignment: .leading, spacing: 3) {
               highlighted(hit.title, query: query.text).font(.system(size: 14)).lineLimit(1)
               highlighted(hit.snippet.isEmpty ? hit.cwd : hit.snippet, query: query.text)
@@ -414,44 +434,40 @@ private struct Recents: View {
   private func submit(_ target: HistorySearch.Row?) {
     switch target {
     case .local(let id):
-      guard let c = tabs.first(where: { $0.id == id }) else { return }
-      store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+      guard let c = model.tabs.first(where: { $0.id == id }), !c.ended,
+        !c.codex || c.sessionID != store.archivingID else { return }
+      let recent = c.codex ? store.rows.first(where: { $0.id == c.sessionID }) : nil
+      store.choose(recent ?? RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+      guard model.chat === c else { return }
     case .recent(let id):
       guard let r = store.rows.first(where: { $0.id == id }), id != store.archivingID else { return }
       store.choose(r)
+      guard model.chat?.codex == true, model.chat?.sessionID == id else { return }
     case .history(let id, let archived):
-      guard id != store.archivingID, let hit = history.pages[archived]?.hits.first(where: { $0.id == id })
+      guard let request, id != store.archivingID, let hit = history.pages[archived]?.hits.first(where: { $0.id == id })
       else { return }
-      open(hit)
+      open(hit, for: request)
       return
     case nil: return // Keep editing if there are no results yet.
     }
     closeSearch()
   }
   func beginSearch() {
-    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
+    model.finishComposition()
     focus = 0
     choice = nil
     showSearch = true
     searching = true
   }
   func closeSearch(restoreFocus: Bool = true) {
+    history.stop()
+    archivedHit = nil
+    searchError = nil
     choice = nil
     store.query = ""
     searching = false
     showSearch = false
-    guard restoreFocus, let chat = model.chat else { return }
-    // The field editor relinquishes first responder when SwiftUI removes
-    // the field. Restore the composer after that update has finished.
-    DispatchQueue.main.async {
-      guard !showSearch, model.chat === chat else { return }
-      // A newly activated window may not yet be key. Only match the visible
-      // editor for this exact conversation.
-      let windows = NSApp.keyWindow.map { [$0] } ?? NSApp.windows.filter(\.isVisible)
-      for window in windows {
-        if let root = window.contentView, MessageView.focus(chat, in: root) { break }
-      }
-    }
+    if restoreFocus { model.focusComposer { !showSearch } }
   }
   func matches(_ title: String, _ cwd: String) -> Bool {
     store.query.isEmpty || title.localizedCaseInsensitiveContains(store.query)
@@ -471,14 +487,17 @@ private struct Recents: View {
   }
   func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?) -> some View {
     RecentRow(
-      item: entry, query: store.query, isSearchResult: showSearch, chat: c,
+      item: entry, query: store.query, generation: store.searchGeneration, isSearchResult: showSearch, chat: c,
       selected: highlight == nil && selected != nil && c?.id == selected,
       pinned: store.pins.contains(entry.id),
       unread: store.unread.contains(entry.id) || c.map { alerts[$0.id] != nil } == true,
       store: store, sessions: sessions, model: model
     ).equatable().searchRow(id, highlight: highlight)
   }
-  var body: some View {
+  private func matchingRows(_ tabs: [Chat], selected: UUID?, alerts: [UUID: String]) -> (
+    local: [Chat], pinned: [RecentEntry], recents: [RecentEntry], opened: [String: Chat],
+    results: HistorySearch.Navigation?
+  ) {
     let index = Dictionary(store.rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     let opened = Dictionary(
       tabs.filter { $0.codex && !$0.sessionID.isEmpty }.map { ($0.sessionID, $0) },
@@ -507,12 +526,29 @@ private struct Recents: View {
         && (filter == "全部" || (filter == "运行中" ? c.running : alerts[c.id] != nil))
         && matches(c.title, c.cwd)
     }
-    let resultQuery = store.query
     let results = showSearch ? HistorySearch.Navigation(
       local: local.map(\.id), recent: pinned.map(\.id) + recents.map(\.id),
       pages: request != nil && history.query == request ? history.pages : [:],
-      archiving: store.archivingID) : nil
-    let highlight = searching ? results?.target(choice) : nil
+      archiving: store.archivingID, opened: opened.mapValues(\.id)) : nil
+    return (local, pinned, recents, opened, results)
+  }
+  var body: some View {
+    let resultQuery = store.query
+    let generation = store.searchGeneration
+    let (local, pinned, recents, opened, results) = matchingRows(tabs, selected: selected, alerts: alerts)
+    let highlight = searching ? results?.target(preferred) : nil
+    func titleID(_ id: String) -> HistorySearch.Row {
+      .title(id, tab: showSearch ? opened[id]?.id : nil)
+    }
+    // The field editor may deliver ↓ or Return immediately after pasting,
+    // before SwiftUI updates its rows. Reuse the same filtering and order,
+    // excluding any body results that belong to the previous query.
+    func target(step: Int) -> HistorySearch.Row? {
+      guard showSearch, generation == store.searchGeneration else { return nil }
+      let options = store.query == resultQuery ? results :
+        matchingRows(model.tabs, selected: model.chat?.id, alerts: model.alerts).results
+      return options?.target(preferred, step: step)
+    }
     return VStack(spacing: 5) {
       HStack(spacing: 4) {
         if showSearch {
@@ -520,8 +556,8 @@ private struct Recents: View {
           SessionSearchField(
             prompt: fullText && filter == "全部" ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径",
             text: $store.query, focused: $searching,
-            move: { if store.query == resultQuery { choice = results?.target(choice, step: $0) } },
-            submit: { if store.query == resultQuery { submit(results?.target(choice)) } },
+            move: { step in choice = target(step: step).map { (store.query, $0) } },
+            submit: { submit(target(step: 0)) },
             cancel: { closeSearch() }
           ).frame(maxWidth: .infinity).help("用 ↑ ↓ 选择会话，回车打开，Esc 关闭搜索")
           Button { closeSearch() } label: {
@@ -577,14 +613,14 @@ private struct Recents: View {
           }
           if !pinned.isEmpty {
             label("置顶")
-            ForEach(pinned) { r in row(r, opened[r.id], id: .recent(r.id), highlight: highlight) }
+            ForEach(pinned) { r in row(r, opened[r.id], id: titleID(r.id), highlight: highlight) }
           }
           if store.query.isEmpty {
             label(filter == "全部" ? "最近活跃" : filter)
           } else if !recents.isEmpty {
             label("匹配的最近会话 · \(recents.count)")
           }
-          ForEach(recents) { r in row(r, opened[r.id], id: .recent(r.id), highlight: highlight) }
+          ForEach(recents) { r in row(r, opened[r.id], id: titleID(r.id), highlight: highlight) }
           if let request {
             // thread/search only covers message text. Keep metadata pages
             // accessible for renamed sessions and older project paths.
@@ -661,7 +697,7 @@ private struct Recents: View {
         }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
-      .onChange(of: store.query) { _, _ in choice = nil }
+      .onChange(of: store.query) { _, query in if choice?.query != query { choice = nil } }
       .onReceive(store.cancelSearch) { _ in
         if showSearch { closeSearch(restoreFocus: false) }
       }
@@ -672,10 +708,10 @@ private struct Recents: View {
       .onDisappear { history.stop() }
       .alert("恢复此会话？", isPresented: Binding(
         get: { archivedHit != nil }, set: { if !$0 { archivedHit = nil } }
-      ), presenting: archivedHit) { hit in
+      ), presenting: archivedHit) { target in
         Button("取消", role: .cancel) {}
-        Button("恢复并打开") { open(hit, confirmed: true) }
-      } message: { hit in Text(verbatim: hit.title) }
+        Button("恢复并打开") { open(target.hit, for: target.query, confirmed: true) }
+      } message: { target in Text(verbatim: target.hit.title) }
       .alert("历史搜索", isPresented: Binding(
         get: { searchError != nil }, set: { if !$0 { searchError = nil } }
       )) { Button("好") { searchError = nil } } message: { Text(searchError ?? "") }
@@ -702,19 +738,87 @@ private extension Model {
       alert.runModal()
       return
     }
-    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
+    finishComposition()
     store.endSearch()
     newChat(in: path)
     focusComposer()
   }
 
-  func focusComposer() {
-    guard let chat, let window = NSApp.keyWindow else { return }
+  private var inputWindow: NSWindow? {
+    #if !LEGACY_WORKSPACE
+      if let workspaceWindow { return workspaceWindow }
+    #endif
+    return NSApp.keyWindow
+  }
+  func finishComposition() {
+    (inputWindow?.firstResponder as? MessageView)?.finishComposition()
+  }
+  func focusComposer(when allowed: @escaping @MainActor () -> Bool = { true }) {
+    guard let chat else { return }
+    let owner = inputWindow
+    // Let the search field resign first. A different window, sheet or new
+    // marked range can own the keyboard by the time this callback runs.
     DispatchQueue.main.async {
-      guard self.chat === chat, window.isKeyWindow, window.attachedSheet == nil,
-        let root = window.contentView else { return }
-      _ = MessageView.focus(chat, in: root)
+      guard self.chat === chat, !chat.ended, allowed() else { return }
+      // A newly activated standalone host may not yet have a key window.
+      for window in owner.map({ [$0] }) ?? NSApp.windows {
+        guard window.isVisible, !window.isMiniaturized, window.attachedSheet == nil,
+          NSApp.keyWindow == nil || NSApp.keyWindow === window,
+          (window.firstResponder as? NSTextView)?.hasMarkedText() != true,
+          let root = window.contentView else { continue }
+        if MessageView.focus(chat, in: root) { break }
+      }
     }
+  }
+}
+
+// Observe every selection, including multiple commands in one SwiftUI
+// transaction. View-level onChange can coalesce A → B → C into A → C.
+@MainActor private final class DeskNavigation {
+  private(set) var history = ConversationHistory()
+  private var observers = Set<AnyCancellable>()
+
+  func start(_ model: Model, store: RecentStore) {
+    guard observers.isEmpty else { return }
+    store.accountDidChange.sink { [weak self, weak model, weak store] _ in
+      guard let self, let model else { return }
+      // The currently displayed tab and its draft belong to the old login.
+      // Leave them untouched, but don't seed the new Back stack with it.
+      self.history = ConversationHistory()
+      self.updateMenu(model)
+      store?.endSearch()
+    }.store(in: &observers)
+    model.$chat.sink { [weak self, weak model] chat in
+      guard let self, let model else { return }
+      self.history.visit(chat?.id)
+      self.updateMenu(model)
+    }.store(in: &observers)
+    model.$tabs.sink { [weak self, weak model] tabs in
+      guard let self, let model, self.history.canGoBack || self.history.canGoForward else { return }
+      self.history.retain(Set(tabs.map(\.id)))
+      self.updateMenu(model)
+    }.store(in: &observers)
+  }
+  func stop() { observers.removeAll() }
+  private func updateMenu(_ model: Model) {
+    #if !LEGACY_NAVIGATION
+      model.canGoBack = history.canGoBack
+      model.canGoForward = history.canGoForward
+    #endif
+  }
+  func move(forward: Bool, model: Model, store: RecentStore) {
+    guard var proposed = history.moving(forward: forward), let id = proposed.current,
+      let c = model.tabs.first(where: { $0.id == id }), !c.ended,
+      !c.codex || c.sessionID != store.archivingID else { return }
+    model.finishComposition()
+    store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+    guard model.chat === c else { return }
+    // choose can discard an empty preview while selecting the new tab.
+    proposed.retain(Set(model.tabs.map(\.id)))
+    history = proposed
+    updateMenu(model)
+    store.endSearch()
+    model.focusComposer()
   }
 }
 
@@ -731,23 +835,18 @@ struct Desk: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var base: Double?
   @State private var search = 0
-  @State private var previous = [UUID]()
-  @State private var next = [UUID]()
-  @State private var navigating: UUID?
+  @State private var navigation = DeskNavigation()
+  // Older hot-reload hosts and the standalone sidebar harness have no
+  // native navigation menu. Avoid registering each shortcut twice.
+  private var useNavigationShortcuts: Bool {
+    #if LEGACY_NAVIGATION || LEGACY_WORKSPACE
+      true
+    #else
+      model.workspaceWindow == nil
+    #endif
+  }
   func navigate(_ forward: Bool) {
-    guard let id = forward ? next.last : previous.last,
-      let c = model.tabs.first(where: { $0.id == id })
-    else { return }
-    (NSApp.keyWindow?.firstResponder as? MessageView)?.finishComposition()
-    navigating = id
-    if forward {
-      next.removeLast()
-      if let current = model.chat { previous.append(current.id) }
-    } else {
-      previous.removeLast()
-      if let current = model.chat { next.append(current.id) }
-    }
-    store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+    navigation.move(forward: forward, model: model, store: store)
   }
   func newChat() {
     model.beginConversation(in: NSHomeDirectory(), store: store)
@@ -960,10 +1059,12 @@ struct Desk: View {
       }
       .background {
           HStack {
-            Button("上一会话") { navigate(false) }.keyboardShortcut("[", modifiers: .command)
-              .disabled(previous.isEmpty)
-            Button("下一会话") { navigate(true) }.keyboardShortcut("]", modifiers: .command)
-              .disabled(next.isEmpty)
+            if useNavigationShortcuts {
+              Button("上一会话") { navigate(false) }.keyboardShortcut("[", modifiers: .command)
+                .disabled(!navigation.history.canGoBack)
+              Button("下一会话") { navigate(true) }.keyboardShortcut("]", modifiers: .command)
+                .disabled(!navigation.history.canGoForward)
+            }
             Button("新对话") { newChat() }.keyboardShortcut("n")
             Button("搜索会话", action: searchConversations).keyboardShortcut("k")
             Button("刷新") { store.refresh() }.keyboardShortcut("r")
@@ -974,46 +1075,43 @@ struct Desk: View {
       .environment(\.locale, Locale(identifier: "zh_CN"))
       .onAppear {
         sessions.recent = store
+        navigation.start(model, store: store)
         store.start(
           model,
           network: model.storage.lastPathComponent == "workspace.plist"
             && !CommandLine.arguments.contains("--check"))
       }
-      .onDisappear { store.stop() }
+      .onDisappear {
+        navigation.stop()
+        store.stop()
+      }
       #if !LEGACY_WORKSPACE
         .onReceive(model.commands) { command in
           switch command {
           case .newChat: newChat()
           case .chooseFolder: chooseFolder()
           case .search: searchConversations()
+          #if !LEGACY_NAVIGATION
+            case .goBack: navigate(false)
+            case .goForward: navigate(true)
+          #endif
           case .focusComposer:
             store.endSearch()
             model.focusComposer()
           }
         }
       #endif
-      .onChange(of: model.chat?.id) { old, current in
-        defer { navigating = nil }
-        guard let current, current != navigating else { return }
-        if let old, model.tabs.contains(where: { $0.id == old }) {
-          previous.append(old)
-          previous = Array(previous.suffix(50))
-        }
-        next.removeAll()
-      }
       .onChange(of: model.tabs.map(\.id)) { _, ids in
-        previous.removeAll { !ids.contains($0) }
-        next.removeAll { !ids.contains($0) }
         Timeline.trim(Set(ids))
         store.observe(model.tabs)
       }
-      .alert("归档失败", isPresented: Binding(
-        get: { sessions.archiveError != nil },
-        set: { if !$0 { sessions.archiveError = nil } }
+      .alert("会话操作", isPresented: Binding(
+        get: { sessions.operationNotice != nil },
+        set: { if !$0 { sessions.operationNotice = nil } }
       )) {
-        Button("好") { sessions.archiveError = nil }
+        Button("好") { sessions.operationNotice = nil }
       } message: {
-        Text(sessions.archiveError ?? "")
+        Text(sessions.operationNotice ?? "")
       }
       .sheet(item: $sessions.selection) { item in
         SessionSheet(item: item, sessions: sessions, model: model)

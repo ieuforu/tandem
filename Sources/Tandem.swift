@@ -3,7 +3,7 @@ import SwiftUI
 #if LIVE
   @testable import TandemCore
 #endif
-@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
   var window: TandemWindow!
   private var preferences: NSWindow?
   private let updates = TandemUpdater()
@@ -16,9 +16,18 @@ import SwiftUI
     window.makeKeyAndOrderFront(nil)
     readVisibleChat()
   }
+  func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    guard let command = menuItem.representedObject as? Model.Command else { return true }
+    guard !closing, !installing, let window, window.attachedSheet == nil, NSApp.modalWindow == nil
+    else { return false }
+    switch command {
+    case .goBack: return model.canGoBack
+    case .goForward: return model.canGoForward
+    default: return true
+    }
+  }
   @objc private func performCommand(_ item: NSMenuItem) {
-    guard let command = item.representedObject as? Model.Command,
-      !closing, !installing, window?.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+    guard let command = item.representedObject as? Model.Command, validateMenuItem(item) else { return }
     showWorkspace(nil)
     model.commands.send(command)
   }
@@ -126,6 +135,9 @@ import SwiftUI
     conversations.addItem(.separator())
     add(.search, "搜索会话…", "k")
     add(.focusComposer, "聚焦消息输入框", "l")
+    conversations.addItem(.separator())
+    add(.goBack, "后退", "[")
+    add(.goForward, "前进", "]")
     let conversationItem = NSMenuItem(title: conversations.title, action: nil, keyEquivalent: "")
     conversationItem.submenu = conversations
     menu.addItem(conversationItem)

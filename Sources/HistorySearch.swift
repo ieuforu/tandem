@@ -1,5 +1,60 @@
 import Foundation
 
+// A history entry is a particular open tab. Two new chats can have the
+// same directory, title and empty server ID. Never recreate a closed tab.
+struct ConversationHistory: Equatable {
+  private(set) var current: UUID?
+  private var back = [UUID]()
+  private var forward = [UUID]()
+  var canGoBack: Bool { !back.isEmpty }
+  var canGoForward: Bool { !forward.isEmpty }
+
+  mutating func visit(_ id: UUID?) {
+    guard id != current else { return }
+    if let id {
+      if let current {
+        back.append(current)
+        if back.count > 50 { back.removeFirst() }
+      } else if back.last == id {
+        // Returning from the welcome view to the last remaining tab.
+        back.removeLast()
+      }
+      forward.removeAll()
+    }
+    current = id
+  }
+
+  mutating func retain(_ open: Set<UUID>) {
+    if let current, !open.contains(current) { self.current = nil }
+    // Removing B from A → B → A must not leave an inert Back command.
+    func compact(_ path: [UUID]) -> [UUID] {
+      var kept = [UUID]()
+      for id in path where open.contains(id) && kept.last != id { kept.append(id) }
+      if let current, kept.last == current { kept.removeLast() }
+      return kept
+    }
+    back = compact(back)
+    forward = compact(forward)
+  }
+
+  // Propose a move on a copy. A login change can reject a selection.
+  // The caller commits only after the requested tab becomes current.
+  func moving(forward: Bool) -> Self? {
+    var result = self
+    guard let target = forward ? result.forward.popLast() : result.back.popLast() else { return nil }
+    if let current {
+      if forward { result.back.append(current) } else { result.forward.append(current) }
+    } else {
+      // Closing B while standing in the middle of A → B → A can leave
+      // the same tab at both ends of the welcome view's history.
+      if result.back.last == target { result.back.removeLast() }
+      if result.forward.last == target { result.forward.removeLast() }
+    }
+    result.current = target
+    return result
+  }
+}
+
 // Keep search results ephemeral. Never put message bodies, snippets, or
 // queries into RecentCache. The CLI owns account isolation and pagination.
 enum HistorySearch {
@@ -10,13 +65,22 @@ enum HistorySearch {
     case local(UUID)
     case recent(String)
     case history(String, archived: Bool)
+
+    // A newly submitted chat can move from 工作中 into the server list
+    // between an arrow key and Return. Its open tab is still the same.
+    static func title(_ id: String, tab: UUID?) -> Self {
+      tab.map(Self.local) ?? .recent(id)
+    }
   }
 
   struct Navigation {
     private let rows: [Row]
+    private let opened: [String: UUID]
 
-    init(local: [UUID], recent: [String], pages: [Bool: Page], archiving: String?) {
-      var order = local.map(Row.local) + recent.map(Row.recent)
+    init(local: [UUID], recent: [String], pages: [Bool: Page], archiving: String?,
+      opened: [String: UUID] = [:]) {
+      self.opened = opened
+      var order = local.map(Row.local) + recent.map { Row.title($0, tab: opened[$0]) }
       for archived in [false, true] {
         guard let page = pages[archived] else { continue }
         for hit in page.hits where hit.id != archiving {
@@ -28,7 +92,10 @@ enum HistorySearch {
 
     func target(_ preferred: Row?, step: Int = 0) -> Row? {
       guard !rows.isEmpty else { return nil }
-      let index = preferred.flatMap { rows.firstIndex(of: $0) } ?? 0
+      let index = preferred.flatMap { row in
+        if case .recent(let id) = row { return rows.firstIndex(of: .title(id, tab: opened[id])) }
+        return rows.firstIndex(of: row)
+      } ?? 0
       return rows[min(rows.count - 1, max(0, index + step))]
     }
   }

@@ -29,15 +29,33 @@ extension Model {
 }
 
 @MainActor final class Sessions: ObservableObject {
-  weak var recent: RecentStore?
+  weak var recent: RecentStore? {
+    didSet {
+      guard oldValue !== recent else { return }
+      accountObserver = recent?.accountDidChange.sink { [weak self] _ in
+        guard let self else { return }
+        // A CLI error may include the old thread name or directory.
+        if self.operationNotice != nil { self.operationNotice = Self.checkResult }
+        guard self.selection?.engine != .agy else { return }
+        self.selection = nil
+        self.archived = []
+        self.cursor = ""
+        self.failure = nil
+      }
+    }
+  }
+  private var accountObserver: AnyCancellable?
+  private static let expired = "账号或索引连接已变化，请重新打开后再试。"
+  private static let checkResult = "账号或索引连接已变化，操作结果待确认，请在原账号中核对。"
   enum Operation { case rename, archive, library }
   struct Selection: Identifiable {
     let id = UUID()
     let engine: Engine
     let operation: Operation
     var row: Session?
+    var generation: Int?
   }
-  @Published var archiveError: String?
+  @Published var operationNotice: String?
   @Published var selection: Selection?
   @Published var working = false
   @Published var failure: String?
@@ -68,18 +86,43 @@ extension Model {
     failure = nil
     archived = []
     cursor = ""
-    selection = Selection(engine: engine, operation: op, row: row)
+    selection = Selection(engine: engine, operation: op, row: row,
+      generation: engine == .codex ? recent?.searchGeneration : nil)
   }
 
-  private func request(_ method: String, _ params: JSON, generation: Int? = nil) async throws -> JSON {
+  private func isCurrent(_ generation: Int?) -> Bool {
+    guard let generation else { return true }
+    return recent?.searchIsCurrent(generation) == true
+  }
+  private func verify(_ generation: Int?) throws {
+    guard isCurrent(generation) else { throw Issue(Self.expired) }
+  }
+  private func report(_ error: Error, generation: Int?, requested: Bool = false) {
+    guard !isCurrent(generation) else { failure = error.localizedDescription; return }
+    archived = []
+    cursor = ""
+    failure = requested ? Self.checkResult : Self.expired
+    if requested {
+      // The account change can dismiss the sheet or search before the
+      // command returns. Keep this nameless notice at window level.
+      selection = nil
+      operationNotice = Self.checkResult
+    }
+  }
+  private func request(_ method: String, _ params: JSON, generation: Int?,
+    beforeSend: () throws -> Void = {}) async throws -> JSON {
     let rpc = RPC()
     defer { rpc.close() }
     try await rpc.connect(.codex, cwd: NSHomeDirectory())
-    if let generation, recent?.searchIsCurrent(generation) != true { throw Issue("账号已变化，请重新搜索。") }
+    // The login can change during CLI initialization, even while a sheet
+    // is disabling all of its own controls.
+    try verify(generation)
+    guard !Task.isCancelled else { throw Issue("操作已取消。") }
+    try beforeSend()
     return try await rpc.call(method, params)
   }
 
-  func load(_ engine: Engine) async {
+  func load(_ engine: Engine, generation: Int? = nil) async {
     guard !working else { return }
     working = true
     defer { working = false }
@@ -90,17 +133,22 @@ extension Model {
       }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
       return
     }
+    let generation = generation ?? selection?.generation ?? recent?.searchGeneration
     do {
+      try verify(generation)
       var params: JSON = [
         "archived": true, "limit": 50, "currentAccountOnly": true, "sortKey": "updated_at",
       ]
       if !cursor.isEmpty { params["cursor"] = cursor }
-      let reply = try await request("thread/list", params)
+      let reply = try await request("thread/list", params, generation: generation)
+      try verify(generation)
       let page = try Bridge.parse(.codex, reply: reply)
+      let next = try HistorySearch.Page.nextCursor(in: reply)
+      guard next.isEmpty || next != cursor else { throw Issue("归档列表未前进，请重试。") }
       let ids = Set(archived.map(\.id))
       archived += page.filter { !ids.contains($0.id) }
-      cursor = reply.str("nextCursor")
-    } catch { failure = error.localizedDescription }
+      cursor = next
+    } catch { report(error, generation: generation) }
   }
 
   func apply(_ item: Selection, row: Session, name: String = "", model: Model, generation: Int? = nil) async {
@@ -109,25 +157,31 @@ extension Model {
     defer { working = false }
     failure = nil
     let e = item.engine
+    let expected = e == .codex ? generation ?? item.generation ?? recent?.searchGeneration : nil
     let id = row.id
     let tab = model.tabs.first { $0.engine == e && $0.sessionID == id }
     let current = tab != nil && model.chat === tab
     let archive = e == .codex && item.operation == .archive
+    var requested = false
     defer { if archive { recent?.archivingID = nil } }
     let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    do {
-      guard !id.isEmpty else { throw Issue("请先发送第一条消息。") }
-      if e == .codex && item.operation == .archive
+    func checkArchive() throws {
+      if e == .codex
         && recent?.rows.contains(where: {
           $0.id == id && ["active", "waitingOnApproval"].contains($0.status)
         }) == true
       {
         throw Issue("请等待任务结束后再归档。")
       }
-      if item.operation == .archive, let tab {
-        guard !tab.running else { throw Issue("请等待任务结束后再归档。") }
+      for tab in model.tabs where tab.engine == e && tab.sessionID == id {
+        guard !tab.running, tab.requests.isEmpty else { throw Issue("请等待任务结束后再归档。") }
         guard tab.draft.isEmpty && tab.photos.isEmpty else { throw Issue("请先处理该会话的草稿和图片。") }
       }
+    }
+    do {
+      try verify(expected)
+      guard !id.isEmpty else { throw Issue("请先发送第一条消息。") }
+      if item.operation == .archive { try checkArchive() }
       if item.operation == .rename && (title.isEmpty || title.count > 120) {
         throw Issue("标题需为 1 至 120 个字符。")
       }
@@ -135,13 +189,22 @@ extension Model {
         if item.operation != .library && recent?.canManage(id) == false {
           throw Issue("正在核对当前账号，请同步后再试。")
         }
+        let method: String
+        var params: JSON = ["threadId": id]
         switch item.operation {
-        case .rename: _ = try await request("thread/name/set", ["threadId": id, "name": title])
+        case .rename:
+          method = "thread/name/set"
+          params["name"] = title
         case .archive:
+          method = "thread/archive"
           recent?.archivingID = id
           selection = nil
-          _ = try await request("thread/archive", ["threadId": id])
-        case .library: _ = try await request("thread/unarchive", ["threadId": id], generation: generation)
+        case .library: method = "thread/unarchive"
+        }
+        _ = try await request(method, params, generation: expected) {
+          // Another client can start a turn while our CLI is connecting.
+          if archive { try checkArchive() }
+          requested = true
         }
       } else {
         switch item.operation {
@@ -156,8 +219,14 @@ extension Model {
           defaults.set(hidden, forKey: archiveKey)
         }
       }
-      while !archive && model.busy.contains(e) { try? await Task.sleep(for: .milliseconds(40)) }
-      if let generation, recent?.searchIsCurrent(generation) != true { return }
+      while !archive && model.busy.contains(e) {
+        if let expected, recent?.searchGeneration != expected { break }
+        do { try await Task.sleep(for: .milliseconds(40)) }
+        catch { throw Issue("操作已发出，请重新打开后核对结果。") }
+      }
+      // Never apply a late success to another account or replay a command
+      // whose outcome can be verified by the next list.
+      try verify(expected)
       var rows = model.snapshots[e]?.sessions
       switch item.operation {
       case .rename:
@@ -167,7 +236,7 @@ extension Model {
       case .archive:
         rows?.removeAll { $0.id == id }
         if let tab, model.tabs.contains(where: { $0 === tab }),
-          !tab.running, tab.draft.isEmpty, tab.photos.isEmpty
+          !tab.running, tab.requests.isEmpty, tab.draft.isEmpty, tab.photos.isEmpty
         {
           if archive && current && model.chat === tab { model.newHomeChat() }
           model.dismiss(tab)
@@ -185,21 +254,17 @@ extension Model {
       }
       if item.operation != .library { selection = nil }
     } catch {
-      failure = error.localizedDescription
-      if archive && selection == nil { archiveError = failure }
+      report(error, generation: expected, requested: requested)
+      if archive && selection == nil { operationNotice = failure }
     }
   }
 }
 
 struct SessionActions: View {
-  @ObservedObject var sessions: Sessions
-  let engine: Engine
-  let row: Session
+  let action: @MainActor (Sessions.Operation) -> Void
   var body: some View {
-    Button("重命名…", systemImage: "pencil") { sessions.present(.rename, engine, row) }
-      .disabled(row.id.isEmpty)
-    Button("归档…", systemImage: "archivebox") { sessions.present(.archive, engine, row) }
-      .disabled(row.id.isEmpty)
+    Button("重命名…", systemImage: "pencil") { action(.rename) }
+    Button("归档…", systemImage: "archivebox") { action(.archive) }
   }
 }
 
@@ -234,7 +299,7 @@ struct SessionSheet: View {
             }.padding(.vertical, 5)
           }
           if !sessions.cursor.isEmpty {
-            Button("加载更多") { Task { await sessions.load(item.engine) } }
+            Button("加载更多") { Task { await sessions.load(item.engine, generation: item.generation) } }
           }
         }.overlay {
           if sessions.archived.isEmpty && !sessions.working && sessions.failure == nil
@@ -242,7 +307,7 @@ struct SessionSheet: View {
           {
             ContentUnavailableView("暂无已归档会话", systemImage: "archivebox")
           }
-        }.frame(height: 300).task { await sessions.load(item.engine) }
+        }.frame(height: 300).task { await sessions.load(item.engine, generation: item.generation) }
       } else if let row = item.row {
         if item.operation == .rename {
           TextField("会话标题", text: $name).focused($editing).textFieldStyle(.roundedBorder)
@@ -431,6 +496,9 @@ struct RecentCache: Codable, Equatable {
   }
 
   func number(_ archive: Bool) -> Int { 1 + (cursors[archive]?.count ?? 0) }
+  func contains(_ hit: HistorySearch.Hit, for request: Query) -> Bool {
+    query == request && pages[hit.archived]?.hits.contains(where: { $0.id == hit.id }) == true
+  }
 
   func page(archived: Bool, forward: Bool) {
     guard let query, !busy else { return }
@@ -652,8 +720,17 @@ struct RecentCache: Codable, Equatable {
   @Published var unread = Set<String>()
   @Published var query = ""
   let cancelSearch = PassthroughSubject<Void, Never>()
+  let accountDidChange = PassthroughSubject<Void, Never>()
   private weak var model: Model?
   private var rpc: RPC?
+  private let listThreads: @MainActor (RPC, JSON, Int) async throws -> JSON
+  private var retryAt: ContinuousClock.Instant?
+  private var retryDelay = 5
+  init(listThreads: @escaping @MainActor (RPC, JSON, Int) async throws -> JSON = {
+    try await $0.call("thread/list", $1, timeout: $2)
+  }) {
+    self.listThreads = listThreads
+  }
   private var lastSync = Date.distantPast
   private var epoch = 0
   var searchGeneration: Int? { live ? epoch : nil }
@@ -675,9 +752,8 @@ struct RecentCache: Codable, Equatable {
   private var lifecycle = Set<AnyCancellable>()
   private var connectTask: Task<Void, Never>?
   private var hoverTask: Task<Void, Never>?
-  private var hovered: String?
+  private var hoverReader: Task<Void, Never>?
   private var preview: (id: String, date: Date?, page: HistoryPage)?
-  private var fetching = false
   private var opened = [UUID]()
   private var suspended = Set<UUID>()
   private var scheduled: Task<Void, Never>?
@@ -752,7 +828,11 @@ struct RecentCache: Codable, Equatable {
     }
   }
   private static let writer = DispatchQueue(label: "tandem.recent.index", qos: .utility)
-  func toggle(_ id: String) {
+  func toggle(_ id: String, generation: Int? = nil) {
+    guard !id.isEmpty, id != archivingID, generation == searchGeneration else { return }
+    if let generation {
+      guard searchIsCurrent(generation), rows.contains(where: { $0.id == id }) else { return }
+    }
     if pins.contains(id) { pins.removeAll { $0 == id } } else { pins.insert(id, at: 0) }
     persist()
   }
@@ -833,19 +913,58 @@ struct RecentCache: Codable, Equatable {
     pendingLogCheck = false
     indexedLogRevision = nil
   }
+  private func resetRetry() {
+    retryAt = nil
+    retryDelay = 5
+  }
+  // A CLI can survive sleep but stop replying. Retire only the sidebar's
+  // read-only connection. The existing foreground checks drive retries.
+  private func disconnect(_ source: RPC, _ message: String) {
+    guard rpc === source else { return }
+    rpc = nil
+    source.close()
+    hover(nil)
+    resetRefresh()
+    retryAt = .now.advanced(by: .seconds(retryDelay))
+    retryDelay = min(120, retryDelay * 2)
+    failure = message
+    loading = false
+  }
+  private func reconnectIfDue(at now: ContinuousClock.Instant) {
+    if let retryAt, now < retryAt { return }
+    restart()
+  }
+  // Recheck every suspension point of the initial handshake. A scoped
+  // connection may stay alive in the background, a half-open one may not.
+  private func continueStartup(_ source: RPC) -> Bool {
+    guard rpc === source else { return false }
+    if stamp != signature("auth.json") {
+      restart()
+      return false
+    }
+    guard !workspaceSuspended else {
+      rpc = nil
+      source.close()
+      loading = false
+      return false
+    }
+    return true
+  }
   func stop() {
     epoch += 1
     live = false
+    resetRetry()
     resetRefresh()
     rpc?.close()
     rpc = nil
+    if loading { loading = false }
     hoverTask?.cancel()
     connectTask?.cancel()
     watches.removeAll()
     lifecycle.removeAll()
     model = nil
   }
-  func check(active: Bool) {
+  func check(active: Bool, now: ContinuousClock.Instant = .now) {
     guard live else { return }
     retireIdle()
     // Keep account invalidation and live events working with the window closed.
@@ -856,7 +975,7 @@ struct RecentCache: Codable, Equatable {
     }
     guard !workspaceSuspended else { return }
     if !loading && rpc?.connected != true {
-      restart()
+      reconnectIfDue(at: now)
       return
     }
     let next = signature("session_index.jsonl")
@@ -869,13 +988,13 @@ struct RecentCache: Codable, Equatable {
   func restart() {
     guard live, let model else { return }
     epoch += 1
-    let ticket = epoch
-    paged = false
     identified = false
     let previous = stamp
     let current = signature("auth.json")
     stamp = current
     if (previous ?? "") != current {
+      resetRetry()
+      paged = false
       #if !LEGACY_SUSPENSION
         // The first observation only establishes the baseline. An external
         // login change can happen even with no live chat to signal Meter.
@@ -891,7 +1010,9 @@ struct RecentCache: Codable, Equatable {
       validated = []
       query = ""
       stale.removeAll()
+      if previous != nil { accountDidChange.send() }
     }
+    hover(nil)
     rpc?.close()
     rpc = nil
     resetRefresh()
@@ -903,15 +1024,14 @@ struct RecentCache: Codable, Equatable {
     let source = RPC()
     rpc = source
     loading = true
-    source.onLoss = { [weak self] _ in
-      guard let self, self.epoch == ticket else { return }
-      self.failure = "已离线，保留最近会话"
-      self.loading = false
+    source.onLoss = { [weak self, weak source] _ in
+      guard let self, let source else { return }
+      self.disconnect(source, "已离线，保留最近会话")
     }
     source.onEvent = { [weak self, weak source] method, p, id in
-      guard let self, self.epoch == ticket else { return }
+      guard let self, let source, self.rpc === source else { return }
       if let id {
-        source?.send(["id": id, "error": ["code": -32601, "message": "Read only"]])
+        source.send(["id": id, "error": ["code": -32601, "message": "Read only"]])
         return
       }
       // The CLI also sends account/updated during initialize/account/read.
@@ -960,48 +1080,45 @@ struct RecentCache: Codable, Equatable {
       restore(folder.appendingPathComponent(cached + ".plist"))
     }
     Task { [weak self] in
-      guard let self, self.epoch == ticket else { return }
-      guard !self.workspaceSuspended else {
-        source.close()
-        self.loading = false
-        return
-      }
+      guard let self, self.continueStartup(source) else { return }
       do {
         try await source.connect(.codex, cwd: NSHomeDirectory())
-        guard self.epoch == ticket else {
-          source.close()
-          return
-        }
+        guard self.continueStartup(source) else { return }
         // The first list is filtered by the server. Never wait on an account
         // network request just to show it. Check identity before persisting.
         let requestVersion = self.revision
-        let first = try await source.call("thread/list", Self.listParameters, timeout: 12)
-        guard self.epoch == ticket, self.stamp == self.signature("auth.json") else {
-          if self.epoch == ticket { self.restart() }
-          return
-        }
+        let first = try await self.listThreads(source, Self.listParameters, 12)
+        guard self.continueStartup(source) else { return }
+        let next = try HistorySearch.Page.nextCursor(in: first)
         let entries = try Self.parse(first)
         let localVersion = requestVersion
         if self.rows.isEmpty && self.revision == requestVersion { self.merge(entries, more: false) }
         if self.revision == requestVersion { self.validated = Set(entries.map(\.id)) }
-        self.cursor = first.str("nextCursor")
+        if !self.paged { self.cursor = next }
         let response = try await source.call("account/read", ["refreshToken": false], timeout: 8)
-        guard self.epoch == ticket else { return }
-        if self.stamp != self.signature("auth.json") {
-          self.restart()
-          return
-        }
+        guard self.continueStartup(source) else { return }
         let account = Self.identity(response)
         self.lastAuth = Date()
         self.identified = true
         if self.scope != account {
+          let switched = !self.scope.isEmpty
           self.scope = account
+          self.paged = false
           self.rows = []
           self.cursor = ""
           self.pins = []
           self.unread = []
           self.preview = nil
           self.disk = nil
+          if switched {
+            // A workspace can change without replacing auth.json. Retire
+            // actions opened against the cached identity during startup.
+            self.epoch += 1
+            if self.revision != localVersion { self.validated = [] }
+            self.stale.removeAll()
+            self.query = ""
+            self.accountDidChange.send()
+          }
           if !account.isEmpty { self.restore(folder.appendingPathComponent(account + ".plist")) }
           if self.rows.isEmpty && self.revision == localVersion { self.merge(entries, more: false) }
         }
@@ -1014,10 +1131,7 @@ struct RecentCache: Codable, Equatable {
         self.pending = false
         self.refresh()
       } catch {
-        guard self.epoch == ticket else { return }
-        source.close()
-        self.loading = false
-        self.failure = "索引连接失败，点击重试"
+        self.disconnect(source, "索引连接失败，点击重试")
       }
     }
   }
@@ -1038,12 +1152,13 @@ struct RecentCache: Codable, Equatable {
   }
   func refresh(more: Bool = false) {
     guard live, !workspaceSuspended, archivingID == nil else { return }
+    guard stamp == signature("auth.json") else { restart(); return }
     if loading {
       if !more { pending = true }
       return
     }
     guard let source = rpc, source.connected else {
-      restart()
+      reconnectIfDue(at: .now)
       return
     }
     let ticket = epoch
@@ -1054,7 +1169,7 @@ struct RecentCache: Codable, Equatable {
     loading = true
     Task {
       defer {
-        if epoch == ticket {
+        if epoch == ticket, rpc === source {
           loading = false
           if pendingLogCheck {
             pendingLogCheck = false
@@ -1070,9 +1185,10 @@ struct RecentCache: Codable, Equatable {
         guard !workspaceSuspended, epoch == ticket else { return }
         var params = Self.listParameters
         if more { params["cursor"] = after }
-        let reply = try await source.call("thread/list", params, timeout: 12)
-        guard !workspaceSuspended, epoch == ticket, revision == version else { return }
-        let next = reply.str("nextCursor")
+        let reply = try await listThreads(source, params, 12)
+        guard !workspaceSuspended, rpc === source, revision == version else { return }
+        let next = try HistorySearch.Page.nextCursor(in: reply)
+        guard next.isEmpty || next != after else { throw HistorySearch.Page.Invalid.cursor }
         var page = try Self.parse(reply)
         // Retain older pages and pins only if the server still considers them visible.
         if !more {
@@ -1080,8 +1196,8 @@ struct RecentCache: Codable, Equatable {
           let prior = (pins + rows.map(\.id)).filter { seen.insert($0).inserted }
           for start in stride(from: 0, to: prior.count, by: 50) {
             params["includedThreadIds"] = Array(prior.dropFirst(start).prefix(50))
-            let extra = try await source.call("thread/list", params, timeout: 10)
-            guard !workspaceSuspended, epoch == ticket, revision == version else { return }
+            let extra = try await listThreads(source, params, 10)
+            guard !workspaceSuspended, rpc === source, revision == version else { return }
             page += try Self.parse(extra)
           }
         }
@@ -1092,15 +1208,21 @@ struct RecentCache: Codable, Equatable {
         merge(page, more: more)
         validated = Set(rows.map(\.id))
         persist()
-        let value = next == after ? "" : next
         if more { paged = true }
-        if (more || !paged) && cursor != value { cursor = value }
-        if !more { indexedLogRevision = requestedLogs }
+        if (more || !paged) && cursor != next { cursor = next }
+        if !more {
+          indexedLogRevision = requestedLogs
+          resetRetry()
+        }
         lastSync = Date()
         failure = nil
       } catch {
-        guard epoch == ticket else { return }
-        failure = "同步失败，点击重试"
+        guard epoch == ticket, rpc === source else { return }
+        if error is RPCTimeout {
+          disconnect(source, "最近会话同步超时，将自动重连")
+        } else {
+          failure = "同步失败，点击重试"
+        }
       }
     }
   }
@@ -1211,23 +1333,28 @@ struct RecentCache: Codable, Equatable {
       watches[c.id] = bag
     }
   }
+  private func canPreview(_ entry: RecentEntry, on source: RPC) -> Bool {
+    !workspaceSuspended && source === rpc && source.connected && validated.contains(entry.id)
+      && rows.contains { $0.id == entry.id && $0.updated == entry.updated }
+      && stamp == signature("auth.json")
+  }
   func hover(_ entry: RecentEntry?) {
-    hovered = entry?.id
     hoverTask?.cancel()
-    guard !workspaceSuspended, let entry, validated.contains(entry.id), entry.id != preview?.id,
-      let rpc, !fetching,
+    guard !workspaceSuspended, let entry, validated.contains(entry.id),
+      entry.id != preview?.id || entry.updated != preview?.date, let rpc,
       model?.tabs.contains(where: { $0.codex && $0.sessionID == entry.id && !$0.lines.isEmpty })
         != true
     else { return }
-    let ticket = epoch
     hoverTask = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-      guard !Task.isCancelled, let self, !self.workspaceSuspended, !self.fetching,
-        self.epoch == ticket else { return }
-      self.fetching = true
-      defer { self.fetching = false }
+      // A canceled hover can still have an RPC in flight. Keep track of
+      // that reader even if we cross several other rows during debounce.
+      await self?.hoverReader?.value
+      guard !Task.isCancelled, let self, self.canPreview(entry, on: rpc) else { return }
+      self.hoverReader = self.hoverTask
+      defer { self.hoverReader = nil }
       guard let page = try? await HistoryPage.read(rpc, id: entry.id), !Task.isCancelled,
-        self.epoch == ticket, self.hovered == entry.id
+        self.canPreview(entry, on: rpc)
       else { return }
       self.preview = (entry.id, entry.updated, page)
     }

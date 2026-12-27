@@ -265,11 +265,12 @@ import SwiftUI
     guard window.performKeyEquivalent(with: key) else { throw Issue("cannot reopen search") }
     try await wait("search field again") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
     guard let editor = window.firstResponder as? NSTextView else { throw Issue("missing search editor") }
+    editor.insertText("没有匹配的标题", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+    try await wait("second search") { store.query == "没有匹配的标题" }
+    try await Task.sleep(for: .milliseconds(90))
+    // Down follows the new query without waiting for a SwiftUI frame.
     editor.insertText("整理", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-    try await wait("second search") { store.query == "整理" }
-    try await Task.sleep(for: .milliseconds(90))
     searchKey("\u{F701}", 125)
-    try await Task.sleep(for: .milliseconds(90))
     guard window.firstResponder === editor, model.chat === chat, editor.string == "整理"
     else { throw Issue("arrow key left search or switched immediately") }
     searchKey("\r", 36)
@@ -277,10 +278,72 @@ import SwiftUI
       model.chat === other && store.query.isEmpty && (window.firstResponder as? MessageView)?.chat === other
     }
     guard other.draft == "保留第二个会话的草稿" else { throw Issue("search changed the draft") }
-    print("PASS Down and Return open the selected conversation with its own draft")
-    try await wait("second timeline") {
-      activeFeed(host)?.chat === other && activeFeed(host)?.stamp == other.revision
+    print("PASS immediate paste, Down and Return open the selected conversation with its own draft")
+    delegate.installMenu()
+    guard let menu = NSApp.mainMenu?.items.compactMap({ $0.submenu }).first(where: { $0.title == "会话" }),
+      let back = menu.items.first(where: { $0.keyEquivalent == "[" && $0.keyEquivalentModifierMask == .command }),
+      let forward = menu.items.first(where: { $0.keyEquivalent == "]" && $0.keyEquivalentModifierMask == .command }),
+      let composer = window.firstResponder as? MessageView,
+      delegate.validateMenuItem(back), !delegate.validateMenuItem(forward)
+    else { throw Issue("missing navigation shortcuts or invalid initial menu state") }
+    func navigate(_ item: NSMenuItem, to target: Chat) throws {
+      guard delegate.validateMenuItem(item), let action = item.action,
+        NSApp.sendAction(action, to: item.target, from: item), model.chat === target
+      else { throw Issue("navigation failed for " + item.title) }
     }
+    let original = other.draft
+    composer.setMarkedText("输入", selectedRange: NSRange(location: 2, length: 0),
+      replacementRange: NSRange(location: original.utf16.count, length: 0))
+    chat.running = true
+    other.running = true
+    try navigate(back, to: chat)
+    guard !composer.hasMarkedText(), other.draft == original + "输入",
+      !delegate.validateMenuItem(back) else { throw Issue("Back lost an active composition or shifted history") }
+    try await wait("Back restores composer") { (window.firstResponder as? MessageView)?.chat === chat }
+    guard window.performKeyEquivalent(with: key) else { throw Issue("search after Back") }
+    try await wait("search before Forward") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+    (window.firstResponder as? NSTextView)?.insertText("整理", replacementRange: NSRange(location: 0, length: 0))
+    try navigate(forward, to: other)
+    try await wait("Forward dismisses search") {
+      store.query.isEmpty && (window.firstResponder as? MessageView)?.chat === other
+    }
+    // Deliberately do not yield between any of these changes.
+    let first = Chat(.codex, nil, root.appendingPathComponent("first").path)
+    let last = Chat(.codex, nil, root.appendingPathComponent("last").path)
+    for tab in [first, last] {
+      tab.ready = true
+      tab.opened = true
+      model.register(tab)
+      model.focus(tab)
+    }
+    try navigate(back, to: first)
+    try navigate(back, to: other)
+    try navigate(forward, to: first)
+    try navigate(forward, to: last)
+    model.dismiss(first)
+    try navigate(back, to: other)
+    model.dismiss(last)
+    guard !delegate.validateMenuItem(forward), other.draft == original + "输入"
+    else { throw Issue("closed tab survived in history or draft changed") }
+    chat.running = false
+    print("PASS native navigation, IME, search dismissal, immediate switching and tab closure")
+    try await wait("second timeline") {
+      activeFeed(host)?.chat === other && activeFeed(host)?.stamp == other.revision &&
+        (window.firstResponder as? MessageView)?.chat === other
+    }
+    guard delegate.validateMenuItem(back), window.performKeyEquivalent(with: key)
+    else { throw Issue("missing history or search before account change") }
+    try await wait("search before account change") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+    (window.firstResponder as? NSTextView)?.insertText("整理", replacementRange: NSRange(location: 0, length: 0))
+    try await wait("account search query") { store.query == "整理" }
+    store.accountDidChange.send()
+    guard !delegate.validateMenuItem(back), !delegate.validateMenuItem(forward), store.query.isEmpty,
+      model.chat === other, other.draft == original + "输入", model.tabs.contains(where: { $0 === chat })
+    else { throw Issue("account change retained navigation or touched a draft") }
+    try await wait("account search closed") { (window.firstResponder as? NSTextView)?.isFieldEditor != true }
+    model.commands.send(.focusComposer)
+    try await wait("composer after account change") { (window.firstResponder as? MessageView)?.chat === other }
+    print("PASS account change clears search and history while preserving open drafts")
     guard let second = activeFeed(host) else { throw Issue("missing second timeline") }
     try await WindowTest.run(delegate, chat: other, feed: second, root: root)
     window.styleMask.remove(.fullSizeContentView)

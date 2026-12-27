@@ -5,7 +5,11 @@ import SwiftUI
 @MainActor final class Model: ObservableObject {
   // The menu belongs to the app host. The current Desk (including a live
   // reload) owns the search field, composer and sidebar state.
-  enum Command { case newChat, chooseFolder, search, focusComposer }
+  enum Command { case newChat, chooseFolder, search, focusComposer, goBack, goForward }
+  // The navigation stacks live with Desk. AppKit asks for their current
+  // availability whenever it validates the menu or a key equivalent.
+  var canGoBack = false
+  var canGoForward = false
   let commands = PassthroughSubject<Command, Never>()
   let didReadChat = PassthroughSubject<Chat, Never>()
   weak var workspaceWindow: NSWindow?
