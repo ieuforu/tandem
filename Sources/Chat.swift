@@ -166,6 +166,75 @@ struct PromptReceipt {
   }
 }
 
+// A server question is scoped to a single pending request. Its in-progress
+// answers never join the chat draft, undo stack or saved workspace.
+@MainActor final class QuestionForm: ObservableObject {
+  struct Question: Identifiable {
+    struct Option: Identifiable {
+      let id: String
+      let detail: String
+    }
+    let id: String
+    let header: String
+    let text: String
+    let options: [Option]
+    let acceptsText: Bool
+    let secret: Bool
+  }
+  enum Answer: Equatable {
+    case option(String)
+    case text(String)
+  }
+  let questions: [Question]
+  let blocking: Bool
+  @Published var answers = [String: Answer]()
+
+  init?(_ params: JSON) {
+    let rows = params.rows("questions")
+    guard !rows.isEmpty else { return nil }
+    var ids = Set<String>(), questions = [Question]()
+    for row in rows {
+      let id = row.str("id"), text = row.str("question")
+      guard !id.isEmpty, ids.insert(id).inserted,
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+      var options = [Question.Option](), labels = Set<String>()
+      if let value = row["options"], !(value is NSNull) {
+        guard let offered = value as? [JSON] else { return nil }
+        for item in offered {
+          let label = item.str("label")
+          guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            labels.insert(label).inserted else { return nil }
+          options.append(.init(id: label, detail: item.str("description")))
+        }
+      }
+      questions.append(Question(id: id, header: row.str("header"), text: text, options: options,
+        acceptsText: options.isEmpty || row["isOther"] as? Bool == true,
+        secret: row["isSecret"] as? Bool == true))
+    }
+    self.questions = questions
+    blocking = params["isBlocking"] as? Bool ?? true
+  }
+
+  var result: JSON? {
+    var values = JSON()
+    for question in questions {
+      let value: String
+      switch answers[question.id] {
+      case .option(let label):
+        guard let option = question.options.first(where: { $0.id == label }) else { return nil }
+        value = option.id
+      case .text(let text):
+        guard question.acceptsText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        value = text
+      case nil: return nil
+      }
+      values[question.id] = ["answers": [value]]
+    }
+    return ["answers": values]
+  }
+}
+
 struct Consent: Identifiable {
   var id = UUID()
   var key: Any
@@ -173,12 +242,14 @@ struct Consent: Identifiable {
   var detail: String
   var yes: JSON?
   var no: JSON
+  var form: QuestionForm? = nil
   // JSON-RPC distinguishes numeric request IDs from string IDs.
   func matches(_ other: Any) -> Bool {
     switch (key, other) {
     case let (a as String, b as String): SourceText.identical(a, b)
-    case let (a as Int, b as Int): a == b
-    default: false
+    default:
+      if let number = WireJSON.integerID(key) { number == WireJSON.integerID(other) }
+      else { false }
     }
   }
 }
@@ -1979,12 +2050,29 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
   }
   func approval(_ method: String, _ p: JSON, _ key: Any) {
+    guard key is String || WireJSON.integerID(key) != nil else { return }
     var no: JSON = ["decision": "decline"]
     var yes: JSON? = ["decision": "accept"]
+    var form: QuestionForm?
     var title = "请求执行命令"
     var detail = [p.str("cwd"), p.str("command"), p.str("reason")].filter { !$0.isEmpty }.joined(
       separator: "\n")
     switch method {
+    case "item/tool/requestUserInput":
+      no = ["answers": JSON()]
+      yes = nil
+      guard codex, !p.str("threadId").isEmpty, !p.str("turnId").isEmpty,
+        let questions = QuestionForm(p) else {
+        // A malformed replay retires its card, but must not establish a
+        // turn ID while a newly dispatched prompt awaits its first receipt.
+        if codex, p.str("threadId") == sessionID, !activeTurn.isEmpty, p.str("turnId") == activeTurn {
+          requests.removeAll { $0.matches(key) }
+        }
+        rpc.send(["id": key, "result": no])
+        return
+      }
+      form = questions
+      title = "等待回答"
     case "item/commandExecution/requestApproval": if p.str("command").isEmpty { yes = nil }
     case "item/fileChange/requestApproval":
       title = "请求修改文件"
@@ -2039,7 +2127,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
       rpc.send(["id": key, "result": no])
       return
     }
-    let next = Consent(key: key, title: title, detail: detail, yes: yes, no: no)
+    let next = Consent(key: key, title: title, detail: detail, yes: yes, no: no, form: form)
     // A replay with the same wire ID replaces the old card. A click
     // already queued for that card cannot answer the replacement.
     if let i = requests.firstIndex(where: { $0.matches(key) }) {
@@ -2047,7 +2135,16 @@ enum InspectorTab: String, CaseIterable, Sendable {
     } else {
       requests.append(next)
     }
-    changed?("等待审批")
+    // A nonblocking question must not hide a subsequent approval. Sorting
+    // is stable, and the form belongs to its card even while hidden.
+    requests.sort { $0.form?.blocking != false && $1.form?.blocking == false }
+    changed?(form == nil ? "等待审批" : "等待回答")
+  }
+  func answer(_ request: Consent) {
+    guard !ended, running, !stopping, let i = requests.firstIndex(where: { $0.id == request.id }),
+      let result = requests[i].form?.result else { return }
+    let pending = requests.remove(at: i)
+    rpc.send(["id": pending.key, "result": result])
   }
   func respond(_ request: Consent, allow: Bool) {
     guard !ended, let i = requests.firstIndex(where: { $0.id == request.id }) else { return }

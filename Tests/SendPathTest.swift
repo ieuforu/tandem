@@ -582,6 +582,96 @@ import Foundation
     }
     print("PASS stop before dispatch, early turn events, single interrupt and late acknowledgements")
   }
+  @MainActor static func checkQuestions() {
+    let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+    defer { chat.close() }
+    chat.running = true
+    chat.draft = "别动草稿"
+    var replies = [JSON]()
+    chat.rpc.onSend = { replies.append($0) }
+    chat.event("item/tool/requestUserInput", ["threadId": "demo", "turnId": "stale", "questions": []], 0)
+    precondition(chat.activeTurn.isEmpty && chat.requests.isEmpty && replies.count == 1)
+    replies.removeAll()
+    let choice: JSON = [
+      "id": "path", "header": "目录", "question": "放在哪里？",
+      "options": [["label": "临时目录", "description": "测试用"], ["label": "项目目录", "description": "保留结果"]],
+    ]
+    let note: JSON = ["id": "note", "question": "补充说明", "options": NSNull()]
+    var params: JSON = [
+      "threadId": "demo", "turnId": "t", "itemId": "ask", "isBlocking": false, "questions": [choice, note],
+    ]
+    func ask(_ id: Any) { chat.event("item/tool/requestUserInput", params, id) }
+    ask(1)
+    let card = chat.requests[0], form = card.form!
+    precondition(!form.blocking && form.result == nil && card.yes == nil)
+    precondition(form.questions[0].options[1].detail == "保留结果")
+    form.answers["path"] = .text("临时目录")
+    form.answers["note"] = .text("   ")
+    chat.answer(card)
+    precondition(replies.isEmpty && chat.requests.count == 1)
+    form.answers["note"] = .text("   保留换行\n")
+    precondition(form.result == nil)
+    form.answers["path"] = .option("未提供的选项")
+    precondition(form.result == nil)
+    form.answers["path"] = .option("临时目录")
+    chat.event("item/commandExecution/requestApproval",
+      ["threadId": "demo", "turnId": "t", "command": "test"], "1")
+    precondition(chat.requests.first?.detail == "test" && chat.requests.last?.form === form)
+    chat.answer(chat.requests[0])
+    precondition(replies.isEmpty)
+    chat.respond(chat.requests[0], allow: false)
+    chat.answer(card)
+    chat.answer(card)
+    precondition(chat.requests.isEmpty && replies.count == 2 && chat.draft == "别动草稿")
+    precondition(replies[0].obj("result").str("decision") == "decline" && replies[1]["id"] as? Int == 1)
+    let values = replies[1].obj("result").obj("answers")
+    precondition(values.obj("path")["answers"] as? [String] == ["临时目录"])
+    precondition(values.obj("note")["answers"] as? [String] == ["   保留换行\n"])
+
+    var other = choice
+    other["isOther"] = true
+    params["questions"] = [other]
+    params["isBlocking"] = true
+    ask("next")
+    let stale = chat.requests[0]
+    stale.form!.answers["path"] = .text("另一个地方")
+    precondition(stale.form!.result != nil)
+    ask("next")
+    chat.answer(stale)
+    precondition(replies.count == 2 && chat.requests[0].form!.result == nil)
+    let replacement = chat.requests[0]
+    replacement.form!.answers["path"] = .option("项目目录")
+    chat.event("serverRequest/resolved", ["threadId": "demo", "requestId": "next"], nil)
+    chat.answer(replacement)
+    precondition(chat.requests.isEmpty && replies.count == 2)
+
+    ask("invalid")
+    let retired = chat.requests[0]
+    retired.form!.answers["path"] = .text("不要提交")
+    params["questions"] = [choice, choice]
+    ask("invalid")
+    chat.answer(retired)
+    params["questions"] = [note]
+    params["turnId"] = "other"
+    ask("foreign")
+    precondition(chat.requests.isEmpty && replies.count == 4)
+    params["turnId"] = "t"
+    ask("skip")
+    chat.respond(chat.requests[0], allow: false)
+    var secret = note
+    secret["isSecret"] = true
+    params["questions"] = [secret]
+    ask("stop")
+    precondition(chat.requests[0].form?.questions.first?.secret == true)
+    chat.requests[0].form?.answers["note"] = .text("不发送")
+    chat.stop()
+    precondition(chat.requests.isEmpty && replies.count == 6 && chat.draft == "别动草稿")
+    for packet in replies.dropFirst(2) {
+      let result = packet.obj("result")
+      precondition(result.count == 1 && (result["answers"] as? JSON)?.isEmpty == true)
+    }
+    print("PASS question replies, approval priority, draft isolation, replacement, resolution, skip and stop")
+  }
   @MainActor static func checkApprovals() {
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
     defer { chat.close() }
@@ -596,6 +686,8 @@ import Foundation
     ask("1", "second")
     let stale = chat.requests[0]
     ask(1, "replacement")
+    ask(NSNumber(value: true), "invalid")
+    chat.rpc.emit("serverRequest/resolved", ["requestId": NSNumber(value: true)])
     chat.respond(stale, allow: true)
     chat.event("serverRequest/resolved", ["threadId": "demo", "turnId": "old", "requestId": 1], nil)
     precondition(replies.isEmpty && chat.requests.map(\.detail) == ["replacement", "second"])
@@ -1140,6 +1232,7 @@ import Foundation
     try await checkCancelledModelChange()
     try await checkStopOrder()
     checkApprovals()
+    checkQuestions()
     try await checkStartFailure()
     try await checkConnections()
     #if canImport(AppKit)

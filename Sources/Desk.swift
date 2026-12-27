@@ -31,10 +31,22 @@ private extension View {
 private struct SessionIndicator: View {
   @ObservedObject var chat: Chat
   let unread: Bool
+  let waitingForInput: Bool
   var body: some View {
     Group {
       if !chat.requests.isEmpty {
-        Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
+        #if !LEGACY_QUESTIONS
+          if let form = chat.requests.first?.form {
+            Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor)
+              .sessionStatus(form.blocking ? "等待回答" : "有新提问")
+          } else {
+            Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
+          }
+        #else
+          Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
+        #endif
+      } else if waitingForInput {
+        Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
       } else if chat.running {
         ProgressView().controlSize(.mini).sessionStatus(chat.stopping ? "正在停止" : "运行中")
       } else if let label = chat.link.label {
@@ -101,7 +113,7 @@ private struct RowHitArea: NSViewRepresentable {
     if entry != nil || tab?.codex == true, id == store.archivingID { return false }
     if entry == nil, let tab, tab.codex, !id.isEmpty, !tab.running, tab.id != selected, !tab.hasDraft,
       !store.isUnread(id, tab: tab, alerts: alerts) { return false }
-    if mode == "运行中", tab?.running != true, entry?.status != "active", entry?.status != "waitingOnApproval" {
+    if mode == "运行中", tab?.running != true, entry?.isActive != true {
       return false
     }
     if mode == "未读", !store.isUnread(id, tab: tab, alerts: alerts) { return false }
@@ -235,7 +247,9 @@ struct RecentRow: View, Equatable {
         if item.status == "waitingOnApproval" {
           Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
         } else if let chat {
-          SessionIndicator(chat: chat, unread: unread)
+          SessionIndicator(chat: chat, unread: unread, waitingForInput: item.status == "waitingOnUserInput")
+        } else if item.status == "waitingOnUserInput" {
+          Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
         } else if item.status == "active" {
           ProgressView().controlSize(.mini).sessionStatus("运行中")
         } else if item.status == "systemError" {

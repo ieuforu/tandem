@@ -588,10 +588,13 @@ struct Bubble: View {
   }
 }
 enum ReplyState: Equatable {
-  case idle, working, approval, stopping, done, stopped, failed, unknown
+  case idle, working, approval, question, stopping, done, stopped, failed, unknown
   @MainActor static func current(_ chat: Chat, fallback: Self = .idle) -> Self {
     if chat.running {
       if chat.stopping { return .stopping }
+      #if !LEGACY_QUESTIONS
+        if let form = chat.requests.first?.form { return form.blocking ? .question : .working }
+      #endif
       return chat.requests.isEmpty ? .working : .approval
     }
     #if !LEGACY_RUNTIME
@@ -616,6 +619,7 @@ enum ReplyState: Equatable {
     switch self {
     case .idle: return ("", "circle", .secondary)
     case .working: return ("正在回复…", "waveform", .accentColor)
+    case .question: return ("等待你回答", "questionmark.bubble", .accentColor)
     case .approval: return ("等待你的确认", "hand.raised.fill", .orange)
     case .stopping: return ("正在停止…", "stop.circle", .secondary)
     case .done: return ("已完成", "checkmark", .secondary)
@@ -881,6 +885,76 @@ extension Chat {
 }
 #endif
 
+#if !LEGACY_QUESTIONS
+private struct QuestionCard: View {
+  let chat: Chat
+  let request: Consent
+  @ObservedObject var form: QuestionForm
+
+  private func text(for id: String) -> Binding<String> {
+    Binding {
+      if case .text(let value) = form.answers[id] { return value }
+      return ""
+    } set: { form.answers[id] = .text($0) }
+  }
+
+  @ViewBuilder private func editor(_ question: QuestionForm.Question) -> some View {
+    if !question.header.isEmpty {
+      Text(verbatim: question.header).font(.caption.bold()).foregroundStyle(.secondary)
+    }
+    Text(verbatim: question.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    ForEach(question.options) { option in
+      let selected = form.answers[question.id] == .option(option.id)
+      Button {
+        form.answers[question.id] = .option(option.id)
+      } label: {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+          VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: option.id).fontWeight(.medium)
+            if !option.detail.isEmpty {
+              Text(verbatim: option.detail).font(.callout).foregroundStyle(.secondary)
+            }
+          }.fixedSize(horizontal: false, vertical: true)
+        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+      }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    if question.acceptsText {
+      if question.secret {
+        SecureField("回答会发送给 Codex", text: text(for: question.id))
+          .accessibilityLabel(question.text)
+      } else {
+        TextField(question.options.isEmpty ? "输入回答" : "其他回答",
+          text: text(for: question.id), axis: .vertical)
+          .lineLimit(1...4).accessibilityLabel(question.text)
+      }
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Label(form.blocking ? "等待你回答" : "Codex 提问，任务仍在继续", systemImage: "questionmark.bubble")
+        .font(.headline)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(form.questions) { question in
+            if question.id != form.questions.first?.id { Divider() }
+            editor(question)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      }.hoverScroll().frame(maxHeight: 170)
+      HStack {
+        Spacer()
+        Button("跳过") { chat.respond(request, allow: false) }
+        Button("提交回答") { chat.answer(request) }
+          .buttonStyle(.borderedProminent).disabled(form.result == nil)
+      }
+    }.padding(12).background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+  }
+}
+#endif
+
 struct Conversation: View {
   static let findSpace: CGFloat = 88
   #if LEGACY_INSPECTOR
@@ -1024,6 +1098,23 @@ struct Conversation: View {
     #endif
     return chat.running && chat.codex ? "补充当前任务…" : "输入任务…"
   }
+  private func approvalCard(_ ask: Consent) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(ask.title).bold()
+      ScrollView {
+        Text(ask.detail).font(.system(.callout, design: .monospaced)).textSelection(
+          .enabled
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }.hoverScroll().frame(maxHeight: 96)
+      HStack {
+        Spacer()
+        Button("拒绝") { chat.respond(ask, allow: false) }
+        if ask.yes != nil { Button("允许本次") { chat.respond(ask, allow: true) } }
+      }
+    }.padding(12).background(
+      Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+  }
   private var composer: some View {
     VStack(spacing: 8) {
       #if !LEGACY_IMAGE_IMPORT_QUEUE
@@ -1069,21 +1160,15 @@ struct Conversation: View {
             }
           }
           if let ask = chat.requests.first {
-            VStack(alignment: .leading, spacing: 8) {
-              Text(ask.title).bold()
-              ScrollView {
-                Text(ask.detail).font(.system(.callout, design: .monospaced)).textSelection(
-                  .enabled
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-              }.hoverScroll().frame(maxHeight: 96)
-              HStack {
-                Spacer()
-                Button("拒绝") { chat.respond(ask, allow: false) }
-                if ask.yes != nil { Button("允许本次") { chat.respond(ask, allow: true) } }
+            #if LEGACY_QUESTIONS
+              approvalCard(ask)
+            #else
+              if let form = ask.form {
+                QuestionCard(chat: chat, request: ask, form: form).id(ask.id)
+              } else {
+                approvalCard(ask)
               }
-            }.padding(12).background(
-              Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            #endif
           }
         }.padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
           .overlay(

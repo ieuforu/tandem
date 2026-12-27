@@ -88,6 +88,25 @@ import SwiftUI
     chat.lines.append(Line(id: "t/live", kind: .agent, text: "正在检查最新的滚动测试结果。"))
     try await capture("compact")
     precondition(chat.lines.count == 3 && model.chat === chat)
+    let agent: JSON = [
+      "type": "subAgentActivity", "id": "result", "agentPath": "/root/scroll",
+      "agentThreadId": "fixture-child", "kind": "completed",
+    ]
+    chat.event("item/completed", ["threadId": chat.sessionID, "turnId": "t", "item": agent], nil)
+    let question: JSON = [
+      "header": "测试范围", "id": "scope", "question": "还需要复测哪些场景？", "isOther": true,
+      "options": [
+        ["label": "长对话", "description": "检查滚动、选区和回到最新消息"],
+        ["label": "全部场景", "description": "同时验证恢复、搜索和图片预览"],
+      ],
+    ]
+    chat.event("item/tool/requestUserInput", ["threadId": chat.sessionID, "turnId": "t",
+      "itemId": "scope", "isBlocking": true, "questions": [question]], "ask")
+    precondition(ReplyState.current(chat) == .question && chat.requests.count == 1)
+    chat.requests.first?.form?.answers["scope"] = .option("长对话")
+    try await capture("questions")
+    chat.event("serverRequest/resolved", ["threadId": chat.sessionID, "requestId": "ask"], nil)
+    precondition(chat.requests.isEmpty && ReplyState.current(chat) == .working)
     window.setContentSize(NSSize(width: 1024, height: 670))
     window.appearance = NSAppearance(named: .aqua)
     chat.running = false
