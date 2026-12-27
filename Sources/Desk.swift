@@ -281,7 +281,7 @@ private struct SessionSearchField: NSViewRepresentable {
     }
     func controlTextDidEndEditing(_ notification: Notification) {
       if parent.composing?.wrappedValue == true { parent.composing?.wrappedValue = false }
-      if parent.inChat, let field = notification.object as? NSTextField,
+      if let field = notification.object as? NSTextField,
         !SourceText.identical(parent.text, field.stringValue) {
         parent.text = field.stringValue
       }
@@ -289,17 +289,19 @@ private struct SessionSearchField: NSViewRepresentable {
     }
     func controlTextDidChange(_ notification: Notification) {
       guard let field = notification.object as? NSTextField else { return }
-      if parent.inChat {
-        let marked = (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
-        if parent.composing?.wrappedValue != marked { parent.composing?.wrappedValue = marked }
-        if marked { return }
-      }
-      parent.text = field.stringValue
+      // While choosing an IME candidate leave both the current results and
+      // the CLI history search alone. Only the field editor owns that text.
+      let editor = field.currentEditor() as? NSTextView
+      let marked = editor?.hasMarkedText() == true
+      if let composing = parent.composing, composing.wrappedValue != marked { composing.wrappedValue = marked }
+      guard !marked else { return }
+      let value = editor?.string ?? field.stringValue
+      if !SourceText.identical(parent.text, value) { parent.text = value }
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
       guard !textView.hasMarkedText() else { return false }
       if parent.composing?.wrappedValue == true { parent.composing?.wrappedValue = false }
-      if parent.inChat, !SourceText.identical(parent.text, textView.string) { parent.text = textView.string }
+      if !SourceText.identical(parent.text, textView.string) { parent.text = textView.string }
       switch command {
       case #selector(NSResponder.moveUp(_:)): parent.move(-1)
       case #selector(NSResponder.moveDown(_:)): parent.move(1)
@@ -332,7 +334,7 @@ private struct SessionSearchField: NSViewRepresentable {
   func updateNSView(_ field: NSTextField, context: Context) {
     context.coordinator.parent = self
     if field.placeholderString != prompt { field.placeholderString = prompt }
-    if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+    if !SourceText.identical(field.stringValue, text), (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
       field.stringValue = text
     }
     let select = selectRequest != context.coordinator.lastSelection
@@ -634,6 +636,7 @@ private struct Recents: View {
   let collapse: () -> Void
   let compact: Bool
   @State private var searching = false
+  @State private var selectRequest = 0
   @State private var choice: (query: String, row: HistorySearch.Row)?
   private var preferred: HistorySearch.Row? { choice?.query == store.query ? choice?.row : nil }
   @State private var showSearch = false
@@ -753,6 +756,7 @@ private struct Recents: View {
     model.finishComposition()
     focus = 0
     choice = nil
+    if showSearch { selectRequest += 1 }
     showSearch = true
     searching = true
   }
@@ -762,6 +766,7 @@ private struct Recents: View {
     searchError = nil
     choice = nil
     store.query = ""
+    selectRequest = 0
     searching = false
     showSearch = false
     if restoreFocus { model.focusComposer { !showSearch } }
@@ -852,10 +857,14 @@ private struct Recents: View {
           Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
           SessionSearchField(
             prompt: fullText && filter == "全部" ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径",
-            text: $store.query, focused: $searching,
+            // Dismantling the field can deliver a final editing notification
+            // after Escape, a conversation switch, or an account change.
+            text: Binding(get: { store.query }, set: { value in
+              if showSearch, generation == store.searchGeneration { store.query = value }
+            }), focused: $searching,
             move: { step in choice = target(step: step).map { (store.query, $0) } },
             submit: { submit(target(step: 0)) },
-            cancel: { closeSearch() }
+            cancel: { closeSearch() }, selectRequest: selectRequest
           ).frame(maxWidth: .infinity).help("用 ↑ ↓ 选择会话，回车打开，Esc 关闭搜索")
           Button { closeSearch() } label: {
             Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28).contentShape(Rectangle())

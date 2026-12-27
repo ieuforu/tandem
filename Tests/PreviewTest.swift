@@ -218,12 +218,23 @@ import SwiftUI
         context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!)
     }
     try await capture("search")
+    model.commands.send(.search)
+    try await wait("repeated search selects the current query") {
+      window.firstResponder === field && field.selectedRange() == NSRange(location: 0, length: 2)
+    }
+    field.setMarkedText("tongbu", selectedRange: NSRange(location: 6, length: 0),
+      replacementRange: field.selectedRange())
+    try await Task.sleep(for: .milliseconds(100))
+    guard field.hasMarkedText(), store.query == "整理", model.chat === chat
+    else { throw Issue("session search used uncommitted IME text") }
+    field.insertText("同步", replacementRange: field.markedRange())
+    try await wait("session search commits the candidate") { !field.hasMarkedText() && store.query == "同步" }
     searchKey("\u{F701}", 125)
     searchKey("\u{1b}", 53)
     try await wait("Esc returns to the same composer") {
       store.query.isEmpty && model.chat === chat && (window.firstResponder as? MessageView)?.chat === chat
     }
-    print("PASS native search for 整理 and Esc without switching conversations")
+    print("PASS native search, repeated shortcut, IME candidate and Esc without switching conversations")
     do {
       chat.lines = history
       try await wait("long history for local find") { feed.stamp == chat.revision && feed.maximum > 1500 }
@@ -398,6 +409,8 @@ import SwiftUI
     try await wait("search before account change") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
     (window.firstResponder as? NSTextView)?.insertText("整理", replacementRange: NSRange(location: 0, length: 0))
     try await wait("account search query") { store.query == "整理" }
+    (window.firstResponder as? NSTextView)?.setMarkedText("shuru",
+      selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: 2, length: 0))
     store.accountDidChange.send()
     guard !delegate.validateMenuItem(back), !delegate.validateMenuItem(forward), store.query.isEmpty,
       model.chat === other, other.draft == original + "输入", model.tabs.contains(where: { $0 === chat })
@@ -405,6 +418,7 @@ import SwiftUI
     try await wait("account search closed") { (window.firstResponder as? NSTextView)?.isFieldEditor != true }
     model.commands.send(.focusComposer)
     try await wait("composer after account change") { (window.firstResponder as? MessageView)?.chat === other }
+    guard store.query.isEmpty else { throw Issue("old field editor revived search after an account change") }
     print("PASS account change clears search and history while preserving open drafts")
     guard let second = activeFeed(host) else { throw Issue("missing second timeline") }
     try await WindowTest.run(delegate, chat: other, feed: second, root: root)
