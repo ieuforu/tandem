@@ -668,7 +668,7 @@ import Foundation
       rpc.onLoss = { _ in lost = true }
       rpc.startReading(pipe.fileHandleForReading, engine: engine, useRust: rust)
       // Only release the second half of the emoji after the synthetic page reply
-      // has crossed the pipe. The request goes to RPC's unconnected in-memory pipe.
+      // has crossed the pipe. No child or writable command channel exists here.
       let prefix = wire[..<split], suffix = wire[split...]
       let first = Task { @MainActor in try output.write(contentsOf: prefix) }
       let result = try await rpc.call("thread/turns/list", [:], timeout: 5)

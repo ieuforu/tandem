@@ -1,6 +1,12 @@
-import CFNetwork
 import Foundation
-import os
+#if canImport(Darwin)
+  import CFNetwork
+  import Darwin
+  import os
+#else
+  import Glibc
+  import Synchronization
+#endif
 
 typealias JSON = [String: Any]
 extension Dictionary where Key == String, Value == Any {
@@ -11,6 +17,8 @@ extension Dictionary where Key == String, Value == Any {
 
 struct RPCTimeout: LocalizedError {
   let method: String
+  // True only if we removed the call before the writer claimed it.
+  var unsent = false
   var errorDescription: String? { method + " 等待超时，请先检查会话状态。" }
 }
 
@@ -27,8 +35,10 @@ struct RPCTimeout: LocalizedError {
     if (major, minor, patch) == (0, 168, 0) { return v.4 == nil }
     return (major, minor, patch) > (0, 168, 0)
   }
-  let process = Process()
-  private let input = Pipe(), output = Pipe()
+  private(set) var process = Process()
+  // Restored chats can remain unopened for an entire session. Allocate
+  // the two pipes only when launching a child, never for a draft alone.
+  private var input: FileHandle?
   private let writes = DispatchQueue(label: "tandem.stdin")
   @MainActor private final class Reply {
     let body: JSON
@@ -36,7 +46,12 @@ struct RPCTimeout: LocalizedError {
   }
   var images = false
   private var sequence = 0
-  private let pageIDs = OSAllocatedUnfairLock(initialState: Set<Int>())
+  private let requests = RPCRequests()
+  private var reader: Task<Void, Never>?
+  deinit {
+    requests.close()
+    reader?.cancel()
+  }
   private var pending = [Int: (Result<JSON, Error>) -> Void]()
   private var closed = false
   var connected: Bool { !closed && process.isRunning }
@@ -56,17 +71,22 @@ struct RPCTimeout: LocalizedError {
       let exe = dirs.map({ $0 + "/" + engine.command }).first(
         where: FileManager.default.isExecutableFile)
     else { throw Issue("缺少 " + engine.command) }
-    process.executableURL = URL(fileURLWithPath: exe)
-    process.arguments =
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: exe)
+    child.arguments =
       engine == .codex ? ["app-server"] : ["acp", "--disable-telemetry", "--sandbox"]
-    process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+    child.currentDirectoryURL = URL(fileURLWithPath: cwd)
     var env = ProcessInfo.processInfo.environment.filter {
       ["HOME", "USER", "LANG", "TMPDIR", "LOGNAME", "SHELL", "CODEX_HOME", "XDG_CONFIG_HOME"]
         .contains($0.key)
     }
     env["PATH"] = dirs.joined(separator: ":")
     // Finder-launched apps may not inherit a shell's proxy variables.
-    let system = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? JSON ?? [:]
+    #if canImport(CFNetwork)
+      let system = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? JSON ?? [:]
+    #else
+      let system = JSON()
+    #endif
     let inherited = ProcessInfo.processInfo.environment
     for name in ["HTTP", "HTTPS"] {
       let key = name + "_PROXY"
@@ -80,19 +100,37 @@ struct RPCTimeout: LocalizedError {
       }
     }
     env["NO_PROXY"] = inherited["NO_PROXY"] ?? "localhost,127.0.0.1,::1"
-    process.environment = env
-    process.standardInput = input
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    try process.run()
-    startReading(output.fileHandleForReading, engine: engine, useRust: inherited["TANDEM_RUST"] != "0")
+    child.environment = env
+    try await launch(child, engine: engine, useRust: inherited["TANDEM_RUST"] != "0")
+  }
+
+  // Keep process discovery separate from the stdio handshake. The pipe
+  // regression can launch its own offline peer through this same path.
+  func launch(_ child: Process, engine: Engine, useRust: Bool) async throws {
+    guard !closed, reader == nil, !child.isRunning else { throw Issue("连接已关闭或正在使用。") }
+    try Task.checkCancellation()
+    let commands = Pipe(), output = Pipe()
+    child.standardInput = commands
+    child.standardOutput = output
+    child.standardError = FileHandle.nullDevice
+    try child.run()
+    process = child
+    input = commands.fileHandleForWriting
+    startReading(output.fileHandleForReading, engine: engine, useRust: useRust)
     let client = ["name": "tandem", "version": "0.16.0"]
     let capabilities: JSON = experimentalSearch ? ["experimentalApi": true] : [:]
     let params: JSON =
       engine == .codex
       ? ["clientInfo": client, "capabilities": capabilities]
       : ["protocolVersion": 1, "clientInfo": client, "clientCapabilities": JSON()]
-    let info = try await call("initialize", params)
+    let info: JSON
+    do {
+      info = try await call("initialize", params)
+    } catch {
+      // A server that never completed its handshake cannot be reused.
+      close()
+      throw error
+    }
     if experimentalSearch {
       experimentalSearch = engine == .codex && Self.supportsScopedSearch(info.str("userAgent"))
     }
@@ -101,15 +139,31 @@ struct RPCTimeout: LocalizedError {
   }
 
   func startReading(_ handle: FileHandle, engine: Engine, useRust: Bool) {
-    Task.detached { [weak self, pageIDs] in
+    guard !closed, reader == nil else { return }
+    reader = Task.detached { [weak self, requests] in
+      let fd = handle.fileDescriptor
+      let flags = fcntl(fd, F_GETFL)
+      guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+        try? handle.close()
+        await self?.lost()
+        return
+      }
+      let readiness = PipeReadiness(handle)
+      defer { readiness.stop() }
+      var wake = readiness.events.makeAsyncIterator()
       #if TANDEM_RUST
         var wire = engine == .codex && useRust ? CodexWire() : nil
       #endif
       var data = Data()
       var bytes = [UInt8](repeating: 0, count: 32768)
-      while true {
-        let count = Darwin.read(handle.fileDescriptor, &bytes, 32768)
+      while !Task.isCancelled {
+        let count = read(fd, &bytes, 32768)
         if count < 0 && errno == EINTR { continue }
+        if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+          readiness.arm()
+          guard await wake.next() != nil else { return }
+          continue
+        }
         guard count > 0 else { break }
         // The saved prefix has no LF. Only this read can complete a line.
         let scanned = data.endIndex
@@ -125,7 +179,7 @@ struct RPCTimeout: LocalizedError {
                 switch batch {
                 case .deltas(let deltas): await self?.consume(deltas)
                 case .original(let range):
-                  if let packet = Self.decode(block[range], pageIDs: pageIDs) {
+                  if let packet = Self.decode(block[range], requests: requests) {
                     await self?.consume(packet)
                   }
                 }
@@ -138,7 +192,7 @@ struct RPCTimeout: LocalizedError {
           // Include the saved prefix in the first packet without rescanning it.
           for offset in 0...newline where bytes[offset] == 10 {
             let end = scanned + offset
-            if let packet = Self.decode(block[start..<end], pageIDs: pageIDs) {
+            if let packet = Self.decode(block[start..<end], requests: requests) {
               await self?.consume(packet)
             }
             start = end + 1
@@ -146,7 +200,7 @@ struct RPCTimeout: LocalizedError {
         }
         if data.count > 128 * 1024 * 1024 { break }
       }
-      await self?.lost()
+      if !Task.isCancelled { await self?.lost() }
     }
   }
 
@@ -165,7 +219,7 @@ struct RPCTimeout: LocalizedError {
     }
   #endif
 
-  nonisolated private static func decode(_ line: Data, pageIDs: OSAllocatedUnfairLock<Set<Int>>)
+  nonisolated private static func decode(_ line: Data, requests: RPCRequests)
     -> sending JSON?
   {
     guard var packet = WireJSON.object(line) else { return nil }
@@ -201,7 +255,7 @@ struct RPCTimeout: LocalizedError {
       }
     }
     if let id = packet["id"] as? Int, packet["method"] == nil,
-      pageIDs.withLock({ $0.contains(id) }), let result = packet["result"] as? JSON,
+      requests.isPage(id), let result = packet["result"] as? JSON,
       let turns = result["data"] as? [JSON]
     {
       // A malformed cursor must not turn an earlier page into the end
@@ -235,12 +289,17 @@ struct RPCTimeout: LocalizedError {
     }
   }
   func send(_ payload: JSON) {
+    // A reply to a server request can share its id with a local call.
+    enqueue(payload, request: nil)
+  }
+  private func enqueue(_ payload: JSON, request: Int?) {
+    guard !closed, let handle = input else { return }
     var obj = payload
     obj["jsonrpc"] = "2.0"
-    guard !closed, var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+    guard var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
     data.append(10)
-    let handle = input.fileHandleForWriting
-    writes.async { [weak self, data] in
+    writes.async { [weak self, data, requests] in
+      guard requests.claim(request) else { return }
       do { try handle.write(contentsOf: data) } catch { Task { @MainActor in self?.lost() } }
     }
   }
@@ -248,8 +307,7 @@ struct RPCTimeout: LocalizedError {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
     sequence += 1
     let id = sequence
-    if method == "thread/turns/list" { pageIDs.withLock { _ = $0.insert(id) } }
-    defer { pageIDs.withLock { _ = $0.remove(id) } }
+    requests.add(id, page: method == "thread/turns/list")
     let reply = try await withCheckedThrowingContinuation {
       (continuation: CheckedContinuation<Reply, Error>) in
       let timer = Task { [weak self] in
@@ -257,14 +315,18 @@ struct RPCTimeout: LocalizedError {
         do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
         self?.pending.removeValue(forKey: id)?(.failure(RPCTimeout(method: method)))
       }
-      pending[id] = { result in
+      pending[id] = { [requests] result in
+        let unsent = requests.finish(id)
         timer.cancel()
         switch result {
         case .success(let json): continuation.resume(returning: Reply(json))
+        case .failure(var timeout as RPCTimeout):
+          timeout.unsent = unsent
+          continuation.resume(throwing: timeout)
         case .failure(let error): continuation.resume(throwing: error)
         }
       }
-      send(["id": id, "method": method, "params": params])
+      enqueue(["id": id, "method": method, "params": params], request: id)
     }
     return reply.body
   }
@@ -275,15 +337,99 @@ struct RPCTimeout: LocalizedError {
   }
   func close() {
     guard !closed else { return }
+    requests.close()
     closed = true
+    reader?.cancel()
+    reader = nil
     let callbacks = pending
     pending.removeAll()
     for cb in callbacks.values { cb(.failure(CancellationError())) }
-    let file = input.fileHandleForWriting
-    writes.async { try? file.close() }
+    if let file = input {
+      input = nil
+      writes.async { try? file.close() }
+    }
     let child = process
+    guard child.isRunning else { return }
     DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
       if child.isRunning { child.terminate() }
+    }
+  }
+}
+
+// The writer must check a call immediately before starting its write.
+// A large attachment can block stdin past the next call's timeout. Once
+// a line is being written we must finish it to preserve JSON framing.
+private final class RPCRequests: Sendable {
+  private struct State: Sendable {
+    var queued = Set<Int>()
+    var pages = Set<Int>()
+    var closed = false
+  }
+  #if canImport(Darwin)
+    private let state = OSAllocatedUnfairLock(initialState: State())
+  #else
+    private let state = Mutex(State())
+  #endif
+
+  func add(_ id: Int, page: Bool) {
+    state.withLock {
+      $0.queued.insert(id)
+      if page { $0.pages.insert(id) }
+    }
+  }
+  func claim(_ id: Int?) -> Bool {
+    state.withLock {
+      guard !$0.closed else { return false }
+      guard let id else { return true }
+      return $0.queued.remove(id) != nil
+    }
+  }
+  func isPage(_ id: Int) -> Bool { state.withLock { $0.pages.contains(id) } }
+  func finish(_ id: Int) -> Bool {
+    state.withLock {
+      $0.pages.remove(id)
+      return $0.queued.remove(id) != nil
+    }
+  }
+  func close() { state.withLock { $0.closed = true } }
+}
+
+// An idle app-server must not occupy one of Swift's cooperative workers.
+// Drain nonblocking reads in order, rearming only when the pipe runs dry.
+// Only the serial dispatch queue touches "armed" and the suspend count.
+private final class PipeReadiness: @unchecked Sendable {
+  let events: AsyncStream<Void>
+  private static let queue = DispatchQueue(label: "tandem.stdout", qos: .userInitiated)
+  private let source: DispatchSourceRead
+  private var armed = false
+
+  init(_ handle: FileHandle) {
+    let (events, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    self.events = events
+    source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: Self.queue)
+    source.setEventHandler { [weak self] in
+      guard let self, self.armed, !self.source.isCancelled else { return }
+      self.source.suspend()
+      self.armed = false
+      signal.yield()
+    }
+    // Keep the descriptor alive until the source is fully unregistered.
+    source.setCancelHandler {
+      try? handle.close()
+      signal.finish()
+    }
+  }
+  func arm() {
+    Self.queue.async {
+      guard !self.armed, !self.source.isCancelled else { return }
+      self.armed = true
+      self.source.resume()
+    }
+  }
+  func stop() {
+    Self.queue.async {
+      self.source.cancel()
+      if !self.armed { self.source.resume() }
     }
   }
 }

@@ -74,3 +74,9 @@ swiftc "${flags[@]}" -c -D TANDEM_RUST -I RustCore/include \
 wait "$rust_job"
 swiftc "$tmp/core.o" "$target/debug/libtandem_wire.a" -o "$tmp/core"
 "$tmp/core"
+
+# The same transport as the app, with local pipes and an offline test peer.
+swiftc "${flags[@]}" -D TANDEM_RUST -I RustCore/include \
+  Sources/{Bridge,RPC,CodexWire}.swift Tests/PipeTest.swift \
+  "$target/debug/libtandem_wire.a" -o "$tmp/pipe"
+"$tmp/pipe"

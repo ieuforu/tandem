@@ -1,5 +1,9 @@
-import Darwin
 import Foundation
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
 
 enum Engine: String, CaseIterable, Identifiable, Sendable {
   case codex = "Codex"

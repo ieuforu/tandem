@@ -1,0 +1,230 @@
+import Foundation
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
+
+// This executable uses the real RPC and both decoders without AppKit, an
+// external CLI or an account. Only the page's UI model is replaced here.
+struct HistoryPage {
+  let ids: [String]
+  var next = ""
+  init(_ rows: [JSON]) { ids = rows.map { $0.str("id") } }
+}
+
+@main @MainActor struct PipeTest {
+  static func main() async throws {
+    signal(SIGPIPE, SIG_IGN)
+    // A blocking task per idle session can starve even the Swift timer
+    // used to fail the test. Keep the watchdog outside the executor.
+    alarm(25)
+    defer { alarm(0) }
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--peer" {
+      try peer(CommandLine.arguments[2])
+      return
+    }
+    unusedDrafts()
+    try await idleConnections()
+    try await orderedOutput(rust: false)
+    #if TANDEM_RUST
+      try await orderedOutput(rust: true)
+    #endif
+    try await timeoutAndClose()
+    try await peerLifecycle()
+  }
+
+  // Reuse this binary as an offline server. Stop reading until the parent
+  // opens the gate, so a large write reliably backs up the next request.
+  static func peer(_ gate: String) throws {
+    func packet() -> JSON? {
+      guard let line = readLine() else { return nil }
+      return WireJSON.object(Data(line.utf8))
+    }
+    func reply(_ json: JSON) throws {
+      var bytes = try JSONSerialization.data(withJSONObject: json)
+      bytes.append(10)
+      try FileHandle.standardOutput.write(contentsOf: bytes)
+    }
+    precondition(packet()?.str("method") == "initialize")
+    if gate == "reject" {
+      try reply(["id": 1, "error": ["message": "fixture rejected"]])
+      precondition(readLine() == nil)
+      return
+    }
+    try reply(["id": 1, "result": ["userAgent": "tandem/0.180.0"]])
+    precondition(packet()?.str("method") == "initialized")
+    precondition(packet()?.str("method") == "fixture/pause")
+    try reply(["id": 2, "result": JSON()])
+    while !FileManager.default.fileExists(atPath: gate) { usleep(5_000) }
+    var late = false, bulk = false, answered = false, received = false
+    while let p = packet() {
+      switch p.str("method") {
+      case "fixture/bulk": bulk = p.obj("params").str("text").utf8.count == 1 << 20
+      case "fixture/expired": late = true
+      case "fixture/no-reply": received = true
+      case "fixture/check":
+        try reply(["id": p["id"]!, "result": [
+          "bulk": bulk, "late": late, "answered": answered, "received": received,
+        ]])
+      default: answered = p["id"] as? Int == 3 && p.obj("result").str("answer") == "ok"
+      }
+    }
+  }
+
+  static func peerLifecycle() async throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: dir) }
+    for mode in ["reject", dir.appendingPathComponent("go").path] {
+      let rpc = RPC(), child = Process()
+      defer { rpc.close() }
+      child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+      child.arguments = ["--peer", mode]
+      child.environment = [:]
+      rpc.experimentalSearch = true
+      if mode == "reject" {
+        do {
+          try await rpc.launch(child, engine: .codex, useRust: true)
+          preconditionFailure("unexpected handshake success")
+        } catch let error as Issue {
+          precondition(error.message == "fixture rejected" && !rpc.connected)
+        }
+      } else {
+        try await rpc.launch(child, engine: .codex, useRust: true)
+        precondition(rpc.connected && rpc.experimentalSearch)
+        _ = try await rpc.call("fixture/pause", [:], timeout: 3)
+        rpc.send(["method": "fixture/bulk", "params": ["text": String(repeating: "x", count: 1 << 20)]])
+        do {
+          _ = try await rpc.call("fixture/expired", [:], timeout: 1)
+          preconditionFailure("expected timeout behind a blocked writer")
+        } catch let error as RPCTimeout { precondition(error.unsent) }
+        // Replies to server requests have their own independent ID space.
+        rpc.send(["id": 3, "result": ["answer": "ok"]])
+        try Data().write(to: URL(fileURLWithPath: mode))
+        let check = try await rpc.call("fixture/check", [:], timeout: 4)
+        precondition(check["bulk"] as? Bool == true && check["answered"] as? Bool == true)
+        precondition(check["late"] as? Bool == false, "expired request reached server")
+        do {
+          _ = try await rpc.call("fixture/no-reply", [:], timeout: 1)
+          preconditionFailure("expected timeout after writing")
+        } catch let error as RPCTimeout { precondition(!error.unsent) }
+        let last = try await rpc.call("fixture/check", [:], timeout: 4)
+        precondition(last["received"] as? Bool == true)
+        rpc.close()
+      }
+      for _ in 0..<200 where child.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+      precondition(!child.isRunning && child.terminationStatus == 0)
+    }
+    print("PASS subprocess handshake, rejection, queued timeout, independent reply IDs and clean exit")
+  }
+
+  static func unusedDrafts() {
+    func openFiles() -> Int {
+      (0..<512).filter { fcntl(Int32($0), F_GETFD) >= 0 }.count
+    }
+    let initial = openFiles()
+    let drafts = (0..<40).map { _ in RPC() }
+    // Allow Foundation to set up shared resources, but no per-tab pipe.
+    precondition(openFiles() < initial + drafts.count)
+    drafts.forEach { $0.close() }
+    withExtendedLifetime(drafts) { precondition(openFiles() < initial + drafts.count) }
+    print("PASS 40 unopened drafts do not allocate pipes")
+  }
+
+  static func idleConnections() async throws {
+    let pipes = (0..<32).map { _ in Pipe() }
+    let clients = pipes.map { _ in RPC() }
+    defer {
+      clients.forEach { $0.close() }
+      for pipe in pipes { try? pipe.fileHandleForWriting.close() }
+    }
+    var events = [Int](), losses = 0
+    for i in clients.indices {
+      clients[i].onLoss = { _ in losses += 1 }
+      clients[i].onEvent = { _, _, _ in events.append(i) }
+      clients[i].startReading(pipes[i].fileHandleForReading, engine: .codex, useRust: i.isMultiple(of: 2))
+    }
+    // Keep every pipe open and quiet. An unrelated task, timer and a
+    // response from the last connection must still make progress.
+    try await Task.sleep(for: .milliseconds(100))
+    let bytes = await Task.detached { Data("{\"method\":\"awake\"}\n".utf8) }.value
+    try pipes[31].fileHandleForWriting.write(contentsOf: bytes)
+    for _ in 0..<200 where events.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+    precondition(events == [31])
+    clients.forEach { $0.close() }
+    // Never rely on EOF from the writer to clean up a cancelled reader.
+    var open = Set(pipes.indices)
+    for _ in 0..<200 where !open.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+      for i in open {
+        var byte: UInt8 = 10
+        if write(pipes[i].fileHandleForWriting.fileDescriptor, &byte, 1) == -1, errno == EPIPE {
+          open.remove(i)
+        }
+      }
+    }
+    precondition(open.isEmpty && losses == 0 && events == [31])
+    print("PASS 32 idle pipes, independent progress and cancellation without EOF")
+  }
+
+  static func orderedOutput(rust: Bool) async throws {
+    let rpc = RPC(), pipe = Pipe(), writer = pipe.fileHandleForWriting
+    defer { rpc.close(); try? writer.close() }
+    var received = [String](), losses = 0
+    rpc.onLoss = { _ in losses += 1 }
+    rpc.onEvent = { method, params, key in
+      if let key { received.append(String(describing: key)) }
+      else { received.append(params.str("delta")) }
+    }
+    rpc.startReading(pipe.fileHandleForReading, engine: .codex, useRust: rust)
+    let page = Data("{\"id\":1,\"result\":{\"data\":[{\"id\":\"b\"},{\"id\":\"a\"}],\"nextCursor\":\"more\"}}\n".utf8)
+    let first = Task { @MainActor in try writer.write(contentsOf: page) }
+    let reply = try await rpc.call("thread/turns/list", [:], timeout: 3)
+    try await first.value
+    let history = reply["page"] as? HistoryPage
+    precondition(history?.ids == ["a", "b"] && history?.next == "more")
+    var expected = [String]()
+    for i in 0..<40 {
+      let text = "\(i) 中🙂" + (i == 19 ? String(repeating: "字", count: 50_000) : "")
+      expected.append(text)
+      let line = #"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"r","itemId":"i","delta":"\#(text)"}}"#
+      let bytes = Data((line + "\r\n").utf8)
+      let split = bytes.range(of: Data("🙂".utf8))!.lowerBound + 2
+      try writer.write(contentsOf: bytes[..<split])
+      try await Task.sleep(for: .milliseconds(1))
+      precondition(received.count == i)
+      try await Task.detached { try writer.write(contentsOf: bytes[split...]) }.value
+      for _ in 0..<200 where received.count <= i { try await Task.sleep(for: .milliseconds(2)) }
+      precondition(received == expected)
+    }
+    try writer.write(contentsOf: Data("{\"method\":\"approval\",\"id\":7}\n{\"method\":\"partial\"}".utf8))
+    try writer.close()
+    for _ in 0..<200 where losses == 0 { try await Task.sleep(for: .milliseconds(5)) }
+    precondition(losses == 1 && received == expected + ["7"])
+    print("PASS rust=\(rust) repeated rearm, split UTF-8, multi-buffer delta, request and partial EOF")
+  }
+
+  static func timeoutAndClose() async throws {
+    let rpc = RPC(), pipe = Pipe(), writer = pipe.fileHandleForWriting
+    defer { try? writer.close() }
+    rpc.startReading(pipe.fileHandleForReading, engine: .codex, useRust: false)
+    do {
+      _ = try await rpc.call("thread/list", [:], timeout: 1)
+      preconditionFailure("expected timeout")
+    } catch let error as RPCTimeout { precondition(error.method == "thread/list") }
+    let answer = Task { @MainActor in
+      try writer.write(contentsOf: Data("{\"id\":1,\"result\":{\"n\":1}}\n{\"id\":2,\"result\":{\"n\":2}}\n".utf8))
+    }
+    let second = try await rpc.call("thread/list", [:], timeout: 3)
+    try await answer.value
+    precondition(second["n"] as? Int == 2)
+    Task { @MainActor in rpc.close(); rpc.close() }
+    do {
+      _ = try await rpc.call("fixture/wait", [:], timeout: 0)
+      preconditionFailure("closed call escaped cancellation")
+    } catch is CancellationError {}
+    print("PASS timeout, stale response and exactly-once close of a pending call")
+  }
+}

@@ -14,6 +14,7 @@ fi
 source Dev/rust.sh
 if [[ ${TANDEM_CI_SUITE:-} != performance && $probe == 0 ]]; then
   cargo test --manifest-path RustCore/Cargo.toml --locked --release
+  bash Tests/pipe.sh
 fi
 core=(Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift)
 swiftc -swift-version 6 -O -whole-module-optimization "${WIRE_FLAGS[@]}" "${core[@]}" \
