@@ -1044,7 +1044,8 @@ private struct Recents: View {
 private extension Model {
   func beginConversation(in path: String, store: RecentStore) {
     var directory: ObjCBool = false
-    guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+    guard path.hasPrefix("/"), !path.utf8.contains(0),
+      FileManager.default.fileExists(atPath: path, isDirectory: &directory),
       directory.boolValue else {
       let alert = NSAlert()
       alert.messageText = "无法打开工作目录"
@@ -1054,6 +1055,7 @@ private extension Model {
     }
     finishComposition()
     store.endSearch()
+    store.check(active: false)
     newChat(in: path)
     focusComposer()
   }
@@ -1094,22 +1096,49 @@ private extension Model {
 
   func start(_ model: Model, store: RecentStore) {
     guard observers.isEmpty else { return }
+    #if !LEGACY_PROJECT_TABS
+      if !model.previousLoginTabs.isEmpty {
+        history.resetAccount(excluding: model.previousLoginTabs)
+      }
+      model.adjacentTab = { [weak self, weak model, weak store] forward in
+        guard let self, !self.observers.isEmpty, let model, let store else { return nil }
+        let selected = model.chat
+        let open = model.tabs.filter {
+          $0 === selected || (!$0.ended && (!$0.codex || $0.sessionID != store.archivingID))
+        }
+        guard let id = self.history.adjacent(to: selected?.id, in: open.map(\.id), forward: forward)
+        else { return nil }
+        return open.first { $0.id == id }
+      }
+    #endif
     store.accountDidChange.sink { [weak self, weak model, weak store] _ in
       guard let self, let model else { return }
       // The currently displayed tab and its draft belong to the old login.
       // Leave them untouched, but don't seed the new Back stack with it.
-      self.history = ConversationHistory()
+      let retained = Set(model.tabs.filter { $0.codex }.map(\.id))
+      #if !LEGACY_PROJECT_TABS
+        model.previousLoginTabs = retained
+      #endif
+      self.history.resetAccount(excluding: retained)
       self.updateMenu(model)
       store?.endSearch()
     }.store(in: &observers)
-    model.$chat.sink { [weak self, weak model] chat in
+    // A new subscription immediately replays the current chat. This is
+    // not an explicit selection of a page left open across a login.
+    history.visit(model.chat?.id, restoring: true)
+    updateMenu(model)
+    model.$chat.dropFirst().sink { [weak self, weak model] chat in
       guard let self, let model else { return }
       self.history.visit(chat?.id)
       self.updateMenu(model)
     }.store(in: &observers)
     model.$tabs.sink { [weak self, weak model] tabs in
-      guard let self, let model, self.history.canGoBack || self.history.canGoForward else { return }
-      self.history.retain(Set(tabs.map(\.id)))
+      guard let self, let model else { return }
+      let open = Set(tabs.map(\.id))
+      self.history.retain(open)
+      #if !LEGACY_PROJECT_TABS
+        model.previousLoginTabs.formIntersection(open)
+      #endif
       self.updateMenu(model)
     }.store(in: &observers)
   }
@@ -1122,17 +1151,21 @@ private extension Model {
   }
   func move(forward: Bool, model: Model, store: RecentStore) {
     guard var proposed = history.moving(forward: forward), let id = proposed.current,
-      let c = model.tabs.first(where: { $0.id == id }), !c.ended,
-      !c.codex || c.sessionID != store.archivingID else { return }
-    model.finishComposition()
-    store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
-    guard model.chat === c else { return }
+      let c = model.tabs.first(where: { $0.id == id }), select(c, model: model, store: store)
+    else { return }
     // choose can discard an empty preview while selecting the new tab.
     proposed.retain(Set(model.tabs.map(\.id)))
     history = proposed
     updateMenu(model)
+  }
+  @discardableResult func select(_ c: Chat, model: Model, store: RecentStore) -> Bool {
+    guard !c.ended, !c.codex || c.sessionID != store.archivingID else { return false }
+    model.finishComposition()
+    store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+    guard model.chat === c else { return false }
     store.endSearch()
     model.focusComposer()
+    return true
   }
 }
 
@@ -1195,6 +1228,7 @@ struct Desk: View {
           dismissFind()
           store.endSearch()
         }
+        store.check(active: false)
         model.newChats(in: folders.paths, selectFirst: select)
         if select { model.focusComposer() }
       }
@@ -1490,6 +1524,15 @@ struct Desk: View {
         .onReceive(model.commands) { command in
           switch command {
           case .newChat: newChat()
+          #if !LEGACY_PROJECT_TABS
+            case .newProjectChat:
+              guard let chat = model.chat, !chat.ended else { return }
+              dismissFind()
+              model.beginConversation(in: chat.cwd, store: store)
+            case .adjacentTab(let forward):
+              guard let tab = model.adjacentTab?(forward) else { return }
+              navigation.select(tab, model: model, store: store)
+          #endif
           case .chooseFolder: chooseFolder()
           case .search: searchConversations()
           #if !LEGACY_INSPECTOR

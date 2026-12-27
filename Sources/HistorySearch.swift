@@ -6,12 +6,34 @@ struct ConversationHistory: Equatable {
   private(set) var current: UUID?
   private var back = [UUID]()
   private var forward = [UUID]()
+  private var previousAccount = Set<UUID>()
   var canGoBack: Bool { !back.isEmpty }
   var canGoForward: Bool { !forward.isEmpty }
 
-  mutating func visit(_ id: UUID?) {
+  mutating func resetAccount(excluding open: Set<UUID>) {
+    self = Self()
+    previousAccount = open
+  }
+
+  // Step in opening order, independent of visit order, pinning and the
+  // latest activity. A rejected/closing tab can still be the starting point.
+  func adjacent(to selected: UUID?, in open: [UUID], forward: Bool) -> UUID? {
+    guard !open.isEmpty else { return nil }
+    var i = selected.flatMap { open.firstIndex(of: $0) } ?? (forward ? open.count - 1 : 0)
+    for _ in open.indices {
+      i = (i + (forward ? 1 : open.count - 1)) % open.count
+      let id = open[i]
+      if id != selected && !previousAccount.contains(id) { return id }
+    }
+    return nil
+  }
+
+  mutating func visit(_ id: UUID?, restoring: Bool = false) {
     guard id != current else { return }
     if let id {
+      if restoring && previousAccount.contains(id) { return }
+      // A deliberate selection can bring a retained local draft back.
+      previousAccount.remove(id)
       if let current {
         back.append(current)
         if back.count > 50 { back.removeFirst() }
@@ -25,6 +47,7 @@ struct ConversationHistory: Equatable {
   }
 
   mutating func retain(_ open: Set<UUID>) {
+    previousAccount.formIntersection(open)
     if let current, !open.contains(current) { self.current = nil }
     // Removing B from A → B → A must not leave an inert Back command.
     func compact(_ path: [UUID]) -> [UUID] {

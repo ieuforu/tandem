@@ -14,6 +14,7 @@ import SwiftUI
   // reload) owns the search field, composer and sidebar state.
   enum Command {
     case newChat, chooseFolder, search, focusComposer, goBack, goForward
+    case newProjectChat, adjacentTab(forward: Bool)
     case findInChat, findNext, findPrevious
     case inspector(InspectorTab)
   }
@@ -21,6 +22,11 @@ import SwiftUI
   // availability whenever it validates the menu or a key equivalent.
   var canGoBack = false
   var canGoForward = false
+  // The sidebar owns the current account and pending archive exclusions.
+  var adjacentTab: (@MainActor (Bool) -> Chat?)?
+  // Keep this across Desk reloads. Even an empty page can own a live
+  // connection to the login that created it.
+  var previousLoginTabs = Set<UUID>()
   let commands = PassthroughSubject<Command, Never>()
   // A Finder event can arrive before Desk exists, including during a
   // developer reload. Consume each batch only once the workspace is ready.

@@ -57,8 +57,36 @@ import Foundation
     precondition(!history.canGoForward)
     print("PASS immediate selections, rejected navigation, branching, tab closure and bounded history")
   }
+  static func checkTabOrder() {
+    let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+    var history = ConversationHistory()
+    for id in [b, a, c] { history.visit(id) }
+    let tabs = [a, b, c]
+    precondition(history.adjacent(to: c, in: tabs, forward: true) == a)
+    precondition(history.adjacent(to: c, in: tabs, forward: false) == b)
+    precondition(history.moving(forward: false)?.current == a)
+    precondition(history.adjacent(to: nil, in: tabs, forward: true) == a)
+    precondition(history.adjacent(to: nil, in: tabs, forward: false) == c)
+    precondition(history.adjacent(to: b, in: [b], forward: true) == nil)
+    precondition(history.adjacent(to: a, in: [], forward: false) == nil)
+    history.resetAccount(excluding: Set(tabs))
+    history.visit(b, restoring: true)
+    precondition(history.current == nil && !history.canGoBack)
+    precondition(history.adjacent(to: b, in: [d, b, a, c], forward: false) == d)
+    for forward in [true, false] {
+      precondition(history.adjacent(to: c, in: tabs, forward: forward) == nil)
+      precondition(history.adjacent(to: c, in: tabs + [d], forward: forward) == d)
+    }
+    history.visit(d)
+    history.visit(b)
+    precondition(history.adjacent(to: d, in: tabs + [d], forward: true) == b)
+    history.retain([a, c, d])
+    precondition(history.adjacent(to: d, in: [a, c, d], forward: false) == nil)
+    print("PASS open tab order, wraparound, welcome view, closure, login change and explicit reselection")
+  }
   static func main() throws {
     checkConversationHistory()
+    checkTabOrder()
     let query = HistorySearch.Query("  子串🧑🏽‍💻abc\n", includeArchived: true, generation: 3)
     let params = query.parameters(archived: true, cursor: "page-2")
     precondition(params["currentAccountOnly"] as? Bool == true && params["archived"] as? Bool == true)

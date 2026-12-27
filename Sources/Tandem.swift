@@ -52,6 +52,14 @@ import SwiftUI
     switch command {
     case .goBack: return model.canGoBack
     case .goForward: return model.canGoForward
+    case .newProjectChat, .adjacentTab:
+      guard NSApp.keyWindow == nil || NSApp.keyWindow === window else { return false }
+      if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
+        return false
+      }
+      if case .adjacentTab(let forward) = command { return model.adjacentTab?(forward) != nil }
+      guard let chat = model.chat, !chat.ended else { return false }
+      return chat.cwd.hasPrefix("/") && !chat.cwd.utf8.contains(0)
     case .inspector(let tab):
       menuItem.state = model.chat?.inspector == tab ? .on : .off
       guard model.chat?.ended == false, NSApp.keyWindow == nil || NSApp.keyWindow === window
@@ -173,6 +181,7 @@ import SwiftUI
       item.representedObject = command
     }
     add(.newChat, "新对话", "n")
+    add(.newProjectChat, "在当前目录新建对话", "t")
     add(.chooseFolder, "选择文件夹新建对话…", "n", shift: true)
     conversations.addItem(.separator())
     add(.search, "搜索会话…", "k")
@@ -183,6 +192,8 @@ import SwiftUI
     conversations.addItem(.separator())
     add(.goBack, "后退", "[")
     add(.goForward, "前进", "]")
+    add(.adjacentTab(forward: false), "上一个打开的会话", "[", shift: true)
+    add(.adjacentTab(forward: true), "下一个打开的会话", "]", shift: true)
     conversations.addItem(.separator())
     for tab in InspectorTab.allCases {
       let item = conversations.addItem(withTitle: tab.rawValue + "面板",

@@ -20,8 +20,11 @@ extension Model {
   // now would start a CLI per folder and interrupt the previous selection.
   func newChats(in directories: [String], selectFirst: Bool = true) {
     var first: Chat?
-    for directory in directories where directory.hasPrefix("/") {
+    for directory in directories where directory.hasPrefix("/") && !directory.utf8.contains(0) {
       let spare = tabs.first { page in
+        #if !LEGACY_PROJECT_TABS
+          guard !previousLoginTabs.contains(page.id) else { return false }
+        #endif
         guard page.codex, SourceText.identical(page.cwd, directory), page.sessionID.isEmpty,
           !page.running, !page.ended, page.lines.isEmpty, !page.hasDraft else { return false }
         if page.ready { return true }

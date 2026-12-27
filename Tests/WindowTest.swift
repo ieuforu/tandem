@@ -130,6 +130,34 @@ import SwiftUI
     chat.running = false
     print("PASS folder-specific reuse, protected text and image drafts, and the native New Chat menu")
 
+    guard let project = menu.items.first(where: { $0.keyEquivalent == "t" && $0.keyEquivalentModifierMask == .command }),
+      let previous = menu.items.first(where: { $0.keyEquivalent == "[" && $0.keyEquivalentModifierMask == [.command, .shift] }),
+      let nextTab = menu.items.first(where: { $0.keyEquivalent == "]" && $0.keyEquivalentModifierMask == [.command, .shift] })
+    else { throw Issue("missing project tab shortcuts") }
+    func open(_ item: NSMenuItem, expecting target: Chat) throws {
+      guard delegate.validateMenuItem(item), let action = item.action,
+        NSApp.sendAction(action, to: item.target, from: item), model.chat === target
+      else { throw Issue("wrong project tab for " + item.title) }
+    }
+    spare.ready = true
+    model.focus(work)
+    try open(project, expecting: spare)
+    try open(project, expecting: spare)
+    try open(previous, expecting: image)
+    try open(previous, expecting: work)
+    try open(nextTab, expecting: image)
+    try open(nextTab, expecting: spare)
+    for (symbol, code, target) in [("}", UInt16(30), home), ("{", UInt16(33), spare)] {
+      guard let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, characters: symbol, charactersIgnoringModifiers: symbol, isARepeat: false, keyCode: code),
+        NSApp.mainMenu?.performKeyEquivalent(with: key) == true, model.chat === target
+      else { throw Issue("shifted bracket did not reach the native menu") }
+    }
+    guard model.tabs.count == count, work.draft == "未完成", image.photos.map(\.data) == [Data([1])]
+    else { throw Issue("project shortcuts replaced a draft or duplicated a blank page") }
+    print("PASS Command-T reuses a blank project chat and shifted brackets cycle already open tabs")
+
     // Finder opens the first directory. The second stays disconnected
     // until selected, even when another open event arrives immediately.
     let second = root.appendingPathComponent("第二个 # 项目", isDirectory: true)

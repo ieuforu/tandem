@@ -26,7 +26,7 @@ import AppKit
     NSApp.mainMenu?.addItem(menu)
     let files =
       [
-        "Desk", "Sessions", "ReplyMarkdown", "Transcript", "Composer", "Panels", "Workspace", "Selection",
+        "Desk", "Sessions", "HistorySearch", "ReplyMarkdown", "Formula", "Transcript", "Composer", "Panels", "Workspace", "Selection",
         "ActivityRows", "TimelinePolicy", "Timeline",
       ].map {
         base.appendingPathComponent("Sources/" + $0 + ".swift")

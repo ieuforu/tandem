@@ -6,6 +6,7 @@ if [[ ! -f "$1/workspace-recovery" ]]; then flags+=(-DLEGACY_WORKSPACE_RECOVERY)
 if [[ ! -f "$1/chat-find" ]]; then flags+=(-DLEGACY_CHAT_FIND); fi
 if [[ ! -f "$1/inspector-menu" ]]; then flags+=(-DLEGACY_INSPECTOR); fi
 if [[ ! -f "$1/finder-folders" ]]; then flags+=(-DLEGACY_FOLDER_OPEN); fi
+if [[ ! -f "$1/project-tabs" ]]; then flags+=(-DLEGACY_PROJECT_TABS); fi
 if [[ ! -f "$1/navigation" ]]; then flags+=(-DLEGACY_NAVIGATION); fi
 if [[ ! -f "$1/supplement" ]]; then flags+=(-DLEGACY_SUPPLEMENT); fi
 if [[ ! -f "$1/workspace-suspension" ]]; then flags+=(-DLEGACY_SUSPENSION); fi

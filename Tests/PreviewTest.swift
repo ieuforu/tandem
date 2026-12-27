@@ -427,6 +427,16 @@ import SwiftUI
     try await wait("account search query") { store.query == "整理" }
     (window.firstResponder as? NSTextView)?.setMarkedText("shuru",
       selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: 2, length: 0))
+    guard let project = menu.items.first(where: { $0.keyEquivalent == "t" }),
+      let nextTab = menu.items.first(where: { $0.keyEquivalent == "]" && $0.keyEquivalentModifierMask == [.command, .shift] }),
+      !delegate.validateMenuItem(project), !delegate.validateMenuItem(nextTab)
+    else { throw Issue("project shortcut interrupted a search candidate") }
+    // A ready page with no messages can still be connected to the old
+    // login. WindowTest opens this same directory after the switch.
+    let oldBlank = Chat(.codex, nil, root.path)
+    oldBlank.opened = true
+    oldBlank.ready = true
+    model.register(oldBlank)
     store.accountDidChange.send()
     guard !delegate.validateMenuItem(back), !delegate.validateMenuItem(forward), store.query.isEmpty,
       model.chat === other, other.draft == original + "输入", model.tabs.contains(where: { $0 === chat })
@@ -434,10 +444,13 @@ import SwiftUI
     try await wait("account search closed") { (window.firstResponder as? NSTextView)?.isFieldEditor != true }
     model.commands.send(.focusComposer)
     try await wait("composer after account change") { (window.firstResponder as? MessageView)?.chat === other }
+    guard !delegate.validateMenuItem(nextTab) else { throw Issue("tab shortcut crossed accounts") }
     guard store.query.isEmpty else { throw Issue("old field editor revived search after an account change") }
     print("PASS account change clears search and history while preserving open drafts")
     guard let second = activeFeed(host) else { throw Issue("missing second timeline") }
     try await WindowTest.run(delegate, chat: other, feed: second, root: root)
+    guard oldBlank.sessionID.isEmpty, oldBlank.lines.isEmpty, !oldBlank.hasDraft, model.chat !== oldBlank
+    else { throw Issue("new project action reused a previous account's connection") }
     window.styleMask.remove(.fullSizeContentView)
     for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display),
                          ("preferences-reading", .reading), ("updates", .updates)] {
