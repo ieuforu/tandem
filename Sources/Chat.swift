@@ -589,6 +589,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private var stopDeadline: Task<Void, Never>?
   private var interruptSent = false
   @Published private(set) var link = AgentLink.normal
+  var needsHistoryRestore: Bool { link == .missingHistory }
+  private(set) var usesFullHistory = false
   private var recovery: Task<Void, Never>?
   private var syncing: Task<Void, Never>?
   private var lastChecked: Date?
@@ -1012,6 +1014,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     rpc = RPC()
     bindRPC()
     attached = false
+    usesFullHistory = false
     historyReady = false
     error = ""
   }
@@ -1025,8 +1028,19 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
 
   func retryReading() {
-    guard codex, !ended, !ready, !running, !opening, !loadingOlder else { return }
+    guard codex, !ended, !ready, !running, !opening, !loadingOlder, !needsHistoryRestore else { return }
     scheduleRecovery(manual: true)
+  }
+
+  // A resume can rebuild Codex's local index. Only the explicit recovery
+  // action may do this, never a background refresh or a reconnect.
+  func restoreHistory() async {
+    guard codex, needsHistoryRestore, !sessionID.isEmpty, !ended, !ready, !running, !opening,
+      !loadingOlder, recovery == nil else { return }
+    let id = sessionID
+    link = .refreshing
+    resetConnection()
+    await open(restoring: id)
   }
 
   private func scheduleRecovery(manual: Bool = false) {
@@ -1044,11 +1058,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
         self.resetConnection()
         await self.open()
         guard !self.ended, !Task.isCancelled else { return }
-        if self.ready { break }
+        if self.ready || self.needsHistoryRestore { break }
       }
       guard let self, !Task.isCancelled, !self.ended else { return }
       self.recovery = nil
-      if self.link != .occupied { self.link = self.ready ? .normal : .offline }
+      if self.link != .occupied && !self.needsHistoryRestore { self.link = self.ready ? .normal : .offline }
       if !self.ready && self.uncertainTurn != nil {
         self.error += " 本轮结果待确认，没有自动重发。"
       }
@@ -1159,36 +1173,47 @@ enum InspectorTab: String, CaseIterable, Sendable {
       scanned = true
       return false
     }
-    var page: HistoryPage
-    do {
-      page = try await HistoryPage.read(source, id: sid)
-      if page.lines.isEmpty {
-        try await Task.sleep(for: .milliseconds(180))
-        page = try await HistoryPage.read(source, id: sid)
-      }
-      // Another client may have added more turns than fit on the first page.
-      var cursors = Set<String>()
-      while !anchor.isEmpty, !page.turnIDs.contains(anchor), !page.next.isEmpty {
-        if try await overlaps(page) { break }
-        try Task.checkCancellation()
-        guard !ended, source === rpc, cursors.insert(page.next).inserted else {
-          throw Issue("历史分页已失效。")
-        }
-        let prior = try await HistoryPage.read(source, id: sid, before: page.next)
-        page.prepend(prior)
-      }
-    } catch {
-      let message = error.localizedDescription.lowercased()
-      guard
-        [
-          "unknown method", "unsupported method", "method not found", "invalid params",
-          "unknown variant",
-        ].contains(where: message.contains)
-      else { throw error }
-      let full = try await source.call("thread/read", ["threadId": sid, "includeTurns": true])
+    @MainActor func fullHistory() async throws -> HistoryPage {
+      let thread = try await source.call("thread/read", ["threadId": sid, "includeTurns": true])
         .obj("thread")
-      guard full.str("id") == sid else { throw Issue("会话信息不匹配。") }
-      page = HistoryPage(full.rows("turns"))
+      guard thread.str("id") == sid else { throw Issue("会话信息不匹配。") }
+      return HistoryPage(thread.rows("turns"))
+    }
+    var page: HistoryPage
+    if usesFullHistory {
+      page = try await fullHistory()
+    } else {
+      do {
+        page = try await HistoryPage.read(source, id: sid)
+        if page.lines.isEmpty {
+          try await Task.sleep(for: .milliseconds(180))
+          page = try await HistoryPage.read(source, id: sid)
+        }
+        // Another client may have added more turns than fit on the first page.
+        var cursors = Set<String>()
+        while !anchor.isEmpty, !page.turnIDs.contains(anchor), !page.next.isEmpty {
+          if try await overlaps(page) { break }
+          try Task.checkCancellation()
+          guard !ended, source === rpc, cursors.insert(page.next).inserted else {
+            throw Issue("历史分页已失效。")
+          }
+          let prior = try await HistoryPage.read(source, id: sid, before: page.next)
+          page.prepend(prior)
+        }
+      } catch {
+        let message = error.localizedDescription.lowercased()
+        let gated = message == "thread/turns/list requires experimentalapi capability"
+        guard gated ||
+          [
+            "unknown method", "unsupported method", "method not found", "invalid params",
+            "unknown variant",
+          ].contains(where: message.contains)
+        else { throw error }
+        page = try await fullHistory()
+        // Older CLIs gate both paging and resume.excludeTurns. Discover
+        // that on a read so we never need to retry a mutating resume.
+        if source === rpc && !ended { usesFullHistory = true }
+      }
     }
     if !anchor.isEmpty && page.results[anchor] == nil {
       throw Issue("最新记录尚未同步，已保留当前对话。")
@@ -1234,7 +1259,52 @@ enum InspectorTab: String, CaseIterable, Sendable {
     changed?(result.label)
   }
 
-  func open() async {
+  private func checkThread(_ thread: JSON, id: String) throws {
+    guard thread.str("id") == id else { throw Issue("会话信息不匹配。") }
+    if thread.obj("status").str("type") == "active" {
+      link = .occupied
+      throw Issue("会话仍在执行，请完成后重新连接。")
+    }
+  }
+
+  // A migrated paginated rollout can have a preview but no local index.
+  // Recheck on a fresh connection before asking Codex to rebuild it. For
+  // ordinary conversations, render the first page before reading metadata.
+  private func openingHistory(_ source: RPC, id: String, restore: Bool, current: () -> Bool) async throws
+    -> (page: HistoryPage, metadata: JSON?)? {
+    let page = try await snapshot(source, id)
+    guard current() else { return nil }
+    guard page.turnIDs.isEmpty, page.next.isEmpty, lines.isEmpty else { return (page, nil) }
+    let metadata = try await source.call("thread/read", ["threadId": id, "includeTurns": false])
+    guard current() else { return nil }
+    let thread = metadata.obj("thread")
+    try checkThread(thread, id: id)
+    guard thread.str("historyMode") == "paginated", !thread.str("preview").isEmpty
+    else { return (page, metadata) }
+    historyReady = false
+    guard restore else {
+      link = .missingHistory
+      throw Issue("本机历史索引未就绪。点「恢复历史」让 Codex 重新载入此会话，草稿会保留。")
+    }
+    var params = CodexMode.readOnly.threadParameters(cwd)
+    params["threadId"] = id
+    if !usesFullHistory { params["excludeTurns"] = true }
+    let result = try await source.call("thread/resume", params)
+    guard current() else { return nil }
+    try checkThread(result.obj("thread"), id: id)
+    let recovered = try await snapshot(source, id)
+    guard current() else { return nil }
+    guard !recovered.turnIDs.isEmpty || !recovered.next.isEmpty else {
+      link = .missingHistory
+      throw Issue("重新载入后仍未读到历史。草稿已保留，请稍后重试。")
+    }
+    attached = true
+    return (recovered, result)
+  }
+
+  func open() async { await open(restoring: nil) }
+
+  private func open(restoring requested: String?) async {
     #if DEBUG
       if sessionID == "ui-fixture" {
         ready = true
@@ -1262,20 +1332,22 @@ enum InspectorTab: String, CaseIterable, Sendable {
               && sid == sessionID && source === rpc && generation == stamp
               && submission == ticket && revision == rev
           }
-          let page = try await snapshot(source, sid)
-          guard current() else { return }
+          guard let (page, metadata) = try await openingHistory(source, id: sid, restore: requested == sid,
+            current: current), current() else { return }
           let prepared = await prepareHistory(page)
           guard current() else { return }
           guard applyHistory(page, prepared: prepared) else {
             throw Issue("最近记录暂不可用，已保留当前对话。")
           }
           historyReady = true
-          let thread = try await source.call("thread/read", ["threadId": sid, "includeTurns": false])
-            .obj("thread")
-          guard !ended, source === rpc else { return }
-          guard thread.str("id") == sid else { throw Issue("会话信息不匹配。") }
-          readSettings(thread)
-          if thread.obj("status").str("type") == "active" || page.status == "inProgress" {
+          let reply: JSON
+          if let metadata { reply = metadata }
+          else { reply = try await source.call("thread/read", ["threadId": sid, "includeTurns": false]) }
+          guard !ended, sid == sessionID, source === rpc else { return }
+          let thread = reply.obj("thread")
+          try checkThread(thread, id: sid)
+          readSettings(thread, reply: reply)
+          if page.status == "inProgress" {
             link = .occupied
             throw Issue("会话仍在执行，请完成后重新连接。")
           }
@@ -1329,7 +1401,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     } catch {
       guard !ended, source === rpc else { return }
       ready = false
-      if recovery == nil && link != .occupied { link = .offline }
+      if recovery == nil && link != .occupied && !needsHistoryRestore { link = .offline }
       if !(error is CancellationError) || self.error.isEmpty {
         self.error = error.localizedDescription
       }
@@ -1808,7 +1880,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
           let fresh = sessionID.isEmpty
           if !fresh {
             params["threadId"] = sessionID
-            params["excludeTurns"] = true
+            if !usesFullHistory { params["excludeTurns"] = true }
           }
           let source = rpc
           let reply = try await source.call(fresh ? "thread/start" : "thread/resume", params)

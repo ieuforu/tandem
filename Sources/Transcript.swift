@@ -1141,7 +1141,16 @@ struct Conversation: View {
               }.hoverScroll().frame(maxHeight: 55)
               #if !LEGACY_CORE
                 if chat.codex && !chat.ready && !chat.running {
-                  Button("重新连接") { chat.retryReading() }.disabled(chat.loadingOlder)
+                  #if LEGACY_HISTORY_RESTORE
+                    Button("重新连接") { chat.retryReading() }.disabled(chat.loadingOlder)
+                  #else
+                    if chat.needsHistoryRestore {
+                      Button("恢复历史") { Task { await chat.restoreHistory() } }
+                        .help("以只读模式重新载入本机会话，不发送消息")
+                    } else {
+                      Button("重新连接") { chat.retryReading() }.disabled(chat.loadingOlder)
+                    }
+                  #endif
                 }
               #endif
             }

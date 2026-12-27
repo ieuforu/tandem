@@ -5,7 +5,7 @@ import Observation
 enum AgentLink: Equatable {
   case normal, refreshing, stale
   case reconnecting(Int)
-  case offline, occupied
+  case offline, occupied, missingHistory
   var label: String? {
     switch self {
     case .normal: nil
@@ -14,6 +14,7 @@ enum AgentLink: Equatable {
     case .reconnecting(let attempt): "重连中 · \(attempt)/3"
     case .offline: "连接中断"
     case .occupied: "会话占用中"
+    case .missingHistory: "历史待恢复"
     }
   }
 }
