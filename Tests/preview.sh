@@ -12,5 +12,5 @@ status=0
 "$d/test" "$d/shots" -Tandem.showCodeNumbers YES \
   -Tandem.recents.visibility 0 -Tandem.recents.width 290 || status=$?
 mkdir -p build/previews
-cp "$d/shots/"{home,chat,dark,compact,code,reading,search,find,math,math-dark,settings,performance,preferences-reading,updates}.png build/previews/
+cp "$d/shots/"{home,chat,dark,compact,code,reading,search,find,math,math-dark,settings,performance,preferences-reading,updates,photos}.png build/previews/
 exit "$status"

@@ -92,6 +92,16 @@ import UniformTypeIdentifiers
     guard let editor, editor.chat === chat, !editor.isHiddenOrHasHiddenAncestor else { return }
     editor.submitVisibleDraft()
   }
+  // The click outside the editor commits its marked text and releases
+  // focus. Return to that draft only after the preview sheet has closed.
+  func resumeTyping(in chat: Chat) {
+    DispatchQueue.main.async { [weak editor, weak chat] in
+      guard let editor, let chat, !chat.ended, editor.chat === chat, !editor.isHiddenOrHasHiddenAncestor,
+        let window = editor.window, window.isKeyWindow, window.attachedSheet == nil,
+        !(window.firstResponder is NSTextView) else { return }
+      window.makeFirstResponder(editor)
+    }
+  }
 }
 
 final class MessageView: NSTextView {

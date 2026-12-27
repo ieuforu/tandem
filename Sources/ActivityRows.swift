@@ -365,33 +365,49 @@ struct ViewedImage: View {
 struct ImagePreview: View {
   let image: NSImage?
   let title: String
+  var previous: (() -> Void)?
+  var next: (() -> Void)?
   @Environment(\.dismiss) private var dismiss
-  @State private var zoom = 1.0
+  @State private var zoom: CGFloat = 1
+  @GestureState private var pinch: CGFloat = 1
+  private func bounded(_ value: CGFloat) -> CGFloat { min(5, max(1, value)) }
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 12) {
         Image(systemName: "photo").foregroundStyle(.secondary)
         Text(verbatim: title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+        if previous != nil || next != nil {
+          Button { previous?() } label: { Image(systemName: "chevron.left").frame(width: 24, height: 24) }
+            .keyboardShortcut(.leftArrow, modifiers: []).disabled(previous == nil)
+            .help("上一张  ←").accessibilityLabel("上一张图片")
+          Button { next?() } label: { Image(systemName: "chevron.right").frame(width: 24, height: 24) }
+            .keyboardShortcut(.rightArrow, modifiers: []).disabled(next == nil)
+            .help("下一张  →").accessibilityLabel("下一张图片")
+        }
         Spacer()
-        Button { zoom /= 1.5 } label: { Image(systemName: "minus.magnifyingglass") }
-          .disabled(zoom <= 1).help("缩小")
-        Button("适应窗口") { zoom = 1 }.disabled(zoom == 1)
-        Button { zoom *= 1.5 } label: { Image(systemName: "plus.magnifyingglass") }
-          .disabled(zoom >= 5).help("放大")
+        Button { zoom = bounded(zoom / 1.5) } label: { Image(systemName: "minus.magnifyingglass") }
+          .keyboardShortcut("-").disabled(zoom <= 1).help("缩小  ⌘−").accessibilityLabel("缩小")
+        Button("适应窗口") { zoom = 1 }.disabled(zoom <= 1)
+        Button { zoom = bounded(zoom * 1.5) } label: { Image(systemName: "plus.magnifyingglass") }
+          .keyboardShortcut("=").disabled(image == nil || zoom >= 5).help("放大  ⌘=").accessibilityLabel("放大")
         Divider().frame(height: 16)
         Button { dismiss() } label: {
           Image(systemName: "xmark.circle.fill").font(.system(size: 18))
-        }.keyboardShortcut(.cancelAction).help("关闭预览")
+        }.keyboardShortcut(.cancelAction).help("关闭预览  Esc").accessibilityLabel("关闭预览")
       }.buttonStyle(.plain).padding(.horizontal, 18).frame(height: 46)
       if let image {
         GeometryReader { g in
           let scale = min(g.size.width / max(image.size.width, 1), g.size.height / max(image.size.height, 1))
+            * bounded(zoom * pinch)
           ScrollView([.vertical, .horizontal]) {
             Image(nsImage: image).resizable().scaledToFit()
-              .frame(width: image.size.width * scale * zoom, height: image.size.height * scale * zoom)
+              .frame(width: image.size.width * scale, height: image.size.height * scale)
               .frame(minWidth: g.size.width, minHeight: g.size.height)
               .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
           }.defaultScrollAnchor(.center)
+            .simultaneousGesture(MagnifyGesture()
+              .updating($pinch) { value, factor, _ in factor = value.magnification }
+              .onEnded { value in zoom = bounded(zoom * value.magnification) })
         }.background(.black.opacity(0.045)).clipShape(RoundedRectangle(cornerRadius: 12))
           .padding([.horizontal, .bottom], 12)
       } else { Text("无法显示图片").frame(maxWidth: .infinity, maxHeight: .infinity) }

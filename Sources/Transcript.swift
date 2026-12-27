@@ -430,34 +430,80 @@ struct RichReply: View {
       })
   }
 }
-private struct SentPhotos: View {
+// Keep a snapshot of the thumbnails the user clicked. A recovered draft
+// may prepend other photos while the sheet is open.
+struct PhotoSelection: Identifiable {
+  let id: UUID
   let items: [Attachment]
-  @State private var selected: Attachment?
+  private(set) var index: Int
+  var current: Attachment { items[index] }
+  var hasPrevious: Bool { index > 0 }
+  var hasNext: Bool { index + 1 < items.count }
+  init?(_ items: [Attachment], selecting id: UUID) {
+    guard let index = items.firstIndex(where: { $0.id == id }) else { return nil }
+    self.id = id
+    self.items = items
+    self.index = index
+  }
+  mutating func previous() { if hasPrevious { index -= 1 } }
+  mutating func next() { if hasNext { index += 1 } }
+}
+
+private struct PhotoPreview: View {
+  @State var selection: PhotoSelection
+  var body: some View {
+    let count = selection.items.count
+    let title = count == 1 ? "图片预览" : "图片预览  \(selection.index + 1) / \(count)"
+    ImagePreview(image: selection.current.image, title: title,
+      previous: selection.hasPrevious ? { selection.previous() } : nil,
+      next: selection.hasNext ? { selection.next() } : nil)
+      .id(selection.current.id)
+  }
+}
+
+struct PhotoStrip: View {
+  let items: [Attachment]
+  var remove: ((UUID) -> Void)?
+  var onDismiss: (() -> Void)?
+  @State private var selected: PhotoSelection?
   private var thumbnails: some View {
     HStack(spacing: 8) {
-      ForEach(items) { photo in
+      ForEach(Array(items.enumerated()), id: \.element.id) { index, photo in
+        let position = "第 \(index + 1) 张图片，共 \(items.count) 张"
         Button {
-          selected = photo
+          selected = PhotoSelection(items, selecting: photo.id)
         } label: {
-          ChatThumbnail(attachment: photo, fill: true).frame(width: 88, height: 56)
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(
-              RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(
-                .primary.opacity(0.07))
-            )
+          ChatThumbnail(attachment: photo, fill: remove == nil)
+            .frame(width: remove == nil ? 88 : 82, height: remove == nil ? 56 : 62)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+              .strokeBorder(.primary.opacity(0.07)).allowsHitTesting(false))
             .contentShape(Rectangle())
-        }.buttonStyle(.plain).help("查看图片").accessibilityLabel("查看图片")
+        }.buttonStyle(.plain).help("查看图片").accessibilityLabel("查看" + position)
+          .overlay(alignment: .topTrailing) {
+            if let remove {
+              Button { remove(photo.id) } label: {
+                Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
+                  .foregroundStyle(.white, .black.opacity(0.7))
+                  .frame(width: 24, height: 24).contentShape(Rectangle())
+              }.buttonStyle(.plain).help("移除图片").accessibilityLabel("移除" + position)
+            }
+          }
       }
     }
   }
   var body: some View {
-    ViewThatFits(in: .horizontal) {
-      thumbnails.fixedSize()
-      ScrollView(.horizontal) { thumbnails }.frame(height: 56).defaultScrollAnchor(.trailing)
+    Group {
+      if remove != nil {
+        ScrollView(.horizontal) { thumbnails }.frame(height: 64)
+      } else {
+        ViewThatFits(in: .horizontal) {
+          thumbnails.fixedSize()
+          ScrollView(.horizontal) { thumbnails }.frame(height: 56).defaultScrollAnchor(.trailing)
+        }
+      }
     }
-    .sheet(item: $selected) { photo in
-      ImagePreview(image: NSImage(data: photo.data), title: "图片预览")
-    }
+    .sheet(item: $selected, onDismiss: onDismiss) { PhotoPreview(selection: $0) }
   }
 }
 struct Bubble: View {
@@ -469,7 +515,7 @@ struct Bubble: View {
       HStack(spacing: 0) {
         Spacer(minLength: 42)
         VStack(alignment: .trailing, spacing: 8) {
-          if !row.photos.isEmpty { SentPhotos(items: row.photos) }
+          if !row.photos.isEmpty { PhotoStrip(items: row.photos) }
           if !row.text.isEmpty {
             Text(verbatim: row.text).font(.system(size: 14, weight: .regular)).textSelection(
               .enabled
@@ -993,21 +1039,10 @@ struct Conversation: View {
       }
       VStack(spacing: 8) {
         if !chat.photos.isEmpty {
-          ScrollView(.horizontal) {
-            HStack {
-              ForEach(chat.photos) { pic in
-                ChatThumbnail(attachment: pic).frame(width: 82, height: 62)
-                  .overlay(alignment: .topTrailing) {
-                    Button {
-                      chat.photos.removeAll { $0.id == pic.id }
-                    } label: {
-                      Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, .black.opacity(0.7))
-                    }.buttonStyle(.plain).help("移除图片")
-                  }
-              }
-            }
-          }.frame(height: 64)
+          PhotoStrip(items: chat.photos, remove: { id in
+            chat.photos.removeAll { $0.id == id }
+            sender.resumeTyping(in: chat)
+          }, onDismiss: { sender.resumeTyping(in: chat) })
         }
         let layout =
           narrow ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: 8))

@@ -436,5 +436,103 @@ import SwiftUI
       try bitmap.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent(name + ".png"))
     }
     print("PASS native settings and math previews")
+    try await checkPhotos(window, root: root)
+  }
+
+  @MainActor static func checkPhotos(_ window: NSWindow, root: URL) async throws {
+    func png(_ color: NSColor) -> Data {
+      let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 120, pixelsHigh: 80,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+      color.setFill()
+      NSRect(x: 0, y: 0, width: 120, height: 80).fill()
+      NSGraphicsContext.restoreGraphicsState()
+      return bitmap.representation(using: .png, properties: [:])!
+    }
+    let blue = png(.blue)
+    let photos = [Attachment(data: png(.green)), Attachment(data: png(.red)), Attachment(data: blue)]
+    let repeated = [Attachment(data: blue)] + photos
+    var selection = PhotoSelection(repeated, selecting: photos[2].id)!
+    selection.next()
+    guard selection.current.id == photos[2].id, PhotoSelection(photos, selecting: UUID()) == nil
+    else { throw Issue("photo selection used content instead of identity") }
+    for _ in 0...repeated.count { selection.previous() }
+    guard selection.current.id == repeated[0].id else { throw Issue("moved before the first photo") }
+
+    let container = NSView()
+    window.contentView = container
+    window.setContentSize(NSSize(width: 840, height: 550))
+    let chat = Chat(.codex, nil, root.path)
+    defer { chat.close() }
+    chat.photos = photos
+    let sender = ComposerSender()
+    let scroll = NSScrollView(frame: NSRect(x: 40, y: 130, width: 300, height: 60))
+    let editor = MessageView(frame: scroll.contentView.bounds)
+    editor.chat = chat
+    scroll.documentView = editor
+    container.addSubview(scroll)
+    sender.bind(editor, firstPhoto: photos.first?.id)
+    let strip = NSHostingView(rootView: PhotoStrip(items: photos,
+      remove: { id in chat.photos.removeAll { $0.id == id } },
+      onDismiss: { sender.resumeTyping(in: chat) }))
+    strip.frame = NSRect(x: 40, y: 40, width: 262, height: 64)
+    container.addSubview(strip)
+    try await Task.sleep(for: .milliseconds(300))
+    func click(_ x: CGFloat, _ y: CGFloat) {
+      let point = strip.convert(NSPoint(x: x, y: strip.isFlipped ? y : strip.bounds.height - y), to: nil)
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        NSApp.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+      }
+    }
+    guard window.makeFirstResponder(editor) else { throw Issue("missing draft before preview") }
+    editor.setMarkedText("说明", selectedRange: NSRange(location: 2, length: 0),
+      replacementRange: NSRange(location: 0, length: 0))
+    click(131, 32)
+    for _ in 0..<100 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(20)) }
+    guard let sheet = window.attachedSheet, let panel = sheet.contentView else { throw Issue("no draft preview") }
+    func expect(red: Bool) async throws -> NSBitmapImageRep {
+      for _ in 0..<40 {
+        try await Task.sleep(for: .milliseconds(50))
+        panel.layoutSubtreeIfNeeded()
+        guard let bitmap = panel.bitmapImageRepForCachingDisplay(in: panel.bounds) else { continue }
+        panel.cacheDisplay(in: panel.bounds, to: bitmap)
+        guard let pixel = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?
+          .usingColorSpace(.deviceRGB) else { continue }
+        if (red ? pixel.redComponent - pixel.blueComponent : pixel.blueComponent - pixel.redComponent) > 0.5 {
+          return bitmap
+        }
+      }
+      throw Issue("preview did not display the selected photo")
+    }
+    func key(_ text: String, _ code: UInt16) {
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+        modifierFlags: code == 53 ? [] : [.function, .numericPad], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: sheet.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+        isARepeat: false, keyCode: code)!
+      if !sheet.performKeyEquivalent(with: event) { sheet.sendEvent(event) }
+    }
+    try await Task.sleep(for: .milliseconds(450))
+    let image = try await expect(red: true)
+    try image.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("photos.png"))
+    key("\u{F703}", 124)
+    _ = try await expect(red: false)
+    key("\u{F702}", 123)
+    _ = try await expect(red: true)
+    key("\u{1b}", 53)
+    for _ in 0..<100 where window.attachedSheet != nil || window.firstResponder !== editor {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    guard window.attachedSheet == nil, window.firstResponder === editor,
+      !editor.hasMarkedText(), chat.draft == "说明", chat.photos.map(\.id) == photos.map(\.id)
+    else { throw Issue("preview changed attachments, lost composition or did not restore focus") }
+    click(160, 12)
+    try await Task.sleep(for: .milliseconds(150))
+    guard chat.photos.map(\.id) == [photos[0].id, photos[2].id], window.attachedSheet == nil
+    else { throw Issue("thumbnail removal target") }
+    print("PASS draft preview, previous and next, Escape, IME, composer focus and exact removal")
   }
 }
