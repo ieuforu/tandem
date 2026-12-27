@@ -27,8 +27,10 @@ struct HistoryPage {
     unusedDrafts()
     try await idleConnections()
     try await orderedOutput(rust: false)
+    try await userImages(rust: false)
     #if TANDEM_RUST
       try await orderedOutput(rust: true)
+      try await userImages(rust: true)
     #endif
     try await timeoutAndClose()
     try await peerLifecycle()
@@ -248,6 +250,54 @@ struct HistoryPage {
     for _ in 0..<200 where losses == 0 { try await Task.sleep(for: .milliseconds(5)) }
     precondition(losses == 1 && received == expected + ["7"])
     print("PASS rust=\(rust) repeated rearm, split UTF-8, multi-buffer delta, request and partial EOF")
+  }
+
+  static func userImages(rust: Bool) async throws {
+    let bytes = Data(repeating: 9, count: 48 * 1024), text = "原文 e\u{301}🙂\r\n"
+    let url = "data:image/png;base64," + bytes.base64EncodedString()
+    let image: JSON = ["type": "image", "url": url], body: JSON = ["type": "text", "text": text]
+    let gap: JSON = ["type": "image", "url": "data:image/png;base64,"]
+    func packet(_ method: String, _ content: [JSON], request: Bool = false) throws -> Data {
+      let item: JSON = ["type": "userMessage", "id": "q", "content": content]
+      var packet: JSON = ["method": method, "params": ["item": item]]
+      if request { packet["id"] = 7 }
+      var line = try JSONSerialization.data(withJSONObject: packet)
+      line.append(10)
+      return line
+    }
+    var payload = try packet("item/started", [image, image, body])
+    payload += try packet("item/started", [body])
+    payload += try packet("item/completed", [image, gap, body])
+    payload += try packet("item/started", [image], request: true)
+    for prepared in [false, true] {
+      let rpc = RPC(), pipe = Pipe(), writer = pipe.fileHandleForWriting
+      defer { rpc.close(); try? writer.close() }
+      var received = [String](), losses = 0
+      rpc.onLoss = { _ in losses += 1 }
+      rpc.onEvent = { method, params, key in
+        precondition(JSONSerialization.isValidJSONObject(params))
+        let first = params.obj("item").rows("content").first!
+        if first.str("type") == "image" { precondition(first.str("url") == url) }
+        received.append(key.map { String(describing: $0) } ?? method)
+      }
+      if prepared {
+        rpc.onUserMessage = { method, params, message in
+          precondition(JSONSerialization.isValidJSONObject(params))
+          precondition(params.obj("item").rows("content").first?.str("url") == url)
+          precondition(message.text.utf8.elementsEqual(text.utf8))
+          precondition(message.images == [bytes, method == "item/started" ? bytes : Data()])
+          received.append("prepared " + method)
+        }
+      }
+      rpc.startReading(pipe.fileHandleForReading, engine: .codex, useRust: rust)
+      try await Task.detached { [payload] in try writer.write(contentsOf: payload) }.value
+      try writer.close()
+      for _ in 0..<500 where losses == 0 { try await Task.sleep(for: .milliseconds(2)) }
+      let prefix = prepared ? "prepared " : ""
+      precondition(losses == 1 && received == [prefix + "item/started", "item/started",
+        prefix + "item/completed", "7"])
+    }
+    print("PASS rust=\(rust) ordered image echoes, repeated bytes, raw callbacks and request IDs")
   }
 
   static func timeoutAndClose() async throws {

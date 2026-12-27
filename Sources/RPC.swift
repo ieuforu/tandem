@@ -22,6 +22,33 @@ struct RPCTimeout: LocalizedError {
   var errorDescription: String? { method + " 等待超时，请先检查会话状态。" }
 }
 
+// Prepare image echoes on the same detached reader as history pages.
+// Keep wire data independent of view IDs and the AppKit thumbnail type.
+struct WireUserMessage: Sendable {
+  let text: String
+  let images: [Data]
+  init(_ content: [JSON]) {
+    var incomplete = false
+    var pics = content.compactMap { entry -> Data? in
+      guard entry.str("type") == "image" else { return nil }
+      let url = entry.str("url")
+      guard url.hasPrefix("data:image/"), let comma = url.firstIndex(of: ","),
+        let data = Data(base64Encoded: String(url[url.index(after: comma)...]))
+      else { incomplete = true; return nil }
+      let png = "data:image/png;base64,"
+      if !url.hasPrefix(png) || (data.isEmpty && url != png) { incomplete = true }
+      return data
+    }
+    // A foreign URL or malformed item can shift slot positions. Do not
+    // let a mixed batch inherit old images at those uncertain offsets.
+    if incomplete, pics.contains(where: { !$0.isEmpty }) { pics.removeAll { $0.isEmpty } }
+    text = content.filter { pics.isEmpty || $0.str("type") != "image" }.map {
+      $0.str("text").isEmpty ? "[\($0.str("type"))]" : $0.str("text")
+    }.joined(separator: "\n")
+    images = pics
+  }
+}
+
 @MainActor final class RPC {
   // Requested before initialize, negotiated afterward. Older Codex builds
   // accept currentAccountOnly as an unknown field and silently ignore it.
@@ -57,6 +84,9 @@ struct RPCTimeout: LocalizedError {
   private var closed = false
   var connected: Bool { !closed && process.isRunning }
   var onEvent: ((String, JSON, Any?) -> Void)?
+  // Opt in before starting the reader. Plain text, server requests and
+  // clients needing only the original JSON still use onEvent.
+  var onUserMessage: ((String, JSON, WireUserMessage) -> Void)?
   #if TANDEM_RUST
     var onDelta: ((CodexWire.Delta) -> Void)?
   #endif
@@ -141,6 +171,7 @@ struct RPCTimeout: LocalizedError {
 
   func startReading(_ handle: FileHandle, engine: Engine, useRust: Bool) {
     guard !closed, reader == nil else { return }
+    let prepareImages = engine == .codex && onUserMessage != nil
     reader = Task.detached { [weak self, requests] in
       let fd = handle.fileDescriptor
       let flags = fcntl(fd, F_GETFL)
@@ -180,7 +211,7 @@ struct RPCTimeout: LocalizedError {
                 switch batch {
                 case .deltas(let deltas): await self?.consume(deltas)
                 case .original(let range):
-                  if let packet = Self.decode(block[range], requests: requests) {
+                  if let packet = Self.decode(block[range], requests: requests, prepareImages: prepareImages) {
                     await self?.consume(packet)
                   }
                 }
@@ -193,7 +224,7 @@ struct RPCTimeout: LocalizedError {
           // Include the saved prefix in the first packet without rescanning it.
           for offset in 0...newline where bytes[offset] == 10 {
             let end = scanned + offset
-            if let packet = Self.decode(block[start..<end], requests: requests) {
+            if let packet = Self.decode(block[start..<end], requests: requests, prepareImages: prepareImages) {
               await self?.consume(packet)
             }
             start = end + 1
@@ -220,10 +251,12 @@ struct RPCTimeout: LocalizedError {
     }
   #endif
 
-  nonisolated private static func decode(_ line: Data, requests: RPCRequests)
-    -> sending JSON?
+  private typealias Packet = (value: JSON, user: WireUserMessage?)
+  nonisolated private static func decode(_ line: Data, requests: RPCRequests, prepareImages: Bool)
+    -> sending Packet?
   {
     guard var packet = WireJSON.object(line) else { return nil }
+    var user: WireUserMessage?
     // Foundation can leave a non-ASCII delta backed by NSString. Materialize
     // UTF-8 in the detached reader, before Chat appends on the main actor.
     // Mutating a local String alone doesn't update the bridged dictionaries.
@@ -246,6 +279,10 @@ struct RPCTimeout: LocalizedError {
       switch item["type"] as? String {
       case "commandExecution": field = "aggregatedOutput"
       case "agentMessage": field = "text"
+      case "userMessage" where prepareImages && packet["id"] == nil:
+        field = nil
+        let content = item.rows("content")
+        if content.contains(where: { $0.str("type") == "image" }) { user = WireUserMessage(content) }
       default: field = nil
       }
       if let field, var output = item[field] as? String, !output.isContiguousUTF8 {
@@ -265,19 +302,24 @@ struct RPCTimeout: LocalizedError {
       let cursor = result["nextCursor"]
       guard cursor == nil || cursor is NSNull || cursor is String else {
         packet["result"] = nil
-        return packet
+        return (packet, nil)
       }
       // Expand large attachments and command results off the main actor.
       var page = HistoryPage(Array(turns.reversed()))
       page.next = cursor as? String ?? ""
       packet["result"] = ["page": page] as JSON
     }
-    return packet
+    return (packet, user)
   }
-  private func consume(_ value: sending JSON) {
+  private func consume(_ packet: sending Packet) {
     guard !closed else { return }
+    let value = packet.value
     if let method = value["method"] as? String {
-      onEvent?(method, value.obj("params"), value["id"])
+      if let user = packet.user, let onUserMessage {
+        onUserMessage(method, value.obj("params"), user)
+      } else {
+        onEvent?(method, value.obj("params"), value["id"])
+      }
       return
     }
     guard let id = value["id"] as? Int, let callback = pending.removeValue(forKey: id) else {

@@ -8,6 +8,7 @@ import QuartzCore
   let hasUnwrittenPrompt = false
   let connected = false
   var onEvent: ((String, JSON, Any?) -> Void)?
+  var onUserMessage: ((String, JSON, WireUserMessage) -> Void)?
   var onLoss: ((String) -> Void)?
   func connect(_ engine: Engine, cwd: String) async throws { throw Issue("离线采样") }
   func close() {}

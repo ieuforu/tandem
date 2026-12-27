@@ -816,6 +816,10 @@ struct HistoryPage: Sendable {
       guard let self, self.rpc === source, !self.ended else { return }
       self.event(method, params, key)
     }
+    rpc.onUserMessage = { [weak self, weak source] method, params, message in
+      guard let self, self.rpc === source, !self.ended else { return }
+      self.event(method, params, nil, prepared: message)
+    }
     #if TANDEM_RUST
       rpc.onDelta = { [weak self, weak source] delta in
         guard let self, self.rpc === source, !self.ended, self.running,
@@ -1185,32 +1189,17 @@ struct HistoryPage: Sendable {
     }
   }
   nonisolated static func line(
-    _ item: JSON, turn: String, started: Bool = false, completed: Bool = false
+    _ item: JSON, turn: String, started: Bool = false, completed: Bool = false,
+    prepared: WireUserMessage? = nil
   ) -> Line? {
     let type = item.str("type")
     let id = turn + "/" + item.str("id")
     switch type {
     case "agentMessage": return Line(id: id, kind: .agent, text: item.str("text"))
     case "userMessage":
-      let content = item.rows("content")
-      var incomplete = false
-      var pics = content.compactMap { entry -> Attachment? in
-        guard entry.str("type") == "image" else { return nil }
-        let url = entry.str("url")
-        guard url.hasPrefix("data:image/"), let comma = url.firstIndex(of: ","),
-          let data = Data(base64Encoded: String(url[url.index(after: comma)...]))
-        else { incomplete = true; return nil }
-        let png = "data:image/png;base64,"
-        if !(data.isEmpty ? url == png : url.hasPrefix(png)) { incomplete = true }
-        return Attachment(data: data)
-      }
-      // A foreign URL or malformed item can shift slot positions. Do not
-      // let a mixed batch inherit old images at those uncertain offsets.
-      if incomplete, pics.contains(where: { !$0.data.isEmpty }) { pics.removeAll { $0.data.isEmpty } }
-      let text = content.filter { pics.isEmpty || $0.str("type") != "image" }.map {
-        $0.str("text").isEmpty ? "[\($0.str("type"))]" : $0.str("text")
-      }.joined(separator: "\n")
-      return Line(id: id, kind: .user, text: text, photos: pics)
+      let message = prepared ?? WireUserMessage(item.rows("content"))
+      return Line(id: id, kind: .user, text: message.text,
+        photos: message.images.map { Attachment(data: $0) })
     case "reasoning", "hookPrompt": return nil
     default: break
     }
@@ -1813,6 +1802,7 @@ struct HistoryPage: Sendable {
     syncing?.cancel()
     rpc.onLoss = nil
     rpc.onEvent = nil
+    rpc.onUserMessage = nil
     #if TANDEM_RUST
       rpc.onDelta = nil
     #endif
@@ -1839,7 +1829,7 @@ struct HistoryPage: Sendable {
       kind: method == "item/agentMessage/delta" ? .agent : .tool, text: text,
       command: method == "item/commandExecution/outputDelta"))
   }
-  func event(_ method: String, _ p: JSON, _ requestID: Any?) {
+  func event(_ method: String, _ p: JSON, _ requestID: Any?, prepared: WireUserMessage? = nil) {
     if let key = requestID {
       approval(method, p, key)
       return
@@ -1908,7 +1898,8 @@ struct HistoryPage: Sendable {
       if let key = p["requestId"] { requests.removeAll { $0.matches(key) } }
     case "item/started", "item/completed":
       let completed = method == "item/completed"
-      if let row = Self.line(p.obj("item"), turn: tid, started: !completed, completed: completed) {
+      if let row = Self.line(p.obj("item"), turn: tid, started: !completed, completed: completed,
+        prepared: prepared) {
         receive(.item(row, final: completed))
       }
     case "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/plan/delta":

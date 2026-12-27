@@ -140,6 +140,28 @@ import Glibc
     check(live, [user("q", [wire], text: "é"), user("z")], [[wire], [a]])
     check(live, [user("q", [wire]), user("z")], [[wire], [a]], status: "inProgress")
     check([user("z", [a]), user("q", [a])], [user("q", [wire]), user("z")], [[a], [a]])
+    // The reader's prepared image path still goes through the same
+    // thread, turn, item and finalization checks as generic events.
+    chat.lines = []
+    chat.sessionID = "fixture"
+    chat.running = true
+    chat.activeTurn = "live"
+    func echo(_ method: String, _ photos: [Attachment], thread: String = "fixture", turn: String = "live") {
+      let content = photos.map { $0.input(codex: true) } + [["type": "text", "text": prior[0].text]]
+      let item: JSON = ["type": "userMessage", "id": "q", "content": content]
+      let params: JSON = ["threadId": thread, "turnId": turn, "item": item]
+      chat.rpc.onUserMessage?(method, params, WireUserMessage(content))
+    }
+    echo("item/completed", [a], thread: "other")
+    echo("item/completed", [b], turn: "old")
+    precondition(chat.lines.isEmpty)
+    echo("item/started", [a, b])
+    precondition(chat.lines.count == 1 && chat.lines[0].photos.map(\.data) == [a.data, b.data])
+    let ids = chat.lines[0].photos.map(\.id)
+    echo("item/completed", [a, gap])
+    echo("item/completed", [b])
+    precondition(chat.lines[0].photos.map(\.id) == ids)
+    precondition(SourceText.identical(chat.lines[0].text, prior[0].text))
     print("PASS confirmed question photos, matching supplements, synthetic IDs and stable history replay")
   }
 

@@ -6,6 +6,7 @@ import SwiftUI
   var images = false
   var connected = true
   var onEvent: ((String, JSON, Any?) -> Void)?
+  var onUserMessage: ((String, JSON, WireUserMessage) -> Void)?
   var onLoss: ((String) -> Void)?
   typealias Reader = @MainActor (String, JSON) async throws -> JSON
   static var nextReader: Reader?
