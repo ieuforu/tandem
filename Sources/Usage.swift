@@ -358,7 +358,9 @@ private final class LogWatch {
     {
       scheduleLocal()
     }
-    let age = now.timeIntervalSince(lastWeekly ?? updated ?? .distantPast)
+    // A short-window push can't confirm whether this account has a weekly
+    // limit. Retry until that window or a full snapshot arrives.
+    let age = now.timeIntervalSince(lastWeekly ?? .distantPast)
     let expired = limits.contains { ($0.reset ?? .distantFuture) <= now }
     let due = age >= 900 || unavailable || expired
     if needsRead || (due && now.timeIntervalSince(lastRead ?? .distantPast) >= 120) {
@@ -388,12 +390,12 @@ private final class LogWatch {
       merge(windows, into: slots)
       if windows.values.contains(where: { $0.minutes == 10080 }) { lastWeekly = Date() }
       updated = Date()
-      unavailable = false
+      if lastWeekly != nil { unavailable = false }
     case "account/updated":
       guard p.str("reason") != "workspaceRoutingReady" else { return }
       // An unscoped notification alone cannot identify the new owner.
-      // Don't let another CLI restore the old values during this check.
-      if updated != nil { confirmingLogin = true }
+      // A previous CLI can still push values during the very first read.
+      confirmingLogin = true
       resetSnapshot()
     case "thread/tokenUsage/updated", "turn/completed": logChanged()
     default: break
@@ -484,7 +486,7 @@ private final class LogWatch {
       lastWeekly = updated
       unavailable = false
     } catch {
-      if changedSlots.isEmpty && snapshotVersion == version { unavailable = true }
+      if snapshotVersion == version && (changedSlots.isEmpty || lastWeekly == nil) { unavailable = true }
     }
   }
   private func logChanged() {

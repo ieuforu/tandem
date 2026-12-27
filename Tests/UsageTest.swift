@@ -234,6 +234,63 @@ import SwiftUI
         ]
       }
     }
+    do {
+      let startup = Fixture()
+      let meter = Meter(root: root, snapshot: { try await startup.reply() })
+      let tab = Chat(.codex, nil, root.path)
+      tab.meter = meter
+      let quota: JSON = ["rateLimits": ["primary": ["windowDurationMins": 300, "usedPercent": 97]]]
+      startup.hold = true
+      meter.start()
+      defer { meter.setSuspended(true) }
+      for _ in 0..<100 where startup.resume == nil { try await Task.sleep(for: .milliseconds(10)) }
+      guard let release = startup.resume else { throw Issue("missing startup snapshot") }
+      tab.event("account/updated", ["authMode": "chatgpt"], nil)
+      tab.event("account/rateLimits/updated", quota, nil)
+      precondition(meter.updated == nil && meter.limits.isEmpty)
+      startup.hold = false
+      startup.fail = true
+      release.resume()
+      for _ in 0..<150 where !meter.unavailable { try await Task.sleep(for: .milliseconds(10)) }
+      tab.event("account/rateLimits/updated", quota, nil)
+      precondition(startup.calls == 2 && meter.unavailable && meter.updated == nil && meter.limits.isEmpty)
+      startup.fail = false
+      await meter.refresh()
+      precondition(meter.limits.map(\.used) == [16, 7])
+      tab.event("account/rateLimits/updated", quota, nil)
+      precondition(meter.limits.map(\.used) == [97, 7])
+      print("PASS startup login change blocks stale pushes until the next successful snapshot")
+    }
+    do {
+      let offline = Fixture()
+      let meter = Meter(root: root, snapshot: { try await offline.reply() })
+      offline.hold = true
+      offline.fail = true
+      meter.setSuspended(true)
+      meter.start()
+      defer { meter.setSuspended(true) }
+      meter.receive("account/rateLimits/updated",
+        ["rateLimits": ["primary": ["windowDurationMins": 300, "usedPercent": 64]]])
+      meter.setSuspended(false)
+      for _ in 0..<100 where offline.resume == nil { try await Task.sleep(for: .milliseconds(10)) }
+      guard let release = offline.resume else { throw Issue("short window blocked initial snapshot") }
+      meter.receive("account/rateLimits/updated", ["rateLimits": ["primary": ["usedPercent": 65]]])
+      offline.hold = false
+      release.resume()
+      for _ in 0..<100 where !meter.unavailable { try await Task.sleep(for: .milliseconds(10)) }
+      precondition(offline.calls == 1 && meter.unavailable && meter.limits.first?.used == 65)
+      meter.receive("account/rateLimits/updated", ["rateLimits": ["primary": ["usedPercent": 66]]])
+      precondition(meter.limits.map(\.used) == [66] && meter.unavailable)
+      offline.fail = false
+      meter.reconcile(now: Date().addingTimeInterval(60))
+      try await Task.sleep(for: .milliseconds(50))
+      precondition(offline.calls == 1)
+      meter.receive("account/rateLimits/updated", ["rateLimits": ["primary": ["usedPercent": 67]]])
+      for _ in 0..<3 { meter.reconcile(now: Date().addingTimeInterval(130)) }
+      for _ in 0..<100 where meter.unavailable { try await Task.sleep(for: .milliseconds(10)) }
+      precondition(offline.calls == 2 && !meter.unavailable && meter.limits.map(\.used) == [15, 7])
+      print("PASS primary-only pushes retain the throttled retry for a missing weekly window")
+    }
     let f = Fixture()
     let m = Meter(root: root, snapshot: { try await f.reply() })
     let c = Chat(.codex, nil, root.path)
