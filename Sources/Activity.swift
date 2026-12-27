@@ -81,6 +81,43 @@ struct ToolActivity: Sendable, Equatable {
     case list(String)
     case command
   }
+  enum WebAction: Sendable, Equatable {
+    case search(Int), openPage, findInPage, other
+
+    var label: String {
+      switch self {
+      case .search: "网页搜索"
+      case .openPage: "打开网页"
+      case .findInPage: "页内查找"
+      case .other: "浏览网页"
+      }
+    }
+
+    static func read(_ item: JSON) -> (Self, String) {
+      let action = item.obj("action"), fallback = item.str("query")
+      switch action.str("type") {
+      case "search":
+        let query = action.str("query")
+        // Codex can abbreviate the top-level query to "first ...". Keep
+        // the original order and count the batch once, even with a summary.
+        var terms = (action["queries"] as? [String] ?? []).filter { !$0.isEmpty }
+        guard !terms.isEmpty else { return (.search(1), query.isEmpty ? fallback : query) }
+        let count = terms.count
+        if !query.isEmpty && !terms.contains(where: { $0.utf8.elementsEqual(query.utf8) }) {
+          terms.insert(query, at: 0)
+        }
+        return (.search(count), terms.joined(separator: "\n"))
+      case "openPage":
+        let url = action.str("url")
+        return (.openPage, url.isEmpty ? fallback : url)
+      case "findInPage":
+        let details = [action.str("pattern"), action.str("url")].filter { !$0.isEmpty }
+        return (.findInPage, details.isEmpty ? fallback : details.joined(separator: "\n"))
+      case "" where !fallback.isEmpty: return (.search(1), fallback)
+      default: return (.other, fallback)
+      }
+    }
+  }
   enum State: Sendable {
     case active, done, failed, declined, unspecified
     init(_ raw: String) {
@@ -95,6 +132,7 @@ struct ToolActivity: Sendable, Equatable {
   }
   var kind: Kind
   var state: State
+  var webAction: WebAction?
   var actions: [Action] = []
   var paths: [String] = []
   var additions = 0
@@ -214,7 +252,7 @@ struct ToolActivity: Sendable, Equatable {
       if !item.str("path").isEmpty { record.paths = [item.str("path")] }
     case "webSearch":
       record.kind = .web
-      record.title = item.str("query")
+      (record.webAction, record.title) = WebAction.read(item)
     case "plan": record.kind = .plan
     case "mcpToolCall", "dynamicToolCall":
       record.title = [item.str("server"), item.str("tool")].filter { !$0.isEmpty }.joined(

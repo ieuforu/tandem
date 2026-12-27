@@ -1508,8 +1508,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
       label = "查看图片"
       text = item.str("path")
     case "webSearch":
-      label = "网页搜索"
-      text = item.str("query")
+      label = activity.webAction?.label ?? "网页搜索"
+      text = activity.title
     case "plan":
       label = "执行计划"
       text = item.str("text")

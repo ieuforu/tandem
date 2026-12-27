@@ -134,7 +134,19 @@ extension Line {
         return query.isEmpty ? "搜索文件" : "搜索 “" + String(query.prefix(64)) + "”"
       default: return commandTitle
       }
-    case .web: return a.title.isEmpty ? "搜索网页" : "搜索网页 “" + String(a.title.prefix(60)) + "”"
+    case .web:
+      #if !LEGACY_WEB_SEARCH
+        if let action = a.webAction {
+          let first = a.title.prefix(60).prefix { !$0.isNewline }
+          let detail = first.isEmpty ? "" : " “" + first + "”"
+          switch action {
+          case .search(let count): return "搜索网页" + detail + (count > 1 ? " · \(count) 条查询" : "")
+          case .openPage: return first.isEmpty ? action.label : action.label + " " + first
+          case .findInPage, .other: return action.label + detail
+          }
+        }
+      #endif
+      return a.title.isEmpty ? "搜索网页" : "搜索网页 “" + String(a.title.prefix(60)) + "”"
     case .plan: return "更新计划"
     case .image: return "查看图片" + name(a.paths.first ?? "")
     case .edit:
@@ -233,6 +245,9 @@ struct ActivityDigest {
     var edited = Set<String>()
     var unnamedReads = 0
     var searches = 0
+    #if !LEGACY_WEB_SEARCH
+      var webSearches = 0, queries = 0, opened = 0, finds = 0
+    #endif
     var lists = 0
     var commands = 0
     var done = 0
@@ -259,6 +274,16 @@ struct ActivityDigest {
           additions += item.additions
           deletions += item.deletions
         }
+        #if !LEGACY_WEB_SEARCH
+          switch item.webAction {
+          case .search(let count):
+            webSearches += 1
+            queries += count
+          case .openPage: opened += 1
+          case .findInPage: finds += 1
+          case .other, nil: break
+          }
+        #endif
         for action in item.actions {
           switch action {
           case .read(let path): if path.isEmpty { unnamedReads += 1 } else { paths.insert(path) }
@@ -293,7 +318,18 @@ struct ActivityDigest {
       }
       icon = "square.and.pencil"
     case .web:
-      if done > 0 { parts.append("搜索了 \(done) 次网页") }
+      #if LEGACY_WEB_SEARCH
+        if done > 0 { parts.append("搜索了 \(done) 次网页") }
+      #else
+        if webSearches > 0 {
+          let batch = queries > webSearches ? "（\(queries) 条查询）" : ""
+          parts.append("网页搜索 \(webSearches) 次" + batch)
+        }
+        if opened > 0 { parts.append("打开网页 \(opened) 次") }
+        if finds > 0 { parts.append("页内查找 \(finds) 次") }
+        let other = done - webSearches - opened - finds
+        if other > 0 { parts.append("浏览网页 \(other) 次") }
+      #endif
       icon = "globe"
     case .plan:
       if done > 0 { parts.append("已更新计划") }

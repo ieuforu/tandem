@@ -105,6 +105,54 @@ enum ActivityFilterChecks {
     print("PASS live plan replacement, exact copy, independent item text and stale or malformed updates")
   }
 
+  @MainActor private static func checkWebSearch() throws {
+    func web(_ id: String, _ query: String, _ action: JSON) -> JSON {
+      ["type": "webSearch", "id": id, "query": query, "action": action]
+    }
+    let terms = ["alpha", "β 接口", "Cafe\u{301} 结果"]
+    let search = web("s", "alpha ...", ["type": "search", "query": NSNull(), "queries": terms])
+    let url = "https://docs.example.invalid/" + String(repeating: "a", count: 75) + "?lang=zh#末尾"
+    let open = web("o", "", ["type": "openPage", "url": url])
+    let find = web("f", "", ["type": "findInPage", "url": url, "pattern": "关键字"])
+    let items = [search, open, find]
+    let page = HistoryPage([["id": "t", "status": "completed", "items": items]])
+    let rows = page.lines
+    precondition(rows.count == 3 && rows[0].text.utf8.elementsEqual(terms.joined(separator: "\n").utf8))
+    precondition(rows[0].activityTitle.contains("alpha") && rows[0].activityTitle.contains("3 条查询"))
+    precondition(rows[1].activityTitle.hasPrefix("打开网页") && rows[1].text == url)
+    precondition(rows[2].activityTitle.contains("关键字") && rows[2].text == "关键字\n" + url)
+    let summary = ActivityDigest(rows, running: false)
+    precondition(summary.title == "网页搜索 1 次（3 条查询），打开网页 1 次，页内查找 1 次")
+    for (term, ids) in [("Café", ["t/s"]), ("末尾", ["t/f", "t/o"]), ("页内查找", ["t/f"])] {
+      let filter = ActivityFilter.Request(query: term, records: rows)
+      let matches = try filter.scan(after: nil)
+      precondition(filter.visible(matches).map(\.id) == ids)
+    }
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.running = true
+    chat.sessionID = "parent"
+    func emit(_ item: JSON, started: Bool = false) {
+      chat.event(started ? "item/started" : "item/completed",
+        ["threadId": "parent", "turnId": "t", "item": item], nil)
+    }
+    emit(["type": "webSearch", "id": "s", "query": "", "action": NSNull()], started: true)
+    let running = ActivityDigest(chat.lines, running: true)
+    precondition(running.live != nil && running.title.isEmpty)
+    for item in items { emit(item) }
+    emit(find)
+    precondition(rows.elementsEqual(chat.lines) { $0.sameContent(as: $1) })
+    func detail(_ query: String, _ action: JSON) -> String {
+      Chat.line(web("x", query, action), turn: "t")!.text
+    }
+    precondition(detail("old", [:]) == "old" && detail("other", ["type": "other"]) == "other")
+    precondition(detail("short", ["type": "search", "query": "full"]) == "full")
+    precondition(detail("a", ["type": "search", "query": "a", "queries": ["a", "b"]]) == "a\nb")
+    precondition(detail("all", ["type": "search", "query": "all", "queries": ["a", "b"]]) == "all\na\nb")
+    precondition(detail("old", ["type": "findInPage", "url": NSNull()]) == "old")
+    print("PASS web actions, complete query lists, searchable URLs and live replay")
+  }
+
   @MainActor private static func checkFileChanges() {
     func change(_ kind: String, _ path: String, _ diff: String) -> JSON {
       ["kind": ["type": kind], "path": path, "diff": diff]
@@ -225,6 +273,7 @@ enum ActivityFilterChecks {
   @MainActor static func run() async throws {
     checkTurnDiff()
     checkPlans()
+    try checkWebSearch()
     checkFileChanges()
     try checkAgents()
     typealias Request = ActivityFilter.Request
