@@ -2,6 +2,48 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @main struct ActivityTest {
+  @MainActor static func checkScreenshots(_ folder: URL, other: Data) throws {
+    // 8 × 4, 144 DPI, four colors, one translucent row and a private PNG comment.
+    let source = Data(base64Encoded:
+      "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAYAAACzzX7wAAAAG3RFWHRDb21tZW50AFBSSVZBVEUudGFuZGVtLnRlc3Q0UdZx"
+      + "AAAACXBIWXMAABYlAAAWJQFJUiTwAAAAJ0lEQVR4nH3MIRIAIBDDwC3Dx3l5sWAuLiJJqYf8auMYSDsf1lTDBZNXB4W5QtnMAAAAAElFTkSuQmCC")!
+    let marker = Data("PRIVATE.tandem.test".utf8)
+    let original = NSBitmapImageRep(data: source)!
+    let board = NSPasteboard.withUniqueName()
+    let chat = Chat(.codex, nil, folder.path)
+    defer { board.releaseGlobally(); chat.close() }
+    let input = MessageView()
+    input.chat = chat
+    let url = folder.appendingPathComponent("sample.PNG")
+    try source.write(to: url)
+    precondition(ComposerImages.files([url]).add(to: chat))
+    board.setData(source, forType: .png)
+    let stale = ComposerImages(from: board)!
+    board.clearContents()
+    board.setData(other, forType: .png)
+    precondition(!stale.add(to: chat) && chat.photos.count == 1)
+    board.clearContents()
+    board.setData(source, forType: .png)
+    precondition(input.attach(board) && chat.photos.count == 2 && chat.error.isEmpty)
+    for photo in chat.photos {
+      precondition(source.range(of: marker) != nil && photo.data.range(of: marker) == nil)
+      let result = NSBitmapImageRep(data: photo.data)!
+      precondition(result.pixelsWide == 8 && result.pixelsHigh == 4)
+      precondition(abs(result.size.width - original.size.width) < 0.05)
+      for (x, y) in [(0, 0), (6, 0), (0, 1), (6, 2), (0, 3)] {
+        let a = original.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+        let b = result.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+        precondition(abs(a.redComponent - b.redComponent) < 0.03 && abs(a.greenComponent - b.greenComponent) < 0.03
+          && abs(a.blueComponent - b.blueComponent) < 0.03 && abs(a.alphaComponent - b.alphaComponent) < 0.01)
+      }
+    }
+    let ids = chat.photos.map(\.id)
+    let cut = folder.appendingPathComponent("incomplete.png")
+    try source.dropLast(12).write(to: cut)
+    precondition(!ComposerImages.files([url, cut]).add(to: chat))
+    precondition(chat.photos.map(\.id) == ids && chat.error.contains("incomplete.png"))
+    print("PASS PNG resolution, pixels, metadata removal, stale pasteboard and truncated batch")
+  }
   @MainActor static func main() async throws {
     try await ActivityFilterChecks.run()
     let app = NSApplication.shared
@@ -127,6 +169,7 @@ import UniformTypeIdentifiers
     NSRect(x: 0, y: 0, width: 128, height: 80).fill()
     NSGraphicsContext.restoreGraphicsState()
     let png = bitmap.representation(using: .png, properties: [:])!
+    try checkScreenshots(scratch, other: png)
     try png.write(to: temp)
     let source = ViewedImageSource(itemID: "t/photo", path: temp.path)
     precondition(ImageReference(alt: "", path: temp.path).url(root) == nil)

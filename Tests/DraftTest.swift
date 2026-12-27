@@ -1,7 +1,7 @@
 import Foundation
 
 @main struct DraftTest {
-  static func main() {
+  static func main() throws {
     // Some input methods publish intermediate candidates before the
     // rejection arrives. Others publish only after the user confirms.
     for eager in [true, false] {
@@ -63,5 +63,22 @@ import Foundation
     precondition(DraftRecovery.photoRange(0..<0, expected: [], current: recovered,
       inserting: [recovered[0]], pending: recovered) == nil)
     print("PASS attachment undo ranges, recovered prefixes, stale replacements and duplicate prevention")
+
+    precondition(DraftPNG.fits(width: 8192, height: 8192))
+    for (width, height) in [(8193, 8192), (Int.max, Int.max), (0, 1), (1, 0), (-1, 1)] {
+      precondition(!DraftPNG.fits(width: width, height: height))
+    }
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let data = Data(repeating: 7, count: 1_048_577)
+    try data.write(to: file)
+    precondition(DraftPNG.read(file) == data)
+    let handle = try FileHandle(forWritingTo: file)
+    try handle.truncate(atOffset: UInt64(DraftPNG.byteLimit + 1))
+    precondition(DraftPNG.read(file) == nil)
+    try handle.truncate(atOffset: 0)
+    try handle.close()
+    precondition(DraftPNG.read(file) == nil && DraftPNG.read(file.deletingLastPathComponent()) == nil)
+    print("PASS screenshot byte and pixel limits, empty files and folders")
   }
 }

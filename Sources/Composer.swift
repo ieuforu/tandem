@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 // A rejected send or supplement prepends its original text to the draft.
 // Preserve that prefix across edits only if the remaining source bytes
@@ -32,7 +37,30 @@ enum DraftRecovery {
   }
 }
 
+// Check the source before asking an image decoder for a full bitmap.
+// A highly compressible screenshot may still need hundreds of MiB.
+enum DraftPNG {
+  static let byteLimit = 128 * 1024 * 1024
+  static func fits(width: Int, height: Int) -> Bool {
+    width > 0 && height > 0 && width <= (64 * 1024 * 1024) / height
+  }
+  static func read(_ file: URL) -> Data? {
+    guard file.isFileURL, !file.path.utf8.contains(0) else { return nil }
+    let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+      info.st_size > 0, info.st_size <= byteLimit,
+      let data = try? handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size
+    else { return nil }
+    return data
+  }
+}
+
 #if canImport(AppKit) && !DRAFT_TEST
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -44,7 +72,7 @@ import UniformTypeIdentifiers
 // standard NSTextView behavior, including moving text inside the editor.
 @MainActor enum ComposerImages {
   case files([URL])
-  case clipboard(NSPasteboard)
+  case clipboard(NSPasteboard, change: Int)
 
   static let fileOptions: [NSPasteboard.ReadingOptionKey: Any] = [
     .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier],
@@ -54,6 +82,7 @@ import UniformTypeIdentifiers
   private static let fileIssueSuffix = "」，本次未添加图片。"
 
   init?(from board: NSPasteboard) {
+    let change = board.changeCount
     if board.types?.contains(.fileURL) == true {
       guard let urls = board.readObjects(forClasses: [NSURL.self], options: Self.fileOptions) as? [URL],
         !urls.isEmpty, urls.count == board.pasteboardItems?.count else { return nil }
@@ -68,39 +97,85 @@ import UniformTypeIdentifiers
           return nil
         }
       }
-      self = .clipboard(board)
+      self = .clipboard(board, change: change)
     }
   }
 
-  // Stage the whole batch before publishing it. Release temporary TIFF
+  private static func converted(_ image: NSImage?) -> Data? {
+    guard let tiff = image?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
+    return bitmap.representation(using: .png, properties: [:])
+  }
+
+  // Static screenshots can skip the full-size TIFF round trip. Encode
+  // pixels with their color space and resolution, never source metadata.
+  private static func screenshot(_ data: Data?) -> Data? {
+    guard let data, data.count <= DraftPNG.byteLimit,
+      data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+      data.suffix(12).elementsEqual([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]),
+      let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+      CGImageSourceGetStatus(source) == .statusComplete,
+      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
+      DraftPNG.fits(width: width, height: height) else { return nil }
+    guard CGImageSourceGetCount(source) == 1, (info[kCGImagePropertyOrientation] as? Int ?? 1) == 1
+    else { return converted(NSImage(data: data)) }
+    let options = [kCGImageSourceShouldCache: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+    guard let image = CGImageSourceCreateImageAtIndex(source, 0, options),
+      CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+      image.width == width, image.height == height, let bytes = CFDataCreateMutable(nil, 0),
+      let target = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil)
+    else { return nil }
+    var resolution: [CFString: Any] = [:]
+    for key in [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight] {
+      if let dpi = info[key] as? Double, dpi.isFinite, dpi > 0 { resolution[key] = dpi }
+    }
+    CGImageDestinationAddImage(target, image, resolution as CFDictionary)
+    guard CGImageDestinationFinalize(target) else { return nil }
+    return bytes as Data
+  }
+
+  // Stage the whole batch before publishing it. Release temporary
   // representations between files, especially for Retina screenshots.
   @discardableResult func add(to chat: Chat, via editor: MessageView? = nil) -> Bool {
     guard !chat.ended else { return false }
     var pending: [Attachment] = []
-    func append(_ image: NSImage?) -> Bool {
-      guard let tiff = image?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
-        let png = bitmap.representation(using: .png, properties: [:]) else { return false }
+    func append(_ png: Data?) -> Bool {
+      guard let png else { return false }
       pending.append(Attachment(data: png))
       return true
     }
     switch self {
     case .files(let urls):
       for url in urls {
-        guard autoreleasepool(invoking: { append(NSImage(contentsOf: url)) }) else {
+        guard autoreleasepool(invoking: {
+          if url.pathExtension.lowercased() == "png" { return append(Self.screenshot(DraftPNG.read(url))) }
+          return append(Self.converted(NSImage(contentsOf: url)))
+        }) else {
           chat.error = Self.fileIssuePrefix + url.lastPathComponent + Self.fileIssueSuffix
           return false
         }
       }
-    case .clipboard(let board):
-      guard let images = board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage],
-        !images.isEmpty, images.count == board.pasteboardItems?.count,
-        images.allSatisfy({ image in autoreleasepool { append(image) } }) else {
+    case .clipboard(let board, let change):
+      // Drag entry and drop can straddle a pasteboard ownership change.
+      let items = board.changeCount == change ? board.pasteboardItems ?? [] : []
+      let images = items.contains(where: { !$0.types.contains(.png) })
+        ? board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage] : nil
+      for (index, item) in items.enumerated() {
+        let added = autoreleasepool {
+          if item.types.contains(.png) { return append(Self.screenshot(item.data(forType: .png))) }
+          guard let images, images.count == items.count else { return false }
+          return append(Self.converted(images[index]))
+        }
+        if !added { break }
+      }
+      guard !pending.isEmpty, pending.count == items.count, board.changeCount == change else {
         chat.error = Self.clipboardIssue
         return false
       }
     }
-    guard !pending.isEmpty else { return false }
-    if let editor, editor.chat === chat {
+    guard !pending.isEmpty, !chat.ended else { return false }
+    if let editor {
+      guard editor.chat === chat else { return false }
       editor.appendToDraft("", photos: pending, in: chat)
     } else {
       chat.photos.append(contentsOf: pending)
