@@ -14,11 +14,36 @@ actor WeekIndex {
     var skippingLongLine = false
     var size: Int64 = 0
     var modified: Date?
+    var changed = (0, 0)
+    var boundary: Int?
     var previous = (0, 0, 0)
     var samples: [Sample] = []
   }
   private var logs = [URL: Log]()
+  // Count bytes parsed and bytes used to check an append separately.
   private(set) var bytesRead = 0
+  private(set) var verificationBytes = 0
+  private static func changeTime(_ info: stat) -> (Int, Int) {
+    (Int(info.st_ctimespec.tv_sec), Int(info.st_ctimespec.tv_nsec))
+  }
+  // A longer file can also be an in-place rewrite. Sample the previous
+  // end before resuming. Only a process-local hash survives the read.
+  private static let probeSize = 128
+  private static func digest(_ bytes: UnsafeRawBufferPointer) -> Int {
+    var hash = Hasher()
+    hash.combine(bytes: bytes)
+    return hash.finalize()
+  }
+  private func boundary(_ fd: Int32, at end: Int64) -> Int? {
+    let n = min(Int(end), Self.probeSize)
+    return withUnsafeTemporaryAllocation(byteCount: n, alignment: 1) { bytes in
+      guard let address = bytes.baseAddress else { return nil }
+      let count = pread(fd, address, n, off_t(end) - off_t(n))
+      verificationBytes += max(0, count)
+      guard count == n else { return nil }
+      return Self.digest(UnsafeRawBufferPointer(bytes))
+    }
+  }
   private let precise: ISO8601DateFormatter = {
     let parser = ISO8601DateFormatter()
     parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -33,10 +58,11 @@ actor WeekIndex {
     guard let file = fopen(url.path, "r") else { return nil }
     defer { fclose(file) }
     var statInfo = stat()
-    guard fstat(fileno(file), &statInfo) == 0 else { return nil }
+    let fd = fileno(file)
+    guard fstat(fd, &statInfo) == 0 else { return nil }
     var log = logs[url] ?? Log()
-    if log.inode != statInfo.st_ino || size < log.size
-      || (size == log.size && modified != log.modified)
+    if log.inode != statInfo.st_ino || size <= log.size
+      || (log.size > 0 && (log.boundary == nil || boundary(fd, at: log.size) != log.boundary))
     {
       log = Log(inode: statInfo.st_ino)
     }
@@ -54,6 +80,11 @@ actor WeekIndex {
       guard end > log.offset, end - log.offset <= limit else { return nil }
       let count = Int(end - log.offset)
       bytesRead += count
+      if end == size {
+        let n = min(Int(size), Self.probeSize)
+        log.boundary = count < n ? boundary(fd, at: size)
+          : Self.digest(UnsafeRawBufferPointer(start: ptr + (count - n), count: n))
+      }
       let complete = ptr[count - 1] == 10
       // Keep the start offset of a normal partial row. For an oversized
       // row, only remember to skip through its newline on the next append.
@@ -87,6 +118,7 @@ actor WeekIndex {
         Sample(date: date, key: "\(ts)/\(a)/\(b)/\(c)", input: x, output: y, cached: cached))
     }
     guard ferror(file) == 0 else { return nil }
+    log.changed = Self.changeTime(statInfo)
     log.modified = modified
     log.size = size
     return log
@@ -132,9 +164,11 @@ actor WeekIndex {
         live.insert(url)
         let m = attr.contentModificationDate
         if let known = logs[url], known.modified == m && known.size == Int64(size) {
-          // Atomic restores can preserve both size and modification date.
+          // Restores can preserve both size and modification date, even
+          // when writing back into the same inode.
           var current = stat()
-          if lstat(url.path, &current) == 0 && current.st_ino == known.inode { continue }
+          if lstat(url.path, &current) == 0 && current.st_ino == known.inode,
+            Self.changeTime(current) == known.changed { continue }
         }
         if let log = scan(url, modified: m, size: Int64(size), start: start) {
           logs[url] = log
@@ -295,10 +329,13 @@ private final class LogWatch {
       }
     }
   }
+  private func needsNewDay(at now: Date) -> Bool {
+    week?.days.keys.max() != Calendar.current.startOfDay(for: now)
+  }
   func reconcile(now: Date = Date()) {
     guard !suspended else { return }
     if dirty || now.timeIntervalSince(localUpdated ?? .distantPast) > 900
-      || !Calendar.current.isDateInToday(localUpdated ?? .distantPast)
+      || needsNewDay(at: now)
     {
       scheduleLocal()
     }
@@ -448,17 +485,19 @@ private final class LogWatch {
       await self?.readLocal()
     }
   }
-  private func readLocal() async {
+  func readLocal(now: Date = Date()) async {
     guard !readingLocal else { return }
     pending?.cancel()
     pending = nil
     dirty = false
     readingLocal = true
-    let result = await index.read(root: root)
+    let result = await index.read(root: root, now: now)
     week = result
-    localUpdated = Date()
+    // Use the cutoff shown by the chart. A long initial scan can cross
+    // local midnight or a time-zone change even with no new file events.
+    localUpdated = now
     readingLocal = false
-    if dirty { scheduleLocal() }
+    if dirty || needsNewDay(at: Date()) { scheduleLocal() }
   }
   func refresh() async {
     async let local: Void = readLocal()

@@ -36,18 +36,39 @@ import SwiftUI
 
     let writer = try FileHandle(forWritingTo: url)
     defer { try? writer.close() }
+    let sameSize = try row(4)
+    precondition(sameSize.count == replacement.count)
+    try writer.truncate(atOffset: 0)
+    try writer.write(contentsOf: sameSize)
+    try fm.setAttributes([.modificationDate: today], ofItemAtPath: url.path)
+    week = await index.read(root: root)
+    precondition(week.total == 44)
+    // This restore keeps the descriptor open and grows past the old EOF.
+    // A size-only check would mistake it for an append and keep 44 tokens.
+    try writer.truncate(atOffset: 0)
+    try writer.write(contentsOf: Data("{\"text\":\"".utf8) + Data(repeating: 66, count: 4096)
+      + Data("\"}\n".utf8) + replacement)
+    week = await index.read(root: root)
+    precondition(week.total == 33 && week.cached == 18)
+    let checked = await index.verificationBytes
+    _ = await index.read(root: root)
+    let unchanged = await index.verificationBytes
+    precondition(checked > 0 && checked <= 128 && unchanged == checked)
+    print("PASS in-place restores, preserved mtime and no verification reads for unchanged files")
     try writer.seekToEnd()
     try writer.write(contentsOf: Data("{\"payload\":{\"type\":\"image\",\"data\":\"".utf8))
     try writer.write(contentsOf: Data(repeating: 65, count: 2 << 20))
     _ = await index.read(root: root)
     let before = await index.bytesRead
+    let initialCheck = await index.verificationBytes
     for _ in 0..<4 {
       try writer.write(contentsOf: Data([65]))
       week = await index.read(root: root)
       precondition(week.total == 33)
     }
     let after = await index.bytesRead
-    precondition(after - before == 4)
+    let checks = await index.verificationBytes - initialCheck
+    precondition(after - before == 4 && checks > 0 && checks <= 4 * 256)
     let badUsage: JSON = ["input_tokens": Int.max, "output_tokens": 1]
     let bad: JSON = ["timestamp": time.string(from: today), "payload": [
       "type": "token_count", "info": ["total_token_usage": badUsage],
@@ -169,6 +190,15 @@ import SwiftUI
       root: root, now: Calendar.current.date(byAdding: .day, value: 7, to: today)!)
     precondition(week.total == 0)
     print("PASS incremental read, partial writes, duplicate archives and rollover")
+    let crossing = Meter(root: root, snapshot: { preconditionFailure("local rollover requested an account") })
+    let beforeMidnight = today.addingTimeInterval(-1)
+    await crossing.readLocal(now: beforeMidnight)
+    precondition(crossing.localUpdated == beforeMidnight && crossing.week?.days[today] == nil)
+    for _ in 0..<200 where crossing.week?.days[today] == nil {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    precondition(crossing.week?.days[today] == 22 && crossing.week?.days.count == 7)
+    print("PASS a scan across midnight advances the chart without a file event or account request")
     try await checkLargeRows(in: root.appendingPathComponent("edge"))
     try checkHistoricUsage(in: root)
     @MainActor final class Fixture {
