@@ -379,6 +379,20 @@ struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
     self.status = status
   }
   var session: Session { Session(id: id, title: title, cwd: cwd, updated: updated) }
+  // A single malformed cached ID makes thread/list reject the entire
+  // includedThreadIds batch. Accept the UUID spellings supported by the
+  // CLI here, leaving local pin data and unfiltered replies untouched.
+  static func canRequest(_ id: String) -> Bool {
+    switch id.utf8.count {
+    case 36: return UUID(uuidString: id) != nil
+    case 32: return id.allSatisfy { $0.isASCII && $0.isHexDigit }
+    case 38 where id.hasPrefix("{") && id.hasSuffix("}"):
+      return UUID(uuidString: String(id.dropFirst().dropLast())) != nil
+    case 45 where id.hasPrefix("urn:uuid:"):
+      return UUID(uuidString: String(id.dropFirst(9))) != nil
+    default: return false
+    }
+  }
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.updated == rhs.updated && SourceText.identical(lhs.id, rhs.id)
       && SourceText.identical(lhs.cwd, rhs.cwd) && SourceText.identical(lhs.title, rhs.title)
@@ -1460,7 +1474,7 @@ struct RecentCache: Codable, Equatable {
         // Retain older pages and pins only if the server still considers them visible.
         if !more {
           var seen = Set(page.map(\.id))
-          let prior = (pins + rows.map(\.id)).filter { seen.insert($0).inserted }
+          let prior = (pins + rows.map(\.id)).filter { seen.insert($0).inserted && RecentEntry.canRequest($0) }
           for start in stride(from: 0, to: prior.count, by: 50) {
             params["includedThreadIds"] = Array(prior.dropFirst(start).prefix(50))
             let extra = try await listThreads(source, params, 10)

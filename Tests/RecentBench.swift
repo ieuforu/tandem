@@ -259,6 +259,17 @@ import SwiftUI
       for _ in 0..<400 where index.loading { try await Task.sleep(for: .milliseconds(50)) }
       guard !index.loading else { throw Issue("Index did not settle") }
     }
+    let badPin = "broken-cache-id"
+    let existingPins = index.pins
+    let validPin = UUID().uuidString.lowercased()
+    index.pins = [badPin, validPin] + existingPins
+    index.rows.append(RecentEntry(Session(id: badPin, title: "旧索引", cwd: dir.path)))
+    index.refresh()
+    try await settle()
+    guard index.failure == nil, index.rows.count == 50, index.pins == [badPin, validPin] + existingPins,
+      !index.rows.contains(where: { $0.id == badPin }) else { throw Issue("Malformed pin blocked a live refresh") }
+    index.pins = existingPins
+    print("PASS invalid cached pin does not block the sidebar or erase local pins")
     let after = index.cursor
     precondition(!after.isEmpty)
     malformed = true

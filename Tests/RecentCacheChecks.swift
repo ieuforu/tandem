@@ -4,6 +4,15 @@ import Foundation
 // an AppKit window, account, network or external CLI.
 enum RecentCacheChecks {
   static func run(in root: URL) throws {
+    let id = "019b5e88-5123-751b-8de8-123456780001"
+    let compact = id.replacingOccurrences(of: "-", with: "")
+    let good = [id, id.uppercased(), compact, "urn:uuid:" + id, "{\(id)}"]
+    let bad = ["", "bad-cache-id", " " + id, id + "\u{0}", "{" + compact + "}",
+      "urn:uuid:" + compact, "URN:UUID:" + id, String(repeating: "Ｇ", count: 10) + "ab",
+      "!" + compact.dropLast(), id.dropFirst() + "g"]
+    precondition((bad + good).filter(RecentEntry.canRequest) == good)
+    print("PASS malformed local IDs cannot invalidate a batch of pinned or older threads")
+
     let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let fm = FileManager.default
     try fm.createDirectory(at: folder, withIntermediateDirectories: false)
