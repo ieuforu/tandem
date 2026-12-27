@@ -75,8 +75,39 @@ import Glibc
     precondition(ReadingStore(url).position("Codex/pending")?.offset == 4)
     precondition(damaged.clear() && damaged.clear() && damaged.position("Codex/pending") == nil)
     print("PASS bookmark reset preserves directories, symbolic links and pending edits on failure")
+    try checkRowIDs(root)
     try await checkPeers(root)
     try checkBackupNotice(root)
+  }
+
+  private static func checkRowIDs(_ root: URL) throws {
+    let url = root.appendingPathComponent("rows.plist")
+    let first = ReadingStore(url), second = ReadingStore(url)
+    let a = "Codex/one", b = "Codex/two"
+    let composed = ReadingStore.Position(row: "m/t/caf\u{e9}", offset: 87.5)
+    let decomposed = ReadingStore.Position(row: "m/t/cafe\u{301}", offset: 87.5)
+    // Start with a file from the previous encoder. An edit to just the
+    // source bytes of the row must survive even at the same scroll offset.
+    try PropertyListEncoder().encode([a: composed]).write(to: first.file)
+    precondition(first.position(a)?.row.utf8.elementsEqual(composed.row.utf8) == true)
+    first.set(decomposed, for: a)
+    precondition(first.position(a)?.row.utf8.elementsEqual(decomposed.row.utf8) == true)
+    second.set(composed, for: b)
+    first.flush()
+    second.flush()
+
+    let bytes = try Data(contentsOf: first.file)
+    let old = try PropertyListDecoder().decode([String: ReadingStore.Position].self, from: bytes)
+    precondition(old[a]?.row.utf8.elementsEqual(decomposed.row.utf8) == true && old[a]?.offset == 87.5)
+    precondition(old[b]?.row.utf8.elementsEqual(composed.row.utf8) == true && old[b]?.offset == 87.5)
+    let reopened = ReadingStore(url)
+    let mark = ReadingStore.Position(row: "m/\u{301}id", offset: -1.25)
+    reopened.set(mark, for: b)
+    reopened.flush()
+    let fresh = ReadingStore(url)
+    precondition(fresh.position(a)?.row.utf8.elementsEqual(decomposed.row.utf8) == true)
+    precondition(fresh.position(b)?.row.utf8.elementsEqual(mark.row.utf8) == true && fresh.position(b)?.offset == -1.25)
+    print("PASS exact bookmark rows at equal offsets across peers and legacy plists")
   }
 
   private static func checkBackupNotice(_ root: URL) throws {

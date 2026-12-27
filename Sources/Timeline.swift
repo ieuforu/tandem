@@ -495,12 +495,13 @@ private final class PageCanvas: NSView {
         let old = store.position(key, includingProvisional: true)
         let row = mark.promptID.map { "m/" + $0 } ?? mark.id
       #endif
-      return old?.row == row && old?.offset == mark.offset
+      guard let old, old.offset == mark.offset else { return false }
+      return SourceText.identical(old.row, row)
     }
     private func currentBookmark(_ mark: Anchor) -> Bool {
       guard let key = storageKey, mark.bookmarkKey == key, let stored = chat.readingStore?.position(key)
       else { return false }
-      return stored.row == mark.id && stored.offset == mark.offset
+      return stored.offset == mark.offset && SourceText.identical(stored.row, mark.id)
     }
   #endif
 
@@ -1073,7 +1074,7 @@ private final class PageCanvas: NSView {
     #if !LEGACY_BOOKMARKS
       if self.saved == nil, let key = storageKey, let position = chat.readingStore?.position(key) {
         if let saved, saved.owner == chat.id, saved.bookmarkKey == key,
-          saved.id == position.row, saved.offset == position.offset {
+          saved.offset == position.offset, SourceText.identical(saved.id, position.row) {
           restorePosition = saved
         } else {
           restorePosition = Anchor(id: position.row, offset: position.offset, bookmarkKey: key)

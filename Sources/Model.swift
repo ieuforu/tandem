@@ -175,7 +175,8 @@ struct WorkspaceRecoveryHint {
     var valid: Bool {
       offset.isFinite && (-512...10_000_000).contains(offset)
         && row.utf8.count <= 1024
-        && (row.hasPrefix("a/") || row.hasPrefix("m/") || row.hasPrefix("generated/") || row.hasPrefix("ui/"))
+        && (row.utf8.starts(with: "a/".utf8) || row.utf8.starts(with: "m/".utf8)
+          || row.utf8.starts(with: "generated/".utf8) || row.utf8.starts(with: "ui/".utf8))
     }
   }
   let file: URL
@@ -269,7 +270,9 @@ struct WorkspaceRecoveryHint {
       }
     } else if !provisional.isEmpty { provisional[key] = nil }
     let position = isLocal ? nil : mark
-    guard entries[key]?.row != position?.row || entries[key]?.offset != position?.offset else { return }
+    let old = entries[key]
+    guard old?.offset != position?.offset
+      || !(old?.row ?? "").utf8.elementsEqual((position?.row ?? "").utf8) else { return }
     entries[key] = position
     dirty[key] = Date()
     if entries.count > Self.limit, let oldest = entries.min(by: { $0.value.touched < $1.value.touched }) {
@@ -319,7 +322,11 @@ struct WorkspaceRecoveryHint {
             let oldest = merged.sorted { $0.value.touched < $1.value.touched }.dropLast(Self.limit)
             for (key, _) in oldest { merged[key] = nil }
           }
-          let bytes = try PropertyListEncoder().encode(merged)
+          // PropertyListEncoder can coalesce canonically equal row strings.
+          let records = merged.mapValues {
+            ["row": $0.row, "offset": $0.offset, "touched": $0.touched] as [String: Any]
+          }
+          let bytes = try PropertyListSerialization.data(fromPropertyList: records, format: .binary, options: 0)
           try bytes.write(to: file, options: .atomic)
           try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
