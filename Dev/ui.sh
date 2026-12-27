@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 flags=(-DLIVE)
+if [[ ! -f "$1/workspace-recovery" ]]; then flags+=(-DLEGACY_WORKSPACE_RECOVERY); fi
 if [[ ! -f "$1/navigation" ]]; then flags+=(-DLEGACY_NAVIGATION); fi
 if [[ ! -f "$1/workspace-suspension" ]]; then flags+=(-DLEGACY_SUSPENSION); fi
 if [[ ! -f "$1/workspace-commands" ]]; then flags+=(-DLEGACY_WORKSPACE); fi

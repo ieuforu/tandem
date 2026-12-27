@@ -1,7 +1,174 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 @main struct WorkspaceFileTest {
-  static func main() throws {
+  static func checkChanges(in folder: URL) throws {
+    let fs = FileManager.default
+    let url = folder.appendingPathComponent("drafts.plist")
+    func inode() throws -> UInt64 {
+      let attrs = try fs.attributesOfItem(atPath: url.path)
+      return (attrs[.systemFileNumber] as! NSNumber).uint64Value
+    }
+    func copies() throws -> [URL] {
+      try fs.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("drafts.recovery-") }
+    }
+    var first = WorkspaceFile(url), second = WorkspaceFile(url)
+    var rows = [SavedChat(engine: "Codex", id: "a", title: "草稿", path: "/project",
+      draft: "笔记 é", images: [Data(repeating: 255, count: 1 << 20)], active: true)]
+    precondition(second.read().isEmpty)
+    try first.write(rows)
+    let original = try inode()
+    // A second app can have started before the first workspace existed.
+    try second.write([])
+    for _ in 0..<10 { try first.write(rows) }
+    let unchanged = try inode()
+    precondition(original == unchanged)
+    var stale = second.read()
+    rows[0].draft = "笔记 e\u{301}"
+    try first.write(rows)
+    let newer = try Data(contentsOf: url)
+    try second.write(stale)
+    let afterQuit = try Data(contentsOf: url)
+    let initialBackups = try copies()
+    precondition(newer == afterQuit && initialBackups.isEmpty)
+    let actual = try PropertyListDecoder().decode([SavedChat].self, from: afterQuit)
+    precondition(actual[0].restoredDraft.utf8.elementsEqual(rows[0].draft.utf8))
+
+    // If the stale copy has its own edits, preserve both workspaces.
+    stale[0].images = [Data(repeating: 254, count: 1 << 20)]
+    let recovery = try second.write(stale)
+    stale[0].active = false
+    let ordinary = try second.write(stale)
+    let preserved = try copies()
+    precondition(preserved.count == 1 && recovery == preserved[0] && ordinary == nil)
+    let backup = try Data(contentsOf: preserved[0])
+    let attrs = try fs.attributesOfItem(atPath: preserved[0].path)
+    precondition(backup == newer && (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    let changed = second.read()
+    precondition(changed.count == 1 && !changed[0].active && changed[0].images == stale[0].images)
+    try fs.moveItem(at: url, to: folder.appendingPathComponent("aside.plist"))
+    try second.write(changed)
+    precondition(second.read().count == 1)
+    print("PASS unchanged attachment saves, exact Unicode changes, stale quit and two edited workspaces")
+  }
+
+  static func checkRetry(in folder: URL, rows: [SavedChat]) throws {
+    let fs = FileManager.default
+    let url = folder.appendingPathComponent("busy.plist")
+    var file = WorkspaceFile(url)
+    let damaged = Data([0, 1, 255])
+    try damaged.write(to: url)
+    precondition(file.read().isEmpty && file.needsBackup)
+    let lock = open(folder.appendingPathComponent(".busy.plist.lock").path, O_CREAT | O_RDWR, 0o600)
+    precondition(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
+    do {
+      try file.write(rows)
+      preconditionFailure("saved through another writer's lock")
+    } catch is WorkspaceFile.Busy { precondition(file.needsBackup) }
+    close(lock)
+    try file.write([])
+    let unchanged = try Data(contentsOf: url)
+    precondition(unchanged == damaged)
+    try file.write(rows)
+    let saved = try Data(contentsOf: url)
+    let files = try fs.contentsOfDirectory(atPath: folder.path)
+    precondition(!file.needsBackup && saved != damaged && !files.contains { $0.hasPrefix(".workspace-") })
+    precondition(files.filter { $0.hasPrefix("busy.recovery-") }.count == 1)
+    print("PASS concurrent save fails without replacing the original, private staging cleaned, retry succeeds")
+  }
+
+  static func checkExternalEdits(in folder: URL, rows: [SavedChat]) throws {
+    let fs = FileManager.default
+    let url = folder.appendingPathComponent("changed.plist")
+    func backups() throws -> [Data] {
+      try fs.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("changed.recovery-") }
+        .map { try Data(contentsOf: $0) }
+    }
+    var file = WorkspaceFile(url)
+    var empty = WorkspaceFile(url)
+    precondition(empty.read().isEmpty)
+    try file.write(rows)
+    try fs.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+    try file.write(rows)
+    let repaired = try fs.attributesOfItem(atPath: url.path)
+    let beforeDamage = try backups()
+    precondition((repaired[.posixPermissions] as? NSNumber)?.intValue == 0o600 && beforeDamage.isEmpty)
+    let damaged = Data([0, 255])
+    try damaged.write(to: url, options: .atomic)
+    try empty.write([])
+    let untouchedDamage = try Data(contentsOf: url)
+    precondition(untouchedDamage == damaged)
+    try file.write(rows)
+    let restored = try PropertyListDecoder().decode([SavedChat].self, from: Data(contentsOf: url))
+    let copies = try backups()
+    precondition(restored.elementsEqual(rows, by: { $0.matches($1) }) && copies == [damaged])
+
+    var unknown = rows[0]
+    unknown.engine = "another engine"
+    unknown.draft = "keep this"
+    try file.write(rows + [unknown])
+    let full = try Data(contentsOf: url)
+    var older = WorkspaceFile(url)
+    var known = older.read { $0 == "Codex" }
+    precondition(known.count == rows.count && older.needsBackup)
+    let idle = try older.write(known)
+    let untouched = try Data(contentsOf: url)
+    precondition(untouched == full && idle == nil)
+    known[0].draft = "changed"
+    let backup = try older.write(known)
+    let final = try backups()
+    precondition(backup != nil && !older.needsBackup && final.count == 2 && final.contains(full))
+    precondition(older.read().first?.draft == "changed")
+    print("PASS private mode repair, damaged external edit and partial engine restore with original preserved")
+  }
+
+  @MainActor static func checkBackground(in folder: URL, rows: [SavedChat]) async throws {
+    let fs = FileManager.default
+    let url = folder.appendingPathComponent("async.plist")
+    var file = WorkspaceFile(url), reader = WorkspaceFile(url)
+    try file.write(rows)
+    var edit = rows
+    edit[0].draft = "earlier"
+    let cancelled = try file.plan(edit)!
+    let task = Task { try await cancelled.stageInBackground() }
+    task.cancel()
+    do {
+      try await task.value
+      preconditionFailure("cancelled preparation succeeded")
+    } catch is CancellationError {}
+    let files = try fs.contentsOfDirectory(atPath: folder.path)
+    precondition(!files.contains { $0.hasPrefix(".workspace-") })
+    precondition(reader.read().elementsEqual(rows, by: { $0.matches($1) }))
+
+    let slow = try file.plan(edit)!
+    try await slow.stageInBackground()
+    edit[0].draft = "manual close"
+    try file.write(edit)
+    do {
+      _ = try file.commit(slow)
+      preconditionFailure("late autosave replaced a newer write")
+    } catch is CancellationError {}
+    precondition(reader.read().first?.draft == "manual close")
+
+    edit[0].draft = "local"
+    let pending = try file.plan(edit)!
+    try await pending.stageInBackground()
+    edit[0].draft = "other app"
+    try reader.write(edit)
+    let other = try Data(contentsOf: url)
+    let recovered = try file.commit(pending)!
+    let backup = try Data(contentsOf: recovered)
+    precondition(backup == other && reader.read().first?.draft == "local")
+    print("PASS cancelled staging, manual close before late autosave and peer edits during background save")
+  }
+
+  static func main() async throws {
     let fs = FileManager.default
     let folder = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? fs.removeItem(at: folder) }
@@ -48,5 +215,9 @@ import Foundation
       preconditionFailure("replaced unreadable workspace without preserving it")
     } catch { precondition(invalid.needsBackup) }
     print("PASS draft bytes and images, failed restore, protected original, single private backup and failed save")
+    try checkChanges(in: folder)
+    try checkRetry(in: folder, rows: rows)
+    try checkExternalEdits(in: folder, rows: rows)
+    try await checkBackground(in: folder, rows: rows)
   }
 }

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 #if !WORKSPACE_TEST
 import AppKit
 import Combine
@@ -44,6 +49,15 @@ struct SavedChat: Codable {
     return raw
   }
 
+  // A composed and a decomposed draft can compare equal as Strings.
+  // Reuse the stored snapshot only when even the original bytes match.
+  func matches(_ other: Self) -> Bool {
+    active == other.active && SourceText.identical(id, other.id)
+      && SourceText.identical(engine, other.engine) && SourceText.identical(path, other.path)
+      && SourceText.identical(title, other.title) && SourceText.identical(restoredDraft, other.restoredDraft)
+      && images == other.images
+  }
+
   // Binary encoders can intern canonically equal strings across tabs.
   // Only ambiguous drafts need extra bytes. Keep the old string for
   // existing readers and leave all unambiguous rows unchanged.
@@ -79,17 +93,59 @@ struct SavedChat: Codable {
 // A failed restore is not an empty workspace. Keep the original untouched
 // on an immediate quit, and preserve it once before the first replacement.
 struct WorkspaceFile {
+  struct Busy: Error {}
   let url: URL
   private(set) var needsBackup = false
+  private var previous: [SavedChat]?
+  private var version: Version?
+  private var verifiedPeer: Version?
+  // Only the newest plan may publish. Its task owns the temporary files.
+  private weak var latest: Pending?
+
+  // Atomic replacement changes the inode. A direct edit changes the
+  // status timestamp, even when the size and modification date match.
+  fileprivate struct Version: Equatable {
+    let volume: dev_t, number: ino_t, size: off_t
+    let changed: time_t, nanos: Int, isPrivate: Bool
+  }
+  private func currentVersion() throws -> Version? {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else {
+      if errno == ENOENT { return nil }
+      throw CocoaError(.fileReadUnknown)
+    }
+    guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw CocoaError(.fileReadUnknown) }
+    #if canImport(Darwin)
+      let changed = info.st_ctimespec
+    #else
+      let changed = info.st_ctim
+    #endif
+    return Version(volume: info.st_dev, number: info.st_ino, size: info.st_size,
+      changed: changed.tv_sec, nanos: changed.tv_nsec, isPrivate: info.st_mode & 0o777 == 0o600)
+  }
 
   init(_ url: URL) { self.url = url }
 
-  mutating func read() -> [SavedChat] {
+  mutating func read(accepts: (String) -> Bool = { _ in true }) -> [SavedChat] {
+    latest = nil
     needsBackup = false
+    previous = nil
+    version = nil
+    verifiedPeer = nil
     do {
+      version = try currentVersion()
+      guard version != nil else { previous = []; return [] }
       let bytes = try Data(contentsOf: url)
-      return try PropertyListDecoder().decode([SavedChat].self, from: bytes)
+      let decoded = try PropertyListDecoder().decode([SavedChat].self, from: bytes)
+      // An older app may understand only some engines in a newer file.
+      // Keep the full original until the first actual edit, then back it up.
+      let rows = decoded.filter { accepts($0.engine) }
+      needsBackup = rows.count != decoded.count
+      previous = rows
+      return rows
     } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+      previous = []
+      version = nil
       return []
     } catch {
       needsBackup = true
@@ -97,27 +153,133 @@ struct WorkspaceFile {
     }
   }
 
-  mutating func write(_ rows: [SavedChat]) throws {
-    if needsBackup && rows.isEmpty { return }
-    let bytes = try SavedChat.encoded(rows)
-    let fs = FileManager.default
-    try fs.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700])
-    if needsBackup {
-      // The user may already have moved the damaged file aside in Finder.
-      let attrs: [FileAttributeKey: Any]?
-      do { attrs = try fs.attributesOfItem(atPath: url.path) }
-      catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile { attrs = nil }
-      if let attrs {
-        guard attrs[.type] as? FileAttributeType == .typeRegular else { throw CocoaError(.fileReadUnknown) }
-        let backup = url.deletingPathExtension().appendingPathExtension("recovery-\(UUID().uuidString).plist")
-        try fs.copyItem(at: url, to: backup)
-        try fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
-      }
-      needsBackup = false
+  // A second app may have saved since our last read. Its valid edits win
+  // over an idle quit. After corruption, restore the last good in-memory
+  // snapshot through the same backup-before-replacement path as an edit.
+  private mutating func keepExisting(_ current: Version, rows: [SavedChat]) throws -> Bool {
+    if current.isPrivate && (current == version || current == verifiedPeer) { return true }
+    var same = current == version
+    if !same {
+      let bytes = try Data(contentsOf: url)
+      // An empty instance has no drafts to recover. Leave an unreadable
+      // external file untouched until there is a real edit to save.
+      guard let other = try? PropertyListDecoder().decode([SavedChat].self, from: bytes)
+      else { return rows.isEmpty }
+      same = other.elementsEqual(rows, by: { $0.matches($1) })
     }
-    try bytes.write(to: url, options: .atomic)
-    try fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    var checked = current
+    if !current.isPrivate {
+      let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+      guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+      defer { close(fd) }
+      guard try currentVersion() == current else { throw Busy() }
+      guard fchmod(fd, 0o600) == 0, let updated = try currentVersion(), updated.isPrivate,
+        updated.number == current.number, updated.volume == current.volume
+      else { throw CocoaError(.fileWriteNoPermission) }
+      checked = updated
+    }
+    if same { version = checked } else { verifiedPeer = checked }
+    return true
+  }
+
+  // Open a private file before handing work to the encoder. Cancellation
+  // can unlink it immediately, even if the worker is still writing to it.
+  final class Pending: Sendable {
+    fileprivate let rows: [SavedChat], observed: Version?, unchanged: Bool
+    fileprivate let staging: URL, next: URL
+    private let output: FileHandle
+    fileprivate init(_ rows: [SavedChat], in directory: URL, observed: Version?, unchanged: Bool) throws {
+      self.rows = rows
+      self.observed = observed
+      self.unchanged = unchanged
+      staging = directory.appendingPathComponent(".workspace-\(UUID().uuidString)", isDirectory: true)
+      next = staging.appendingPathComponent("next")
+      // Foundation may chmod after creation, leaving a brief exposure.
+      guard mkdir(staging.path, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
+      let fd = open(next.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+      guard fd >= 0 else {
+        rmdir(staging.path)
+        throw CocoaError(.fileWriteUnknown)
+      }
+      output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+    fileprivate func discard() { try? FileManager.default.removeItem(at: staging) }
+    deinit { discard() }
+    fileprivate func stage(cancellable: Bool = false) throws {
+      let data = try SavedChat.encoded(rows)
+      if cancellable { try Task.checkCancellation() }
+      try output.write(contentsOf: data)
+      guard fchmod(output.fileDescriptor, 0o600) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+      try output.synchronize()
+      try output.close()
+    }
+    @MainActor func stageInBackground() async throws {
+      let writer = Task.detached(priority: .utility) { try self.stage(cancellable: true) }
+      try await withTaskCancellationHandler {
+        try await writer.value
+      } onCancel: {
+        writer.cancel()
+        self.discard()
+      }
+      try Task.checkCancellation()
+    }
+  }
+  mutating func plan(_ rows: [SavedChat]) throws -> Pending? {
+    latest?.discard()
+    latest = nil
+    if needsBackup && rows.isEmpty && previous?.isEmpty != false { return nil }
+    // Repeated focus, close and quit events often have nothing to save.
+    let observed = try currentVersion()
+    let unchanged = previous?.elementsEqual(rows, by: { $0.matches($1) }) == true
+    if unchanged, let observed, try keepExisting(observed, rows: rows) { return nil }
+    let directory = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let pending = try Pending(rows, in: directory, observed: observed, unchanged: unchanged)
+    latest = pending
+    return pending
+  }
+  @discardableResult mutating func write(_ rows: [SavedChat]) throws -> URL? {
+    let pending = try plan(rows)
+    try pending?.stage()
+    return try commit(pending)
+  }
+  mutating func commit(_ pending: Pending?) throws -> URL? {
+    guard let pending else { return nil }
+    guard pending === latest else { throw CancellationError() }
+    latest = nil
+    let fs = FileManager.default
+    let directory = url.deletingLastPathComponent()
+
+    // Serialize only the final check and replacement across app instances.
+    // A busy peer must never block the main thread waiting for a lock.
+    let lockFile = directory.appendingPathComponent(".\(url.lastPathComponent).lock")
+    let lock = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard lock >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { close(lock) }
+    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+      if errno == EWOULDBLOCK { throw Busy() }
+      throw CocoaError(.fileWriteUnknown)
+    }
+    let current = try currentVersion()
+    if pending.unchanged && current != pending.observed { throw Busy() }
+    var recovery: URL?
+    if let current, needsBackup || current != version {
+      let copy = pending.staging.appendingPathComponent("previous")
+      try fs.copyItem(at: url, to: copy)
+      try fs.setAttributes([.posixPermissions: 0o600], ofItemAtPath: copy.path)
+      let backup = url.deletingPathExtension().appendingPathExtension("recovery-\(UUID().uuidString).plist")
+      try fs.moveItem(at: copy, to: backup)
+      recovery = backup
+    }
+    guard try currentVersion() == current, rename(pending.next.path, url.path) == 0 else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+    previous = pending.rows
+    version = try? currentVersion()
+    verifiedPeer = nil
+    needsBackup = false
+    return recovery
   }
 }
 
@@ -141,37 +303,60 @@ extension Model {
       with: c.$photos.map { _ in () }, c.$sessionID.map { _ in () }, c.$title.map { _ in () }
     ).sink { [weak self] _ in self?.scheduleSave() }
   }
-  func scheduleSave() {
+  func scheduleSave() { scheduleSave(retries: 1) }
+  private func scheduleSave(retries: Int) {
     pendingSave?.cancel()
     pendingSave = Task { [weak self] in
-      try? await Task.sleep(for: .milliseconds(450))
-      if !Task.isCancelled { self?.save() }
+      do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+      guard !Task.isCancelled, let self else { return }
+      let ready: Result<WorkspaceFile.Pending?, Error>
+      do {
+        let rows = self.snapshot()
+        let pending = try self.workspaceFile.plan(rows)
+        try await pending?.stageInBackground()
+        ready = .success(pending)
+      } catch { ready = .failure(error) }
+      // New edits and manual saves cancel older snapshots before publication.
+      guard !Task.isCancelled else { return }
+      self.pendingSave = nil
+      _ = self.persist(retries: retries) { try self.workspaceFile.commit(ready.get()) }
     }
   }
   @discardableResult func save() -> Bool {
     pendingSave?.cancel()
     pendingSave = nil
+    // Closing the window or quitting requires immediate confirmation.
+    let rows = snapshot()
+    return persist(retries: 0) { try workspaceFile.write(rows) }
+  }
+  private func snapshot() -> [SavedChat] {
     readingStore.flush()
+    return tabs.filter {
+      !$0.codex || $0 === chat || $0.running || !$0.draft.isEmpty || !$0.photos.isEmpty ||
+        $0.sessionID.isEmpty || alerts[$0.id] != nil
+    }.map { c in
+      let draft = c.workspaceDraft
+      return SavedChat(
+        engine: c.engine.rawValue, id: c.sessionID, title: c.title, path: c.cwd,
+        draft: draft.text, images: draft.photos.map(\.data), active: c === chat)
+    }
+  }
+  private func persist(retries: Int, _ publish: () throws -> URL?) -> Bool {
     do {
-      let rows = tabs.filter {
-        !$0.codex || $0 === chat || $0.running || !$0.draft.isEmpty || !$0.photos.isEmpty ||
-          $0.sessionID.isEmpty || alerts[$0.id] != nil
-      }.map { c in
-        let draft = c.workspaceDraft
-        return SavedChat(
-          engine: c.engine.rawValue, id: c.sessionID, title: c.title, path: c.cwd,
-          draft: draft.text, images: draft.photos.map(\.data), active: c === chat)
-      }
-      try workspaceFile.write(rows)
-      saveError = false
+      if let recovery = try publish() { workspaceRecovery = recovery }
+      if saveError { saveError = false }
       return true
+    } catch is WorkspaceFile.Busy where retries > 0 {
+      // Rebuild from the current tabs after contention, never replay old bytes.
+      scheduleSave(retries: retries - 1)
+      return false
     } catch {
-      saveError = true
+      if !saveError { saveError = true }
       return false
     }
   }
   func restore() {
-    let rows = workspaceFile.read()
+    let rows = workspaceFile.read { Engine(rawValue: $0) != nil }
     var active: Chat?
     for row in rows {
       guard let e = Engine(rawValue: row.engine) else { continue }

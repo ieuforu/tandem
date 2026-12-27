@@ -93,7 +93,7 @@ import SwiftUI
     #endif
     if model.workspaceFile.needsBackup {
       let warning = NSAlert()
-      warning.messageText = "未能载入上次的工作区"
+      warning.messageText = "未能完整载入上次的工作区"
       warning.informativeText = "原文件仍在。保存新会话前，Tandem 会先在同一目录保留一份 workspace.recovery 备份。"
       warning.addButton(withTitle: "继续")
       warning.addButton(withTitle: "在访达中显示")

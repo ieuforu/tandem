@@ -34,6 +34,7 @@ import SwiftUI
   @Published var tabs = [Chat]()
   @Published var alerts = [UUID: String]()
   @Published var saveError = false
+  @Published var workspaceRecovery: URL?
   let meter = Meter()
   var storage = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
     "Library/Application Support/Tandem/workspace.plist")

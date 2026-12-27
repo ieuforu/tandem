@@ -325,6 +325,33 @@ private struct SessionSearchField: NSViewRepresentable {
   }
 }
 
+private struct WorkspaceStatus: View {
+  @ObservedObject var model: Model
+  var body: some View {
+    HStack(spacing: 12) {
+      if model.saveError {
+        Button { _ = model.save() } label: {
+          Label("草稿保存失败，重试", systemImage: "arrow.clockwise")
+        }.foregroundStyle(.red).padding(.bottom, 6)
+      }
+      #if !LEGACY_WORKSPACE_RECOVERY
+        if let backup = model.workspaceRecovery {
+          HStack(spacing: 4) {
+            Button {
+              NSWorkspace.shared.activateFileViewerSelecting([backup])
+            } label: {
+              Label("已保留工作区备份", systemImage: "folder")
+            }.help("在访达中显示备份").accessibilityLabel("在访达中显示工作区备份")
+            Button { model.workspaceRecovery = nil } label: {
+              Image(systemName: "xmark").frame(width: 22, height: 22).contentShape(Rectangle())
+            }.help("关闭提示").accessibilityLabel("关闭工作区备份提示")
+          }.padding(.bottom, 6)
+        }
+      #endif
+    }.buttonStyle(.plain).font(.caption)
+  }
+}
+
 private struct Recents: View {
   let model: Model
   let sessions: Sessions
@@ -669,7 +696,6 @@ private struct Recents: View {
         }
         .buttonStyle(.plain).font(.caption).foregroundStyle(.orange)
       }
-      if model.saveError { Text("草稿保存失败").foregroundStyle(.red) }
       HStack(spacing: 4) {
         if compact {
           WeekButton(meter: model.meter).labelStyle(.iconOnly)
@@ -985,7 +1011,7 @@ struct Desk: View {
           .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hidden)
           .zIndex(1)
         }
-        Group {
+        VStack(spacing: 0) {
           if let chat = model.chat {
             ConversationShelf(model: model, selected: chat, collapsed: hidden)
               .disabled(chat.codex && store.archivingID == chat.sessionID)
@@ -998,6 +1024,7 @@ struct Desk: View {
           } else {
             welcome(hidden: hidden)
           }
+          WorkspaceStatus(model: model)
         }
         .overlay(alignment: .top) {
           if let note = store.notices.first {
