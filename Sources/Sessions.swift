@@ -1117,6 +1117,9 @@ struct RecentCache: Codable, Equatable {
             if self.revision != localVersion { self.validated = [] }
             self.stale.removeAll()
             self.query = ""
+            #if !LEGACY_SUSPENSION
+              self.model?.meter.invalidateAccount()
+            #endif
             self.accountDidChange.send()
           }
           if !account.isEmpty { self.restore(folder.appendingPathComponent(account + ".plist")) }

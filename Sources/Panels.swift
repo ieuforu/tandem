@@ -226,8 +226,16 @@ struct UsageStrip: View {
   @ObservedObject var chat: Chat
   @ObservedObject var meter: Meter
   @State private var show = false
-  private var windows: [WindowLimit] {
-    [300, 10080].compactMap { minutes in meter.limits.first { $0.minutes == minutes } }
+  static func durationLabel(_ minutes: Int) -> String {
+    if minutes.isMultiple(of: 1440) { return "\(minutes / 1440)d" }
+    if minutes.isMultiple(of: 60) { return "\(minutes / 60)h" }
+    return "\(minutes)m"
+  }
+  static func contextPercent(used: Int, capacity: Int) -> Int? {
+    guard used >= 0, capacity > 0 else { return nil }
+    // A malformed log or a smaller model window can report usage above
+    // capacity. Bound the conversion and keep the raw counts in the tooltip.
+    return used >= capacity ? 100 : Int(100 * Double(used) / Double(capacity))
   }
   private func segments(_ fraction: Double, warning: Bool) -> some View {
     Canvas { context, size in
@@ -246,20 +254,20 @@ struct UsageStrip: View {
     }.frame(width: 38, height: 7).accessibilityHidden(true)
   }
   private var quotaHelp: String {
-    windows.isEmpty ? "查看额度与本机用量" : windows.map { limit in
+    meter.limits.isEmpty ? "查看额度与本机用量" : meter.limits.map { limit in
       let reset = limit.reset.map { " · " + $0.formatted(date: .abbreviated, time: .shortened) + " 重置" } ?? ""
       return "\(limit.label)已用 \(limit.used)%，剩余 \(100 - limit.used)%" + reset
     }.joined(separator: "\n")
   }
   @ViewBuilder private func limits(compact: Bool) -> some View {
     HStack(spacing: 6) {
-      if windows.isEmpty {
+      if meter.limits.isEmpty {
         Label("周用量", systemImage: "chart.bar")
       } else {
-        ForEach(windows) { limit in
+        ForEach(meter.limits) { limit in
           let remaining = max(0, min(100, 100 - limit.used))
           HStack(spacing: 6) {
-            Text(limit.minutes == 300 ? "5h 剩余" : "7d 剩余")
+            Text("\(Self.durationLabel(limit.minutes)) 剩余")
             if !compact { segments(Double(remaining) / 100, warning: remaining < 10) }
             Text("\(remaining)%").fontWeight(.medium)
               .foregroundStyle(remaining < 10 ? Color.orange : Color.secondary)
@@ -271,12 +279,13 @@ struct UsageStrip: View {
   }
   var body: some View {
     HStack(spacing: 6) {
-      if let n = chat.contextUsed, let capacity = chat.contextMax, capacity > 0 {
+      if let n = chat.contextUsed, let capacity = chat.contextMax,
+        let percent = Self.contextPercent(used: n, capacity: capacity) {
         let fraction = Double(n) / Double(capacity)
         HStack(spacing: 6) {
           Text("上下文")
           segments(fraction, warning: fraction > 0.8)
-          Text("\(Int(fraction * 100))%").fontWeight(.medium)
+          Text("\(percent)%").fontWeight(.medium)
             .foregroundStyle(fraction > 0.8 ? Color.orange : Color.secondary)
         }.fixedSize().help("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens")
       } else {

@@ -1,6 +1,125 @@
 import SwiftUI
 
 @main struct UsageTest {
+  private static func checkLargeRows(in root: URL) async throws {
+    let fm = FileManager.default
+    let dir = root.appendingPathComponent("sessions")
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("test.jsonl")
+    let today = Calendar.current.startOfDay(for: Date())
+    let time = ISO8601DateFormatter()
+    func row(_ n: Int, at date: Date? = nil) throws -> Data {
+      let stamp = time.string(from: date ?? today)
+      let totals = ["input_tokens": n * 10, "output_tokens": n, "cached_input_tokens": n * 6,
+        "total_tokens": n * 11, "reasoning_output_tokens": 0]
+      let info: JSON = ["total_token_usage": totals, "last_token_usage": totals]
+      let payload: JSON = ["type": "token_count", "info": info]
+      return try JSONSerialization.data(withJSONObject: ["timestamp": stamp, "payload": payload] as JSON,
+        options: .sortedKeys) + Data([10])
+    }
+    let original = try row(2), replacement = try row(3)
+    precondition(original.count == replacement.count &&
+      original.prefix(200).range(of: Data("\"token_count\"".utf8)) == nil)
+    let index = WeekIndex()
+    try original.write(to: url)
+    try fm.setAttributes([.modificationDate: today], ofItemAtPath: url.path)
+    var week = await index.read(root: root)
+    precondition(week.total == 22)
+    // Simulate a restore that preserves both mtime and byte count.
+    let restored = dir.appendingPathComponent("replacement")
+    try replacement.write(to: restored)
+    try fm.setAttributes([.modificationDate: today], ofItemAtPath: restored.path)
+    try fm.removeItem(at: url)
+    try fm.moveItem(at: restored, to: url)
+    week = await index.read(root: root)
+    precondition(week.total == 33 && week.cached == 18)
+
+    let writer = try FileHandle(forWritingTo: url)
+    defer { try? writer.close() }
+    try writer.seekToEnd()
+    try writer.write(contentsOf: Data("{\"payload\":{\"type\":\"image\",\"data\":\"".utf8))
+    try writer.write(contentsOf: Data(repeating: 65, count: 2 << 20))
+    _ = await index.read(root: root)
+    let before = await index.bytesRead
+    for _ in 0..<4 {
+      try writer.write(contentsOf: Data([65]))
+      week = await index.read(root: root)
+      precondition(week.total == 33)
+    }
+    let after = await index.bytesRead
+    precondition(after - before == 4)
+    let badUsage: JSON = ["input_tokens": Int.max, "output_tokens": 1]
+    let bad: JSON = ["timestamp": time.string(from: today), "payload": [
+      "type": "token_count", "info": ["total_token_usage": badUsage],
+    ] as JSON]
+    try writer.write(contentsOf: Data("\"}}\n\u{0}\n".utf8) + JSONSerialization.data(withJSONObject: bad)
+      + Data([10]) + row(4))
+    week = await index.read(root: root)
+    precondition(week.total == 44 && week.cached == 24 && week.days[today] == 44)
+    print("PASS reordered token fields, same-size restore and bounded reads across an unfinished image")
+
+    let cal = Calendar.current
+    let next = cal.startOfDay(for: cal.date(byAdding: .day, value: 7, to: today)!)
+    let oldBytes = await index.bytesRead
+    let later = try row(5, at: next)
+    try writer.write(contentsOf: later)
+    try fm.setAttributes([.modificationDate: next], ofItemAtPath: url.path)
+    week = await index.read(root: root, now: next)
+    let newBytes = await index.bytesRead
+    precondition(newBytes - oldBytes == later.count && week.days.count == 7)
+    precondition(week.total == 11 && week.days[next] == 11 && week.cached == 6)
+    week = await index.read(root: root, now: today)
+    precondition(week.total == 44 && week.days.count == 7 && week.days[today] == 44)
+    print("PASS seven-day rollover keeps counters, reads only new records and handles clock reversal")
+
+    // September 8 began at 01:00 in Santiago. Extending that hour to
+    // subsequent dates used to add six extra empty columns to this chart.
+    var zone = Calendar(identifier: .gregorian)
+    zone.timeZone = TimeZone(identifier: "America/Santiago")!
+    let anchor = time.date(from: "2024-09-14T15:00:00Z")!
+    let probe = root.appendingPathComponent("dst")
+    let sessions = probe.appendingPathComponent("sessions")
+    try fm.createDirectory(at: sessions, withIntermediateDirectories: true)
+    let shifted = sessions.appendingPathComponent("week.jsonl")
+    var records = Data()
+    for n in 1...7 {
+      records.append(try row(n, at: zone.date(byAdding: .day, value: n - 7, to: anchor)!))
+    }
+    try records.write(to: shifted)
+    try fm.setAttributes([.modificationDate: anchor], ofItemAtPath: shifted.path)
+    week = await WeekIndex().read(root: probe, now: anchor, calendar: zone)
+    precondition(week.days.count == 7 && week.days.values.allSatisfy { $0 == 11 })
+    print("PASS seven local days across a skipped midnight")
+  }
+
+  private static func checkHistoricUsage(in root: URL) throws {
+    // usage.sh sets CODEX_HOME to this temporary directory.
+    let fm = FileManager.default
+    let name = UUID().uuidString + ".jsonl"
+    let log = root.appendingPathComponent("sessions").appendingPathComponent(name)
+    let archived = root.appendingPathComponent("archived_sessions").appendingPathComponent(name)
+    let outside = root.appendingPathComponent(name)
+    defer { for url in [log, archived, outside] { try? fm.removeItem(at: url) } }
+    let totals = ["input_tokens": 580, "output_tokens": 97, "cached_input_tokens": 200, "total_tokens": 677]
+    let info: JSON = ["total_token_usage": totals, "last_token_usage": ["total_tokens": 31],
+      "model_context_window": 250000]
+    let payload: JSON = ["type": "token_count", "info": info]
+    var bytes = try JSONSerialization.data(withJSONObject: ["payload": payload], options: .sortedKeys)
+    precondition(bytes.prefix(200).range(of: Data("\"token_count\"".utf8)) == nil)
+    // The real token row straddles the reverse reader's first block.
+    bytes.append(Data("\n{\"payload\":{\"type\":\"token_count\",\"info\":{}}}\n".utf8))
+    bytes.append(Data("{\"payload\":{\"type\":\"other\",\"name\":\"token_count\",\"info\":{\"model_context_window\":1}}}\n".utf8))
+    bytes.append(Data(repeating: 65, count: 262144 - bytes.count + 50))
+    try bytes.write(to: log)
+    let latest = HistoricUsage.latest(log.path)
+    precondition(latest?.used == 31 && latest?.limit == 250000 && latest?.total == 677)
+    try fm.moveItem(at: log, to: archived)
+    precondition(HistoricUsage.latest(archived.path)?.total == 677)
+    try bytes.write(to: outside)
+    try fm.createSymbolicLink(at: log, withDestinationURL: outside)
+    precondition(HistoricUsage.latest(outside.path) == nil && HistoricUsage.latest(log.path) == nil)
+    print("PASS custom Codex home, archived usage, reverse block boundary and rejected symlink escape")
+  }
   @MainActor static func main() async throws {
     _ = NSApplication.shared
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -50,8 +169,11 @@ import SwiftUI
       root: root, now: Calendar.current.date(byAdding: .day, value: 7, to: today)!)
     precondition(week.total == 0)
     print("PASS incremental read, partial writes, duplicate archives and rollover")
+    try await checkLargeRows(in: root.appendingPathComponent("edge"))
+    try checkHistoricUsage(in: root)
     @MainActor final class Fixture {
       var calls = 0, fail = false
+      var malformed = false
       var hold = false
       var resume: CheckedContinuation<Void, Never>?
       let reset = Int(Date().timeIntervalSince1970) + 60 * 60 * 48
@@ -60,6 +182,7 @@ import SwiftUI
         if hold { await withCheckedContinuation { resume = $0 } }
         try await Task.sleep(for: .milliseconds(100))
         if fail { throw Issue("offline") }
+        if malformed { return ["rateLimits": ["primary": ["usedPercent": 125, "windowDurationMins": 300]]] }
         return [
           "rateLimits": [
             "primary": ["windowDurationMins": 300, "usedPercent": 13 + calls, "resetsAt": reset],
@@ -71,10 +194,6 @@ import SwiftUI
     }
     let f = Fixture()
     let m = Meter(root: root, snapshot: { try await f.reply() })
-    m.start()
-    m.start()
-    try await Task.sleep(for: .milliseconds(550))
-    precondition(f.calls == 1 && m.limits.count == 2 && m.week?.total == 22)
     let c = Chat(.codex, nil, root.path)
     c.meter = m
     func push(_ n: Int) {
@@ -82,6 +201,22 @@ import SwiftUI
         "account/rateLimits/updated", ["rateLimits": ["secondary": ["usedPercent": n]] as JSON], nil
       )
     }
+    f.hold = true
+    m.start()
+    m.start()
+    for _ in 0..<100 where f.resume == nil { try await Task.sleep(for: .milliseconds(10)) }
+    guard let first = f.resume else { throw Issue("missing initial snapshot") }
+    f.resume = nil
+    f.hold = false
+    push(62)
+    push(63)
+    push(120)
+    precondition(m.limits.isEmpty)
+    first.resume()
+    for _ in 0..<100 where m.loading || m.week == nil { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(f.calls == 1 && m.limits.map(\.used) == [14, 63] && m.week?.total == 22)
+    precondition(m.limits.last?.reset == Date(timeIntervalSince1970: Double(f.reset)))
+    print("PASS first snapshot supplies the duration and reset for a newer sparse push")
     push(8)
     precondition(
       m.limits.last?.used == 8
@@ -144,14 +279,25 @@ import SwiftUI
     m.reconcile(now: Date().addingTimeInterval(300))
     try await Task.sleep(for: .milliseconds(180))
     precondition(f.calls == reads)
+    f.hold = true
     m.reconcile(now: Date().addingTimeInterval(910))
-    try await Task.sleep(for: .milliseconds(250))
-    precondition(f.calls == reads + 1)
-    c.event("account/updated", ["authMode": "chatgpt"], nil)
-    precondition(m.limits.isEmpty && m.updated == nil)
-    try await Task.sleep(for: .milliseconds(250))
-    precondition(f.calls == reads + 2 && m.limits.count == 2)
-    print("PASS fallback and account change")
+    for _ in 0..<100 where f.resume == nil { try await Task.sleep(for: .milliseconds(10)) }
+    guard let retry = f.resume else { throw Issue("missing scheduled snapshot") }
+    f.resume = nil
+    f.hold = false
+    let sibling = Chat(.codex, nil, root.path)
+    sibling.meter = m
+    let login = m.account
+    sibling.event("account/updated", ["authMode": "chatgpt"], nil)
+    c.event("account/rateLimits/updated",
+      ["rateLimits": ["primary": ["windowDurationMins": 300, "usedPercent": 92]]], nil)
+    precondition(m.account == login && m.limits.isEmpty && m.updated == nil)
+    retry.resume()
+    for _ in 0..<150 where m.limits.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(f.calls == reads + 2 && m.limits.first?.used == 13 + f.calls)
+    push(16)
+    precondition(m.limits.last?.used == 16)
+    print("PASS another CLI invalidates the snapshot without disabling this tab's quota updates")
 
     let beforePause = f.calls
     m.receive("turn/completed", [:])  // Debounce already in flight.
@@ -186,6 +332,14 @@ import SwiftUI
     f.hold = false
     m.setSuspended(true)
     m.invalidateAccount()
+    let account = m.account
+    let oldQuota: JSON = ["rateLimits": ["primary": ["windowDurationMins": 300, "usedPercent": 93]]]
+    c.event("account/rateLimits/updated", oldQuota, nil)
+    c.event("account/updated", ["authMode": "chatgpt"], nil)
+    precondition(m.account == account && m.limits.isEmpty && m.updated == nil)
+    let beforeOldLog = m.logRevision
+    c.event("turn/completed", [:], nil)
+    precondition(m.logRevision == beforeOldLog + 1)
     resume.resume()
     await stale.value
     precondition(f.calls == beforeLogin + 1 && m.limits.isEmpty && m.updated == nil)
@@ -194,6 +348,40 @@ import SwiftUI
     m.reconcile()
     for _ in 0..<100 where m.limits.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
     precondition(f.calls == beforeLogin + 2 && m.limits.first?.used == 13 + f.calls)
-    print("PASS late snapshot from the old login ignored and repeated wake events coalesced")
+    c.event("account/rateLimits/updated", oldQuota, nil)
+    precondition(m.limits.first?.used == 13 + f.calls)
+    print("PASS late snapshot and old quota pushes ignored, local activity retained and wake events coalesced")
+
+    let fresh = Chat(.codex, nil, root.path)
+    fresh.meter = m
+    f.hold = true
+    let delayed = Task { await m.refresh() }
+    for _ in 0..<100 where f.resume == nil { try await Task.sleep(for: .milliseconds(10)) }
+    guard let release = f.resume else { throw Issue("missing delayed quota snapshot") }
+    f.resume = nil
+    f.hold = false
+    fresh.event("account/rateLimits/updated",
+      ["rateLimits": ["primary": ["windowDurationMins": 600, "usedPercent": 71]]], nil)
+    release.resume()
+    await delayed.value
+    precondition(m.limits.map(\.minutes) == [600, 10080] && m.limits.first?.reset == nil)
+    precondition(m.limits.map { UsageStrip.durationLabel($0.minutes) } == ["10h", "7d"])
+    precondition(UsageStrip.durationLabel(45) == "45m" && UsageStrip.durationLabel(300) == "5h")
+    precondition(UsageStrip.contextPercent(used: Int.max, capacity: 1) == 100)
+    precondition(UsageStrip.contextPercent(used: 29, capacity: 100) == 29)
+    precondition(UsageStrip.contextPercent(used: -1, capacity: 100) == nil)
+    precondition(UsageStrip.contextPercent(used: 1, capacity: 0) == nil)
+    print("PASS quota labels reflect the actual windows and invalid context cannot overflow")
+    fresh.event("account/rateLimits/updated", ["rateLimits": ["primary": ["usedPercent": 72]]], nil)
+    precondition(m.limits.map(\.used) == [72, 7])
+    f.malformed = true
+    let good = m.updated
+    await m.refresh()
+    precondition(m.unavailable && m.updated == good && m.limits.map(\.used) == [72, 7])
+    fresh.event("account/rateLimits/updated",
+      ["rateLimits": ["primary": ["windowDurationMins": 10080, "usedPercent": 12]]], nil)
+    precondition(m.limits.count == 1 && m.limits.first?.used == 12 &&
+      m.limits.first?.reset == Date(timeIntervalSince1970: Double(f.reset)))
+    print("PASS changed quota durations, delayed snapshot, sparse push, duplicate slots and malformed reply")
   }
 }

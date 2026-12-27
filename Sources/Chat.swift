@@ -252,7 +252,10 @@ struct HistoryPage: Sendable {
   weak var workspace: Model?
   weak var readingStore: ReadingStore?
   let id = UUID()
-  weak var meter: Meter?
+  weak var meter: Meter? {
+    didSet { if oldValue !== meter { quotaAccount = meter?.account } }
+  }
+  private var quotaAccount: Int?
   private(set) var rpc = RPC()
   let engine: Engine
   let cwd: String
@@ -1042,6 +1045,8 @@ struct HistoryPage: Sendable {
       releaseUnavailable(source)
     }
     do {
+      // A restored draft or an evicted tab can reconnect after login changed.
+      quotaAccount = meter?.account
       try await source.connect(engine, cwd: cwd)
       guard !ended, source === rpc else { return }
       if codex {
@@ -1698,6 +1703,13 @@ struct HistoryPage: Sendable {
       case "config_option_update": config(u)
       default: break
       }
+      return
+    }
+    if method == "account/rateLimits/updated" || method == "account/updated" {
+      // Other processes can outlive an external login. Keep their local
+      // usage events, but don't repopulate or clear the new login's quota.
+      guard let meter, quotaAccount == meter.account else { return }
+      meter.receive(method, p)
       return
     }
     meter?.receive(method, p)

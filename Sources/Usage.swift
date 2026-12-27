@@ -11,6 +11,7 @@ actor WeekIndex {
   struct Log: Sendable {
     var inode: UInt64 = 0
     var offset: Int64 = 0
+    var skippingLongLine = false
     var size: Int64 = 0
     var modified: Date?
     var previous = (0, 0, 0)
@@ -25,6 +26,9 @@ actor WeekIndex {
   }()
   private let standard = ISO8601DateFormatter()
   private var since: Date?
+  // A token_count row is typically under 2 KiB. Attachments and command
+  // output can occupy tens of MiB on a single, still-growing JSONL line.
+  private static let recordLimit = 1 << 20
   private func scan(_ url: URL, modified: Date?, size: Int64, start: Date) -> Log? {
     guard let file = fopen(url.path, "r") else { return nil }
     defer { fclose(file) }
@@ -37,17 +41,27 @@ actor WeekIndex {
       log = Log(inode: statInfo.st_ino)
     }
     guard fseeko(file, log.offset, SEEK_SET) == 0 else { return nil }
-    var buf: UnsafeMutablePointer<CChar>?
-    var cap = 0
-    defer { free(buf) }
+    let capacity = min(Self.recordLimit, Int(size - log.offset))
+    let ptr = UnsafeMutablePointer<CChar>.allocate(capacity: capacity + 1)
+    defer { ptr.deallocate() }
     while log.offset < size {
-      let count = getline(&buf, &cap, file)
-      guard count > 0, let ptr = buf else { break }
+      // Stop at the observed EOF even if the CLI appends during this scan.
+      let limit = min(Self.recordLimit, Int(size - log.offset))
+      guard fgets(ptr, Int32(limit + 1), file) != nil else { return nil }
+      // Use the byte position instead of strlen, even for a malformed
+      // line with a NUL byte. Never resume in the middle of such a row.
+      let end = Int64(ftello(file))
+      guard end > log.offset, end - log.offset <= limit else { return nil }
+      let count = Int(end - log.offset)
       bytesRead += count
-      // Leave any partial record for the next append.
-      guard ptr[count - 1] == 10 && log.offset + Int64(count) <= size else { break }
-      log.offset += Int64(count)
-      guard strnstr(ptr, "\"token_count\"", min(count, 200)) != nil else { continue }
+      let complete = ptr[count - 1] == 10
+      // Keep the start offset of a normal partial row. For an oversized
+      // row, only remember to skip through its newline on the next append.
+      if !complete && !log.skippingLongLine && count < Self.recordLimit { break }
+      let skipping = log.skippingLongLine
+      log.skippingLongLine = !complete
+      log.offset = end
+      guard complete && !skipping, strnstr(ptr, "\"token_count\"", count) != nil else { continue }
       let bytes = Data(bytesNoCopy: ptr, count: count, deallocator: .none)
       guard let j = try? JSONSerialization.jsonObject(with: bytes) as? JSON,
         j.obj("payload").str("type") == "token_count"
@@ -55,7 +69,8 @@ actor WeekIndex {
       let info = j.obj("payload").obj("info")
       let ts = j.str("timestamp")
       let t = info.obj("total_token_usage")
-      guard let a = t["input_tokens"] as? Int, let b = t["output_tokens"] as? Int, a >= 0, b >= 0
+      guard let a = t["input_tokens"] as? Int, let b = t["output_tokens"] as? Int,
+        a >= 0, b >= 0, a <= Int.max - b
       else { continue }
       let c = max(0, t["cached_input_tokens"] as? Int ?? 0)
       let old = log.previous
@@ -77,13 +92,25 @@ actor WeekIndex {
     return log
   }
 
-  func read(root: URL, now: Date = Date()) -> Week {
-    let cal = Calendar.current
-    let start = cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: now))!
-    if let since, start < since { logs.removeAll() }
+  func read(root: URL, now: Date = Date(), calendar cal: Calendar = .current) -> Week {
+    // Calculate seven local boundaries once per refresh. Midnight does
+    // not exist on every date in all time zones.
+    let days = (0..<7).map {
+      cal.startOfDay(for: cal.date(byAdding: .day, value: -$0, to: now)!)
+    }
+    let start = days[6]
+    if let since, start != since {
+      if start < since {
+        logs.removeAll()
+      } else {
+        // A conversation can stay active for weeks. Keep its accumulated
+        // counters for the next delta without retaining expired samples.
+        for url in Array(logs.keys) { logs[url]?.samples.removeAll { $0.date < start } }
+      }
+    }
     since = start
     var week = Week()
-    for i in 0..<7 { week.days[cal.date(byAdding: .day, value: i, to: start)!] = 0 }
+    for day in days { week.days[day] = 0 }
     var live = Set<URL>()
     let keys: Set<URLResourceKey> = [
       .contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey,
@@ -104,7 +131,11 @@ actor WeekIndex {
         else { continue }
         live.insert(url)
         let m = attr.contentModificationDate
-        if let known = logs[url], known.modified == m && known.size == Int64(size) { continue }
+        if let known = logs[url], known.modified == m && known.size == Int64(size) {
+          // Atomic restores can preserve both size and modification date.
+          var current = stat()
+          if lstat(url.path, &current) == 0 && current.st_ino == known.inode { continue }
+        }
         if let log = scan(url, modified: m, size: Int64(size), start: start) {
           logs[url] = log
         } else {
@@ -116,10 +147,12 @@ actor WeekIndex {
     var seen = Set<String>()
     for (url, log) in logs {
       for s in log.samples where s.date >= start && s.date <= now && seen.insert(s.key).inserted {
+        guard week.total <= Int.max - s.input - s.output,
+          let day = days.first(where: { $0 <= s.date }) else { continue }
         week.input += s.input
         week.output += s.output
         week.cached += s.cached
-        week.days[cal.startOfDay(for: s.date), default: 0] += s.input + s.output
+        week.days[day, default: 0] += s.input + s.output
         week.sessions.insert(url.lastPathComponent)
       }
     }
@@ -191,10 +224,17 @@ private final class LogWatch {
   private(set) var logRevision: UInt64 = 0
   private var lastRead: Date?
   private var lastWeekly: Date?
-  private var revision = 0
-  private var changedWindows = Set<Int>()
-  private var durations = [String: Int]()
-  private var account = 0
+  // Either quota slot can change duration. Keep its identity across
+  // sparse pushes and retain newer pushes over an in-flight snapshot.
+  private typealias Slots = [String: WindowLimit]
+  private var slots = Slots()
+  private var changedSlots = Set<String>()
+  private var awaitingDuration = [String: (used: Int, reset: Date?)]()
+  // Initializing another CLI can emit account/updated for the same login.
+  // Only an observed login change should retire existing chat connections.
+  private(set) var account = 0
+  private var snapshotVersion = 0
+  private var confirmingLogin = false
   private var needsRead = false
   private var accountQueued = false
   private var suspended = false
@@ -272,31 +312,49 @@ private final class LogWatch {
   func receive(_ method: String, _ p: JSON) {
     switch method {
     case "account/rateLimits/updated":
+      guard !confirmingLogin else { return }
       let data = p.obj("rateLimits")
       guard data.str("limitId").isEmpty || data.str("limitId") == bucket else { return }
-      let windows = WindowLimit.read(data, durations: durations)
-      guard !windows.isEmpty else { return }
-      for slot in ["primary", "secondary"] {
-        if let n = data.obj(slot)["windowDurationMins"] as? Int { durations[slot] = n }
+      let windows = decode(data, durations: slots.mapValues(\.minutes))
+      if loading {
+        // The first push may arrive before we know which window this slot
+        // represents. Keep only its latest valid counters for this request.
+        for key in ["primary", "secondary"] where slots[key] == nil {
+          let value = data.obj(key)
+          guard value["windowDurationMins"] == nil || value["windowDurationMins"] is NSNull,
+            let used = value["usedPercent"] as? Int, (0...100).contains(used) else { continue }
+          let reset = (value["resetsAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+          awaitingDuration[key] = (used, reset)
+        }
+        changedSlots.formUnion(windows.keys)
       }
-      if loading { changedWindows.formUnion(windows.map(\.minutes)) }
-      revision &+= 1
-      merge(windows)
-      if windows.contains(where: { $0.minutes == 10080 }) { lastWeekly = Date() }
+      guard !windows.isEmpty else { return }
+      merge(windows, into: slots)
+      if windows.values.contains(where: { $0.minutes == 10080 }) { lastWeekly = Date() }
       updated = Date()
       unavailable = false
     case "account/updated":
       guard p.str("reason") != "workspaceRoutingReady" else { return }
-      invalidateAccount()
+      // An unscoped notification alone cannot identify the new owner.
+      // Don't let another CLI restore the old values during this check.
+      if updated != nil { confirmingLogin = true }
+      resetSnapshot()
     case "thread/tokenUsage/updated", "turn/completed": logChanged()
     default: break
     }
   }
   func invalidateAccount() {
     account &+= 1
+    confirmingLogin = false
+    resetSnapshot()
+  }
+  private func resetSnapshot() {
+    snapshotVersion &+= 1
     limits = []
     bucket = "codex"
-    durations.removeAll()
+    slots.removeAll()
+    changedSlots.removeAll()
+    awaitingDuration.removeAll()
     updated = nil
     lastWeekly = nil
     unavailable = false
@@ -312,17 +370,29 @@ private final class LogWatch {
       await self.readAccount()
     }
   }
-  private func merge(_ incoming: [WindowLimit]) {
-    var combined = limits
-    for var value in incoming {
-      if let i = combined.firstIndex(where: { $0.minutes == value.minutes }) {
-        if value.reset == nil { value.reset = combined[i].reset }
-        combined[i] = value
-      } else {
-        combined.append(value)
-      }
+  private func decode(_ data: JSON, durations: [String: Int] = [:]) -> Slots {
+    var result = Slots()
+    for key in ["primary", "secondary"] {
+      guard let slot = data[key] as? JSON,
+        let value = WindowLimit.read([key: slot], durations: durations).first,
+        !result.values.contains(where: { $0.minutes == value.minutes }) else { continue }
+      result[key] = value
     }
-    limits = combined.sorted { $0.minutes < $1.minutes }
+    return result
+  }
+  private func merge(_ incoming: Slots, into base: Slots) {
+    var combined = base
+    for (key, var value) in incoming {
+      // A weekly limit can move between slots. Avoid duplicate row IDs
+      // and never reuse a five-hour reset for a differently sized window.
+      if value.reset == nil {
+        value.reset = base.values.first { $0.minutes == value.minutes }?.reset
+      }
+      combined = combined.filter { $0.value.minutes != value.minutes }
+      combined[key] = value
+    }
+    slots = combined
+    limits = combined.values.sorted { $0.minutes < $1.minutes }
   }
   private func readAccount(explicit: Bool = false) async {
     guard !loading, explicit || !suspended else { return }
@@ -330,39 +400,35 @@ private final class LogWatch {
     needsRead = false
     loading = true
     defer {
+      awaitingDuration.removeAll()
       loading = false
       if needsRead { scheduleAccount() }
     }
     lastRead = Date()
-    changedWindows.removeAll()
-    let stamp = revision
-    let owner = account
+    changedSlots.removeAll()
+    let version = snapshotVersion
     do {
       let reply = try await readSnapshot()
-      guard account == owner else { return }
+      guard snapshotVersion == version else { return }
       let data = reply.obj("rateLimitsByLimitId")["codex"] as? JSON ?? reply.obj("rateLimits")
       guard !data.isEmpty else { throw Issue("额度暂不可用") }
+      var windows = decode(data)
+      if windows.isEmpty && ["primary", "secondary"].contains(where: {
+        data[$0] != nil && !(data[$0] is NSNull)
+      }) { throw Issue("额度窗口数据无效") }
+      confirmingLogin = false
       bucket = data.str("limitId").isEmpty ? "codex" : data.str("limitId")
-      if revision == stamp { durations.removeAll() }
-      for slot in ["primary", "secondary"] {
-        if let n = data.obj(slot)["windowDurationMins"] as? Int, !changedWindows.contains(n) {
-          durations[slot] = n
-        }
+      for (key, push) in awaitingDuration where !changedSlots.contains(key) {
+        guard let window = windows[key] else { continue }
+        windows[key] = WindowLimit(
+          minutes: window.minutes, used: push.used, reset: push.reset ?? window.reset)
       }
-      let windows = WindowLimit.read(data)
-      if revision == stamp {
-        limits = windows
-      } else {
-        // A push arrived while this snapshot was in flight.
-        let newer = limits.filter { changedWindows.contains($0.minutes) }
-        limits = windows
-        merge(newer)
-      }
+      merge(slots.filter { changedSlots.contains($0.key) }, into: windows)
       updated = Date()
       lastWeekly = updated
       unavailable = false
     } catch {
-      if revision == stamp && account == owner { unavailable = true }
+      if changedSlots.isEmpty && snapshotVersion == version { unavailable = true }
     }
   }
   private func logChanged() {

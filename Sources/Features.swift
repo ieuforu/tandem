@@ -407,8 +407,12 @@ extension Model {
 struct HistoricUsage: Sendable {
   let used: Int?, limit: Int?, total: Int?
   static func latest(_ path: String) -> HistoricUsage? {
-    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
-      .resolvingSymlinksInPath().path
+    // The CLI may be using a separate home. Resolve both sides before
+    // accepting its log path so a symlink cannot escape the session roots.
+    let home = ProcessInfo.processInfo.environment["CODEX_HOME"].flatMap {
+      $0.isEmpty ? nil : URL(fileURLWithPath: $0)
+    } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+    let root = home.resolvingSymlinksInPath().path
     let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
     guard url.pathExtension == "jsonl",
       ["sessions", "archived_sessions"].contains(where: {
@@ -420,6 +424,7 @@ struct HistoricUsage: Sendable {
     guard let length = try? f.seekToEnd() else { return nil }
     var end = length
     var tail = Data()
+    let marker = Data("\"token_count\"".utf8)
     while end > 0 {
       let begin = end > 262144 ? end - 262144 : 0
       do {
@@ -429,14 +434,16 @@ struct HistoricUsage: Sendable {
         let lines = data.split(separator: 10, omittingEmptySubsequences: false)
         tail = Data((lines.first ?? Data()).prefix(8192))
         for line in lines.dropFirst(begin == 0 ? 0 : 1).reversed()
-        where line.prefix(200).range(of: Data("\"token_count\"".utf8)) != nil {
+        where line.range(of: marker) != nil {
           guard let row = try? JSONSerialization.jsonObject(with: line) as? JSON,
+            row.obj("payload").str("type") == "token_count",
             let info = row.obj("payload")["info"] as? JSON
           else { continue }
-          return HistoricUsage(
+          let value = HistoricUsage(
             used: info.obj("last_token_usage")["total_tokens"] as? Int,
             limit: info["model_context_window"] as? Int,
             total: info.obj("total_token_usage")["total_tokens"] as? Int)
+          if value.used != nil || value.limit != nil || value.total != nil { return value }
         }
       } catch { return nil }
       end = begin
