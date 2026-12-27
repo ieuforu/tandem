@@ -670,6 +670,16 @@ private struct WorkspaceStatus: View {
   @ObservedObject var model: Model
   var body: some View {
     HStack(spacing: 12) {
+      #if !LEGACY_PROJECT_CHECK
+        if let path = model.slowProjectPath {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在检查目录 \(path)").lineLimit(1).truncationMode(.middle).help(path)
+            Button("取消") { model.cancelProjectCheck() }
+              .foregroundStyle(Color.accentColor).accessibilityLabel("取消打开目录")
+          }.padding(.bottom, 6)
+        }
+      #endif
       if model.saveError {
         Button { _ = model.save() } label: {
           Label("草稿保存失败，重试", systemImage: "arrow.clockwise")
@@ -840,6 +850,7 @@ private struct Recents: View {
     closeSearch()
   }
   func beginSearch() {
+    model.cancelProjectCheck()
     willSearch()
     model.finishComposition()
     focus = 0
@@ -1129,11 +1140,33 @@ private struct Recents: View {
   }
 }
 private extension Model {
+  func cancelProjectCheck() {
+    #if !LEGACY_PROJECT_CHECK
+      projectCheck.cancel()
+    #endif
+  }
   func beginConversation(in path: String, store: RecentStore) {
-    var directory: ObjCBool = false
-    guard path.hasPrefix("/"), !path.utf8.contains(0),
-      FileManager.default.fileExists(atPath: path, isDirectory: &directory),
-      directory.boolValue else {
+    #if LEGACY_PROJECT_CHECK
+      var directory: ObjCBool = false
+      let available = RecentRow.validDirectory(path)
+        && FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
+      finishOpening(path, available: available, store: store)
+    #else
+      let generation = store.searchGeneration, query = store.query
+      let draft = chat?.draft ?? "", photos = chat?.photos.map(\.id)
+      projectCheck.start(path) { [weak self, weak store] available in
+        guard let self, let store, generation == store.searchGeneration,
+          SourceText.identical(query, store.query), SourceText.identical(draft, self.chat?.draft ?? ""),
+          self.chat?.photos.map(\.id) == photos, !self.workspaceSuspended,
+          let window = self.inputWindow, window.isVisible, !window.isMiniaturized,
+          window.attachedSheet == nil, NSApp.modalWindow == nil,
+          NSApp.keyWindow == nil || NSApp.keyWindow === window else { return }
+        self.finishOpening(path, available: available, store: store)
+      }
+    #endif
+  }
+  func finishOpening(_ path: String, available: Bool, store: RecentStore) {
+    guard available else {
       let alert = NSAlert()
       alert.messageText = "无法打开工作目录"
       alert.informativeText = path
@@ -1200,6 +1233,7 @@ private extension Model {
     #endif
     store.accountDidChange.sink { [weak self, weak model, weak store] _ in
       guard let self, let model else { return }
+      model.cancelProjectCheck()
       // The currently displayed tab and its draft belong to the old login.
       // Leave them untouched, but don't seed the new Back stack with it.
       let retained = Set(model.tabs.filter { $0.codex }.map(\.id))
@@ -1277,6 +1311,7 @@ struct Desk: View {
       if direction != 0, (model.workspaceWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
         return
       }
+      model.cancelProjectCheck()
       model.finishComposition()
       store.endSearch()
       let selection = (model.workspaceWindow?.firstResponder as? SelectionView).flatMap {
@@ -1364,6 +1399,7 @@ struct Desk: View {
     model.beginConversation(in: NSHomeDirectory(), store: store)
   }
   func chooseFolder() {
+    model.cancelProjectCheck()
     let panel = NSOpenPanel()
     panel.title = "选择新对话的工作目录"
     panel.prompt = "新建对话"
@@ -1378,6 +1414,7 @@ struct Desk: View {
     }
   }
   func searchConversations() {
+    model.cancelProjectCheck()
     dismissFind()
     visibility = 1
     search += 1
@@ -1610,6 +1647,7 @@ struct Desk: View {
             && !CommandLine.arguments.contains("--check"))
       }
       .onDisappear {
+        model.cancelProjectCheck()
         dismissFind()
         navigation.stop()
         store.stop()
@@ -1651,6 +1689,7 @@ struct Desk: View {
             case .goForward: navigate(true)
           #endif
           case .focusComposer:
+            model.cancelProjectCheck()
             dismissFind()
             store.endSearch()
             model.focusComposer()

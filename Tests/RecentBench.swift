@@ -976,7 +976,8 @@ import SwiftUI
       guard feed(host)?.chat === chats[1], feed(host)?.visibleIDs.isEmpty == false else { exit(8) }
     }
     try await click(70, 106)
-    for _ in 0..<100 where model.chat?.ready != true { try await Task.sleep(for: .milliseconds(40)) }
+    for _ in 0..<100 where model.projectCheck.pending || model.chat?.sessionID.isEmpty != true
+      || model.chat?.ready != true { try await Task.sleep(for: .milliseconds(40)) }
     try snap("new-home")
     guard let blank = model.chat, blank.sessionID.isEmpty, blank.cwd == NSHomeDirectory(),
       blank.ready, blank.error.isEmpty, blank.lines.isEmpty, w.attachedSheet == nil else {

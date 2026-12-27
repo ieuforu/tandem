@@ -176,8 +176,26 @@ import SwiftUI
     }
     spare.ready = true
     model.focus(work)
-    try open(project, expecting: spare)
-    try open(project, expecting: spare)
+    func requestProject() throws {
+      guard delegate.validateMenuItem(project), let action = project.action,
+        NSApp.sendAction(action, to: project.target, from: project), model.projectCheck.pending
+      else { throw Issue("project lookup did not start asynchronously") }
+    }
+    try requestProject()
+    model.focus(image)
+    model.focus(work)
+    guard !model.projectCheck.pending else { throw Issue("selection did not cancel a slow project lookup") }
+    try requestProject()
+    work.draft += "继续输入"
+    for _ in 0..<100 where model.projectCheck.pending { try await Task.sleep(for: .milliseconds(10)) }
+    guard !model.projectCheck.pending, model.chat === work, work.draft == "未完成继续输入"
+    else { throw Issue("project lookup interrupted a new edit") }
+    work.draft = "未完成"
+    for _ in 0..<2 {
+      try requestProject()
+      for _ in 0..<100 where model.projectCheck.pending { try await Task.sleep(for: .milliseconds(10)) }
+      guard !model.projectCheck.pending, model.chat === spare else { throw Issue("wrong project tab") }
+    }
     try open(previous, expecting: image)
     try open(previous, expecting: work)
     try open(nextTab, expecting: image)

@@ -43,6 +43,7 @@ import SwiftUI
   @Published private(set) var workspaceSuspended = false
   func setWorkspaceSuspended(_ suspended: Bool) {
     guard workspaceSuspended != suspended else { return }
+    if suspended { projectCheck.cancel() }
     workspaceSuspended = suspended
     meter.setSuspended(suspended)
   }
@@ -55,7 +56,11 @@ import SwiftUI
   @Published var errors: [Engine: String] = [:]
   @Published var busy: Set<Engine> = []
   @Published var query = ""
-  @Published var chat: Chat?
+  @Published private(set) var slowProjectPath: String?
+  lazy var projectCheck = ProjectFolderCheck { [weak self] in self?.slowProjectPath = $0 }
+  @Published var chat: Chat? {
+    willSet { if newValue !== chat { projectCheck.cancel() } }
+  }
   @Published var tabs = [Chat]()
   @Published var alerts = [UUID: String]()
   @Published var saveError = false
@@ -112,6 +117,12 @@ struct ProjectFolders: Sendable {
   private(set) var paths = [String]()
   private(set) var rejected = 0
 
+  static func available(_ path: String) -> Bool {
+    var directory: ObjCBool = false
+    return path.hasPrefix("/") && !path.utf8.contains(0)
+      && FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
+  }
+
   init(_ urls: [URL]) {
     var seen = Set<Data>()
     for url in urls {
@@ -123,10 +134,50 @@ struct ProjectFolders: Sendable {
       else { rejected += 1; continue }
       let path = url.path
       guard seen.insert(Data(path.utf8)).inserted else { continue }
-      var directory: ObjCBool = false
-      guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &directory),
-        directory.boolValue else { rejected += 1; continue }
+      guard Self.available(path) else { rejected += 1; continue }
       paths.append(path)
+    }
+  }
+}
+
+// A filesystem lookup on a disconnected volume may wait for a long
+// time. Its result belongs to one user action, never a later selection.
+@MainActor final class ProjectFolderCheck {
+  private var request: (id: UUID, path: String, completion: @MainActor (Bool) -> Void)?
+  private let report: @MainActor (String?) -> Void
+  private var showing = false
+  init(report: @escaping @MainActor (String?) -> Void = { _ in }) { self.report = report }
+  var pending: Bool { request != nil }
+  func cancel() {
+    request = nil
+    if showing {
+      showing = false
+      report(nil)
+    }
+  }
+
+  func start(_ path: String, verify: @escaping @Sendable (String) -> Bool = ProjectFolders.available,
+    completion: @escaping @MainActor (Bool) -> Void) {
+    if let current = request, SourceText.identical(current.path, path) {
+      request?.completion = completion
+      return
+    }
+    cancel()
+    let id = UUID()
+    request = (id, path, completion)
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
+      guard let self, self.request?.id == id else { return }
+      self.showing = true
+      self.report(path)
+    }
+    // A blocking stat must not occupy Swift's cooperative thread pool.
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let result = verify(path)
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let current = self.request, current.id == id else { return }
+        self.cancel()
+        current.completion(result)
+      }
     }
   }
 }

@@ -13,6 +13,7 @@ import SwiftUI
   private var folderQueue = [URL]()
   func application(_ application: NSApplication, open urls: [URL]) {
     guard !closing, !installing, !urls.isEmpty else { return }
+    model.projectCheck.cancel()
     folderQueue.append(contentsOf: urls)
     openQueuedFolders()
   }
@@ -94,6 +95,7 @@ import SwiftUI
   }
   @objc private func checkIfDue() { updates.automatic() }
   private func show(_ page: PreferencesPane.Page) {
+    model.projectCheck.cancel()
     let panel = preferences ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 510),
       styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
     if preferences == nil {
@@ -298,7 +300,7 @@ import SwiftUI
   private func readVisibleChat() {
     guard !closing, let window, window.isVisible, !window.isMiniaturized, !NSApp.isHidden else { return }
     model.setWorkspaceSuspended(false)
-    guard model.incomingFolders == nil else { return }
+    guard model.incomingFolders == nil, !model.projectCheck.pending else { return }
     if model.workspaceIsFront, let c = model.chat {
       model.clearAlert(c)
       c.reconcile()

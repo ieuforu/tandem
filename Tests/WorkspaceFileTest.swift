@@ -25,6 +25,55 @@ import Glibc
     print("PASS Finder folder order, repeated URLs, literal percent, missing paths and nonlocal items")
   }
 
+  @MainActor static func checkProjectCheck(in folder: URL) async throws {
+    var waiting: String?
+    let check = ProjectFolderCheck { waiting = $0 }
+    func waitFor(_ done: () -> Bool) async throws {
+      for _ in 0..<400 {
+        if done() { return }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      preconditionFailure("Project lookup stalled")
+    }
+    let path = folder.path
+    precondition(ProjectFolders.available(path))
+    precondition(!ProjectFolders.available(path + "/workspace.plist"))
+    precondition(!ProjectFolders.available(".") && !ProjectFolders.available(path + "\0"))
+    let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    var results: [String] = []
+    let first = path + "/é", second = path + "/e\u{301}"
+    check.start(first, verify: { _ in
+      started.signal()
+      precondition(resume.wait(timeout: .now() + 5) == .success)
+      finished.signal()
+      return false
+    }) { _ in results.append("stale") }
+    try await waitFor { started.wait(timeout: .now()) == .success }
+    try await waitFor { waiting != nil }
+    precondition(check.pending && SourceText.identical(waiting!, first))
+    check.start(first, verify: { _ in preconditionFailure("Duplicate lookup") }) { _ in results.append("old") }
+    check.start(second, verify: { _ in true }) { ok in
+      precondition(ok)
+      results.append("new")
+    }
+    try await waitFor { !check.pending }
+    precondition(results == ["new"] && waiting == nil)
+    resume.signal()
+    try await waitFor { finished.wait(timeout: .now()) == .success }
+    check.start(path) { _ in results.append("cancelled") }
+    check.cancel()
+    precondition(!check.pending)
+    check.start(path) { _ in results.append("replaced") }
+    check.start(path) { ok in
+      precondition(ok)
+      results.append("latest")
+    }
+    try await waitFor { !check.pending }
+    precondition(results == ["new", "latest"])
+    print("PASS stalled project lookup, exact paths, duplicate requests, newer selection and cancellation")
+  }
+
   static func checkSpellings(in folder: URL) throws {
     let url = folder.appendingPathComponent("spellings.plist")
     var file = WorkspaceFile(url)
@@ -372,6 +421,7 @@ import Glibc
     } catch { precondition(invalid.needsBackup) }
     print("PASS draft bytes and images, failed restore, protected original, single private backup and failed save")
     try checkFolders(in: folder.appendingPathComponent("Finder", isDirectory: true))
+    try await checkProjectCheck(in: folder)
     try checkSpellings(in: folder)
     try checkChanges(in: folder)
     try checkRetry(in: folder, rows: rows)

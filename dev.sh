@@ -44,6 +44,7 @@ touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/activ
 touch "$run/supplement"
 touch "$run/workspace-recovery"
 touch "$run/finder-folders" "$run/project-tabs" "$run/image-import-notice"
+touch "$run/project-check"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"
 swiftc -swift-version 6 -DLIVE -parse-as-library "$run/Build.swift"  -I "$run" -L "$run" -lTandemCore "$PWD/Sources/Tandem.swift" "$PWD/Sources/Settings.swift" "$PWD/Sources/DisplaySampling.swift" "$PWD/Sources/Updates.swift" "$PWD/Dev/Live.swift" -o "$app/Contents/MacOS/Tandem"
