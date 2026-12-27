@@ -219,5 +219,6 @@ import Glibc
     try checkRetry(in: folder, rows: rows)
     try checkExternalEdits(in: folder, rows: rows)
     try await checkBackground(in: folder, rows: rows)
+    try await ReadingStoreChecks.run(folder)
   }
 }

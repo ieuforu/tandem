@@ -43,6 +43,7 @@ struct PreferencesPane: View {
   @AppStorage("Tandem.autoUpdate") private var automatic = false
   @AppStorage("Tandem.installOnQuit") private var onQuit = false
   @State private var clearPositions = false
+  @State private var clearPositionsFailed = false
 
   var body: some View {
     HStack(spacing: 0) {
@@ -123,8 +124,12 @@ struct PreferencesPane: View {
       Button("清除已保存的阅读位置…") { clearPositions = true }
         .alert("清除这台 Mac 上保存的阅读位置？", isPresented: $clearPositions) {
           Button("取消", role: .cancel) {}
-          Button("清除", role: .destructive) { model.readingStore.clear() }
+          Button("清除", role: .destructive) { clearPositionsFailed = !model.readingStore.clear() }
         } message: { Text("会话、草稿和图片都会保留。") }
+      if clearPositionsFailed {
+        Text("未能清除阅读位置。请检查工作区目录和写入权限后重试。")
+          .font(.caption).foregroundStyle(.red)
+      }
     }
     Section("搜索") {
       Toggle("搜索历史会话正文", isOn: $fullText)

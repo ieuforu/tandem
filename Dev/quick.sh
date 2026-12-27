@@ -26,7 +26,7 @@ rust_job=$!
 
 # One frontend invocation per test executable, without release optimization.
 flags=(-swift-version 6 -Onone -whole-module-optimization)
-swiftc "${flags[@]}" -D WORKSPACE_TEST Sources/{Features,Streaming}.swift Tests/WorkspaceFileTest.swift -o "$tmp/workspace"
+swiftc "${flags[@]}" -D WORKSPACE_TEST Sources/{Features,Model,Streaming}.swift Tests/{WorkspaceFileTest,ReadingStoreChecks}.swift -o "$tmp/workspace"
 "$tmp/workspace"
 swiftc "${flags[@]}" -D DRAFT_TEST Sources/Composer.swift Tests/DraftTest.swift -o "$tmp/draft"
 "$tmp/draft"

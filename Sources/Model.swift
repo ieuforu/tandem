@@ -1,3 +1,10 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+#if !WORKSPACE_TEST
 import AppKit
 import Combine
 import SwiftUI
@@ -79,6 +86,8 @@ import SwiftUI
   }
 }
 
+#endif
+
 // Bookmarks are independent of the open-tab list. A Codex conversation can
 // leave the workspace and be reopened later from the sidebar. Keep only
 // stable IDs and an offset in points. Never serialize lines or preview text.
@@ -111,10 +120,22 @@ import SwiftUI
     file = workspace.deletingPathExtension().appendingPathExtension("reading.plist")
   }
 
+  // A missing bookmark file is normal. Never follow a link, try to read a
+  // pipe on the UI thread, or overwrite a different kind of filesystem item.
+  private func fileSize() throws -> off_t? {
+    var info = stat()
+    guard lstat(file.path, &info) == 0 else {
+      if errno == ENOENT { return nil }
+      throw CocoaError(.fileReadUnknown)
+    }
+    guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw CocoaError(.fileReadUnknown) }
+    return info.st_size
+  }
+
   private func load() {
     guard !loaded else { return }
     loaded = true
-    guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+    guard let size = try? fileSize(),
       size <= 2_000_000, let bytes = try? Data(contentsOf: file),
       let saved = try? PropertyListDecoder().decode([String: Position].self, from: bytes),
       saved.count <= Self.limit else { return }
@@ -162,6 +183,7 @@ import SwiftUI
   func flush() {
     guard dirty, enabled else { return }
     do {
+      _ = try fileSize()
       try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
         withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       let bytes = try PropertyListEncoder().encode(entries)
@@ -174,13 +196,18 @@ import SwiftUI
     }
   }
 
-  func clear() {
+  @discardableResult func clear() -> Bool {
+    // Never recursively delete a directory. Keep the in-memory positions
+    // and pending edits intact if the file cannot be removed.
+    do {
+      if try fileSize() != nil, unlink(file.path) != 0, errno != ENOENT { return false }
+    } catch { return false }
     writer?.cancel()
     writer = nil
     loaded = true
     entries.removeAll()
     provisional.removeAll()
     dirty = false
-    try? FileManager.default.removeItem(at: file)
+    return true
   }
 }
