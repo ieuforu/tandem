@@ -480,19 +480,25 @@ enum ProjectReader {
     var bytes = 0
     var deadline: ContinuousClock.Instant?
     var event = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+    var buffer = [UInt8](repeating: 0, count: 65536)
     while true {
       try Task.checkCancellation()
       if let deadline, .now >= deadline { throw Issue("改动过多，统计超时，请在 Git 客户端中查看") }
       let ready = poll(&event, 1, 100)
-      if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+      if ready == 0 || (ready < 0 && (errno == EINTR || errno == EAGAIN)) { continue }
       guard ready > 0 else { throw Issue("无法读取 Git 输出") }
-      guard let chunk = try reader.read(upToCount: 65536), !chunk.isEmpty else { break }
-      bytes += chunk.count
+      // poll only promises some bytes. FileHandle can keep reading until
+      // its buffer fills, delaying cancellation if Git stalls after a write.
+      let count = read(reader.fileDescriptor, &buffer, buffer.count)
+      if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+      guard count >= 0 else { throw Issue("无法读取 Git 输出") }
+      guard count > 0 else { break }
+      bytes += count
       if bytes > limit {
         guard statusLimit != nil else { throw Issue("差异过大，请在 Git 客户端中查看") }
         if deadline == nil { deadline = .now + .seconds(2) }
       }
-      try receive(chunk)
+      try receive(Data(bytes: buffer, count: count))
     }
     while process.isRunning {
       try Task.checkCancellation()

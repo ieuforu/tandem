@@ -119,7 +119,10 @@ import Glibc
       preconditionFailure("cancelled directory read completed")
     } catch is CancellationError {}
     try await cancelBlockedGit(root, fifo)
-    print("PASS partial status retains complete paths and total, directory and blocked Git cancellation")
+    let partial = root.appendingPathComponent("partial-fifo")
+    precondition(mkfifo(partial.path, 0o600) == 0)
+    try await cancelBlockedGit(root, partial, afterOutput: true)
+    print("PASS partial status counts, directory cancellation and Git cancellation before and after output")
     try checkRenames(tmp.appendingPathComponent("renames"))
     try checkExactPatches(tmp.appendingPathComponent("replacements"))
     try checkSubmodule(tmp.appendingPathComponent("parent"))
@@ -316,10 +319,12 @@ import Glibc
     print("PASS refreshed directory metadata and order, cancellable search and reopened folders")
   }
 
-  static func cancelBlockedGit(_ root: URL, _ fifo: URL) async throws {
-    // Wait for a real Git process to open the FIFO, then keep its input
-    // open without writing. No output will arrive to wake a blocking read.
-    let work = Task.detached { try ProjectReader.git(root, ["hash-object", "--no-filters", "--", "fifo"]) }
+  static func cancelBlockedGit(_ root: URL, _ fifo: URL, afterOutput: Bool = false) async throws {
+    // Hash enough files to flush stdout but leave a partial read. Once Git
+    // reaches the FIFO, no further output can arrive to finish that read.
+    let files = afterOutput ? Array(repeating: "tracked.txt", count: 256) : []
+    let args = ["hash-object", "--no-filters", "--"] + files + [fifo.lastPathComponent]
+    let work = Task.detached { try ProjectReader.git(root, args) }
     let deadline = ContinuousClock.now + .seconds(5)
     var fd: Int32 = -1
     while fd < 0 && .now < deadline {
@@ -333,6 +338,7 @@ import Glibc
       try writer.close()
     }
     defer { watchdog.cancel(); try? writer.close() }
+    if afterOutput { try await Task.sleep(for: .milliseconds(100)) }
     work.cancel()
     do {
       _ = try await work.value
