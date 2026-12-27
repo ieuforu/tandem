@@ -68,14 +68,17 @@ import Foundation
     for (width, height) in [(8193, 8192), (Int.max, Int.max), (0, 1), (1, 0), (-1, 1)] {
       precondition(!DraftPNG.fits(width: width, height: height))
     }
-    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
     defer { try? FileManager.default.removeItem(at: file) }
-    let data = Data(repeating: 7, count: 1_048_577)
+    let data = Data([137, 80, 78, 71, 13, 10, 26, 10]) + Data(repeating: 7, count: 1_048_577)
     try data.write(to: file)
-    precondition(DraftPNG.read(file) == data)
+    precondition(DraftPNG.read(file) == .png(data))
     let handle = try FileHandle(forWritingTo: file)
     try handle.truncate(atOffset: UInt64(DraftPNG.byteLimit + 1))
     precondition(DraftPNG.read(file) == nil)
+    try handle.seek(toOffset: 0)
+    try handle.write(contentsOf: Data([0xff, 0xd8, 0xff, 0xe0]))
+    precondition(DraftPNG.read(file) == .other)
     try handle.truncate(atOffset: 0)
     try handle.close()
     precondition(DraftPNG.read(file) == nil && DraftPNG.read(file.deletingLastPathComponent()) == nil)

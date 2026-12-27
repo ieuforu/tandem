@@ -993,6 +993,17 @@ struct Conversation: View {
   }
   private var composer: some View {
     VStack(spacing: 8) {
+      #if !LEGACY_IMAGE_IMPORT_NOTICE
+        if !chat.imageImportError.isEmpty {
+          HStack(spacing: 6) {
+            Label(chat.imageImportError, systemImage: "photo.badge.exclamationmark")
+              .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+            Button { chat.imageImportError = "" } label: {
+              Image(systemName: "xmark").frame(width: 22, height: 22).contentShape(Rectangle())
+            }.buttonStyle(.plain).help("关闭图片提示").accessibilityLabel("关闭图片提示")
+          }.font(.callout).foregroundStyle(.orange)
+        }
+      #endif
       #if !LEGACY_SUPPLEMENT
         if !chat.supplementNotice.isEmpty {
           Label(chat.supplementNotice, systemImage: "exclamationmark.triangle")

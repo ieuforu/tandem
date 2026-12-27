@@ -719,6 +719,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var draft = "" {
     didSet {
       if draft.isEmpty && !supplementNotice.isEmpty { supplementNotice = "" }
+      clearImageErrorIfEmpty()
     }
   }
   @Published var ready = false
@@ -749,7 +750,14 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var error = ""
   @Published var choices: [Choice] = []
   @Published var selected = ""
-  @Published var photos: [Attachment] = []
+  @Published var photos: [Attachment] = [] {
+    didSet { clearImageErrorIfEmpty() }
+  }
+  // A failed paste must not replace a send error or hide Reconnect.
+  @Published var imageImportError = ""
+  private func clearImageErrorIfEmpty() {
+    if !imageImportError.isEmpty && draft.isEmpty && photos.isEmpty { imageImportError = "" }
+  }
   @Published var effort = ""
   var choice: Choice? { choices.first { $0.id == selected } }
   var canSend: Bool {

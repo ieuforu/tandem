@@ -40,22 +40,29 @@ enum DraftRecovery {
 // Check the source before asking an image decoder for a full bitmap.
 // A highly compressible screenshot may still need hundreds of MiB.
 enum DraftPNG {
+  enum Input: Equatable { case png(Data), other }
+  static let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
   static let byteLimit = 128 * 1024 * 1024
   static func fits(width: Int, height: Int) -> Bool {
     width > 0 && height > 0 && width <= (64 * 1024 * 1024) / height
   }
-  static func read(_ file: URL) -> Data? {
+  static func read(_ file: URL) -> Input? {
     guard file.isFileURL, !file.path.utf8.contains(0) else { return nil }
     let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { return nil }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { try? handle.close() }
     var info = stat()
+    // Use the file contents even if Finder supplied a different extension.
+    // pread leaves the descriptor at the start for the bounded PNG read.
+    var header = [UInt8](repeating: 0, count: signature.count)
     guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-      info.st_size > 0, info.st_size <= byteLimit,
+      pread(fd, &header, signature.count, 0) == signature.count else { return nil }
+    guard header == signature else { return .other }
+    guard info.st_size <= byteLimit,
       let data = try? handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size
     else { return nil }
-    return data
+    return .png(data)
   }
 }
 
@@ -78,8 +85,18 @@ import UniformTypeIdentifiers
     .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier],
   ]
   private static let clipboardIssue = "无法读取剪贴板中的图片，本次未添加图片。"
-  private static let fileIssuePrefix = "无法读取「"
-  private static let fileIssueSuffix = "」，本次未添加图片。"
+
+  private static func report(_ issue: String, to chat: Chat) {
+    #if LEGACY_IMAGE_IMPORT_NOTICE
+      // Older hosts have only one error field. Leave transport errors alone.
+      let warning = "无法读取图片，本次未添加图片。"
+      if issue.isEmpty {
+        if chat.error == warning { chat.error = "" }
+      } else if chat.error.isEmpty { chat.error = warning }
+    #else
+      if chat.imageImportError != issue { chat.imageImportError = issue }
+    #endif
+  }
 
   init?(from board: NSPasteboard) {
     let change = board.changeCount
@@ -108,9 +125,8 @@ import UniformTypeIdentifiers
 
   // Static screenshots can skip the full-size TIFF round trip. Encode
   // pixels with their color space and resolution, never source metadata.
-  private static func screenshot(_ data: Data?) -> Data? {
-    guard let data, data.count <= DraftPNG.byteLimit,
-      data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+  private static func screenshot(_ data: Data) -> Data? {
+    guard data.count <= DraftPNG.byteLimit, data.starts(with: DraftPNG.signature),
       data.suffix(12).elementsEqual([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]),
       let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
       CGImageSourceGetStatus(source) == .statusComplete,
@@ -148,28 +164,34 @@ import UniformTypeIdentifiers
     case .files(let urls):
       for url in urls {
         guard autoreleasepool(invoking: {
-          if url.pathExtension.lowercased() == "png" { return append(Self.screenshot(DraftPNG.read(url))) }
-          return append(Self.converted(NSImage(contentsOf: url)))
+          switch DraftPNG.read(url) {
+          case .png(let data): return append(Self.screenshot(data))
+          case .other: return append(Self.converted(NSImage(contentsOf: url)))
+          case nil: return false
+          }
         }) else {
-          chat.error = Self.fileIssuePrefix + url.lastPathComponent + Self.fileIssueSuffix
+          Self.report("无法读取「\(url.lastPathComponent)」，本次未添加图片。", to: chat)
           return false
         }
       }
     case .clipboard(let board, let change):
       // Drag entry and drop can straddle a pasteboard ownership change.
       let items = board.changeCount == change ? board.pasteboardItems ?? [] : []
-      let images = items.contains(where: { !$0.types.contains(.png) })
-        ? board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage] : nil
-      for (index, item) in items.enumerated() {
+      // Asking AppKit for the whole batch of NSImages would materialize
+      // PNGs before their dimensions are checked, even on a mixed paste.
+      let types = [.png] + NSImage.readableTypes(for: board)
+      for item in items {
         let added = autoreleasepool {
-          if item.types.contains(.png) { return append(Self.screenshot(item.data(forType: .png))) }
-          guard let images, images.count == items.count else { return false }
-          return append(Self.converted(images[index]))
+          let available = item.types
+          guard let type = types.first(where: available.contains), let data = item.data(forType: type)
+          else { return false }
+          if type == .png || data.starts(with: DraftPNG.signature) { return append(Self.screenshot(data)) }
+          return append(Self.converted(NSImage(data: data)))
         }
         if !added { break }
       }
       guard !pending.isEmpty, pending.count == items.count, board.changeCount == change else {
-        chat.error = Self.clipboardIssue
+        Self.report(Self.clipboardIssue, to: chat)
         return false
       }
     }
@@ -180,10 +202,7 @@ import UniformTypeIdentifiers
     } else {
       chat.photos.append(contentsOf: pending)
     }
-    if chat.error == Self.clipboardIssue
-      || (chat.error.hasPrefix(Self.fileIssuePrefix) && chat.error.hasSuffix(Self.fileIssueSuffix)) {
-      chat.error = ""
-    }
+    Self.report("", to: chat)
     return true
   }
 }
