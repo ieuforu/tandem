@@ -63,6 +63,12 @@ struct HistoryPage {
       case "fixture/bulk": bulk = p.obj("params").str("text").utf8.count == 1 << 20
       case "fixture/expired": late = true
       case "fixture/no-reply": received = true
+      case "fixture/prompt":
+        let params = p.obj("params")
+        let bytes = Data(base64Encoded: params.str("photo"))
+        let intact = bytes == Data(repeating: 255, count: 1 << 20) &&
+          params.str("text") == "图/片\n🙂" && params["responsive"] as? Bool == true
+        try reply(["id": p["id"]!, "result": ["intact": intact]])
       case "fixture/check":
         try reply(["id": p["id"]!, "result": [
           "bulk": bulk, "late": late, "answered": answered, "received": received,
@@ -112,12 +118,35 @@ struct HistoryPage {
         } catch let error as RPCTimeout { precondition(!error.unsent) }
         let last = try await rpc.call("fixture/check", [:], timeout: 4)
         precondition(last["received"] as? Bool == true)
+        try await checkPreparation(rpc)
         rpc.close()
       }
       for _ in 0..<200 where child.isRunning { try await Task.sleep(for: .milliseconds(10)) }
       precondition(!child.isRunning && child.terminationStatus == 0)
     }
     print("PASS subprocess handshake, rejection, queued timeout, independent reply IDs and clean exit")
+  }
+
+  static func checkPreparation(_ rpc: RPC) async throws {
+    // Simulate a stop while the outgoing payload is being prepared.
+    do {
+      _ = try await rpc.call("fixture/expired", timeout: 2, prepare: { [:] },
+        willSend: { throw CancellationError() })
+      preconditionFailure("a cancelled prompt was submitted")
+    } catch is CancellationError {}
+    var sent = 0
+    let reply = try await rpc.call("fixture/prompt", timeout: 4, prepare: {
+      // This times out if the serializer is holding the main queue.
+      let gate = DispatchSemaphore(value: 0)
+      DispatchQueue.main.async { gate.signal() }
+      let responsive = gate.wait(timeout: .now() + 2) == .success
+      return ["text": "图/片\n🙂", "photo": Data(repeating: 255, count: 1 << 20).base64EncodedString(),
+        "responsive": responsive]
+    }, willSend: { sent += 1 })
+    precondition(sent == 1 && reply["intact"] as? Bool == true)
+    let check = try await rpc.call("fixture/check", [:], timeout: 4)
+    precondition(check["late"] as? Bool == false)
+    print("PASS responsive prompt preparation, exact image and text, stop before enqueue")
   }
 
   static func unusedDrafts() {

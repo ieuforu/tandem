@@ -754,13 +754,17 @@ struct HistoryPage: Sendable {
       if origin != "会话" { origin = "会话" }
     }
   }
-  func overrides() -> JSON {
-    var result: JSON = [:]
+  private var selectedOverrides: [String: String] {
+    var result = [String: String]()
     if manualModel { result["model"] = selected }
     if manualEffort { result["effort"] = effort }
     return result
   }
+  func overrides() -> JSON { selectedOverrides }
   func payload(_ question: String, _ pics: [Attachment]) -> [JSON] {
+    Self.payload(question, pics, codex: codex)
+  }
+  nonisolated private static func payload(_ question: String, _ pics: [Attachment], codex: Bool) -> [JSON] {
     var result = pics.map { $0.input(codex: codex) }
     if !question.isEmpty { result.append(["type": "text", "text": question]) }
     return result
@@ -1428,7 +1432,7 @@ struct HistoryPage: Sendable {
       return
     }
     let pics = photos
-    let requestedModel = selected
+    let requestedModel = selected, access = mode, options = selectedOverrides
     let user = Line(kind: .user, text: question, photos: pics)
     syncing?.cancel()
     submission &+= 1
@@ -1450,7 +1454,7 @@ struct HistoryPage: Sendable {
       let previousReceipt = promptReceipt
       do {
         if codex && !attached {
-          var params = mode.threadParameters(cwd)
+          var params = access.threadParameters(cwd)
           let fresh = sessionID.isEmpty
           if !fresh {
             params["threadId"] = sessionID
@@ -1490,22 +1494,32 @@ struct HistoryPage: Sendable {
         }
         guard !ended, running, submission == ticket else { return }
         if !codex { appliedModel = requestedModel }
-        if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
-        // A cancelled or rejected resume cannot settle an earlier turn.
-        uncertainTurn = nil
-        sent = true
-        // A slow resume may already have saved the provisional draft.
-        workspace?.scheduleSave()
-        promptID = user.id
-        promptReceipt = PromptReceipt(local: user.id, index: lines.count, base: revision)
-        includeRowID(user, checked: false)
-        lines.append(user)
-        let input = payload(question, pics)
+        let source = rpc, sid = sessionID
+        let response = try await source.call(codex ? "turn/start" : "session/prompt",
+          timeout: codex ? 45 : 0,
+          prepare: { [codex, cwd] in
+            let input = Self.payload(question, pics, codex: codex)
+            guard codex else { return ["sessionId": sid, "prompt": input] }
+            var p: JSON = ["threadId": sid, "input": input]
+            p.merge(access.turnParameters(cwd)) { _, new in new }
+            p.merge(options) { _, new in new }
+            return p
+          }, willSend: {
+            // While encoding attachments, Stop and workspace autosave
+            // must still see an unsent draft. Don't reuse a changed mode.
+            guard !ended, running, submission == ticket, source === rpc, sid == sessionID
+            else { throw CancellationError() }
+            guard !codex || mode == access else { throw Issue("访问模式已更改，请确认后重新发送。") }
+            if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
+            uncertainTurn = nil
+            sent = true
+            workspace?.scheduleSave()
+            promptID = user.id
+            promptReceipt = PromptReceipt(local: user.id, index: lines.count, base: revision)
+            includeRowID(user, checked: false)
+            lines.append(user)
+          })
         if codex {
-          var p: JSON = ["threadId": sessionID, "input": input]
-          p.merge(mode.turnParameters(cwd)) { _, new in new }
-          p.merge(overrides()) { _, new in new }
-          let response = try await rpc.call("turn/start", p)
           if !ended, running, submission == ticket {
             let start = response.obj("turn")
             let id = start.str("id")
@@ -1520,8 +1534,6 @@ struct HistoryPage: Sendable {
             }
           }
         } else {
-          let response = try await rpc.call(
-            "session/prompt", ["sessionId": sessionID, "prompt": input], timeout: 0)
           guard !ended, running, submission == ticket else { return }
           receive(.finished(.acp(response.str("stopReason"))))
         }

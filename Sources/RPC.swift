@@ -290,14 +290,18 @@ struct RPCTimeout: LocalizedError {
   }
   func send(_ payload: JSON) {
     // A reply to a server request can share its id with a local call.
-    enqueue(payload, request: nil)
+    guard !closed, let data = try? Self.encode(payload) else { return }
+    enqueue(data, request: nil)
   }
-  private func enqueue(_ payload: JSON, request: Int?) {
-    guard !closed, let handle = input else { return }
+  nonisolated private static func encode(_ payload: JSON) throws -> Data {
     var obj = payload
     obj["jsonrpc"] = "2.0"
-    guard var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+    var data = try JSONSerialization.data(withJSONObject: obj, options: .withoutEscapingSlashes)
     data.append(10)
+    return data
+  }
+  private func enqueue(_ data: Data, request: Int?) {
+    guard !closed, let handle = input else { return }
     writes.async { [weak self, data, requests] in
       guard requests.claim(request) else { return }
       do { try handle.write(contentsOf: data) } catch { Task { @MainActor in self?.lost() } }
@@ -307,6 +311,27 @@ struct RPCTimeout: LocalizedError {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
     sequence += 1
     let id = sequence
+    let data = try Self.encode(["id": id, "method": method, "params": params])
+    return try await submit(data, id: id, method: method, timeout: timeout)
+  }
+  // Build the entire outgoing prompt, including base64 and JSON, outside
+  // the UI actor. Only the final bytes cross back. Check the submission
+  // ticket after that suspension, before publishing a prompt or writing.
+  func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
+    willSend: () throws -> Void) async throws -> JSON {
+    guard !closed else { throw Issue("连接已断开，请返回后重试。") }
+    sequence += 1
+    let id = sequence
+    let data = try await Task.detached(priority: .userInitiated) {
+      try Self.encode(["id": id, "method": method, "params": prepare()])
+    }.value
+    try Task.checkCancellation()
+    guard !closed else { throw Issue("连接已断开，请返回后重试。") }
+    try willSend()
+    return try await submit(data, id: id, method: method, timeout: timeout)
+  }
+  private func submit(_ data: Data, id: Int, method: String, timeout: Int) async throws -> JSON {
+    guard !closed else { throw Issue("连接已断开，请返回后重试。") }
     requests.add(id, page: method == "thread/turns/list")
     let reply = try await withCheckedThrowingContinuation {
       (continuation: CheckedContinuation<Reply, Error>) in
@@ -326,7 +351,7 @@ struct RPCTimeout: LocalizedError {
         case .failure(let error): continuation.resume(throwing: error)
         }
       }
-      enqueue(["id": id, "method": method, "params": params], request: id)
+      enqueue(data, request: id)
     }
     return reply.body
   }

@@ -11,6 +11,8 @@ import QuartzCore
   func connect(_ engine: Engine, cwd: String) async throws { throw Issue("离线采样") }
   func close() {}
   func send(_ payload: JSON) {}
+  func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
+    willSend: () throws -> Void) async throws -> JSON { throw Issue("离线采样") }
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
     throw Issue("离线采样")
   }

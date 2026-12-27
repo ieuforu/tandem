@@ -29,6 +29,14 @@ import SwiftUI
   var returnedID = "t"
   var resumeStatus = "idle"
   var interrupts = [String]()
+  var duringPreparation: (() async -> Void)?
+  func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
+    willSend: () throws -> Void) async throws -> JSON {
+    let params = prepare()
+    await duringPreparation?()
+    try willSend()
+    return try await call(method, params, timeout: timeout)
+  }
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
     if let read { return try await read(method, params) }
     precondition(params.str("threadId") == "demo")
@@ -64,6 +72,61 @@ import SwiftUI
   @MainActor static func waitFor(_ note: String, _ ready: () -> Bool) async throws {
     for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
     guard ready() else { throw Issue("timeout: " + note) }
+  }
+  @MainActor static func checkPromptPreparation() async throws {
+    enum Change: CaseIterable { case stop, permissions, proceed }
+    for change in Change.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      let rpc = chat.rpc, first = Attachment(data: Data([255, 252, 33]))
+      let next = Attachment(data: Data([64]))
+      chat.ready = true
+      chat.attached = true
+      chat.mode = .workspace
+      chat.select("picked", preferred: "high")
+      chat.photos = [first]
+      chat.draft = "  图片/\n🙂\r\n"
+      let original = chat.draft
+      var waiting: CheckedContinuation<Void, Never>?, sent = 0, resumed = false
+      rpc.duringPreparation = {
+        await withCheckedContinuation { waiting = $0 }
+        resumed = true
+      }
+      rpc.read = { method, params in
+        precondition(method == "turn/start" && params.str("threadId") == "demo")
+        precondition(params.str("model") == "picked" && params.str("effort") == "high")
+        precondition(params.obj("sandboxPolicy").str("type") == "workspaceWrite")
+        let inputs = params.rows("input")
+        precondition(inputs.count == 2 && inputs[0].str("url") == first.input(codex: true).str("url"))
+        precondition(inputs[1].str("text") == "图片/\n🙂")
+        sent += 1
+        return ["turn": ["id": "t", "status": "completed"]]
+      }
+      chat.submit()
+      try await waitFor("preparing prompt") { waiting != nil }
+      chat.draft = "next"
+      chat.photos = [next]
+      let restored = original + "\nnext"
+      precondition(chat.promptID.isEmpty && chat.lines.isEmpty && chat.running)
+      precondition(chat.workspaceDraft.text.utf8.elementsEqual(restored.utf8))
+      precondition(chat.workspaceDraft.photos.map(\.id) == [first.id, next.id])
+      switch change {
+      case .stop: chat.stop()
+      case .permissions: chat.mode = .readOnly
+      case .proceed: chat.select("next")
+      }
+      waiting?.resume()
+      try await waitFor("prompt completion") { resumed && !chat.running }
+      if change == .proceed {
+        precondition(sent == 1 && chat.lastStatus == "completed" && chat.draft == "next")
+        precondition(chat.photos.map(\.id) == [next.id] && chat.lines.count == 1)
+      } else {
+        precondition(sent == 0 && chat.lines.isEmpty && chat.draft.utf8.elementsEqual(restored.utf8))
+        precondition(chat.photos.map(\.id) == [first.id, next.id])
+        if change == .permissions { precondition(chat.error.contains("访问模式")) }
+      }
+    }
+    print("PASS pending image autosave, stop during encoding, changed permissions and submission snapshot")
   }
   @MainActor static func checkCancelledModelChange() async throws {
     for key in ["", "model"] {
@@ -505,6 +568,7 @@ import SwiftUI
   }
   @MainActor static func run() async throws {
     let root = CommandLine.arguments[1]
+    try await checkPromptPreparation()
     try await checkCancelledModelChange()
     try await checkStopOrder()
     checkApprovals()
