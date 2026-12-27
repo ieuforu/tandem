@@ -307,6 +307,9 @@ import SwiftUI
     let previous = UserDefaults.standard.object(forKey: setting)
     defer { UserDefaults.standard.set(previous, forKey: setting) }
     UserDefaults.standard.set(true, forKey: setting)
+    #if SCROLL_TEST
+      try await checkPendingReturn(root)
+    #endif
     let model = Model()
     model.storage = root.appendingPathComponent("reader.plist")
     let chat = Chat(.codex, Session(id: "reader", title: "reader", cwd: root.path), root.path)
@@ -686,6 +689,84 @@ import SwiftUI
   }
 
   #if SCROLL_TEST
+    // A bookmark can be several pages away while the visible preview is
+    // still pinned. Test the shelf's real key routing without a live RPC.
+    @MainActor static func checkPendingReturn(_ root: URL) async throws {
+      let model = Model()
+      model.storage = root.appendingPathComponent("pending-return.plist")
+      let chat = Chat(.codex, Session(id: "pending", title: "pending", cwd: root.path), root.path)
+      chat.opened = true
+      chat.draft = "保留草稿"
+      model.register(chat)
+      model.chat = chat
+      let key = "Codex/pending"
+      model.readingStore.set(.init(row: "a/t0/reply/0", offset: 5), for: key)
+      model.readingStore.flush()
+      let frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+      let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+      let shelf = ConversationShelf.Shelf(frame: frame)
+      window.alphaValue = 0
+      window.contentView = shelf
+      window.orderFront(nil)
+      defer { window.orderOut(nil) }
+      shelf.select(ConversationShelf(model: model, selected: chat, collapsed: false))
+      @MainActor func feed(_ view: NSView) -> FeedScroll? {
+        if let result = view as? FeedScroll { return result }
+        for child in view.subviews { if let result = feed(child) { return result } }
+        return nil
+      }
+      @MainActor func wait(_ condition: () -> Bool) async throws {
+        for _ in 0..<80 {
+          shelf.layoutSubtreeIfNeeded()
+          if condition() { return }
+          try await Task.sleep(for: .milliseconds(25))
+        }
+        throw Issue("Timed out waiting for bookmark return control")
+      }
+      try await wait { feed(shelf)?.boundReturnControl != nil }
+      guard let scroll = feed(shelf), let control = scroll.boundReturnControl else {
+        throw Issue("Missing bookmark return control")
+      }
+      let latest = NSEvent.keyEvent(with: .keyDown, location: .zero,
+        modifierFlags: [.option, .command, .function, .numericPad],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, characters: "\u{F701}", charactersIgnoringModifiers: "\u{F701}",
+        isARepeat: false, keyCode: 125)!
+      precondition(!control.restoring && !shelf.performKeyEquivalent(with: latest))
+      chat.error = "加载失败"
+      chat.lines = [Line(id: "latest/reply", kind: .agent, text: "最新消息")]
+      try await wait { scroll.stamp == chat.revision }
+      precondition(!control.restoring && !shelf.performKeyEquivalent(with: latest))
+      chat.loadingOlder = true
+      chat.earlier = "pending-page"
+      chat.error = ""
+      chat.ready = true
+      chat.historyReady = true
+      try await wait { control.restoring }
+      chat.olderError = "翻页失败"
+      try await wait { !control.restoring }
+      precondition(!shelf.performKeyEquivalent(with: latest))
+      chat.olderError = ""
+      try await wait { control.restoring }
+
+      // Selection can change a layout pass before the old page is hidden.
+      model.chat = Chat(.codex, Session(id: "other", title: "other", cwd: root.path), root.path)
+      model.readingStore.set(.init(row: "m/other/q", offset: 8), for: "Codex/other")
+      precondition(!shelf.performKeyEquivalent(with: latest) && model.readingStore.position(key) != nil)
+      model.chat = chat
+      precondition(scroll.reading == nil && shelf.performKeyEquivalent(with: latest))
+      precondition(model.save())
+      let saved = ReadingStore(model.storage)
+      precondition(saved.position(key) == nil && saved.position("Codex/other")?.offset == 8)
+      chat.lines = (0..<100).map { Line(id: "t\($0)/reply", kind: .agent, text: "历史 \($0)") }
+      chat.earlier = ""
+      chat.loadingOlder = false
+      try await wait { !control.restoring && scroll.stamp == chat.revision && scroll.maximum > 1000 }
+      precondition(scroll.reading == nil && abs(scroll.y - scroll.maximum) < 1 && chat.draft == "保留草稿")
+      precondition(!shelf.performKeyEquivalent(with: latest))
+      print("PASS return shortcut cancels pending bookmark and skips blank, failed or inactive previews")
+    }
+
     @MainActor static func checkRenumberedHistory(_ root: URL) async throws {
       let setting = "Tandem.restoreReading"
       let previous = UserDefaults.standard.object(forKey: setting)

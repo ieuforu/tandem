@@ -1320,6 +1320,7 @@ struct JumpToBottom: View {
   @Environment(\.colorScheme) private var scheme
   @ObservedObject var control: ReturnControl
   var body: some View {
+    let hidden = follow && !control.restoring
     Button {
       control.scroll?.returnToLatest()
     } label: {
@@ -1341,11 +1342,11 @@ struct JumpToBottom: View {
     .help("回到最新消息  ⌥⌘↓")
     .accessibilityLabel(control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
     // Keep the button laid out so that the first scroll doesn't have to
-    // construct it. At the bottom it's absent from input and accessibility.
-    .disabled(follow)
-    .allowsHitTesting(!follow)
-    .accessibilityHidden(follow)
-    .opacity(follow ? 0 : 1)
+    // construct it. A pending restore can move a pinned preview off the bottom.
+    .disabled(hidden)
+    .allowsHitTesting(!hidden)
+    .accessibilityHidden(hidden)
+    .opacity(hidden ? 0 : 1)
   }
 }
 

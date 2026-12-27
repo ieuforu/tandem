@@ -450,7 +450,11 @@ private final class PageCanvas: NSView {
   private var report: ((Bool) -> Void)?
   private var pinned = true
   private var saved: Anchor?
-  private var memoryPreview: Anchor?
+  private var memoryPreview: Anchor? {
+    didSet {
+      if oldValue != nil && memoryPreview == nil { latestState?.returnControl?.refreshPending() }
+    }
+  }
   // One lookup for the current projection, including a miss. Always
   // reapply the current readable bounds to the original screen offset.
   private var previewLookup: (id: String, owner: UUID?, index: Int?, matches: [Anchor.Match])?
@@ -458,7 +462,11 @@ private final class PageCanvas: NSView {
     if let mark = restorePosition { return mark.owner == chat.id ? mark : nil }
     return memoryPreview ?? preservingVisibleRows(reading, footer: footer)
   }
-  private var restorePosition: Anchor?
+  private var restorePosition: Anchor? {
+    didSet {
+      if oldValue != nil && restorePosition == nil { latestState?.returnControl?.refreshPending() }
+    }
+  }
   private var queuedOlder: (session: String, cursor: String)?
   private var seek: Task<Void, Never>?
   private var locateRequest: Timeline.FindRequest?
@@ -534,9 +542,24 @@ private final class PageCanvas: NSView {
     #endif
   }
 
+  // The newest page stays pinned while we look for a bookmark. Allow
+  // an explicit return to cancel that jump without changing follow mode.
+  fileprivate var canCancelRestore: Bool {
+    guard restorePosition != nil || memoryPreview != nil, !chat.ended, !chat.lines.isEmpty,
+      chat.ready || chat.error.isEmpty else { return false }
+    #if !LEGACY_CORE
+      guard chat.olderError.isEmpty else { return false }
+    #endif
+    #if !LEGACY_BOOKMARKS
+      if let mark = restorePosition { return currentBookmark(mark) }
+    #endif
+    return memoryPreview != nil
+  }
+
   // Load earlier pages only while the owning conversation is visible. A
   // scroll, explicit return, hidden page or newer request wins immediately.
   private func startSeek() {
+    if restorePosition != nil || memoryPreview != nil { latestState?.returnControl?.refreshPending() }
     guard (restorePosition != nil || locateRequest != nil), !waitingForHistory, seek == nil, !chat.ended,
       window != nil, !presentationHidden, latestState != nil,
       viewport.width > 0, viewport.height > 0 else { return }
@@ -3548,6 +3571,8 @@ private final class Thumb: NSView {
 @MainActor final class ReturnControl: ObservableObject {
   private(set) weak var scroll: FeedScroll?
   @Published private(set) var pending = false
+  @Published private(set) var restoring = false
+  private var scheduled = false
 
   fileprivate func bind(_ view: FeedScroll) {
     scroll = view
@@ -3559,13 +3584,18 @@ private final class Thumb: NSView {
     refreshPending()
   }
   fileprivate func refreshPending() {
-    guard pending != (scroll?.deferredThrough != nil) else { return }
+    guard !scheduled, pending != (scroll?.deferredThrough != nil)
+      || restoring != (scroll?.canCancelRestore == true) else { return }
+    scheduled = true
     // Publish outside updateNSView. Resolve the owner at delivery time,
     // since the previous feed can be dismantled after its replacement binds.
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
+      self.scheduled = false
       let value = self.scroll?.deferredThrough != nil
       if self.pending != value { self.pending = value }
+      let restore = self.scroll?.canCancelRestore == true
+      if self.restoring != restore { self.restoring = restore }
     }
   }
 }
@@ -3702,7 +3732,8 @@ struct ConversationShelf: NSViewRepresentable {
         event.modifierFlags.intersection(keys) == [.command, .option],
         let window, event.window === window, window.attachedSheet == nil,
         let page = pages.last, page.rootView.chat === currentModel?.chat,
-        let feed = page.feed, feed.chat === page.rootView.chat, feed.reading != nil
+        let feed = page.feed, feed.chat === page.rootView.chat,
+        feed.reading != nil || feed.canCancelRestore
       else { return super.performKeyEquivalent(with: event) }
       if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor || editor.hasMarkedText() {
         return false
