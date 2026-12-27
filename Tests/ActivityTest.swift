@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 @main struct ActivityTest {
   @MainActor static func main() async throws {
+    try await ActivityFilterChecks.run()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let dark = CommandLine.arguments.contains("--dark")

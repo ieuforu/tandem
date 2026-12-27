@@ -17,6 +17,7 @@ import Glibc
     try await GitChangeFilterChecks.run()
     let fs = FileManager.default
     let tmp = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+    try await checkListing(tmp.appendingPathComponent("listing"))
     let root = tmp.appendingPathComponent("repo")
     let child = root.appendingPathComponent("小 目录")
     try fs.createDirectory(at: child, withIntermediateDirectories: true)
@@ -118,6 +119,43 @@ import Glibc
     } catch is CancellationError {}
     try await cancelBlockedGit(root, fifo)
     print("PASS partial status retains complete paths and total, directory and blocked Git cancellation")
+  }
+
+  static func checkListing(_ dir: URL) async throws {
+    let fs = FileManager.default
+    try fs.createDirectory(at: dir, withIntermediateDirectories: true)
+    func file(_ name: String) -> URL { dir.appendingPathComponent(name) }
+    for name in ["File10", "File2", "项目", "remove", ".hidden"] {
+      try Data().write(to: file(name))
+    }
+    try fs.createSymbolicLink(at: file("link"), withDestinationURL: file("File2"))
+    let before = try ProjectReader.entries(dir)
+    precondition(before.count == 4)
+    try fs.removeItem(at: file("remove"))
+    try fs.removeItem(at: file("项目"))
+    try fs.createDirectory(at: file("项目"), withIntermediateDirectories: false)
+    try Data().write(to: file("File1"))
+    let items = try ProjectReader.entries(dir, previous: before)
+    let fresh = try ProjectReader.entries(dir)
+    precondition(items.map(\.url) == fresh.map(\.url))
+    precondition(items.map(\.name) == ["项目", "File1", "File2", "File10"] && items[0].directory)
+    let key = BrowserRequest(root: dir, directory: dir, file: nil, revision: 0)
+    var listing = BrowserPreview(request: key, entries: items)
+    let hits = try await readProject { [listing] in try listing.matches("fiLE") }
+    listing.filtered = ("fiLE", hits)
+    precondition(listing.visible("fiLE")?.map(\.name) == ["File1", "File2", "File10"])
+    precondition(listing.visible("")?.count == items.count && listing.visible("2") == nil)
+    let reopened = BrowserPreview(request: key, entries: before)
+    precondition(reopened.id != listing.id && reopened.visible("fiLE") == nil)
+    let task = Task.detached {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try reopened.matches("项目")
+    }
+    do {
+      _ = try await task.value
+      preconditionFailure("cancelled search completed")
+    } catch is CancellationError {}
+    print("PASS refreshed directory metadata and order, cancellable search and reopened folders")
   }
 
   static func cancelBlockedGit(_ root: URL, _ fifo: URL) async throws {

@@ -6,6 +6,8 @@
 
 在 Mac 上跑 `bash Tests/daily.sh`，依次验证进程通信、文件与 Git、原生窗口、发送失败和撤销、用量、刷新时钟及滚动。脚本使用临时目录和合成会话，默认用 Swift 解码，截图保存在 `build/previews`。需要验证真实 CLI 时另跑 `bash Tests/recents.sh` 和 `bash Tests/history.sh`。替换正在运行的开发版时请用 ⌘Q 退出，⌘W 会保留进程。
 
+`bash Tests/history.sh --offline` 只运行合成记录、图片回执和动态面板筛选用例，已纳入快速检查。
+
 单独验证断线恢复可在 Mac 或 Linux 上运行 `bash Tests/history.sh --cli`。脚本需要本机已安装 Codex CLI，使用临时主目录和空的 `CODEX_HOME`，写入 100 轮合成记录后启动真实子进程，检查断线、分页补读和草稿，期间不发起模型请求。Linux 默认用 Swift，可加 `TANDEM_RUST=1` 验证 Rust 解码。Linux 下使用无窗口的合批计时器，首屏耗时计到会话打开结束。显示刷新、输入法、窗口和原生时间线仍需在 Mac 上测。
 
 | 手动操作 | 验收要点 |

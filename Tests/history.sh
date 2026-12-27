@@ -1,15 +1,15 @@
 #!/bin/bash
-# CLI recovery and native timeline correctness. Use --cli without a display.
+# CLI recovery and native timeline correctness. --offline also skips the CLI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# -gt 1 || ( $# == 1 && ${1:-} != --cli ) ]]; then
-  echo "Usage: bash Tests/history.sh [--cli]" >&2
+if [[ $# -gt 1 || ( $# == 1 && ${1:-} != --cli && ${1:-} != --offline ) ]]; then
+  echo "Usage: bash Tests/history.sh [--cli|--offline]" >&2
   exit 2
 fi
 native=1
 if [[ $(uname -s) == Linux ]]; then
   native=0
-  if [[ ${TANDEM_CI_SUITE:-} == performance ]]; then
+  if [[ ${TANDEM_CI_SUITE:-} == performance && ${1:-} != --offline ]]; then
     echo "需要在 Mac 上运行原生时间线性能测试。" >&2
     exit 2
   fi
@@ -21,12 +21,21 @@ export CODEX_HOME="$d/fixture"
 mkdir -p "$CODEX_HOME"
 source Dev/rust.sh
 # The release profile only measures the synthetic timeline, without a CLI.
-if [[ ${TANDEM_CI_SUITE:-} != performance || ${1:-} == --cli ]]; then
+if [[ ${TANDEM_CI_SUITE:-} != performance || $# == 1 ]]; then
   core=(Sources/{Chat,RPC,CodexWire,Features,Bridge,Attachment,Runtime,Streaming,Activity}.swift)
   if (( native )); then core+=(Sources/{Model,Usage}.swift)
   else core+=(Tests/HistoryHeadless.swift); fi
+  if [[ ${1:-} == --offline ]]; then
+    core+=(-D HISTORY_OFFLINE -D PROJECT_READER_TEST Sources/{ActivityRows,Workspace}.swift Tests/ActivityFilterChecks.swift)
+  fi
   swiftc -swift-version 6 -whole-module-optimization ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
     "${core[@]}" Tests/HistoryTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/history"
+  if [[ ${1:-} == --offline ]]; then
+    mkdir -p "$d/home" "$d/xdg"
+    HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" "$d/history" "$d"
+    rm -rf "$d"
+    exit 0
+  fi
   # Route the real RPC executable lookup through a temporary home. npm's
   # Codex launcher also needs node when the user installed it via nvm.
   bin="$d/home/.local/bin"

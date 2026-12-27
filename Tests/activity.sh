@@ -5,5 +5,5 @@ d=$(mktemp -d)
 echo "Test artifacts: $d"
 export CODEX_HOME="$d/fixture"
 mkdir -p "$CODEX_HOME" "$d/home" "$d/xdg"
-swiftc -swift-version 6 Sources/{Features,Chat,Bridge,RPC,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/ActivityTest.swift -o "$d/test"
+swiftc -swift-version 6 Sources/{Features,Chat,Bridge,RPC,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/{ActivityTest,ActivityFilterChecks}.swift -o "$d/test"
 HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" "$d/test" "$d" "$@"

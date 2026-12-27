@@ -303,6 +303,9 @@ import Glibc
     checkOrderedHistory()
     checkPromptPhotos()
     await checkPreparedHistory()
+    #if HISTORY_OFFLINE
+    try await ActivityFilterChecks.run()
+    #else
     let id = "019b5e88-5123-751b-8de8-123456789012"
     let d = URL(fileURLWithPath: path).appendingPathComponent("sessions/2026/12/25")
     try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -525,6 +528,7 @@ import Glibc
     c.close()
     precondition(c.lines.last?.text == "final")
     print("PASS gap recovery, stale reads, late events, no false completion, retry cancellation")
+    #endif
     let partial = Chat(.codex, nil, "/tmp")
     partial.lines = [Line(id: "active/a", kind: .agent, text: "完整的消息")]
     let item: JSON = ["id": "a", "type": "agentMessage", "text": "完整"]

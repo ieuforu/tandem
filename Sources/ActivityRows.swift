@@ -1,4 +1,8 @@
+#if HISTORY_OFFLINE
+import Foundation
+#else
 import SwiftUI
+#endif
 
 #if LIVE
   @testable import TandemCore
@@ -95,6 +99,74 @@ extension Line {
   }
 }
 
+// Keep only the latest pending batch. Continuous stdout must not cancel
+// a search before it can show its first hit.
+struct ActivityFilter {
+  struct Request: Equatable, Sendable {
+    let query: String
+    let records: [Line]
+
+    private static func sameRow(_ a: Line, _ b: Line) -> Bool {
+      SourceText.identical(a.id, b.id) && a.label == b.label && a.activity == b.activity
+    }
+    private static func unchanged(_ a: Line, _ b: Line) -> Bool {
+      SourceText.identical(a.text, b.text) && sameRow(a, b)
+    }
+    static func == (a: Self, b: Self) -> Bool {
+      a.query == b.query && (a.query.isEmpty || (a.records.count == b.records.count
+        && a.records.reversed().elementsEqual(b.records.reversed(), by: unchanged)))
+    }
+
+    func scan(after previous: Matches?) throws -> Matches {
+      var hits = [String: Int]()
+      let old = previous?.request.query == query ? previous : nil
+      for (i, row) in records.enumerated() {
+        try Task.checkCancellation()
+        if let old, i < old.request.records.count, Self.unchanged(row, old.request.records[i]) {
+          if old.hits[row.id] == i { hits[row.id] = i }
+        } else if row.label.localizedCaseInsensitiveContains(query)
+          || row.activityTitle.localizedCaseInsensitiveContains(query)
+          || row.text.localizedCaseInsensitiveContains(query) {
+          hits[row.id] = i
+        }
+      }
+      return Matches(request: self, hits: hits)
+    }
+
+    func visible(_ matches: Matches?) -> [Line] {
+      guard !query.isEmpty else { return Array(records.reversed()) }
+      guard let matches, matches.request.query == query, !matches.hits.isEmpty else { return [] }
+      // Use current rows for display and copy, including newer stdout.
+      // Never show a replaced item while its new result is in flight.
+      return records.reversed().filter { row in
+        guard let i = matches.hits[row.id] else { return false }
+        let old = matches.request.records[i]
+        return Self.sameRow(row, old) && SourceText.starts(row.text, with: old.text)
+      }
+    }
+  }
+  struct Matches: Sendable {
+    let request: Request
+    let hits: [String: Int]
+  }
+  private(set) var pending: Request?
+  private(set) var matches: Matches?
+  private(set) var generation = 0
+
+  mutating func submit(_ request: Request) {
+    if pending?.query != request.query { generation &+= 1 }
+    if matches?.request.query != request.query { matches = nil }
+    pending = request.query.isEmpty ? nil : request
+  }
+
+  mutating func receive(_ result: Matches, generation: Int) {
+    guard self.generation == generation else { return }
+    matches = result
+    if pending == result.request { pending = nil }
+  }
+}
+
+#if !HISTORY_OFFLINE
 // Only completed actions contribute to success totals. A compound shell
 // command can report several reads, searches and an opaque remainder.
 struct ActivityDigest {
@@ -594,3 +666,4 @@ struct WorkSummary: View {
     }
   }
 }
+#endif

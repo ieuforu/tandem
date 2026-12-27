@@ -52,13 +52,27 @@ struct BrowserRequest: Hashable, Sendable {
 // Keep previews, directory listings and errors tied to the exact item
 // they describe, including the frame before SwiftUI cancels an old task.
 struct BrowserPreview: Sendable {
+  let id = UUID()
   let request: BrowserRequest
   var entries: [ProjectEntry] = []
   var content: String?
   var image = false
   var error = ""
+  var filtered: (query: String, items: [ProjectEntry])?
 
   func matching(_ key: BrowserRequest) -> Self? { request == key ? self : nil }
+
+  func visible(_ query: String) -> [ProjectEntry]? {
+    if query.isEmpty { return entries }
+    return filtered?.query == query ? filtered?.items : nil
+  }
+
+  func matches(_ query: String) throws -> [ProjectEntry] {
+    try entries.filter {
+      try Task.checkCancellation()
+      return $0.name.localizedCaseInsensitiveContains(query)
+    }
+  }
 }
 
 #if !PROJECT_READER_TEST
@@ -200,7 +214,14 @@ struct GitChangeFilter: Equatable, Sendable {
 struct ProjectEntry: Identifiable, Sendable {
   let url: URL
   let directory: Bool
+  let name: String
   var id: URL { url }
+
+  init(url: URL, directory: Bool) {
+    self.url = url
+    self.directory = directory
+    name = url.lastPathComponent
+  }
 }
 struct Change: Identifiable, Sendable {
   let path: String, status: String
@@ -236,25 +257,44 @@ enum ProjectReader {
       url.resolvingSymlinksInPath().path.utf8.elementsEqual(path.utf8) else { return false }
     return FileManager.default.fileExists(atPath: path)
   }
-  static func entries(_ dir: URL) throws -> [ProjectEntry] {
+  static func entries(_ dir: URL, previous: [ProjectEntry] = []) throws -> [ProjectEntry] {
     try Task.checkCancellation()
-    let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
-    return try FileManager.default.contentsOfDirectory(
-      at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
+    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
+    let items = try FileManager.default.contentsOfDirectory(
+      at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
     )
     .compactMap { url -> ProjectEntry? in
       try Task.checkCancellation()
-      guard let a = try? url.resourceValues(forKeys: Set(keys)), a.isSymbolicLink != true,
+      guard let a = try? url.resourceValues(forKeys: keys), a.isSymbolicLink != true,
         a.isDirectory == true || a.isRegularFile == true
       else { return nil }
       return ProjectEntry(url: url, directory: a.isDirectory == true)
-    }.sorted { a, b in
-      try Task.checkCancellation()
-      return a.directory != b.directory
-        ? a.directory
-        : a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent)
-          == .orderedAscending
     }
+    // Use the last order as a starting point with fresh URLs and metadata.
+    // Equal names follow the current enumeration.
+    var order = Array(items.indices)
+    if !previous.isEmpty {
+      var index = [URL: Int]()
+      for i in order {
+        try Task.checkCancellation()
+        index[items[i].url] = i
+      }
+      if index.count == items.count {
+        order = try previous.compactMap {
+          try Task.checkCancellation()
+          return index.removeValue(forKey: $0.url)
+        }
+        order.append(contentsOf: index.values)
+      }
+    }
+    try order.sort { i, j in
+      try Task.checkCancellation()
+      let a = items[i], b = items[j]
+      if a.directory != b.directory { return a.directory }
+      let comparison = a.name.localizedStandardCompare(b.name)
+      return comparison == .orderedSame ? i < j : comparison == .orderedAscending
+    }
+    return order.map { items[$0] }
   }
   static func text(_ file: URL) throws -> String {
     guard file.isFileURL else { throw Issue("无法预览这个文件") }
@@ -635,20 +675,29 @@ private struct LiveActivityFeed: View {
     ActivityFeed(records: chat.lines.filter { $0.kind == .tool }, running: chat.running)
   }
 }
+
 struct ActivityFeed: View {
   let records: [Line]
   let running: Bool
   @State private var filter = ""
   @State private var expanded = Set<String>()
+  @State private var search = ActivityFilter()
   var body: some View {
-    let visible = records.reversed().filter {
-      filter.isEmpty || $0.label.localizedCaseInsensitiveContains(filter)
-        || $0.activityTitle.localizedCaseInsensitiveContains(filter)
-        || $0.text.localizedCaseInsensitiveContains(filter)
-    }
+    let request = ActivityFilter.Request(query: filter, records: records)
+    let generation = search.generation
+    let visible = request.visible(search.matches)
     VStack(alignment: .leading, spacing: 10) {
-      TextField("筛选命令和输出", text: $filter).textFieldStyle(.roundedBorder)
-      if visible.isEmpty {
+      HStack(spacing: 6) {
+        TextField("筛选命令和输出", text: $filter).textFieldStyle(.roundedBorder)
+          .onExitCommand { filter = "" }
+        if !filter.isEmpty {
+          Button("清空筛选", systemImage: "xmark.circle.fill") { filter = "" }
+            .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary).help("清空筛选  Esc")
+        }
+      }
+      if visible.isEmpty && !filter.isEmpty && search.matches?.request.query != filter {
+        ProgressView().controlSize(.small).accessibilityLabel("正在筛选命令和输出")
+      } else if visible.isEmpty {
         ContentUnavailableView(filter.isEmpty ? "暂无工具调用" : "未找到匹配项", systemImage: "terminal")
       } else {
         ScrollView {
@@ -691,8 +740,22 @@ struct ActivityFeed: View {
         }
       }
     }
+    .onChange(of: request, initial: true) { _, value in search.submit(value) }
+    .task(id: generation) {
+      while generation == search.generation, search.pending != nil {
+        do {
+          try await Task.sleep(for: .milliseconds(90))
+          guard generation == search.generation, let next = search.pending else { return }
+          let result = try await readProject { [previous = search.matches] in
+            try next.scan(after: previous)
+          }
+          search.receive(result, generation: generation)
+        } catch { return }
+      }
+    }
   }
 }
+
 struct FileBrowser: View {
   let root: URL
   let revision: Int
@@ -757,13 +820,14 @@ struct FileBrowser: View {
           }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).id(key)
         }
       } else {
-        let entries = current?.entries ?? []
-        let visible = search.isEmpty ? entries : entries.filter {
-          $0.url.lastPathComponent.localizedCaseInsensitiveContains(search)
-        }
+        let query = search
+        let visible = current?.visible(query)
         HStack(spacing: 6) {
           TextField("查找当前目录", text: $search).textFieldStyle(.roundedBorder)
             .onExitCommand { search = "" }
+          if visible == nil && !loading && error.isEmpty {
+            ProgressView().controlSize(.small).accessibilityLabel("正在筛选当前目录")
+          }
           if !search.isEmpty {
             Button("清空筛选", systemImage: "xmark.circle.fill") { search = "" }
               .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary).help("清空筛选  Esc")
@@ -771,7 +835,7 @@ struct FileBrowser: View {
         }
         ScrollView {
           LazyVStack(spacing: 2) {
-            ForEach(visible) { entry in
+            ForEach(visible ?? []) { entry in
               Button {
                 guard request == key else { return }
                 if entry.directory {
@@ -785,7 +849,7 @@ struct FileBrowser: View {
                   Image(systemName: entry.directory ? "folder.fill" : "doc").foregroundStyle(
                     entry.directory ? Color.accentColor : Color.secondary
                   ).frame(width: 18)
-                  Text(entry.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                  Text(entry.name).lineLimit(1).truncationMode(.middle)
                   Spacer()
                   if entry.directory {
                     Image(systemName: "chevron.right").foregroundStyle(.secondary).font(.caption2)
@@ -794,15 +858,23 @@ struct FileBrowser: View {
               }.buttonStyle(.plain).help(entry.url.path)
                 .contextMenu { actions(entry.url) }.accessibilityActions { actions(entry.url) }
             }
-            if visible.isEmpty && !loading && error.isEmpty {
+            if visible?.isEmpty == true && error.isEmpty {
               Text(search.isEmpty ? "没有可见文件" : "未找到匹配项").foregroundStyle(.secondary)
             }
           }
-        }
+        }.task(id: query) {
+          guard let current, visible == nil, error.isEmpty else { return }
+          do {
+            let matches = try await readProject { try current.matches(query) }
+            guard preview?.id == current.id, request == key, query == search else { return }
+            preview?.filtered = (query, matches)
+          } catch { return }
+        }.id(current?.id)
       }
       Spacer(minLength: 0)
     }.task(id: key) {
       guard !Task.isCancelled, request == key else { return }
+      let previous = preview?.request.directory == key.directory ? preview?.entries ?? [] : []
       let result: BrowserPreview
       do {
         result = try await readProject {
@@ -810,7 +882,7 @@ struct FileBrowser: View {
             return BrowserPreview(request: key, error: "项目内容已变化或超出项目范围，请刷新")
           }
           if key.file == nil {
-            return BrowserPreview(request: key, entries: try ProjectReader.entries(target))
+            return BrowserPreview(request: key, entries: try ProjectReader.entries(target, previous: previous))
           }
           if Picture.extensions.contains(target.pathExtension.lowercased()) {
             return BrowserPreview(request: key, image: true)

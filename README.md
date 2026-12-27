@@ -117,8 +117,10 @@
 | `bash Dev/quick.sh` | Linux 或 Mac 上检查语法、草稿与工作区保护、导航、搜索、流式分片、进程通信和 Rust 接口 |
 | `bash Dev/check.sh` | 脚本、Swift 语法和核心类型 |
 | `bash Tests/daily.sh` | 在 Mac 上一次检查进程通信、文件与 Git、窗口、收发、用量、刷新和滚动，使用合成会话，无需登录 Codex |
+| `bash Tests/history.sh --offline` | 在 Linux 或 Mac 上用合成数据检查历史合并、草稿与图片恢复、动态面板连续输出筛选，无需 Codex CLI |
+| `bash Tests/history.sh --cli` | 用已安装的 Codex CLI 和隔离的临时目录，检查断线恢复、分页和迟到事件，不发送模型请求 |
 | `bash Tests/pipe.sh` | Mac 和 Linux 均可运行。用离线子进程检查空闲连接、断线、图片编码和请求超时。加 `TANDEM_RUST=1` 同时覆盖两种解码路径 |
-| `bash Tests/preview.sh` | 用合成会话检查 ⌘F、⌘K、选中代码查找、组字关窗、后台收消息、Dock 恢复、按目录新建对话及待发草稿存盘，界面预览保存在 build/previews |
+| `bash Tests/preview.sh` | 用合成会话检查 ⌘F、⌘K、面板快捷键、选中代码查找、组字关窗、后台收消息、Dock 恢复、按目录新建对话及待发草稿存盘，界面预览保存在 build/previews |
 | `bash Dev/package.sh` | 打包 build/Tandem.app，解压后再验签。GitHub 托管的 macOS 环境还会离线启动并检查主窗口 |
 | `bash Tests/wire.sh` | Rust 单测、混合事件顺序和从管道到 Chat 的两条路径对照，需要 Cargo |
 | `bash Tests/send-path.sh` | 用原生输入框发送到模拟服务，检查慢速重连、停止、审批、发送失败恢复、误重发保护和离屏更新 |

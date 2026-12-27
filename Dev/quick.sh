@@ -32,6 +32,7 @@ swiftc "${flags[@]}" -D DRAFT_TEST Sources/Composer.swift Tests/DraftTest.swift 
 "$tmp/draft"
 bash Tests/usage.sh --logs
 bash Tests/project-reader.sh
+TANDEM_RUST=0 bash Tests/history.sh --offline
 
 # The 0.15 branch predates both modules. If any part of the new suite is
 # present, require all of it so deleting one source/test cannot hide a failure.
