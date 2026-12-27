@@ -160,6 +160,14 @@ struct Consent: Identifiable {
   var detail: String
   var yes: JSON?
   var no: JSON
+  // JSON-RPC distinguishes numeric request IDs from string IDs.
+  func matches(_ other: Any) -> Bool {
+    switch (key, other) {
+    case let (a as String, b as String): SourceText.identical(a, b)
+    case let (a as Int, b as Int): a == b
+    default: false
+    }
+  }
 }
 struct Choice: Identifiable {
   let id: String
@@ -437,6 +445,8 @@ struct HistoryPage: Sendable {
   private var usageTask: Task<Void, Never>?
   private var generation = 0
   private var opening = false
+  private var stopDeadline: Task<Void, Never>?
+  private var interruptSent = false
   @Published private(set) var link = AgentLink.normal
   private var recovery: Task<Void, Never>?
   private var syncing: Task<Void, Never>?
@@ -444,7 +454,9 @@ struct HistoryPage: Sendable {
   private(set) var lastTurnID = ""
   private var submission = 0
   private var finalized = Set<String>()
-  private var settled = Set<String>()
+  // Terminal history and disconnected turns cannot own a later submission.
+  // Only a matching history result can settle an interrupted turn.
+  private var retiredTurns = Set<String>()
   // nil = no interruption. An empty ID means the start was never acknowledged.
   private var uncertainTurn: String?
   private(set) var pendingUser: Line?
@@ -545,7 +557,7 @@ struct HistoryPage: Sendable {
     if !olderError.isEmpty { olderError = "" }
     durations.merge(page.durations) { _, fresh in fresh }
     lastTurnID = page.turnIDs.last ?? ""
-    settled.formUnion(page.turnIDs.filter { page.results[$0]?.terminal == true })
+    retiredTurns.formUnion(page.turnIDs.filter { page.results[$0]?.terminal == true })
     let status = uncertainTurn == nil ? page.status : "unknown"
     if !SourceText.identical(lastStatus, status) { lastStatus = status }
     let change: HistoryPage.Tail?
@@ -576,12 +588,15 @@ struct HistoryPage: Sendable {
   @discardableResult
   func older() async -> Bool {
     guard codex, !ended, !earlier.isEmpty, !loadingOlder, historyReady, ready else { return false }
-    let stamp = generation
+    let stamp = generation, source = rpc
     loadingOlder = true
     if !olderError.isEmpty { olderError = "" }
-    defer { loadingOlder = false }
+    defer {
+      loadingOlder = false
+      if !ready { releaseUnavailable(source) }
+    }
     do {
-      let page = try await HistoryPage.read(rpc, id: sessionID, before: earlier)
+      let page = try await HistoryPage.read(source, id: sessionID, before: earlier)
       guard !ended, stamp == generation else { return false }
       prepend(page)
       return true
@@ -790,6 +805,14 @@ struct HistoryPage: Sendable {
     error = ""
   }
 
+  // Failed or occupied tabs keep their transcript, but cannot use this
+  // process for sending or paging. A retry will allocate a fresh RPC.
+  private func releaseUnavailable(_ source: RPC) {
+    guard source === rpc, !ready, !running, !loadingOlder, requests.isEmpty else { return }
+    attached = false
+    source.close()
+  }
+
   func retryReading() {
     guard codex, !ended, !ready, !running, !opening, !loadingOlder else { return }
     scheduleRecovery(manual: true)
@@ -825,13 +848,14 @@ struct HistoryPage: Sendable {
   // connection makes the outstanding snapshot ineligible to replace live data.
   func reconcile(force: Bool = false) {
     guard codex, !ended, !opening, !running, !loadingOlder, recovery == nil,
-      syncing == nil, !sessionID.isEmpty
+      syncing == nil
     else { return }
     if !ready {
       if link == .offline || link == .occupied { retryReading() }
       return
     }
-    guard force || Date().timeIntervalSince(lastChecked ?? .distantPast) >= 45 else { return }
+    guard !sessionID.isEmpty, force || Date().timeIntervalSince(lastChecked ?? .distantPast) >= 45
+    else { return }
     let stamp = generation
     let ticket = submission
     let rev = revision
@@ -874,6 +898,7 @@ struct HistoryPage: Sendable {
           self.ready = false
           self.link = .occupied
           self.error = "会话仍在执行，请完成后重新连接。"
+          self.releaseUnavailable(source)
           return
         }
         // A locally started thread can receive its first authoritative
@@ -881,7 +906,13 @@ struct HistoryPage: Sendable {
         if !self.historyReady { self.historyReady = true }
         self.resolveInterruption(page)
       } catch {
-        if valid() { self.link = .stale }
+        guard valid() else { return }
+        if error is RPCTimeout {
+          self.receive(.disconnected("同步会话超时，已断开连接。"))
+          self.releaseUnavailable(source)
+        } else {
+          self.link = .stale
+        }
       }
     }
   }
@@ -999,15 +1030,20 @@ struct HistoryPage: Sendable {
         return
       }
     #endif
-    guard !ended, !opening else { return }
+    guard !ended, !opening, !ready, !running, !loadingOlder else { return }
+    let source = rpc
     opening = true
-    defer { opening = false }
+    defer {
+      opening = false
+      releaseUnavailable(source)
+    }
     do {
-      try await rpc.connect(engine, cwd: cwd)
+      try await source.connect(engine, cwd: cwd)
+      guard !ended, source === rpc else { return }
       if codex {
         if !sessionID.isEmpty {
           let sid = sessionID
-          let source = rpc, stamp = generation, ticket = submission, rev = revision
+          let stamp = generation, ticket = submission, rev = revision
           func current() -> Bool {
             !Task.isCancelled && !ended && !running && !loadingOlder
               && sid == sessionID && source === rpc && generation == stamp
@@ -1021,9 +1057,10 @@ struct HistoryPage: Sendable {
             throw Issue("最近记录暂不可用，已保留当前对话。")
           }
           historyReady = true
-          let thread = try await rpc.call("thread/read", ["threadId": sid, "includeTurns": false])
+          let thread = try await source.call("thread/read", ["threadId": sid, "includeTurns": false])
             .obj("thread")
-          guard !ended, thread.str("id") == sid else { throw Issue("会话信息不匹配。") }
+          guard !ended, source === rpc else { return }
+          guard thread.str("id") == sid else { throw Issue("会话信息不匹配。") }
           readSettings(thread)
           if thread.obj("status").str("type") == "active" || page.status == "inProgress" {
             link = .occupied
@@ -1046,13 +1083,13 @@ struct HistoryPage: Sendable {
         }
         if sessionID.isEmpty {
           let cfg =
-            (try? await rpc.call("config/read", ["cwd": cwd], timeout: 5))?.obj("config") ?? [:]
+            (try? await source.call("config/read", ["cwd": cwd], timeout: 5))?.obj("config") ?? [:]
           if !manualModel { selected = cfg.str("model") }
           if !manualEffort { effort = cfg.str("model_reasoning_effort") }
           origin = "配置"
         }
         let rows =
-          (try? await rpc.call("model/list", ["limit": 100], timeout: 8))?.rows("data") ?? []
+          (try? await source.call("model/list", ["limit": 100], timeout: 8))?.rows("data") ?? []
         choices = rows.compactMap { row in
           let id = row.str("model")
           let levels = row.rows("supportedReasoningEfforts").map { $0.str("reasoningEffort") }
@@ -1065,19 +1102,19 @@ struct HistoryPage: Sendable {
       } else {
         var params: JSON = ["cwd": cwd, "mcpServers": [JSON]()]
         if !sessionID.isEmpty { params["sessionId"] = sessionID }
-        let reply = try await rpc.call(sessionID.isEmpty ? "session/new" : "session/load", params)
+        let reply = try await source.call(sessionID.isEmpty ? "session/new" : "session/load", params)
         if sessionID.isEmpty { sessionID = reply.str("sessionId") }
         guard !sessionID.isEmpty else { throw Issue("没有返回会话 ID。") }
         flushText()
         config(reply)
         agyStream = ""
       }
-      guard !ended, rpc.connected else { throw Issue("CLI 连接已中断。") }
+      guard !ended, source === rpc, source.connected else { throw Issue("CLI 连接已中断。") }
       ready = true
       link = .normal
       lastChecked = Date()
     } catch {
-      guard !ended else { return }
+      guard !ended, source === rpc else { return }
       ready = false
       if recovery == nil && link != .occupied { link = .offline }
       if !(error is CancellationError) || self.error.isEmpty {
@@ -1297,7 +1334,7 @@ struct HistoryPage: Sendable {
       guard running else { return }
       if !activeTurn.isEmpty {
         lastTurnID = activeTurn
-        settled.insert(activeTurn)
+        retiredTurns.insert(activeTurn)
         if !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }) {
           promptReceipt?.confirm(promptID, as: activeTurn + "/pending", revision: revision &+ 1, synthetic: true)
           lines[i].id = activeTurn + "/pending"
@@ -1319,6 +1356,7 @@ struct HistoryPage: Sendable {
       if running {
         if sent || !activeTurn.isEmpty {
           uncertainTurn = activeTurn
+          if !activeTurn.isEmpty { retiredTurns.insert(activeTurn) }
           lastStatus = "unknown"
           error += " 任务没有自动重发。"
           if !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }) {
@@ -1330,12 +1368,11 @@ struct HistoryPage: Sendable {
               lines[i].id = activeTurn + "/pending"
             }
           }
+          clearTurn()
+          changed?("结果待确认")
         } else {
-          restorePrompt()
-          lastStatus = ""
+          endUnsent()
         }
-        clearTurn()
-        changed?(uncertainTurn == nil ? "消息未发送" : "结果待确认")
       }
       if codex { scheduleRecovery() } else { error += " 请关闭该标签并重新打开会话。" }
     }
@@ -1359,8 +1396,18 @@ struct HistoryPage: Sendable {
     photos = recovered.photos
   }
 
+  private func endUnsent() {
+    restorePrompt()
+    lastStatus = uncertainTurn == nil ? "" : "unknown"
+    clearTurn()
+    changed?(uncertainTurn == nil ? "消息未发送" : "结果待确认")
+  }
+
   private func clearTurn() {
     submission &+= 1
+    stopDeadline?.cancel()
+    stopDeadline = nil
+    interruptSent = false
     activeTurn = ""
     agyStream = ""
     running = false
@@ -1385,7 +1432,6 @@ struct HistoryPage: Sendable {
     syncing?.cancel()
     submission &+= 1
     let ticket = submission
-    uncertainTurn = nil
     pendingUser = user
     pendingDraft = draft
     sent = false
@@ -1399,6 +1445,8 @@ struct HistoryPage: Sendable {
     agyStream = ""
     Task {
       guard !ended, running, submission == ticket else { return }
+      let previousInterruption = uncertainTurn
+      let previousReceipt = promptReceipt
       do {
         if codex && !attached {
           var params = mode.threadParameters(cwd)
@@ -1407,14 +1455,22 @@ struct HistoryPage: Sendable {
             params["threadId"] = sessionID
             params["excludeTurns"] = true
           }
-          let reply = try await rpc.call(fresh ? "thread/start" : "thread/resume", params)
-          guard !ended, running, submission == ticket else { return }
+          let source = rpc
+          let reply = try await source.call(fresh ? "thread/start" : "thread/resume", params)
+          guard !ended, running, submission == ticket, source === rpc else { return }
           let thread = reply.obj("thread")
           if fresh { sessionID = thread.str("id") }
           guard !sessionID.isEmpty else { throw Issue("无法创建会话。") }
+          guard thread.str("id") == sessionID else { throw Issue("会话信息不匹配。") }
+          if thread.obj("status").str("type") == "active" {
+            ready = false
+            link = .occupied
+            error = "会话仍在执行，消息未发送。请完成后重新连接。"
+            endUnsent()
+            releaseUnavailable(source)
+            return
+          }
           readSettings(thread, reply: reply)
-          guard thread.str("id") == sessionID, thread.obj("status").str("type") != "active"
-          else { throw Issue("会话已改变或仍在运行，请重新打开。") }
           if fresh || !thread.rows("turns").isEmpty { try hydrate(thread) }
           attached = true
         }
@@ -1430,12 +1486,9 @@ struct HistoryPage: Sendable {
         }
         guard !ended, running, submission == ticket else { return }
         if !codex { appliedModel = selected }
-        guard !stopping else {
-          restorePrompt()
-          finish()
-          return
-        }
         if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
+        // A cancelled or rejected resume cannot settle an earlier turn.
+        uncertainTurn = nil
         sent = true
         // A slow resume may already have saved the provisional draft.
         workspace?.scheduleSave()
@@ -1451,11 +1504,15 @@ struct HistoryPage: Sendable {
           let response = try await rpc.call("turn/start", p)
           if !ended, running, submission == ticket {
             let start = response.obj("turn")
-            if !start.str("id").isEmpty { activeTurn = start.str("id") }
+            let id = start.str("id")
+            if !id.isEmpty {
+              guard !retiredTurns.contains(id), activeTurn.isEmpty || activeTurn == id else { return }
+              activeTurn = id
+            }
             if ["failed", "completed", "interrupted"].contains(start.str("status")) {
               receive(.finished(.codex(start)))
             } else if stopping {
-              interrupt()
+              interruptIfReady()
             }
           }
         } else {
@@ -1466,8 +1523,21 @@ struct HistoryPage: Sendable {
         }
       } catch {
         if !ended, running, submission == ticket {
-          if sent && codex && (error is RPCTimeout || !activeTurn.isEmpty) {
-            receive(.disconnected("未收到发送确认。"))
+          let timeout = error as? RPCTimeout
+          // A rejected start and a timeout before writing both leave
+          // the prior turn intact. An observed turn ID takes precedence.
+          if codex, sent, activeTurn.isEmpty,
+            error is Issue || (timeout?.method == "turn/start" && timeout?.unsent == true) {
+            sent = false
+            uncertainTurn = previousInterruption
+            promptReceipt = previousReceipt
+            if !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }) {
+              lines.remove(at: i)
+            }
+            promptID = ""
+          }
+          if codex && (timeout != nil || (sent && !activeTurn.isEmpty)) {
+            receive(.disconnected(sent ? "未收到发送确认。" : "连接会话超时，消息未发送。"))
             rpc.close()
             return
           }
@@ -1480,42 +1550,63 @@ struct HistoryPage: Sendable {
     }
   }
   func stop() {
-    guard running, !stopping else { return }
+    guard !ended, running, !stopping else { return }
     stopping = true
     for r in requests { respond(r, allow: false) }
+    // No turn has been dispatched. Retire the submit ticket immediately
+    // so a delayed resume cannot start a turn after the user cancelled.
+    if waitingToSend {
+      restorePrompt()
+      finish()
+      return
+    }
     if codex {
-      if !activeTurn.isEmpty { interrupt() }
+      interruptIfReady()
     } else {
       rpc.send(["method": "session/cancel", "params": ["sessionId": sessionID]])
     }
-    let current = submission
-    Task {
-      try? await Task.sleep(for: .seconds(10))
-      if !ended && running && stopping && current == submission {
-        receive(.disconnected("未收到停止确认，已断开。"))
-        rpc.close()
-      }
+    let ticket = submission
+    stopDeadline = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(10)) } catch { return }
+      guard let self, !Task.isCancelled, !self.ended, self.running, self.stopping,
+        self.submission == ticket else { return }
+      self.receive(.disconnected("未收到停止确认，已断开。"))
+      self.rpc.close()
     }
   }
-  func interrupt() {
-    let tid = activeTurn
-    let ticket = submission
-    Task {
-      guard !ended, running, stopping, submission == ticket, activeTurn == tid else { return }
+  // turn/started, a delta or the turn/start reply can supply the first
+  // usable ID. Queue at most one interrupt regardless of their order.
+  private func interruptIfReady() {
+    guard stopping, !activeTurn.isEmpty, !interruptSent else { return }
+    interruptSent = true
+    let tid = activeTurn, sid = sessionID, source = rpc, ticket = submission
+    Task { [weak self] in
+      guard let self else { return }
+      @MainActor func current() -> Bool {
+        !self.ended && self.running && self.stopping && self.submission == ticket
+          && self.rpc === source && self.sessionID == sid && self.activeTurn == tid
+      }
+      guard current() else { return }
       do {
-        _ = try await rpc.call(
-          "turn/interrupt", ["threadId": sessionID, "turnId": tid], timeout: 8)
-      } catch { if running && activeTurn == tid { self.error = error.localizedDescription } }
+        _ = try await source.call("turn/interrupt", ["threadId": sid, "turnId": tid], timeout: 8)
+      } catch { if current() { self.error = error.localizedDescription } }
     }
   }
   func finish(_ reason: String = "") {
     let message = reason.isEmpty ? error : reason
+    if waitingToSend && uncertainTurn != nil {
+      let detail = [message, "消息未发送，上次任务的结果仍待确认。"].filter { !$0.isEmpty }
+      receive(.finished(TurnResult(status: "unknown", message: detail.joined(separator: " "))))
+      return
+    }
     let status = stopping ? "interrupted" : message.isEmpty ? "completed" : "failed"
     receive(.finished(TurnResult(status: status, message: message)))
   }
   func close() {
     ended = true
     generation &+= 1
+    stopDeadline?.cancel()
+    stopDeadline = nil
     recovery?.cancel()
     syncing?.cancel()
     rpc.onLoss = nil
@@ -1534,9 +1625,10 @@ struct HistoryPage: Sendable {
   private func acceptTurn(_ id: String, method: String) -> Bool {
     guard !waitingToSend else { return false }
     guard !id.isEmpty else { return true }
-    guard !settled.contains(id), activeTurn.isEmpty || activeTurn == id else { return false }
+    guard !retiredTurns.contains(id), activeTurn.isEmpty || activeTurn == id else { return false }
     if activeTurn.isEmpty && (method.hasPrefix("item/") || method.hasPrefix("turn/")) {
       activeTurn = id
+      if stopping && method != "turn/completed" { interruptIfReady() }
     }
     return true
   }
@@ -1598,14 +1690,13 @@ struct HistoryPage: Sendable {
       return
     }
     guard running, p.str("threadId") == sessionID else { return }
-    if method == "serverRequest/resolved", let key = p["requestId"] {
-      requests.removeAll { String(describing: $0.key) == String(describing: key) }
-      return
-    }
     let turn = p.obj("turn")
+    if !turn.str("id").isEmpty, !p.str("turnId").isEmpty, turn.str("id") != p.str("turnId") { return }
     let tid = p.str("turnId").isEmpty ? turn.str("id") : p.str("turnId")
     guard acceptTurn(tid, method: method) else { return }
     switch method {
+    case "serverRequest/resolved":
+      if let key = p["requestId"] { requests.removeAll { $0.matches(key) } }
     case "item/started", "item/completed":
       let completed = method == "item/completed"
       if let row = Self.line(p.obj("item"), turn: tid, started: !completed, completed: completed) {
@@ -1634,9 +1725,14 @@ struct HistoryPage: Sendable {
         title = "请求目录写入权限（可能持续到会话结束）"
         detail += "\n" + p.str("grantRoot")
       }
-      detail +=
-        "\n"
-        + (lines.last(where: { $0.id.hasSuffix("/" + p.str("itemId")) })?.text ?? p.str("grantRoot"))
+      let turn = p.str("turnId").isEmpty ? activeTurn : p.str("turnId")
+      let item = p.str("itemId")
+      if !turn.isEmpty, !item.isEmpty {
+        let id = turn + "/" + item
+        if let row = lines.last(where: { $0.activity?.kind == .edit && SourceText.identical($0.id, id) }) {
+          detail += "\n" + row.text
+        }
+      }
     case "item/permissions/requestApproval":
       title = "请求本轮额外权限"
       let permissions = p.obj("permissions")
@@ -1666,25 +1762,29 @@ struct HistoryPage: Sendable {
       error = "当前不支持请求 \(method)，已拒绝。"
       return
     }
-    if let turn = p["turnId"] as? String,
-      settled.contains(turn) || (!activeTurn.isEmpty && turn != activeTurn)
-    {
-      rpc.send(["id": key, "result": no])
-      return
-    }
     if detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { yes = nil }
-    guard running, !stopping,
-      codex ? !waitingToSend && p.str("threadId") == sessionID : p.str("sessionId") == sessionID
+    let turn = p.str("turnId")
+    guard !ended, running,
+      codex ? p.str("threadId") == sessionID && (p["turnId"] == nil || !turn.isEmpty)
+          && acceptTurn(turn, method: method)
+        : p.str("sessionId") == sessionID, !stopping
     else {
       rpc.send(["id": key, "result": no])
       return
     }
+    let next = Consent(key: key, title: title, detail: detail, yes: yes, no: no)
+    // A replay with the same wire ID replaces the old card. A click
+    // already queued for that card cannot answer the replacement.
+    if let i = requests.firstIndex(where: { $0.matches(key) }) {
+      requests[i] = next
+    } else {
+      requests.append(next)
+    }
     changed?("等待审批")
-    requests.append(Consent(key: key, title: title, detail: detail, yes: yes, no: no))
   }
   func respond(_ request: Consent, allow: Bool) {
-    guard requests.contains(where: { $0.id == request.id }) else { return }
-    rpc.send(["id": request.key, "result": allow ? request.yes ?? request.no : request.no])
-    requests.removeAll { $0.id == request.id }
+    guard !ended, let i = requests.firstIndex(where: { $0.id == request.id }) else { return }
+    let pending = requests.remove(at: i)
+    rpc.send(["id": pending.key, "result": allow && !stopping ? pending.yes ?? pending.no : pending.no])
   }
 }

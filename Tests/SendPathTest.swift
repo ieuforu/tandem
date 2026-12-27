@@ -7,22 +7,43 @@ import SwiftUI
   var connected = true
   var onEvent: ((String, JSON, Any?) -> Void)?
   var onLoss: ((String) -> Void)?
-  func connect(_ engine: Engine, cwd: String) async throws { throw Issue("unexpected connect") }
+  typealias Reader = @MainActor (String, JSON) async throws -> JSON
+  static var nextReader: Reader?
+  var read: Reader?
+  func connect(_ engine: Engine, cwd: String) async throws {
+    guard let reader = Self.nextReader else { throw Issue("unexpected connect") }
+    Self.nextReader = nil
+    read = reader
+    connected = true
+  }
   func close() { connected = false }
-  func send(_ payload: JSON) { preconditionFailure("unexpected notification") }
+  var onSend: ((JSON) -> Void)?
+  func send(_ payload: JSON) {
+    guard let onSend else { preconditionFailure("unexpected notification") }
+    onSend(payload)
+  }
   var resume: CheckedContinuation<Void, Error>?
   var start: CheckedContinuation<Void, Error>?
   var submitted = [String]()
+  var returnedStart = false
+  var returnedID = "t"
+  var resumeStatus = "idle"
+  var interrupts = [String]()
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
+    if let read { return try await read(method, params) }
     precondition(params.str("threadId") == "demo")
     switch method {
     case "thread/resume":
       try await withCheckedThrowingContinuation { resume = $0 }
-      return ["thread": ["id": "demo"]]
+      return ["thread": ["id": "demo", "status": ["type": resumeStatus]] as JSON]
     case "turn/start":
       submitted.append(params.rows("input").last?.str("text") ?? "")
       try await withCheckedThrowingContinuation { start = $0 }
-      return ["turn": ["id": "t", "status": "inProgress"]]
+      returnedStart = true
+      return ["turn": ["id": returnedID, "status": "inProgress"]]
+    case "turn/interrupt":
+      interrupts.append(params.str("turnId"))
+      return [:]
     default: preconditionFailure("unexpected RPC \(method)")
     }
   }
@@ -39,6 +60,341 @@ import SwiftUI
       do { try await run(); exit(0) } catch { print("FAIL", error.localizedDescription); exit(1) }
     }
     app.run()
+  }
+  @MainActor static func waitFor(_ note: String, _ ready: () -> Bool) async throws {
+    for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
+    guard ready() else { throw Issue("timeout: " + note) }
+  }
+  @MainActor static func checkStopOrder() async throws {
+    func fixture() -> Chat {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      chat.ready = true
+      chat.draft = "  command\r\n"
+      return chat
+    }
+    do {
+      let chat = fixture(), text = chat.draft
+      defer { chat.close() }
+      chat.submit()
+      chat.stop()
+      precondition(!chat.running && chat.draft.utf8.elementsEqual(text.utf8))
+      chat.submit()
+      try await waitFor("resume") { chat.rpc.resume != nil }
+      chat.draft = "next"
+      chat.stop()
+      precondition(!chat.running && chat.draft.utf8.elementsEqual((text + "\nnext").utf8))
+      chat.rpc.resume?.resume()
+      try await Task.sleep(for: .milliseconds(20))
+      precondition(chat.rpc.submitted.isEmpty && chat.rpc.interrupts.isEmpty)
+    }
+
+    enum Order: CaseIterable { case stopFirst, startedFirst, deltaFirst, replyOnly, noID, finished, lost }
+    for order in Order.allCases {
+      let chat = fixture(), rpc = chat.rpc
+      defer { chat.close() }
+      chat.attached = true
+      chat.submit()
+      try await waitFor("start") { rpc.start != nil }
+      let turn: JSON = ["turn": ["id": "t", "status": "inProgress"]]
+      if order == .startedFirst { rpc.emit("turn/started", turn) }
+      chat.stop()
+      chat.stop()
+      if order == .deltaFirst {
+        rpc.emit("item/agentMessage/delta", ["itemId": "i", "delta": "a"])
+      } else if order != .replyOnly && order != .noID {
+        rpc.emit("turn/started", turn)
+      }
+      let done: JSON = ["turn": ["id": "t", "status": "interrupted"]]
+      if order == .finished { rpc.emit("turn/completed", done) }
+      if order == .lost { rpc.onLoss?("fixture") }
+      if order == .noID { rpc.returnedID = "" }
+      if [.stopFirst, .startedFirst, .deltaFirst].contains(order) {
+        try await waitFor("early interrupt") { !rpc.interrupts.isEmpty }
+        precondition(chat.running && chat.stopping && rpc.interrupts == ["t"])
+      }
+      rpc.start?.resume()
+      try await waitFor("start reply") { rpc.returnedStart }
+      if order == .noID {
+        precondition(rpc.interrupts.isEmpty)
+        rpc.emit("turn/started", turn)
+      }
+      if order != .finished && order != .lost {
+        try await waitFor("interrupt") { !rpc.interrupts.isEmpty }
+      }
+      try await Task.sleep(for: .milliseconds(20))
+      let expected = (order == .finished || order == .lost) ? [] : ["t"]
+      precondition(rpc.interrupts == expected && rpc.submitted == ["command"])
+      rpc.emit("turn/completed", done)
+      precondition(!chat.running && !chat.stopping && chat.lastStatus == (order == .lost ? "unknown" : "interrupted"))
+    }
+    print("PASS stop before dispatch, early turn events, single interrupt and late acknowledgements")
+  }
+  @MainActor static func checkApprovals() {
+    let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+    defer { chat.close() }
+    chat.running = true
+    var replies = [JSON]()
+    chat.rpc.onSend = { replies.append($0) }
+    func ask(_ key: Any, _ command: String) {
+      chat.event("item/commandExecution/requestApproval",
+        ["threadId": "demo", "turnId": "t", "command": command], key)
+    }
+    ask(1, "first")
+    ask("1", "second")
+    let stale = chat.requests[0]
+    ask(1, "replacement")
+    chat.respond(stale, allow: true)
+    chat.event("serverRequest/resolved", ["threadId": "demo", "turnId": "old", "requestId": 1], nil)
+    precondition(replies.isEmpty && chat.requests.map(\.detail) == ["replacement", "second"])
+    chat.rpc.emit("serverRequest/resolved", ["requestId": 1])
+    precondition(chat.requests.map(\.detail) == ["second"])
+    chat.rpc.emit("turn/completed", ["turn": ["id": "old", "status": "completed"]])
+    precondition(chat.running && chat.activeTurn == "t")
+
+    let patch: JSON = ["type": "fileChange", "id": "edit", "changes": [["path": "note", "diff": "+line"]]]
+    let request: JSON = ["threadId": "demo", "turnId": "t", "itemId": "edit"]
+    chat.lines = [Chat.line(patch, turn: "old")!]
+    chat.event("item/fileChange/requestApproval", request, 2)
+    precondition(chat.requests.last?.detail.isEmpty == true && chat.requests.last?.yes == nil)
+    chat.lines.append(Chat.line(patch, turn: "t")!)
+    chat.event("item/fileChange/requestApproval", request, 2)
+    precondition(chat.requests.last?.detail.contains("note\n+line") == true && chat.requests.last?.yes != nil)
+    chat.stop()
+    precondition(chat.requests.isEmpty && replies.count == 2)
+    precondition(replies.allSatisfy { $0.obj("result").str("decision") == "decline" })
+    print("PASS typed approval IDs, replaced cards, stale resolutions, turn-scoped patches and stop")
+  }
+  @MainActor static func checkUnavailableResume(_ chat: Chat, timeout: Bool) async throws {
+    let rpc = chat.rpc
+    chat.ready = true
+    chat.submit()
+    try await waitFor("unavailable resume") { rpc.resume != nil }
+    chat.draft = "another"
+    if timeout {
+      rpc.resume?.resume(throwing: RPCTimeout(method: "thread/resume"))
+    } else {
+      // The user can still page back while resume is in flight.
+      chat.historyReady = true
+      chat.earlier = "cursor"
+      var page: CheckedContinuation<Void, Never>?
+      rpc.read = { method, params in
+        precondition(method == "thread/turns/list" && params.str("cursor") == "cursor")
+        await withCheckedContinuation { page = $0 }
+        return ["page": HistoryPage([])]
+      }
+      let loading = Task { await chat.older() }
+      try await waitFor("older page") { page != nil }
+      rpc.resumeStatus = "active"
+      rpc.resume?.resume()
+      try await waitFor("busy resume") { !chat.running }
+      precondition(chat.link == .occupied && !chat.ready && chat.loadingOlder && rpc.connected)
+      page?.resume()
+      let loaded = await loading.value
+      precondition(loaded && !chat.loadingOlder)
+    }
+    try await waitFor("blocked send") { !chat.running }
+    precondition(!chat.ready && !rpc.connected && chat.lines.isEmpty)
+    precondition(chat.draft == "next\nanother" && rpc.submitted.isEmpty && rpc.interrupts.isEmpty)
+    chat.retryReading()
+    try await waitFor("read-only retry") { chat.ready }
+    precondition(chat.rpc !== rpc && !chat.attached && chat.canSend)
+    precondition(chat.draft == "next\nanother" && chat.rpc.submitted.isEmpty)
+  }
+  @MainActor static func checkStartFailure() async throws {
+    enum Phase: CaseIterable { case queued, written, active, queuedAfterLoss, rejectedAfterLoss, rejected }
+    for phase in Phase.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      let rejected = phase == .rejected || phase == .rejectedAfterLoss
+      let priorLoss = phase == .queuedAfterLoss || phase == .rejectedAfterLoss
+      var notices = [String]()
+      chat.changed = { notices.append($0) }
+      func recover(_ status: String) async throws {
+        let reader: RPC.Reader = { method, _ in
+          switch method {
+          case "thread/turns/list":
+            let item: JSON = ["id": "i", "type": "agentMessage", "text": "kept"]
+            let id = phase == .active ? "t" : "old"
+            return ["page": HistoryPage([["id": id, "status": status, "items": [item]]])]
+          case "thread/read": return ["thread": ["id": "demo"]]
+          case "model/list": return [:]
+          default: preconditionFailure("unexpected RPC \(method)")
+          }
+        }
+        if chat.ready {
+          let submitted = chat.rpc.submitted
+          chat.rpc.read = reader
+          chat.reconcile(force: true)
+          try await waitFor("sync after rejection") { chat.link != .refreshing }
+          precondition(chat.rpc.submitted == submitted)
+        } else {
+          RPC.nextReader = reader
+          chat.retryReading()
+          try await waitFor("read after timeout") { chat.ready }
+          precondition(chat.rpc.submitted.isEmpty)
+        }
+        precondition(!chat.attached && !chat.running)
+      }
+      if priorLoss {
+        chat.ready = true
+        chat.attached = true
+        chat.draft = "prior"
+        chat.submit()
+        try await waitFor("prior start") { chat.rpc.start != nil }
+        chat.rpc.returnedID = "old"
+        chat.rpc.start?.resume()
+        try await waitFor("prior turn") { chat.activeTurn == "old" }
+        chat.rpc.onLoss?("fixture")
+        try await recover("unknown")
+        chat.rpc.read = nil
+        precondition(chat.lastStatus == "unknown" && chat.promptReceipt?.surrogate == "old/pending")
+      }
+      let rpc = chat.rpc, previous = chat.lines.map(\.id)
+      let receipt = chat.promptReceipt
+      let raw = " \trequest\r\n", next = "  e\u{301}🙂\n"
+      let first = Attachment(data: Data([1])), second = Attachment(data: Data([2]))
+      chat.ready = true
+      chat.attached = !rejected
+      chat.draft = raw
+      chat.photos = [first]
+      chat.submit()
+      if rejected {
+        try await waitFor("successful resume") { rpc.resume != nil }
+        rpc.resume?.resume()
+      }
+      try await waitFor("outgoing prompt") { rpc.start != nil }
+      chat.draft = next
+      chat.photos = [second]
+      if phase == .active { rpc.emit("turn/started", ["turn": ["id": "t"]]) }
+      if phase == .queued { chat.stop() }
+      if rejected { rpc.start?.resume(throwing: Issue("start refused")) }
+      else { rpc.start?.resume(throwing: RPCTimeout(method: "turn/start", unsent: phase != .written)) }
+      try await waitFor("start failure") { !chat.running }
+      precondition(chat.ready == rejected && rpc.connected == rejected && !chat.attached)
+      precondition(!chat.stopping && rpc.interrupts.isEmpty)
+      if phase == .rejected {
+        precondition(chat.lastStatus == "failed" && notices.last == "执行失败" && chat.error == "start refused")
+      } else {
+        precondition(chat.lastStatus == (phase == .queued ? "" : "unknown"))
+        precondition(notices.last == (phase == .queued ? "消息未发送" : "结果待确认"))
+      }
+      if phase == .active {
+        precondition(chat.lines.last?.id == "t/pending" && chat.photos.map(\.id) == [second.id])
+        precondition(chat.draft.utf8.elementsEqual(next.utf8))
+      } else {
+        precondition(chat.lines.map(\.id) == previous && chat.photos.map(\.id) == [first.id, second.id])
+        precondition(chat.workspaceDraft.text.utf8.elementsEqual((raw + "\n" + next).utf8))
+      }
+      if phase == .queued || priorLoss || rejected {
+        precondition(chat.promptReceipt?.local == receipt?.local && chat.promptReceipt?.surrogate == receipt?.surrogate)
+        if phase != .rejected { precondition(chat.error.contains("消息未发送")) }
+      }
+      if phase == .rejected { continue }
+      if phase == .rejectedAfterLoss {
+        precondition(chat.error.contains("start refused") && chat.canSend)
+      }
+      let draft = chat.draft
+      try await recover("completed")
+      precondition((chat.rpc === rpc) == rejected && chat.draft.utf8.elementsEqual(draft.utf8))
+      precondition(chat.lastStatus == (phase == .written ? "unknown" : "completed"))
+      if priorLoss { precondition(notices.last == "已完成") }
+    }
+    print("PASS queued and written timeouts, explicit start rejections, drafts and prior unknown result")
+  }
+  @MainActor static func checkConnections() async throws {
+    enum Scenario: CaseIterable {
+      case invalid, occupied, busyLater, timeout, obsoleteTimeout, recovered, resumeTimeout, resumeBusy
+    }
+    for scenario in Scenario.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      chat.draft = "next"
+      let rpc = chat.rpc
+      var opened = false
+      var pending: CheckedContinuation<Void, Error>?
+      RPC.nextReader = { method, _ in
+        switch method {
+        case "thread/turns/list":
+          if scenario == .invalid { throw Issue("fixture") }
+          let item: JSON = ["id": "i", "type": "agentMessage", "text": "kept"]
+          let status = scenario == .recovered ? "unknown" : "completed"
+          return ["page": HistoryPage([["id": "old", "status": status, "items": [item]]])]
+        case "thread/read":
+          if opened && scenario == .timeout { throw RPCTimeout(method: method) }
+          if opened && scenario == .obsoleteTimeout {
+            try await withCheckedThrowingContinuation { pending = $0 }
+          }
+          let busy = scenario == .occupied || (opened && scenario == .busyLater)
+          return ["thread": ["id": "demo", "status": ["type": busy ? "active" : "idle"]] as JSON]
+        case "model/list":
+          opened = true
+          return [:]
+        default: preconditionFailure("unexpected RPC \(method)")
+        }
+      }
+      if scenario == .resumeTimeout || scenario == .resumeBusy {
+        try await checkUnavailableResume(chat, timeout: scenario == .resumeTimeout)
+        continue
+      }
+      if scenario == .recovered {
+        chat.running = true
+        chat.activeTurn = "old"
+        rpc.onLoss?("fixture")
+        chat.retryReading()
+        try await waitFor("retry") { chat.ready }
+        let fresh = chat.rpc
+        precondition(fresh !== rpc && !rpc.connected && fresh.connected)
+        precondition(chat.lastStatus == "unknown" && chat.draft == "next" && !chat.attached)
+        fresh.read = nil
+        chat.submit()
+        chat.stop()
+        precondition(chat.lastStatus == "unknown" && chat.draft == "next")
+        chat.submit()
+        try await waitFor("failed resume") { fresh.resume != nil }
+        fresh.resume?.resume(throwing: Issue("fixture"))
+        fresh.resume = nil
+        try await waitFor("resume failure") { !chat.running }
+        precondition(chat.lastStatus == "unknown" && chat.draft == "next")
+        chat.submit()
+        try await waitFor("resume") { fresh.resume != nil }
+        fresh.resume?.resume()
+        try await waitFor("new request") { fresh.start != nil }
+        chat.stop()
+        let stale: JSON = ["threadId": "demo", "turnId": "old", "turn": ["id": "old"]]
+        fresh.onEvent?("turn/started", stale, nil)
+        fresh.onEvent?("turn/completed", stale, nil)
+        rpc.emit("turn/started", ["turn": ["id": "t"]])
+        precondition(chat.running && chat.stopping && chat.activeTurn.isEmpty)
+        fresh.start?.resume()
+        try await waitFor("new interrupt") { !fresh.interrupts.isEmpty }
+        precondition(fresh.interrupts == ["t"] && fresh.submitted == ["next"])
+        fresh.emit("turn/completed", ["turn": ["id": "t", "status": "interrupted"]])
+        precondition(!chat.running && chat.lastStatus == "interrupted")
+        continue
+      }
+      await chat.open()
+      if scenario != .invalid { precondition(chat.lines.last?.text == "kept") }
+      if scenario != .invalid && scenario != .occupied {
+        precondition(chat.ready && rpc.connected)
+        chat.reconcile(force: true)
+        if scenario == .obsoleteTimeout {
+          try await waitFor("metadata") { pending != nil }
+          chat.running = true
+          chat.activeTurn = "live"
+          pending?.resume(throwing: RPCTimeout(method: "thread/read"))
+        }
+        try await waitFor("refresh") { chat.link != .refreshing }
+      }
+      if scenario == .obsoleteTimeout {
+        precondition(chat.ready && rpc.connected && chat.running && chat.activeTurn == "live")
+      } else {
+        precondition(!chat.ready && !rpc.connected)
+        if scenario == .occupied || scenario == .busyLater { precondition(chat.link == .occupied) }
+        if scenario == .invalid { precondition(chat.link == .offline) }
+      }
+      precondition(chat.draft == "next" && rpc.submitted.isEmpty)
+    }
+    print("PASS idle CLI cleanup, occupied threads, in-flight pages, timeouts and read-only reconnect")
   }
   @MainActor static func checkWorkspaceBytes(_ root: String) {
     // This model has no selected tab, so restoring cannot start any agent.
@@ -106,6 +462,10 @@ import SwiftUI
   }
   @MainActor static func run() async throws {
     let root = CommandLine.arguments[1]
+    try await checkStopOrder()
+    checkApprovals()
+    try await checkStartFailure()
+    try await checkConnections()
     checkWorkspaceBytes(root)
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: root), root)
     checkDraftImages(chat)
