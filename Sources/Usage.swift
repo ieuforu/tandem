@@ -13,8 +13,12 @@ import CoreServices
 // The seven-day chart includes all local clients and archived sessions.
 // Keep only usage deltas and byte offsets. Never persist message content.
 actor WeekIndex {
+  enum SampleKey: Hashable, Sendable {
+    case turn(UUID, Int, Int, Int)
+    case event(String, String, Int, Int, Int)
+  }
   struct Sample: Sendable {
-    var date: Date, key: String, input: Int, output: Int, cached: Int
+    var date: Date, input: Int, output: Int, cached: Int
   }
   struct Log: Sendable {
     var inode: UInt64 = 0
@@ -25,7 +29,12 @@ actor WeekIndex {
     var changed = (0, 0)
     var boundary: Int?
     var previous = (0, 0, 0)
-    var samples: [Sample] = []
+    var session: String?
+    var forkedFrom: String?
+    var forkTime: Int?
+    var replaying = false
+    var turn: UUID?
+    var samples: [(key: SampleKey, value: Sample)] = []
   }
   private var logs = [URL: Log]()
   // Count bytes parsed and bytes used to check an append separately.
@@ -62,6 +71,53 @@ actor WeekIndex {
     return parser
   }()
   private let standard = ISO8601DateFormatter()
+  // A fork can replay several ancestors with fresh timestamps. Keep
+  // counters from that prefix but never assign its usage to the fork day.
+  private func usageInfo(_ row: JSON, log: inout Log) -> JSON? {
+    let payload = row.obj("payload")
+    if row.str("type") == "session_meta" {
+      let id = payload.str("id")
+      guard !id.isEmpty else { return nil }
+      if log.session == nil {
+        log.session = id
+        let parent = payload.str("forked_from_id")
+        guard !parent.isEmpty, parent != id else { return nil }
+        let ts = payload.str("timestamp")
+        if let date = precise.date(from: ts) ?? standard.date(from: ts) {
+          log.forkTime = Int(date.timeIntervalSince1970)
+        }
+        // From Codex 0.152 the settings after a fork identify their owner.
+        // An older log can first acquire that event on a later resume.
+        let version = payload.str("cli_version").split(separator: ".", maxSplits: 2)
+        if version.count == 3, let major = Int(version[0]), let minor = Int(version[1]),
+          (major, minor) >= (0, 152) {
+          log.forkedFrom = parent
+        }
+      } else if log.forkedFrom == id, log.samples.isEmpty {
+        log.replaying = true
+      }
+      return nil
+    }
+    switch payload.str("type") {
+    case "task_started":
+      log.turn = UUID(uuidString: payload.str("turn_id"))
+      if let created = log.forkTime {
+        // An inherited turn may already be outside the seven-day scan.
+        // A newer turn also recovers from a missing settings record.
+        let started = payload["started_at"] as? Int
+        if let started, started > created { log.forkedFrom = nil }
+        if log.forkedFrom == nil { log.replaying = started.map { $0 < created } ?? false }
+      }
+    case "thread_settings_applied" where log.forkedFrom != nil && payload.str("thread_id") == log.session:
+      log.forkedFrom = nil
+      log.forkTime = nil
+      log.replaying = false
+      log.turn = nil
+    case "token_count": return payload.obj("info")
+    default: break
+    }
+    return nil
+  }
   private var since: Date?
   // A token_count row is typically under 2 KiB. Attachments and command
   // output can occupy tens of MiB on a single, still-growing JSONL line.
@@ -105,17 +161,26 @@ actor WeekIndex {
       log.skippingLongLine = !complete
       log.offset = end
       guard complete && !skipping else { continue }
-      #if canImport(Darwin)
-        guard strnstr(ptr, "\"token_count\"", count) != nil else { continue }
-      #endif
-      let bytes = Data(bytesNoCopy: ptr, count: count, deallocator: .none)
       #if !canImport(Darwin)
-        guard bytes.range(of: Data("\"token_count\"".utf8)) != nil else { continue }
+        let bytes = Data(bytesNoCopy: ptr, count: count, deallocator: .none)
+      #endif
+      func contains(_ tag: String) -> Bool {
+        #if canImport(Darwin)
+          strnstr(ptr, tag, count) != nil
+        #else
+          bytes.range(of: Data(tag.utf8)) != nil
+        #endif
+      }
+      guard contains("\"token_count\"") || contains("\"task_started\"")
+        || ((log.session == nil || log.forkedFrom != nil) && contains("\"session_meta\""))
+        || (log.forkedFrom != nil && contains("\"thread_settings_applied\""))
+      else { continue }
+      #if canImport(Darwin)
+        let bytes = Data(bytesNoCopy: ptr, count: count, deallocator: .none)
       #endif
       guard let j = try? JSONSerialization.jsonObject(with: bytes) as? JSON,
-        j.obj("payload").str("type") == "token_count"
+        let info = usageInfo(j, log: &log)
       else { continue }
-      let info = j.obj("payload").obj("info")
       let ts = j.str("timestamp")
       let t = info.obj("total_token_usage")
       guard let a = t["input_tokens"] as? Int, let b = t["output_tokens"] as? Int,
@@ -123,8 +188,9 @@ actor WeekIndex {
       else { continue }
       let c = max(0, t["cached_input_tokens"] as? Int ?? 0)
       let old = log.previous
+      // Keep the inherited baseline so the first new row adds only its delta.
       log.previous = (a, b, c)
-      guard let date = precise.date(from: ts) ?? standard.date(from: ts), date >= start else {
+      guard !log.replaying, let date = precise.date(from: ts) ?? standard.date(from: ts), date >= start else {
         continue
       }
       let last = info.obj("last_token_usage")
@@ -132,8 +198,16 @@ actor WeekIndex {
       let y = max(0, min(b - old.1, last["output_tokens"] as? Int ?? b))
       guard x > 0 || y > 0 else { continue }
       let cached = max(0, min(x, c - old.2, last["cached_input_tokens"] as? Int ?? c))
-      log.samples.append(
-        Sample(date: date, key: "\(ts)/\(a)/\(b)/\(c)", input: x, output: y, cached: cached))
+      // Older forks rewrite timestamps too, but retain the turn UUID.
+      // For rows without a turn, scope the timestamp to the session.
+      let key: SampleKey
+      if let turn = log.turn {
+        key = .turn(turn, a, b, c)
+      } else {
+        let source = log.forkedFrom ?? log.session ?? url.lastPathComponent
+        key = .event(source, ts, a, b, c)
+      }
+      log.samples.append((key, Sample(date: date, input: x, output: y, cached: cached)))
     }
     guard ferror(file) == 0 else { return nil }
     log.changed = Self.changeTime(statInfo)
@@ -155,7 +229,7 @@ actor WeekIndex {
       } else {
         // A conversation can stay active for weeks. Keep its accumulated
         // counters for the next delta without retaining expired samples.
-        for url in Array(logs.keys) { logs[url]?.samples.removeAll { $0.date < start } }
+        for url in Array(logs.keys) { logs[url]?.samples.removeAll { $0.value.date < start } }
       }
     }
     since = start
@@ -196,17 +270,25 @@ actor WeekIndex {
       }
     }
     logs = logs.filter { live.contains($0.key) }
-    var seen = Set<String>()
+    var seen = [SampleKey: (sample: Sample, session: String)]()
     for (url, log) in logs {
-      for s in log.samples where s.date >= start && s.date <= now && seen.insert(s.key).inserted {
-        guard week.total <= Int.max - s.input - s.output,
-          let day = days.first(where: { $0 <= s.date }) else { continue }
-        week.input += s.input
-        week.output += s.output
-        week.cached += s.cached
-        week.days[day, default: 0] += s.input + s.output
-        week.sessions.insert(url.lastPathComponent)
+      // Archive copies retain the session ID. Without metadata, moves
+      // between sessions/ and archived_sessions/ preserve the filename.
+      let session = log.session ?? url.lastPathComponent
+      for (key, s) in log.samples where s.date >= start && s.date <= now {
+        // A later fork may be enumerated before the original rollout.
+        if let prior = seen[key], prior.sample.date <= s.date { continue }
+        seen[key] = (s, session)
       }
+    }
+    for (s, session) in seen.values {
+      guard week.total <= Int.max - s.input - s.output,
+        let day = days.first(where: { $0 <= s.date }) else { continue }
+      week.input += s.input
+      week.output += s.output
+      week.cached += s.cached
+      week.days[day, default: 0] += s.input + s.output
+      week.sessions.insert(session)
     }
     return week
   }

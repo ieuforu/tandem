@@ -10,6 +10,97 @@ import SwiftUI
 #endif
 
 @main struct UsageTest {
+  private static func checkParallelLogs(in root: URL) async throws {
+    let fm = FileManager.default
+    let dir = root.appendingPathComponent("sessions")
+    let archive = root.appendingPathComponent("archived_sessions")
+    for folder in [dir, archive] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    let now = Date(), cal = Calendar.current
+    let today = cal.startOfDay(for: now)
+    let yesterday = cal.startOfDay(for: cal.date(byAdding: .day, value: -1, to: now)!)
+    let expired = cal.date(byAdding: .day, value: -9, to: now)!
+    let time = ISO8601DateFormatter()
+    func row(_ type: String, _ payload: JSON, at date: Date) throws -> Data {
+      try JSONSerialization.data(withJSONObject: [
+        "timestamp": time.string(from: date), "type": type, "payload": payload,
+      ] as JSON) + Data([10])
+    }
+    func header(_ id: String, from parent: String? = nil, version: String = "0.180.0") throws -> Data {
+      var fields: JSON = ["id": id, "cli_version": version, "timestamp": time.string(from: today)]
+      fields["forked_from_id"] = parent
+      return try row("session_meta", fields, at: today)
+    }
+    func usage(_ n: Int, at date: Date) throws -> Data {
+      let totals = ["input_tokens": 10 * n, "output_tokens": n, "cached_input_tokens": 6 * n]
+      return try row("event_msg", ["type": "token_count", "info": ["total_token_usage": totals]], at: date)
+    }
+    func settings(_ id: String) throws -> Data {
+      try row("event_msg", ["type": "thread_settings_applied", "thread_id": id], at: today)
+    }
+    let index = WeekIndex()
+    let original = dir.appendingPathComponent("a.jsonl")
+    let a = try header("a") + usage(1, at: expired) + usage(2, at: yesterday)
+    let b = try header("b") + usage(1, at: expired) + usage(2, at: yesterday)
+    try a.write(to: original)
+    try b.write(to: dir.appendingPathComponent("b.jsonl"))
+    try a.write(to: archive.appendingPathComponent("a-copy.jsonl"))
+    var week = await index.read(root: root, now: now)
+    precondition(week.total == 22 && week.cached == 12 && week.days[yesterday] == 22)
+    print("PASS simultaneous identical usage in independent sessions and a renamed archive copy")
+
+    // Codex 0.180 rewrites timestamps on thread/fork. Copied metadata and
+    // usage precede the new thread's first settings event, even for a fork
+    // of a fork. Only the counter baseline should survive that boundary.
+    let fork = dir.appendingPathComponent("child.jsonl")
+    let inherited = try header("child", from: "a") + header("a") + usage(1, at: today) + usage(2, at: today)
+    try inherited.write(to: fork)
+    week = await index.read(root: root, now: now)
+    precondition(week.total == 22 && week.days[today] == 0)
+    let append = try FileHandle(forWritingTo: fork)
+    defer { try? append.close() }
+    try append.seekToEnd()
+    let own = try settings("child") + usage(3, at: today) + settings("child") + usage(4, at: today)
+    try append.write(contentsOf: own)
+    week = await index.read(root: root, now: now)
+    precondition(week.days[yesterday] == 22 && week.days[today] == 22 && week.cached == 24)
+    let nested = try header("grandchild", from: "child") + inherited + own + settings("grandchild")
+    try nested.write(to: dir.appendingPathComponent("grandchild.jsonl"))
+    week = await index.read(root: root, now: now)
+    precondition(week.total == 44 && week.input == 40 && week.output == 4 && week.days[today] == 22)
+    print("PASS fork replay, expired parent counters, appended settings and nested forks")
+
+    // Codex 0.130 retained turn IDs, but didn't write settings after
+    // replaying the parent. A newer CLI can add those on a later resume.
+    let legacy = root.appendingPathComponent("legacy")
+    let files = legacy.appendingPathComponent("sessions")
+    try fm.createDirectory(at: files, withIntermediateDirectories: true)
+    func turn(_ id: String, at date: Date) throws -> Data {
+      try row("event_msg", ["type": "task_started", "turn_id": id], at: date)
+    }
+    let first = UUID().uuidString, second = UUID().uuidString
+    let parent = try header("old") + turn(first, at: yesterday) + usage(1, at: yesterday)
+    let replay = try header("old-child", from: "old", version: "0.130.0") + header("old")
+      + turn(first, at: today) + usage(1, at: today)
+    let live = try turn(second, at: today) + usage(2, at: today) + settings("old-child")
+    try (replay + live).write(to: files.appendingPathComponent("child.jsonl"))
+    try parent.write(to: files.appendingPathComponent("original.jsonl"))
+    week = await WeekIndex().read(root: legacy, now: now)
+    precondition(week.days[yesterday] == 11 && week.days[today] == 11 && week.total == 22)
+    // 0.146 had a settings event without a thread_id. With the parent
+    // file gone, the copied turn's original start still predates the fork.
+    let oldStart = try row("event_msg", [
+      "type": "task_started", "turn_id": UUID().uuidString, "started_at": Int(expired.timeIntervalSince1970),
+    ], at: today)
+    let oldSettings = try row("event_msg", ["type": "thread_settings_applied"], at: today)
+    let other = try header("other", from: "gone", version: "0.146.0") + header("gone")
+    let tail = try turn(UUID().uuidString, at: today) + usage(11, at: today)
+    try (other + oldStart + usage(10, at: today) + oldSettings + tail)
+      .write(to: files.appendingPathComponent("other.jsonl"))
+    week = await WeekIndex().read(root: legacy, now: now)
+    precondition(week.days[today] == 22 && week.total == 33 && week.cached == 18)
+    print("PASS legacy fork turn identity, original day and later CLI upgrade")
+  }
+
   private static func checkLargeRows(in root: URL) async throws {
     let fm = FileManager.default
     let dir = root.appendingPathComponent("sessions")
@@ -201,6 +292,7 @@ import SwiftUI
       root: root, now: Calendar.current.date(byAdding: .day, value: 7, to: today)!)
     precondition(week.total == 0)
     print("PASS incremental read, partial writes, duplicate archives and rollover")
+    try await checkParallelLogs(in: root.appendingPathComponent("parallel"))
     try await checkLargeRows(in: root.appendingPathComponent("edge"))
     try checkHistoricUsage(in: root)
     #if !USAGE_LOG_TEST
