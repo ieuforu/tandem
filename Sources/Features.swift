@@ -108,7 +108,7 @@ struct WorkspaceFile {
   // status timestamp, even when the size and modification date match.
   fileprivate struct Version: Equatable {
     let volume: dev_t, number: ino_t, size: off_t
-    let changed: time_t, nanos: Int, isPrivate: Bool
+    let changed: time_t, nanos: Int, isPrivate: Bool, shared: Bool
   }
   private func currentVersion() throws -> Version? {
     var info = stat()
@@ -123,7 +123,48 @@ struct WorkspaceFile {
       let changed = info.st_ctim
     #endif
     return Version(volume: info.st_dev, number: info.st_ino, size: info.st_size,
-      changed: changed.tv_sec, nanos: changed.tv_nsec, isPrivate: info.st_mode & 0o777 == 0o600)
+      changed: changed.tv_sec, nanos: changed.tv_nsec, isPrivate: info.st_mode & 0o777 == 0o600,
+      shared: info.st_nlink > 1)
+  }
+
+  // Test large files before allocating the full buffer. Binary plists end
+  // with a nonzero table offset. Allow encoding markers, whitespace and
+  // OpenStep comments before a text plist.
+  private func readRows(_ current: Version) throws -> [SavedChat]? {
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+      info.st_dev == current.volume, info.st_ino == current.number, info.st_size == current.size
+    else { throw Busy() }
+    if current.size >= 1 << 20 {
+      var header = [UInt8](repeating: 0, count: 8)
+      guard pread(fd, &header, 8, 0) == 8 else { throw CocoaError(.fileReadUnknown) }
+      if header.starts(with: "bplist".utf8) {
+        var end: UInt64 = 0
+        guard pread(fd, &end, 8, current.size - 8) == 8 else { throw CocoaError(.fileReadUnknown) }
+        let table = UInt64(bigEndian: end)
+        if table < 8 || table >= UInt64(current.size - 32) { return nil }
+      } else {
+        guard let first = header.first(where: { $0 != 0 }),
+          [0xef, 0xfe, 0xff].contains(first) || (9...13).contains(first) || "<(/# ".utf8.contains(first)
+        else { return nil }
+      }
+    }
+    // Read the checked file descriptor directly. Grow-by-chunk reads
+    // repeatedly copy large attachments, and reopening can follow a swap.
+    var bytes = Data(count: Int(current.size))
+    try bytes.withUnsafeMutableBytes { buffer in
+      var offset = 0
+      while offset < buffer.count {
+        let count = pread(fd, buffer.baseAddress! + offset, min(buffer.count - offset, 8 << 20), off_t(offset))
+        if count < 0 && errno == EINTR { continue }
+        guard count > 0 else { throw CocoaError(.fileReadUnknown) }
+        offset += count
+      }
+    }
+    return try? PropertyListDecoder().decode([SavedChat].self, from: bytes)
   }
 
   init(_ url: URL) { self.url = url }
@@ -136,9 +177,8 @@ struct WorkspaceFile {
     verifiedPeer = nil
     do {
       version = try currentVersion()
-      guard version != nil else { previous = []; return [] }
-      let bytes = try Data(contentsOf: url)
-      let decoded = try PropertyListDecoder().decode([SavedChat].self, from: bytes)
+      guard let version else { previous = []; return [] }
+      guard let decoded = try readRows(version) else { needsBackup = true; return [] }
       // An older app may understand only some engines in a newer file.
       // Keep the full original until the first actual edit, then back it up.
       let rows = decoded.filter { accepts($0.engine) }
@@ -162,19 +202,22 @@ struct WorkspaceFile {
     if current.isPrivate && (current == version || current == verifiedPeer) { return true }
     var same = current == version
     if !same {
-      let bytes = try Data(contentsOf: url)
       // An empty instance has no drafts to recover. Leave an unreadable
       // external file untouched until there is a real edit to save.
-      guard let other = try? PropertyListDecoder().decode([SavedChat].self, from: bytes)
-      else { return rows.isEmpty }
+      guard let other = try readRows(current) else { return rows.isEmpty }
       same = other.elementsEqual(rows, by: { $0.matches($1) })
     }
     var checked = current
     if !current.isPrivate {
+      // Never chmod another name for the same file. Detach only our own
+      // complete snapshot by writing it privately through the usual path.
+      if current.shared { return !same || needsBackup }
       let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
       guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
       defer { close(fd) }
-      guard try currentVersion() == current else { throw Busy() }
+      var info = stat()
+      guard fstat(fd, &info) == 0, info.st_nlink == 1, info.st_dev == current.volume,
+        info.st_ino == current.number, try currentVersion() == current else { throw Busy() }
       guard fchmod(fd, 0o600) == 0, let updated = try currentVersion(), updated.isPrivate,
         updated.number == current.number, updated.volume == current.volume
       else { throw CocoaError(.fileWriteNoPermission) }
@@ -256,9 +299,12 @@ struct WorkspaceFile {
     // Serialize only the final check and replacement across app instances.
     // A busy peer must never block the main thread waiting for a lock.
     let lockFile = directory.appendingPathComponent(".\(url.lastPathComponent).lock")
-    let lock = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    let lock = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
     guard lock >= 0 else { throw CocoaError(.fileWriteUnknown) }
     defer { close(lock) }
+    var info = stat()
+    guard fstat(lock, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1
+    else { throw CocoaError(.fileWriteUnknown) }
     guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
       if errno == EWOULDBLOCK { throw Busy() }
       throw CocoaError(.fileWriteUnknown)

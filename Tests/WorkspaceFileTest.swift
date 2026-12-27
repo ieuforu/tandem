@@ -128,6 +128,82 @@ import Glibc
     print("PASS private mode repair, damaged external edit and partial engine restore with original preserved")
   }
 
+  static func checkUnusualPaths(in folder: URL, rows: [SavedChat]) throws {
+    let fs = FileManager.default
+    let url = folder.appendingPathComponent("links.plist")
+    let lock = folder.appendingPathComponent(".links.plist.lock")
+    let alias = folder.appendingPathComponent("other.plist")
+    let original = try SavedChat.encoded(rows)
+    try original.write(to: alias)
+    try fs.setAttributes([.posixPermissions: 0o644], ofItemAtPath: alias.path)
+    var file = WorkspaceFile(url)
+    func reject(_ target: URL) throws {
+      let before = try fs.attributesOfItem(atPath: target.path)
+      precondition(file.read().isEmpty && file.needsBackup == (target == url))
+      do {
+        try file.write(rows)
+        preconditionFailure("saved through an unsafe workspace or lock")
+      } catch {}
+      let after = try fs.attributesOfItem(atPath: target.path)
+      precondition((before[.systemFileNumber] as? NSNumber) == (after[.systemFileNumber] as? NSNumber))
+      try fs.removeItem(at: target)
+    }
+    for target in [url, lock] {
+      try fs.createSymbolicLink(at: target, withDestinationURL: alias)
+      try reject(target)
+      precondition(mkfifo(target.path, 0o600) == 0)
+      try reject(target)
+    }
+    try fs.linkItem(at: alias, to: lock)
+    try reject(lock)
+
+    // Repair our own permissions without changing the original's mode.
+    try fs.linkItem(at: alias, to: url)
+    let loaded = file.read()
+    precondition(loaded.elementsEqual(rows, by: { $0.matches($1) }))
+    let recovery = try file.write(loaded)
+    let other = try Data(contentsOf: alias)
+    let aliasAttrs = try fs.attributesOfItem(atPath: alias.path)
+    let ours = try fs.attributesOfItem(atPath: url.path)
+    precondition(recovery == nil && other == original)
+    precondition((aliasAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o644)
+    precondition((ours[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    print("PASS workspace and lock refuse symbolic links and pipes, permission repair isolates hard links")
+  }
+
+  static func checkLargeFiles(in folder: URL, rows: [SavedChat]) throws {
+    let url = folder.appendingPathComponent("large.plist")
+    let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    precondition(fd >= 0 && ftruncate(fd, 16 << 20) == 0)
+    let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var file = WorkspaceFile(url)
+    precondition(file.read().isEmpty && file.needsBackup)
+    try file.write([])
+    try output.write(contentsOf: Data("bplist00".utf8))
+    try output.close()
+    precondition(file.read().isEmpty && file.needsBackup)
+    let recovery = try file.write(rows)!
+    let attrs = try FileManager.default.attributesOfItem(atPath: recovery.path)
+    precondition((attrs[.size] as? NSNumber)?.intValue == 16 << 20)
+    let input = try FileHandle(forReadingFrom: recovery)
+    let head = try input.read(upToCount: 8)
+    try input.close()
+    precondition(head == Data("bplist00".utf8))
+
+    // Keep large attachments readable in both binary and text workspaces.
+    var row = rows[0]
+    row.images = [Data(repeating: 0, count: 1 << 20)]
+    let encoder = PropertyListEncoder()
+    encoder.outputFormat = .xml
+    let xml = try encoder.encode([row])
+    let body = String(decoding: xml, as: UTF8.self).drop(while: { $0 != "\n" })
+    for bytes in [try SavedChat.encoded([row]), xml, String(body).data(using: .utf16)!] {
+      try bytes.write(to: url)
+      precondition(file.read().first?.matches(row) == true && !file.needsBackup)
+    }
+    print("PASS sparse damaged original preserved and large binary, XML and UTF-16 attachments restored")
+  }
+
   @MainActor static func checkBackground(in folder: URL, rows: [SavedChat]) async throws {
     let fs = FileManager.default
     let url = folder.appendingPathComponent("async.plist")
@@ -218,6 +294,8 @@ import Glibc
     try checkChanges(in: folder)
     try checkRetry(in: folder, rows: rows)
     try checkExternalEdits(in: folder, rows: rows)
+    try checkUnusualPaths(in: folder, rows: rows)
+    try checkLargeFiles(in: folder, rows: rows)
     try await checkBackground(in: folder, rows: rows)
     try await ReadingStoreChecks.run(folder)
   }
