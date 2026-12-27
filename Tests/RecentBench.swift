@@ -145,7 +145,73 @@ import SwiftUI
     search.stop()
     guard search.query == nil, search.pages.isEmpty, !search.busy else { throw Issue("Search retained snippets") }
     print("PASS local history search 52 active, 1 archived, body-only Unicode, page forward/back, cancellation, hidden text excluded")
+    try await testLoadedSearch(in: root)
   }
+
+  @MainActor static func testLoadedSearch(in root: URL) async throws {
+    @MainActor final class Tabs: HistoryTabSource {
+      var archivingID: String?
+      var generation = 4
+      var tabs = [Chat]()
+      func searchIsCurrent(_ generation: Int) -> Bool { generation == self.generation }
+      func searchableTabs(for request: HistorySearch.Query) -> [Chat] {
+        searchIsCurrent(request.generation) ? tabs : []
+      }
+    }
+    let store = Tabs()
+    let needle = "仅在已加载消息中的异步提问"
+    let query = HistorySearch.Query(needle, includeArchived: true, generation: store.generation)
+    // All three tabs have the same visible text. Only the first belongs
+    // to the current account's unarchived list in this temporary home.
+    for id in ["019b5e88-5123-751b-8de8-123456780000", "019b5e88-5123-751b-8de8-123456780052",
+      UUID().uuidString.lowercased()] {
+      let tab = Chat(.codex, Session(id: id, title: "问题", cwd: root.path), root.path)
+      tab.lines = [Line(id: id + "/ask", kind: .agent, text: needle + "？\n- 复测\n- 略过")]
+      tab.historyReady = true
+      store.tabs.append(tab)
+    }
+    defer { for tab in store.tabs { tab.close() } }
+    let current = store.tabs[0]
+    var attempts = 0
+    let history = HistoryLookup { rpc, params in
+      attempts += 1
+      if attempts == 1 { throw Issue("Initial search offline") }
+      return try await rpc.call("thread/search", params)
+    }
+    defer { history.stop() }
+    func waitForPage(failure: Bool = false) async throws {
+      for _ in 0..<600 where history.busy { try await Task.sleep(for: .milliseconds(50)) }
+      guard !history.busy, history.failure == failure else { throw Issue("Unexpected loaded search status") }
+    }
+    history.start(query, in: store)
+    try await waitForPage(failure: true)
+    precondition(history.pages.isEmpty && history.displayedPages.isEmpty)
+    history.retry(query)
+    try await waitForPage()
+    let pages = history.displayedPages
+    guard history.pages.count == 2, history.pages.values.allSatisfy({ $0.hits.isEmpty }),
+      pages[true]?.hits.isEmpty == true, let regular = pages[false], regular.hits.count == 1,
+      let hit = regular.hits.first, hit.id == current.sessionID, !hit.archived,
+      hit.loaded == .init(tab: current.id, revision: current.revision),
+      hit.snippet.contains(needle + "？ - 复测"), history.contains(hit, for: query)
+    else { throw Issue("Retry did not isolate the active, account-confirmed tab") }
+
+    store.archivingID = hit.id
+    precondition(history.displayedPages[false]?.hits.isEmpty == true && !history.contains(hit, for: query))
+    store.archivingID = nil
+    precondition(history.contains(hit, for: query))
+    current.lines[0].text += "（已更新）"
+    precondition(!history.contains(hit, for: query) && history.displayedPages[false]?.hits.isEmpty == true)
+    history.start(query, in: store)
+    try await waitForPage()
+    guard let fresh = history.displayedPages[false]?.hits.first, fresh.snippet.contains("已更新"),
+      history.contains(fresh, for: query), !history.contains(hit, for: query)
+    else { throw Issue("An outdated excerpt survived a transcript revision") }
+    store.generation += 1
+    precondition(!history.contains(fresh, for: query) && history.displayedPages[false]?.hits.isEmpty == true)
+    print("PASS loaded search retry, scoped tab validation, pending archive, transcript and login changes")
+  }
+
   @MainActor static func testSidebarLifecycle(in dir: URL) async throws {
     let model = Model()
     model.storage = dir.appendingPathComponent("lifecycle.plist")
