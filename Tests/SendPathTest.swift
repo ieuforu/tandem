@@ -925,6 +925,133 @@ import Foundation
     precondition(chat.lines.suffix(2).map(\.text) == ["second", "answer"])
     precondition(chat.lines.last?.id == "t/r" && chat.error.isEmpty)
   }
+  @MainActor static func checkHistoryRestore() async {
+    enum Scenario: CaseIterable {
+      case restored, stillEmpty, active, indexed, empty, wrongID, busyOnResume, wrongResumeID
+    }
+    for scenario in Scenario.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      let draft = "  保留 e\u{301}\r\n", photo = Attachment(data: Data([1]))
+      chat.draft = draft
+      chat.photos = [photo]
+      chat.mode = .fullAccess
+      let initial = chat.rpc
+      let shouldResume = [Scenario.restored, .stillEmpty, .busyOnResume, .wrongResumeID].contains(scenario)
+      var pages = 0, reads = 0, resumes = 0
+      func reader(restoring: Bool) -> RPC.Reader {
+        { method, params in
+          if method == "model/list" { return [:] }
+          precondition(params.str("threadId") == "demo")
+          switch method {
+          case "thread/turns/list":
+            pages += 1
+            if restoring && (scenario == .indexed || (scenario == .restored && resumes == 1)) {
+              let item: JSON = ["id": "i", "type": "agentMessage", "text": "历史消息"]
+              return ["page": HistoryPage([["id": "old", "status": "completed", "items": [item]]])]
+            }
+            return ["page": HistoryPage([])]
+          case "thread/read":
+            precondition(params["includeTurns"] as? Bool == false)
+            reads += 1
+            let busy = restoring && scenario == .active
+            let thread: JSON = ["id": scenario == .wrongID ? "other" : "demo", "historyMode": "paginated",
+              "preview": scenario == .empty ? "" : "历史消息", "status": ["type": busy ? "active" : "notLoaded"]]
+            return ["thread": thread]
+          case "thread/resume":
+            precondition(restoring && shouldResume)
+            precondition(pages == 4 && reads == 2 && resumes == 0)
+            precondition(params["excludeTurns"] as? Bool == true && params.str("sandbox") == "read-only")
+            resumes += 1
+            let id = scenario == .wrongResumeID ? "other" : "demo"
+            let status = scenario == .busyOnResume ? "active" : "idle"
+            return ["thread": ["id": id, "status": ["type": status]] as JSON]
+          default: preconditionFailure("unexpected RPC \(method) during history recovery")
+          }
+        }
+      }
+      RPC.nextReader = reader(restoring: false)
+      await chat.open()
+      precondition(pages == 2 && reads == 1 && resumes == 0)
+      if scenario == .empty || scenario == .wrongID {
+        precondition(!chat.needsHistoryRestore && chat.ready == (scenario == .empty) && chat.historyReady == chat.ready)
+      } else {
+        precondition(chat.needsHistoryRestore && !chat.ready && !chat.historyReady && !chat.canSend)
+        chat.retryReading()
+        chat.reconcile(force: true)
+        chat.submit()
+        precondition(!chat.running && chat.draft.utf8.elementsEqual(draft.utf8))
+        RPC.nextReader = reader(restoring: true)
+        await chat.restoreHistory()
+        precondition(chat.rpc !== initial && !initial.connected && RPC.nextReader == nil)
+        let repaired = scenario == .restored || scenario == .indexed
+        precondition(chat.ready == repaired && chat.canSend == repaired && chat.historyReady == repaired)
+        precondition(chat.needsHistoryRestore == (scenario == .stillEmpty))
+        precondition(resumes == (shouldResume ? 1 : 0))
+        if scenario == .active || scenario == .busyOnResume { precondition(chat.link == .occupied) }
+        if scenario == .stillEmpty { precondition(pages > 4) }
+        if scenario == .wrongResumeID || scenario == .busyOnResume { precondition(pages == 4) }
+        precondition(chat.lines.map(\.id) == (repaired ? ["old/i"] : []))
+      }
+      precondition(!chat.running && chat.draft.utf8.elementsEqual(draft.utf8) && chat.photos.first?.id == photo.id)
+    }
+    print("PASS explicit read-only history restore, still missing, active or indexed peer, empty and mismatched sessions")
+  }
+
+  @MainActor static func checkLegacyHistory() async throws {
+    // CLI 0.130 gates both pagination and excludeTurns behind experimentalApi.
+    for legacy in [false, true] {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      chat.draft = "new"
+      let item: JSON = ["type": "userMessage", "id": "q", "content": [["type": "text", "text": "old"]]]
+      let turns: [JSON] = [["id": "prior", "status": "completed", "items": [item]]]
+      var fullReads = 0, resumes = 0, sent = [String]()
+      var submitted = false
+      RPC.nextReader = { method, params in
+        if method == "model/list" { return [:] }
+        precondition(params.str("threadId") == "demo")
+        switch method {
+        case "thread/turns/list":
+          precondition(fullReads == 0)
+          throw Issue(legacy ? "thread/turns/list requires experimentalApi capability"
+            : "another method requires experimentalApi capability")
+        case "thread/read":
+          precondition(legacy)
+          var thread: JSON = ["id": "demo", "status": ["type": "notLoaded"], "preview": "old"]
+          if params["includeTurns"] as? Bool == true {
+            fullReads += 1
+            thread["turns"] = turns
+          }
+          return ["thread": thread]
+        case "thread/resume":
+          precondition(submitted && resumes == 0 && params["excludeTurns"] == nil)
+          resumes += 1
+          return ["thread": ["id": "demo", "status": ["type": "idle"], "turns": turns] as JSON]
+        case "turn/start":
+          precondition(submitted && resumes == 1 && sent.isEmpty)
+          sent = params.rows("input").map { $0.str("text") }
+          return ["turn": ["id": "t", "status": "inProgress"]]
+        default: preconditionFailure("unexpected legacy RPC \(method)")
+        }
+      }
+      await chat.open()
+      precondition(chat.ready == legacy && chat.usesFullHistory == legacy && !chat.needsHistoryRestore)
+      precondition(chat.draft == "new" && sent.isEmpty && resumes == 0)
+      guard legacy else { continue }
+      precondition(fullReads == 1 && chat.historyReady && chat.lines.map(\.id) == ["prior/q"])
+      chat.reconcile(force: true)
+      try await waitFor("legacy refresh") { chat.link != .refreshing }
+      precondition(fullReads == 2 && chat.usesFullHistory && chat.canSend)
+      submitted = true
+      chat.submit()
+      try await waitFor("legacy send") { chat.activeTurn == "t" }
+      precondition(sent == ["new"] && chat.lines.map(\.text) == ["old", "new"])
+      chat.rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+    }
+    print("PASS legacy pagination capability fallback and one explicit send without excludeTurns or replay")
+  }
+
   @MainActor static func checkConnections() async throws {
     try await checkRecoveredReplay(accepted: false)
     try await checkRecoveredReplay(accepted: true)
@@ -1234,6 +1361,8 @@ import Foundation
     checkApprovals()
     checkQuestions()
     try await checkStartFailure()
+    await checkHistoryRestore()
+    try await checkLegacyHistory()
     try await checkConnections()
     #if canImport(AppKit)
     checkWorkspaceBytes(root)
