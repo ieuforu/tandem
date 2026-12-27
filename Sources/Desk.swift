@@ -374,13 +374,15 @@ private struct SessionSearchField: NSViewRepresentable {
       selection = nil
       revision = -1
       direction = 0
-      revealNext = true
+      page = nil
+      revealNext = Timeline.FindPosition(chat)
       schedule(after: 110)
     }
   }
   private var work: Task<Void, Never>?
   private var selection: TranscriptMatches.Selection?
-  private var revealNext = false
+  private var revealNext: Timeline.FindPosition?
+  private var page: (id: UUID, target: Timeline.FindPosition, step: Int)?
   private var direction = 0
   private var revision = -1
   private var active: Bool {
@@ -408,7 +410,8 @@ private struct SessionSearchField: NSViewRepresentable {
     query = selected.term
     cancelScan()
     selection = selected
-    revealNext = false
+    page = nil
+    revealNext = nil
     direction = 0
     searching = true
     schedule(after: 0)
@@ -422,6 +425,7 @@ private struct SessionSearchField: NSViewRepresentable {
   func stop() {
     model = nil
     focused = false
+    page = nil
     cancelScan()
   }
   func suspend(_ suspended: Bool) {
@@ -429,17 +433,25 @@ private struct SessionSearchField: NSViewRepresentable {
       cancelScan()
       revision = -1
       direction = 0
-      revealNext = false
+      page = nil
+      revealNext = nil
     } else if revision != chat.toolBarrier { schedule(after: 0) }
   }
-  func loadEarlier() {
-    guard active, !chat.loadingOlder else { return }
-    let request = query
+  func loadEarlier(_ read: @escaping @MainActor (Chat) async -> Bool = { await $0.older() }) {
+    guard active, !chat.loadingOlder, page == nil else { return }
+    let id = UUID()
+    page = (id, Timeline.FindPosition(chat), direction)
     Task { [weak self, chat] in
-      guard self?.active == true, await chat.older(), let self, self.active,
-        SourceText.identical(request, self.query) else { return }
+      guard self?.page?.id == id else { return }
+      let loaded = self?.active == true ? await read(chat) : false
+      guard let self, let request = self.page, request.id == id else { return }
+      self.page = nil
+      guard loaded, self.active else { return }
       self.cancelScan()
-      self.revealNext = self.matches.selected == nil || self.direction != 0
+      if self.matches.selected == nil && self.selection == nil {
+        self.revealNext = request.target
+        self.direction = request.step
+      }
       self.schedule(after: 0)
     }
   }
@@ -454,16 +466,21 @@ private struct SessionSearchField: NSViewRepresentable {
       // A page can arrive between two key presses. Restore the original
       // hit in the new order before stepping, including at either end.
       // Return immediately after paste opens the first result.
-      if matches.hits.isEmpty && selection == nil { direction = step < 0 ? -1 : 0 }
-      else { direction &+= step }
-      revealNext = true
+      let target = Timeline.FindPosition(chat)
+      if matches.hits.isEmpty && selection == nil {
+        direction = step < 0 ? -1 : 0
+        // An empty scan can finish before an older page arrives.
+        page?.target = target
+        page?.step = direction
+      } else { direction &+= step }
+      revealNext = target
       cancelScan()
       schedule(after: 0)
       return
     }
     matches.move(step)
     if !show() {
-      revealNext = true
+      revealNext = Timeline.FindPosition(chat)
       schedule(after: 0)
     }
   }
@@ -475,7 +492,7 @@ private struct SessionSearchField: NSViewRepresentable {
     guard active, work == nil, !query.isEmpty else { return }
     let needle = term
     guard !needle.isEmpty else { return }
-    if revealNext { searching = true }
+    if revealNext != nil { searching = true }
     work = Task { [weak self] in
       if delay > 0 {
         do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
@@ -521,10 +538,13 @@ private struct SessionSearchField: NSViewRepresentable {
       // stale reveal once the current page has been scanned. A passive
       // refresh (including the first hit in a live reply) never scrolls.
       let changed = self.chat.toolBarrier != version
-      if self.revealNext { self.revealNext = next.selected != nil && !self.show() && changed }
+      if let target = self.revealNext {
+        let retry = next.selected != nil && target.current && !self.show() && changed
+        if !retry { self.revealNext = nil }
+      }
       self.searching = false
       self.work = nil
-      if changed { self.schedule(after: self.revealNext ? 0 : 400) }
+      if changed { self.schedule(after: self.revealNext != nil ? 0 : 400) }
     }
   }
 

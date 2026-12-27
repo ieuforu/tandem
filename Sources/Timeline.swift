@@ -470,6 +470,7 @@ private final class PageCanvas: NSView {
   private var queuedOlder: (session: String, cursor: String)?
   private var seek: Task<Void, Never>?
   private var locateRequest: Timeline.FindRequest?
+  fileprivate var findRevision = 0
   private var scannedPages = Set<String>()
   private var checkedPreview: Int?
 
@@ -526,6 +527,7 @@ private final class PageCanvas: NSView {
   }
 
   fileprivate func find(_ request: Timeline.FindRequest) {
+    findRevision &+= 1
     cancelSeek()
     locateRequest = request
     startSeek()
@@ -1168,6 +1170,7 @@ private final class PageCanvas: NSView {
     spares.updateValue(host, forKey: kind)?.removeFromSuperview()
   }
   private func releasePresentation(preservingFind: Bool = false) {
+    findRevision &+= 1
     queuedOlder = nil
     returnMomentum = ReturnMomentum()
     seek?.cancel()
@@ -3389,6 +3392,7 @@ private final class PageCanvas: NSView {
     super.scrollWheel(with: event)
   }
   private func pinToLatest() {
+    findRevision &+= 1
     // Programmatic movement inside layoutRows bypasses applyScroll. The
     // quote pill is in viewport coordinates, independent of the text row.
     (superview as? FeedContainer)?.accessory.dismiss()
@@ -3430,6 +3434,7 @@ private final class PageCanvas: NSView {
   }
   private func applyScroll() {
     guard !rows.isEmpty else { return }
+    findRevision &+= 1
     if restorePosition != nil || memoryPreview != nil || locateRequest != nil { cancelSeek() }
     (superview as? FeedContainer)?.accessory.dismiss()
     lastScroll = CACurrentMediaTime()
@@ -3627,6 +3632,22 @@ struct Timeline: NSViewRepresentable {
       self.returnControl = returnControl
     }
   #endif
+
+  // A delayed local scan can still update its count after the reader
+  // scrolls, jumps to latest or switches chats. Only move the same feed.
+  @MainActor struct FindPosition {
+    private weak var view: FeedScroll?
+    private let revision: Int
+    init(_ chat: Chat) {
+      let feed = Timeline.feeds.object(forKey: chat.id as NSUUID)
+      view = feed
+      revision = feed?.findRevision ?? 0
+    }
+    var current: Bool {
+      guard let view, revision == view.findRevision else { return false }
+      return Timeline.feeds.object(forKey: view.chat.id as NSUUID) === view
+    }
+  }
 
   struct FindRequest {
     let locator: TranscriptLocator

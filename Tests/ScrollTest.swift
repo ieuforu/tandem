@@ -765,6 +765,54 @@ import SwiftUI
       precondition(scroll.reading == nil && abs(scroll.y - scroll.maximum) < 1 && chat.draft == "保留草稿")
       precondition(!shelf.performKeyEquivalent(with: latest))
       print("PASS return shortcut cancels pending bookmark and skips blank, failed or inactive previews")
+
+      let finder = ChatFinder(chat, model: model)
+      defer { finder.stop() }
+      // Move during the initial debounce. Results should refresh without
+      // scrolling away again. A subsequent explicit Next can still jump.
+      finder.query = "历史 1"
+      scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.maximum / 2))
+      scroll.reflectScrolledClipView(scroll.contentView)
+      guard let held = scroll.reading else { throw Issue("Missing mid-search reader") }
+      try await wait { !finder.searching }
+      precondition(finder.status == "1/11" && scroll.reading?.id == held.id)
+      finder.move(1)
+      precondition(finder.status == "2/11" && scroll.visibleIDs.contains("a/t10/reply/0"))
+
+      @MainActor func page(_ term: String, duringLoad: @escaping @MainActor () -> Void) async throws {
+        finder.query = term
+        finder.move(1)
+        try await wait { !finder.searching }
+        precondition(finder.matches.selected == nil)
+        finder.loadEarlier { owner in
+          owner.loadingOlder = true
+          defer { owner.loadingOlder = false }
+          duringLoad()
+          // A Next or Previous request can finish an empty scan first.
+          for _ in 0..<80 where finder.searching { try? await Task.sleep(for: .milliseconds(10)) }
+          guard !finder.searching else { return false }
+          let rows = (0..<2).map { Line(id: "\(term)\($0)/reply", kind: .agent, text: term) }
+          owner.lines.insert(contentsOf: rows, at: 0)
+          finder.changed()
+          return true
+        }
+        try await wait { !finder.searching && finder.matches.hits.count == 2 && scroll.stamp == chat.revision }
+      }
+      try await page("更早甲") { precondition(scroll.returnToLatest()) }
+      precondition(scroll.reading == nil && model.save() && ReadingStore(model.storage).position(key) == nil)
+      finder.move(1)
+      precondition(finder.status == "2/2" && scroll.reading != nil)
+      try await page("更早乙") {
+        precondition(scroll.returnToLatest())
+        finder.move(-1)
+      }
+      precondition(finder.status == "2/2" && scroll.reading != nil)
+      try await page("更早丙") {
+        finder.move(-1)
+        precondition(scroll.returnToLatest())
+      }
+      precondition(scroll.reading == nil && model.readingStore.position(key) == nil)
+      print("PASS manual scroll and return during local find, followed by explicit next and previous")
     }
 
     @MainActor static func checkRenumberedHistory(_ root: URL) async throws {
