@@ -245,14 +245,20 @@ import SwiftUI
       Session(id: "B", title: "B", cwd: "/tmp", updated: Date(timeIntervalSince1970: 20)))
     ranking.merge([b, a], more: false)
     a.updated = Date(timeIntervalSince1970: 30)
-    a.status = "waitingOnApproval"
-    ranking.merge([a, b], more: false)
-    precondition(
-      ranking.rows.map(\.id) == ["B", "A"] && ranking.rows.last?.status == "waitingOnApproval")
+    let input = "waitingOnUserInput", approval = "waitingOnApproval"
+    for (flags, expected) in [([input], input), ([input, approval], approval), ([approval, input], approval),
+      ([approval], approval), ([input], input), (["unknown"], "active"), ([], "active")] {
+      let status: JSON = ["type": "active", "activeFlags": flags]
+      let data: JSON = ["id": a.id, "name": a.title, "cwd": a.cwd, "updatedAt": 30, "status": status]
+      let page = try RecentStore.parse(["data": [data]])
+      precondition(page.count == 1 && page[0].isActive && page[0].status == expected)
+      ranking.merge(page + [b], more: false)
+      precondition(ranking.rows.map(\.id) == ["B", "A"] && ranking.rows.last?.status == expected)
+    }
     a.status = "idle"
     ranking.merge([a, b], more: false)
-    precondition(ranking.rows.map(\.id) == ["A", "B"])
-    print("PASS stable ordering during stream and approval")
+    precondition(ranking.rows.map(\.id) == ["A", "B"] && !ranking.rows[0].isActive)
+    print("PASS stable ordering during streaming, user input and approval, re-ranked on completion")
     recent.stop()
     let many = dir.appendingPathComponent("many")
     let bulk = many.appendingPathComponent("sessions/2026/12/25")

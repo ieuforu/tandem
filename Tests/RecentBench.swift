@@ -360,19 +360,21 @@ import SwiftUI
     manager.recent = index
     let old = index.rows[0].session
     // A peer can begin work after the initial archive checks but before
-    // initialize returns. A pending approval must survive that race.
+    // initialize returns. Both kinds of pending request must survive that race.
     let previousStatus = index.rows[0].status
-    let peer = index.$archivingID.sink { id in
-      if id == old.id { index.rows[0].status = "waitingOnApproval" }
+    for state in ["waitingOnApproval", "waitingOnUserInput"] {
+      let peer = index.$archivingID.sink { id in
+        if id == old.id { index.rows[0].status = state }
+      }
+      await manager.apply(.init(engine: .codex, operation: .archive), row: old, model: model)
+      peer.cancel()
+      guard manager.failure?.contains("任务结束") == true, index.archivingID == nil,
+        Set(index.rows.map(\.id)) == displayed else {
+        throw Issue("Archive ignored \(state) while the CLI initialized")
+      }
+      index.rows[0].status = previousStatus
     }
-    await manager.apply(.init(engine: .codex, operation: .archive), row: old, model: model)
-    peer.cancel()
-    guard manager.failure?.contains("任务结束") == true, index.archivingID == nil,
-      Set(index.rows.map(\.id)) == displayed else {
-      throw Issue("Archive ignored a new approval while the CLI initialized")
-    }
-    index.rows[0].status = previousStatus
-    print("PASS pending approval arriving between archive confirmation and dispatch")
+    print("PASS pending approval or user input arriving between archive confirmation and dispatch")
 
     let menuGeneration = index.searchGeneration
     index.toggle(old.id, generation: menuGeneration)

@@ -188,11 +188,7 @@ extension Model {
     defer { if archive { recent?.archivingID = nil } }
     let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
     func checkArchive() throws {
-      if e == .codex
-        && recent?.rows.contains(where: {
-          $0.id == id && ["active", "waitingOnApproval"].contains($0.status)
-        }) == true
-      {
+      if e == .codex && recent?.rows.contains(where: { $0.id == id && $0.isActive }) == true {
         throw Issue("请等待任务结束后再归档。")
       }
       for tab in model.tabs where tab.engine == e && tab.sessionID == id {
@@ -379,6 +375,18 @@ struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
     self.status = status
   }
   var session: Session { Session(id: id, title: title, cwd: cwd, updated: updated) }
+  var isActive: Bool {
+    status == "active" || status == "waitingOnApproval" || status == "waitingOnUserInput"
+  }
+  // The list and live notifications carry the same status object. An
+  // approval takes precedence even when the server reports both flags.
+  static func threadStatus(_ value: JSON) -> String {
+    let type = value.str("type")
+    guard type == "active", let flags = value["activeFlags"] as? [String] else { return type }
+    if flags.contains("waitingOnApproval") { return "waitingOnApproval" }
+    if flags.contains("waitingOnUserInput") { return "waitingOnUserInput" }
+    return type
+  }
   // A single malformed cached ID makes thread/list reject the entire
   // includedThreadIds batch. Accept the UUID spellings supported by the
   // CLI here, leaving local pin data and unfiltered replies untouched.
@@ -1331,11 +1339,8 @@ struct RecentCache: Codable, Equatable {
       }
       if method == "thread/status/changed" {
         let sid = p.str("threadId")
-        let status = p.obj("status")
         if let i = self.rows.firstIndex(where: { $0.id == sid }) {
-          let flags = status["activeFlags"] as? [String] ?? []
-          self.rows[i].status =
-            flags.contains("waitingOnApproval") ? "waitingOnApproval" : status.str("type")
+          self.rows[i].status = RecentEntry.threadStatus(p.obj("status"))
           self.revision += 1
           self.schedule()
         }
@@ -1563,10 +1568,7 @@ struct RecentCache: Codable, Equatable {
     let raw = result.rows("data")
     var states = [String: String]()
     for r in raw {
-      let status = r.obj("status")
-      let flags = status["activeFlags"] as? [String] ?? []
-      states[r.str("id")] =
-        flags.contains("waitingOnApproval") ? "waitingOnApproval" : status.str("type")
+      states[r.str("id")] = RecentEntry.threadStatus(r.obj("status"))
     }
     return try Bridge.parse(.codex, reply: result).filter { !$0.id.isEmpty }.map {
       RecentEntry($0, status: states[$0.id] ?? "")
@@ -1581,11 +1583,7 @@ struct RecentCache: Codable, Equatable {
       let old = byID.removeValue(forKey: r.id)
       // A rollout may be touched on every streamed chunk. Re-rank once on
       // turn start and once on completion. Continue to merge live flags.
-      if let old,
-        running.contains(r.id)
-          || (["active", "waitingOnApproval"].contains(old.status)
-            && ["active", "waitingOnApproval"].contains(r.status))
-      {
+      if let old, running.contains(r.id) || (old.isActive && r.isActive) {
         r.updated = old.updated
       }
       if let old, let a = old.updated, let b = r.updated, a > b {
