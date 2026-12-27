@@ -92,6 +92,80 @@ enum RecentCacheChecks {
     print("PASS latest loaded messages, async prompts, bounded Unicode excerpts, hidden content and cancellation")
   }
 
+  @MainActor private static func checkRecentListing() async throws {
+    let ids = (0..<54).map { String(format: "019b5e88-5123-751b-8de8-1234567%05d", $0) }
+    let deep = ids[52], missing = ids[53]
+    var cursors = [String]()
+    func read(_ depth: Int, after: String = "", modern: Bool = false) async throws -> RecentListing {
+      try await RecentListing.read(loadedPages: depth, revisit: false, after: after, supportsIncludedIDs: modern,
+        known: [ids[0], ids[1]], pins: [deep, missing]) { params, _ in
+        precondition(params["includedThreadIds"] == nil && params["currentAccountOnly"] as? Bool == true)
+        let cursor = params.str("cursor")
+        cursors.append(cursor)
+        switch cursor {
+        case "": return ["data": [["id": ids[0]]], "nextCursor": "A"]
+        case "A": return ["data": [["id": ids[1]]], "nextCursor": "B"]
+        case "B": return ["data": [["id": deep]], "nextCursor": NSNull()]
+        default: preconditionFailure("Unexpected page")
+        }
+      }
+    }
+    // A status update on an older CLI must revisit the second page.
+    // The third-page pin cannot be declared absent before it is checked.
+    let partial = try await read(2)
+    precondition(cursors == ["", "A"] && partial.pages == 2 && partial.next == "B")
+    precondition(partial.rows.map(\.id) == [ids[0], ids[1]] && partial.absent.isEmpty)
+    for modern in [false, true] {
+      cursors = []
+      let more = try await read(2, after: partial.next, modern: modern)
+      precondition(cursors == ["B"] && more.pages == 1 && more.next.isEmpty)
+      precondition(more.rows.map(\.id) == [deep] && more.absent.isEmpty)
+    }
+    cursors = []
+    let full = try await read(4)
+    precondition(cursors == ["", "A", "B"] && full.pages == 3 && full.next.isEmpty)
+    precondition(full.rows.map(\.id) == [ids[0], ids[1], deep] && full.absent == [missing])
+
+    let alias = deep.uppercased(), older = Array(ids[1...51])
+    let known = [ids[0]] + older + ["invalid", ids[1]]
+    var batches = [[String]]()
+    let recent = try await RecentListing.read(loadedPages: 3, revisit: false, after: "", supportsIncludedIDs: true,
+      known: known, pins: [alias, missing, alias, ids[0]]) { params, _ in
+      precondition(params["cursor"] == nil && params["limit"] as? Int == 50)
+      precondition(params["currentAccountOnly"] as? Bool == true && params["archived"] as? Bool == false)
+      guard let batch = params["includedThreadIds"] as? [String] else {
+        return ["data": [["id": ids[0]]], "nextCursor": "A"]
+      }
+      batches.append(batch)
+      // The CLI echoes a canonical UUID even if the cache used uppercase.
+      return ["data": batch.filter { $0 != missing }.map { ["id": $0.lowercased()] }]
+    }
+    precondition(batches.map(\.count) == [50, 3] && batches.flatMap { $0 } == [alias, missing] + older)
+    precondition(recent.pages == 1 && recent.next == "A" && recent.absent == [missing])
+    precondition(recent.rows.map(\.id) == [ids[0], deep] + older)
+
+    do {
+      _ = try await RecentListing.read(loadedPages: 3, revisit: true, after: "", supportsIncludedIDs: false,
+        known: [], pins: []) { params, _ in
+        ["data": [JSON](), "nextCursor": params.str("cursor") == "A" ? "B" : "A"]
+      }
+      preconditionFailure("Repeated listing cursor accepted")
+    } catch HistorySearch.Page.Invalid.cursor {}
+    for bad: JSON in [
+      ["data": [["id": ids[0]]]], ["data": [["id": "!" + deep]]], ["data": [["name": "missing ID"]]],
+      ["data": [["id": deep]], "nextCursor": "partial"], ["data": [JSON](), "nextCursor": 42],
+    ] {
+      do {
+        _ = try await RecentListing.read(loadedPages: 1, revisit: true, after: "", supportsIncludedIDs: true,
+          known: [], pins: [deep, missing]) { params, _ in
+          params["includedThreadIds"] == nil ? ["data": [["id": ids[0]]]] : bad
+        }
+        preconditionFailure("Invalid targeted reply accepted")
+      } catch is HistorySearch.Page.Invalid {}
+    }
+    print("PASS older CLI page depth, deep pins, targeted batches, manual paging and invalid replies")
+  }
+
   private static func checkArchive() throws {
     var list = ArchiveLibrary()
     let first: JSON = ["id": "a-001", "name": "同名 Café", "cwd": "/alpha", "updatedAt": 100]
@@ -144,6 +218,7 @@ enum RecentCacheChecks {
 
   @MainActor static func run(in root: URL) async throws {
     try checkArchive()
+    try await checkRecentListing()
     checkScopes()
     try await checkLoadedMessages()
     let id = "019b5e88-5123-751b-8de8-123456780001"
