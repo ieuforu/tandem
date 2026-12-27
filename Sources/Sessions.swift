@@ -459,6 +459,10 @@ struct RecentCache: Codable, Equatable {
   private(set) var failureMessage = "历史搜索失败，重试"
   private(set) var query: Query?
   private var cursors = [Bool: [String]]()
+  // A restore removes its own hit. Only replacing the archive page or
+  // cancelling the search should supersede navigation to that hit.
+  private(set) var archivePageRevision = 0
+  private var archiveChanges = [String: Bool]()
   private struct Move {
     let archived: Bool
     let forward: Bool
@@ -481,6 +485,8 @@ struct RecentCache: Codable, Equatable {
     source?.close()
     source = nil
     query = nil
+    archivePageRevision &+= 1
+    archiveChanges = [:]
     if !pages.isEmpty { pages = [:] }
     cursors = [:]
     failedMove = nil
@@ -505,6 +511,14 @@ struct RecentCache: Codable, Equatable {
   func number(_ archive: Bool) -> Int { 1 + (cursors[archive]?.count ?? 0) }
   func contains(_ hit: HistorySearch.Hit, for request: Query) -> Bool {
     query == request && pages[hit.archived]?.hits.contains(where: { $0.id == hit.id }) == true
+  }
+
+  // Apply only confirmed moves, including to pages still in flight.
+  // Keep the search text and both page positions intact.
+  func archiveChanged(_ id: String, archived: Bool) {
+    guard query != nil else { return }
+    archiveChanges[id] = archived
+    pages[!archived]?.hits.removeAll { $0.id == id }
   }
 
   func page(archived: Bool, forward: Bool) {
@@ -578,7 +592,7 @@ struct RecentCache: Codable, Equatable {
         for archived in scopes {
           try Task.checkCancellation()
           let cursor = move?.cursor ?? ""
-          let page = try await self.fetch(rpc, request, archived: archived, cursor: cursor)
+          var page = try await self.fetch(rpc, request, archived: archived, cursor: cursor)
           guard !Task.isCancelled, self.source === rpc else { return }
           if let move {
             // On back navigation, the discarded last cursor is a valid
@@ -590,6 +604,8 @@ struct RecentCache: Codable, Equatable {
             if move.forward { self.cursors[archived, default: []].append(cursor) }
             else { self.cursors[archived]?.removeLast() }
           }
+          page.hits.removeAll { self.archiveChanges[$0.id] == !archived }
+          if archived { self.archivePageRevision &+= 1 }
           self.pages[archived] = page
         }
         // Turning a page in one section cannot resolve a failed initial
@@ -751,6 +767,7 @@ struct RecentCache: Codable, Equatable {
   @Published var query = ""
   let cancelSearch = PassthroughSubject<Void, Never>()
   let accountDidChange = PassthroughSubject<Void, Never>()
+  let archiveChanged = PassthroughSubject<(id: String, archived: Bool), Never>()
   private weak var model: Model?
   private var rpc: RPC?
   private let listThreads: @MainActor (RPC, JSON, Int) async throws -> JSON
@@ -795,6 +812,18 @@ struct RecentCache: Codable, Equatable {
   private var lastAuth = Date.distantPast
   private var stale = Set<String>()
   func canManage(_ id: String) -> Bool { !live || validated.contains(id) }
+  func session(for hit: HistorySearch.Hit) -> Session {
+    var row = Session(id: hit.id, title: hit.title, cwd: hit.cwd, updated: hit.updated)
+    // A body hit may omit its directory. Never substitute an unverified
+    // cache entry from a different login, or erase an explicit directory.
+    guard canManage(hit.id), let entry = rows.first(where: { $0.id == hit.id }) else { return row }
+    if row.cwd.isEmpty && entry.cwd.hasPrefix("/") { row.cwd = entry.cwd }
+    if (entry.updated ?? .distantPast) >= (row.updated ?? .distantPast) {
+      if !entry.title.isEmpty { row.title = entry.title }
+      row.updated = entry.updated
+    }
+    return row
+  }
   private func loginMarker(_ folder: URL) -> URL? {
     guard let stamp, !stamp.isEmpty else { return nil }
     let digest = SHA256.hash(data: Data(stamp.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -1314,11 +1343,13 @@ struct RecentCache: Codable, Equatable {
       pins.removeAll { $0 == row.id }
       unread.remove(row.id)
       stale.remove(row.id)
+      archiveChanged.send((row.id, true))
     case .rename:
       if let i = rows.firstIndex(where: { $0.id == row.id }) { rows[i].title = row.title }
     case .library:
       rows.removeAll { $0.id == row.id }
       rows.insert(RecentEntry(row), at: 0)
+      archiveChanged.send((row.id, false))
     }
     preview = nil
     persist()

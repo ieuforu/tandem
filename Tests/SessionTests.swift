@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 @main struct SessionTests {
@@ -73,6 +74,11 @@ import SwiftUI
         let index = RecentStore()
         index.start(model, network: false)
         s.recent = index
+        var removed = [String]()
+        let moves = index.archiveChanged.sink { change in
+          if change.archived { removed.append(change.id) }
+        }
+        defer { moves.cancel() }
         model.focus(tab)
         for _ in 0..<100 where !tab.ready { try await Task.sleep(for: .milliseconds(30)) }
         precondition(tab.ready)
@@ -81,7 +87,7 @@ import SwiftUI
         index.toggle(invalid.id)
         await s.apply(.init(engine: engine, operation: .archive, row: invalid), row: invalid, model: model)
         precondition(s.failure != nil && model.chat === tab && index.archivingID == nil)
-        precondition(index.pins.contains(invalid.id) && index.rows.last?.id == invalid.id)
+        precondition(removed.isEmpty && index.pins.contains(invalid.id) && index.rows.last?.id == invalid.id)
         print("PASS rejected archive rollback")
         index.toggle(id)
         s.present(.archive, engine, row)
@@ -105,7 +111,7 @@ import SwiftUI
         guard let blank = model.chat, blank !== tab, blank.sessionID.isEmpty,
           blank.cwd == NSHomeDirectory(), blank.lines.isEmpty, model.tabs.count == 1,
           !index.pins.contains(id), !index.rows.contains(where: { $0.id == id }),
-          index.archivingID == nil else { print(s.failure ?? "archive failed"); exit(21) }
+          index.archivingID == nil, removed == [id] else { print(s.failure ?? "archive failed"); exit(21) }
         print("PASS archive transition")
         model.dismiss(blank)
         index.stop()

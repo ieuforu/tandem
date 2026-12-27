@@ -662,27 +662,30 @@ private struct Recents: View {
     return query.text.isEmpty ? nil : query
   }
   private func open(_ hit: HistorySearch.Hit, for request: HistorySearch.Query, confirmed: Bool = false) {
-    guard request == self.request, history.contains(hit, for: request), store.searchIsCurrent(request.generation)
+    guard hit.id != store.archivingID, request == self.request,
+      history.contains(hit, for: request), store.searchIsCurrent(request.generation)
     else { return }
     if hit.archived && !confirmed {
       archivedHit = RestoreConfirmation(hit: hit, query: request)
       return
     }
-    let row = Session(id: hit.id, title: hit.title, cwd: hit.cwd, updated: hit.updated)
     let original = model.chat?.id
+    let page = history.archivePageRevision
     Task { @MainActor in
-      @MainActor func current() -> Bool {
-        model.chat?.id == original && request == self.request && history.contains(hit, for: request)
+      @MainActor func current(afterRestore: Bool = false) -> Bool {
+        model.chat?.id == original && request == self.request && hit.id != store.archivingID
+          && (afterRestore ? history.archivePageRevision == page : history.contains(hit, for: request))
           && store.searchIsCurrent(request.generation)
       }
       guard current() else { return }
+      let row = store.session(for: hit)
       if hit.archived {
         guard !sessions.working else { searchError = "请等待当前会话操作完成。"; return }
         await sessions.apply(.init(engine: .codex, operation: .library), row: row, model: model,
           generation: request.generation)
         // A notification, another selection or a page change can supersede
         // the pending navigation while the restore itself still succeeds.
-        guard current() else { return }
+        guard current(afterRestore: true) else { return }
         if let error = sessions.failure { searchError = error; return }
       }
       store.choose(RecentEntry(row))
@@ -1015,6 +1018,10 @@ private struct Recents: View {
       .onChange(of: store.query) { _, query in if choice?.query != query { choice = nil } }
       .onReceive(store.cancelSearch) { _ in
         if showSearch { closeSearch(restoreFocus: false) }
+      }
+      .onReceive(store.archiveChanged) { change in
+        history.archiveChanged(change.id, archived: change.archived)
+        if archivedHit?.hit.id == change.id { archivedHit = nil }
       }
       .onChange(of: request, initial: true) { _, next in
         archivedHit = nil
