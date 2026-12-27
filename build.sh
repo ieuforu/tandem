@@ -19,6 +19,12 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 <key>CFBundleVersion</key><string>21</string>
 <key>CFBundleShortVersionString</key><string>0.16.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>Folder</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+</dict></array>
 </dict></plist>
 PLIST
 plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$out/Contents/Info.plist"

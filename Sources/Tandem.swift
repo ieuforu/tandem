@@ -10,6 +10,31 @@ import SwiftUI
   private let sampler = SessionSampler()
   private var closing = false
   private var installing = false
+  private var folderQueue = [URL]()
+  func application(_ application: NSApplication, open urls: [URL]) {
+    guard !closing, !installing, !urls.isEmpty else { return }
+    folderQueue.append(contentsOf: urls)
+    openQueuedFolders()
+  }
+  func windowDidEndSheet(_ notification: Notification) {
+    DispatchQueue.main.async { [weak self] in self?.openQueuedFolders() }
+  }
+  private func openQueuedFolders() {
+    let waiting = model.incomingFolders
+    guard !closing, !installing, !folderQueue.isEmpty || waiting != nil,
+      let window, window.attachedSheet == nil else { return }
+    // A sheet may have appeared while an external drive was responding.
+    // Give an unfinished request a new identity so Desk can resume it.
+    let selection = folderQueue.isEmpty ? waiting?.selection : model.chat?.id
+    let earlier = waiting?.urls ?? []
+    // A new Finder action after an explicit selection takes precedence
+    // over a slow request made from the previously active conversation.
+    let changed = waiting != nil && waiting?.selection != selection
+    let urls = changed ? folderQueue + earlier : earlier + folderQueue
+    model.incomingFolders = .init(urls: urls, selection: selection)
+    folderQueue.removeAll()
+    showWorkspace(nil)
+  }
   @objc private func showWorkspace(_ sender: Any?) {
     guard !closing, !installing, let window else { return }
     if window.isMiniaturized { window.deminiaturize(nil) }
@@ -117,6 +142,7 @@ import SwiftUI
         NSWorkspace.shared.activateFileViewerSelecting([model.storage])
       }
     }
+    openQueuedFolders()
     updates.automatic()
     let timer = Timer(timeInterval: 3600, target: self, selector: #selector(checkIfDue), userInfo: nil, repeats: true)
     timer.tolerance = 300
@@ -254,6 +280,7 @@ import SwiftUI
   private func readVisibleChat() {
     guard !closing, let window, window.isVisible, !window.isMiniaturized, !NSApp.isHidden else { return }
     model.setWorkspaceSuspended(false)
+    guard model.incomingFolders == nil else { return }
     if model.workspaceIsFront, let c = model.chat {
       model.clearAlert(c)
       c.reconcile()

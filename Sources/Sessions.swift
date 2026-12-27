@@ -13,18 +13,29 @@ extension Model {
   }
 
   func newChat(in directory: String) {
-    guard directory.hasPrefix("/") else { return }
-    if let blank = tabs.first(where: {
-      $0.codex && $0.cwd == directory && $0.sessionID.isEmpty && !$0.running && !$0.ended
-        && $0.lines.isEmpty && !$0.hasDraft
-        && ($0.ready || ($0.opened && $0.link == .normal && $0.error.isEmpty))
-    }) {
-      focus(blank)
-      return
+    newChats(in: [directory])
+  }
+
+  // Multiple folders are a single Finder action. Connecting each new page
+  // now would start a CLI per folder and interrupt the previous selection.
+  func newChats(in directories: [String], selectFirst: Bool = true) {
+    var first: Chat?
+    for directory in directories where directory.hasPrefix("/") {
+      let spare = tabs.first { page in
+        guard page.codex, SourceText.identical(page.cwd, directory), page.sessionID.isEmpty,
+          !page.running, !page.ended, page.lines.isEmpty, !page.hasDraft else { return false }
+        if page.ready { return true }
+        switch page.link {
+        case .refreshing, .reconnecting: return true
+        case .normal: return page.error.isEmpty
+        default: return false
+        }
+      }
+      let page = spare ?? Chat(.codex, nil, directory)
+      if spare == nil { register(page) }
+      if first == nil { first = page }
     }
-    let blank = Chat(.codex, nil, directory)
-    register(blank)
-    focus(blank)
+    if selectFirst, let first { focus(first) }
   }
 }
 

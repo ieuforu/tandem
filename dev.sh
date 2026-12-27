@@ -21,6 +21,12 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleShortVersionString</key><string>0.16.0</string>
 <key>CFBundleVersion</key><string>21</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>Folder</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+</dict></array>
 </dict></plist>
 PLIST
 echo "$run"
@@ -37,6 +43,7 @@ touch "$run/chat-find" "$run/navigation" "$run/reply-batches" "$run/tool-replies
 touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/active-page" "$run/tool-page" "$run/tail-page"
 touch "$run/supplement"
 touch "$run/workspace-recovery"
+touch "$run/finder-folders"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"
 swiftc -swift-version 6 -DLIVE -parse-as-library "$run/Build.swift"  -I "$run" -L "$run" -lTandemCore "$PWD/Sources/Tandem.swift" "$PWD/Sources/Settings.swift" "$PWD/Sources/DisplaySampling.swift" "$PWD/Sources/Updates.swift" "$PWD/Dev/Live.swift" -o "$app/Contents/MacOS/Tandem"

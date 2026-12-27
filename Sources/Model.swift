@@ -22,6 +22,14 @@ import SwiftUI
   var canGoBack = false
   var canGoForward = false
   let commands = PassthroughSubject<Command, Never>()
+  // A Finder event can arrive before Desk exists, including during a
+  // developer reload. Consume each batch only once the workspace is ready.
+  struct FolderRequest: Sendable {
+    let id = UUID()
+    let urls: [URL]
+    let selection: UUID?
+  }
+  @Published var incomingFolders: FolderRequest?
   let didReadChat = PassthroughSubject<Chat, Never>()
   weak var workspaceWindow: NSWindow?
   // An inactive window may still be visible on a second display. Only
@@ -93,6 +101,29 @@ import SwiftUI
 }
 
 #endif
+
+struct ProjectFolders: Sendable {
+  private(set) var paths = [String]()
+  private(set) var rejected = 0
+
+  init(_ urls: [URL]) {
+    var seen = Set<Data>()
+    for url in urls {
+      if Task.isCancelled { return }
+      let host = url.host?.lowercased() ?? ""
+      guard url.isFileURL, host.isEmpty || host == "localhost",
+        url.user == nil, url.password == nil, url.port == nil,
+        url.query == nil, url.fragment == nil, !url.path(percentEncoded: false).utf8.contains(0)
+      else { rejected += 1; continue }
+      let path = url.path
+      guard seen.insert(Data(path.utf8)).inserted else { continue }
+      var directory: ObjCBool = false
+      guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+        directory.boolValue else { rejected += 1; continue }
+      paths.append(path)
+    }
+  }
+}
 
 // A conflicting workspace can be backed up during the last synchronous
 // save on quit. Keep only its random identifier until the user dismisses

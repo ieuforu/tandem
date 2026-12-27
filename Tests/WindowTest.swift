@@ -130,6 +130,29 @@ import SwiftUI
     chat.running = false
     print("PASS folder-specific reuse, protected text and image drafts, and the native New Chat menu")
 
+    // Finder opens the first directory. The second stays disconnected
+    // until selected, even when another open event arrives immediately.
+    let second = root.appendingPathComponent("第二个 # 项目", isDirectory: true)
+    try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+    for _ in 0..<2 {
+      delegate.application(NSApp, open: [root, second, root])
+      for _ in 0..<200 where model.incomingFolders != nil {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      guard model.incomingFolders == nil, model.chat === spare, model.tabs.count == count + 1,
+        let other = model.tabs.last, other.cwd == second.path, !other.opened, !other.running,
+        other.photos.isEmpty, other.draft.isEmpty, work.draft == "未完成", image.photos.count == 1
+      else { throw Issue("Opening folders replaced a draft or connected a background tab") }
+    }
+    delegate.application(NSApp, open: [root])
+    model.focus(home)
+    for _ in 0..<200 where model.incomingFolders != nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    guard model.incomingFolders == nil, model.chat === home, model.tabs.count == count + 1
+    else { throw Issue("A delayed folder request superseded an explicit selection") }
+    print("PASS native folder events, selection during open, reused first page and lazy second project")
+
     // Save synchronously before the submit task has a chance to run.
     let waiting = blank(root.path)
     defer { waiting.close() }

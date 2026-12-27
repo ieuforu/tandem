@@ -6,6 +6,25 @@ import Glibc
 #endif
 
 @main struct WorkspaceFileTest {
+  static func checkFolders(in base: URL) throws {
+    let fs = FileManager.default
+    let first = base.appendingPathComponent("项目 # %20 🐈", isDirectory: true)
+    let next = base.appendingPathComponent("second", isDirectory: true)
+    let old = base.appendingPathComponent("gone", isDirectory: true)
+    let file = first.appendingPathComponent("notes.txt")
+    for dir in [first, next, old] { try fs.createDirectory(at: dir, withIntermediateDirectories: true) }
+    try Data("hello".utf8).write(to: file)
+    try fs.removeItem(at: old)
+    let checks = ProjectFolders([first, file, next, first, old, next,
+      URL(string: "https://example.invalid/work/")!, URL(string: "file://unknown.invalid/")!,
+      URL(string: "file:///%00")!, URL(string: "file:///?q=work")!])
+    precondition(checks.paths.map { Data($0.utf8) } == [Data(first.path.utf8), Data(next.path.utf8)])
+    precondition(checks.rejected == 6)
+    precondition(ProjectFolders([]).paths.isEmpty)
+    try fs.removeItem(at: base)
+    print("PASS Finder folder order, repeated URLs, literal percent, missing paths and nonlocal items")
+  }
+
   static func checkChanges(in folder: URL) throws {
     let fs = FileManager.default
     let url = folder.appendingPathComponent("drafts.plist")
@@ -291,6 +310,7 @@ import Glibc
       preconditionFailure("replaced unreadable workspace without preserving it")
     } catch { precondition(invalid.needsBackup) }
     print("PASS draft bytes and images, failed restore, protected original, single private backup and failed save")
+    try checkFolders(in: folder.appendingPathComponent("Finder", isDirectory: true))
     try checkChanges(in: folder)
     try checkRetry(in: folder, rows: rows)
     try checkExternalEdits(in: folder, rows: rows)

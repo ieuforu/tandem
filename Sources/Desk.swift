@@ -1180,6 +1180,32 @@ struct Desk: View {
       finder = nil
     #endif
   }
+  #if !LEGACY_FOLDER_OPEN
+    private func openIncomingFolders() async {
+      guard let request = model.incomingFolders else { return }
+      // A selected folder can be on a slow external or network volume.
+      guard let folders = try? await readProject({ ProjectFolders(request.urls) }),
+        !Task.isCancelled, model.incomingFolders?.id == request.id,
+        model.workspaceWindow?.attachedSheet == nil else { return }
+      model.incomingFolders = nil
+      if !folders.paths.isEmpty {
+        let select = model.chat?.id == request.selection && !model.workspaceSuspended
+        if select {
+          model.finishComposition()
+          dismissFind()
+          store.endSearch()
+        }
+        model.newChats(in: folders.paths, selectFirst: select)
+        if select { model.focusComposer() }
+      }
+      if folders.rejected > 0 {
+        let alert = NSAlert()
+        alert.messageText = "有 \(folders.rejected) 项无法作为工作目录打开"
+        alert.informativeText = "请选择本机可访问的文件夹。"
+        alert.runModal()
+      }
+    }
+  #endif
   private var showingFind: Bool {
     #if LEGACY_CHAT_FIND
       false
@@ -1437,6 +1463,9 @@ struct Desk: View {
     }.frame(minWidth: 760, minHeight: 480).background(Color(nsColor: .textBackgroundColor))
       .ignoresSafeArea()
       .environment(\.locale, Locale(identifier: "zh_CN"))
+      #if !LEGACY_FOLDER_OPEN
+        .task(id: model.incomingFolders?.id) { await openIncomingFolders() }
+      #endif
       .onAppear {
         sessions.recent = store
         navigation.start(model, store: store)
