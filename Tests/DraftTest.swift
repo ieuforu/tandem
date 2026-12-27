@@ -33,5 +33,28 @@ import Foundation
       precondition(DraftRecovery.merge("next", replacing: previous, in: "") == nil)
     }
     print("PASS 32 draft recovery paths, exact suffix matching and edits after send")
+
+    let recovered = [UUID(), UUID()]
+    for count in 0...12 {
+      let ids = (0..<count).map { _ in UUID() }
+      for start in 0...count {
+        for end in start...count {
+          let range = start..<end
+          let batch = [UUID(), UUID()]
+          let direct = DraftRecovery.photoRange(range, expected: ids, current: ids, inserting: batch)
+          precondition(direct == range)
+          let moved = DraftRecovery.photoRange(range, expected: ids, current: recovered + ids, inserting: batch)
+          precondition(moved == (count == 0 ? nil : (start + 2)..<(end + 2)))
+          let stale = ids + [UUID()]
+          precondition(DraftRecovery.photoRange(range, expected: ids, current: stale, inserting: []) == nil)
+          precondition(DraftRecovery.photoRange(range, expected: ids, current: recovered + ids,
+            inserting: recovered) == nil)
+        }
+      }
+    }
+    precondition(DraftRecovery.photoRange(0..<3, expected: recovered, current: recovered, inserting: []) == nil)
+    precondition(DraftRecovery.photoRange(0..<1, expected: recovered, current: recovered.reversed(),
+      inserting: []) == nil)
+    print("PASS attachment undo ranges, recovered prefixes, stale replacements and duplicate prevention")
   }
 }

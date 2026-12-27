@@ -181,7 +181,33 @@ import UniformTypeIdentifiers
     input.isRichText = false
     input.updateDragTypeRegistration()
     precondition(input.registeredDraggedTypes.contains(.fileURL) && input.registeredDraggedTypes.contains(.png))
+    let beforeMixed = draft.photos.map(\.id)
+    func copiedBitmap(_ data: Data) -> NSPasteboardItem {
+      let item = NSPasteboardItem()
+      item.setData(data, forType: .png)
+      item.setString("图像的备用文字", forType: .string)
+      return item
+    }
+    for textFirst in [true, false] {
+      let text = NSPasteboardItem()
+      text.setString("独立文字", forType: .string)
+      let image = copiedBitmap(png)
+      board.clearContents()
+      precondition(board.writeObjects(textFirst ? [text, image] : [image, text]))
+      precondition(ComposerImages(from: board) == nil && !input.attach(board))
+      precondition(draft.photos.map(\.id) == beforeMixed && draft.error.isEmpty)
+    }
+    // Text on a damaged image item must not turn a failed batch into
+    // a text paste, even when a different image can be decoded.
+    board.clearContents()
+    precondition(board.writeObjects([copiedBitmap(png), copiedBitmap(Data([0, 1, 2]))]))
+    precondition(input.attach(board) && draft.photos.map(\.id) == beforeMixed)
+    precondition(draft.error.contains("剪贴板"))
+    board.clearContents()
+    precondition(board.writeObjects([copiedBitmap(png)]))
+    precondition(input.attach(board) && draft.error.isEmpty && draft.photos.count == beforeMixed.count + 1)
     let existing = draft.photos.map(\.id)
+    print("PASS separate text items fall back to native paste and corrupt images reject the entire batch")
     let document = scratch.appendingPathComponent("notes.txt")
     try Data("text".utf8).write(to: document)
     board.clearContents()
@@ -201,7 +227,11 @@ import UniformTypeIdentifiers
     precondition(!drop.add(to: draft) && draft.error.contains("removed.png"))
     precondition(draft.photos.map(\.id) == existing && draft.draft == "说明")
     precondition(ComposerImages.files([temp, temp]).add(to: draft))
+    precondition(draft.error.isEmpty)
     precondition(draft.photos.count == existing.count + 2 && Set(draft.photos.map(\.id)).count == draft.photos.count)
+    draft.error = "连接已断开"
+    precondition(ComposerImages.files([temp]).add(to: draft, via: input))
+    precondition(draft.error == "连接已断开" && draft.photos.count == existing.count + 3)
     precondition(input.selectedRange() == NSRange(location: 0, length: 1))
     print("PASS image paste, drag and picker batches, mixed files, missing files and draft selection")
     emit(command("reading", [["type": "read", "path": "Test.swift"]]))

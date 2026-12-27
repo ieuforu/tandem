@@ -4,6 +4,19 @@ import Foundation
 // Preserve that prefix across edits only if the remaining source bytes
 // still match what the editor last published.
 enum DraftRecovery {
+  // A failed send may prepend its photos while the user edits the next
+  // draft. Match by occurrence, never by image bytes, and leave that
+  // recovered prefix untouched. Unrelated replacements invalidate undo.
+  static func photoRange(_ range: Range<Int>, expected: [UUID], current: [UUID],
+    inserting ids: [UUID]) -> Range<Int>? {
+    guard range.lowerBound >= 0, range.upperBound <= expected.count,
+      current.count >= expected.count, !expected.isEmpty || current.isEmpty,
+      current.suffix(expected.count).elementsEqual(expected),
+      ids.isEmpty || Set(current).isDisjoint(with: ids) else { return nil }
+    let shift = current.count - expected.count
+    return (range.lowerBound + shift)..<(range.upperBound + shift)
+  }
+
   static func prompt(in draft: String, before text: String) -> String? {
     guard draft.utf8.count > text.utf8.count else { return nil }
     if text.isEmpty { return draft }
@@ -36,6 +49,10 @@ import UniformTypeIdentifiers
   static let fileOptions: [NSPasteboard.ReadingOptionKey: Any] = [
     .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier],
   ]
+  private static let clipboardIssue = "无法读取剪贴板中的图片，本次未添加图片。"
+  private static let fileIssuePrefix = "无法读取「"
+  private static let fileIssueSuffix = "」，本次未添加图片。"
+
   init?(from board: NSPasteboard) {
     if board.types?.contains(.fileURL) == true {
       guard let urls = board.readObjects(forClasses: [NSURL.self], options: Self.fileOptions) as? [URL],
@@ -43,13 +60,21 @@ import UniformTypeIdentifiers
       self = .files(urls)
     } else {
       guard board.canReadObject(forClasses: [NSImage.self], options: [:]) else { return nil }
+      // A separate text item belongs to NSTextView. A caption or URL
+      // supplied alongside an image in the same item is just a fallback.
+      if let items = board.pasteboardItems, items.count > 1 {
+        let imageTypes = Set(NSImage.readableTypes(for: board))
+        if items.contains(where: { $0.types.contains(.string) && imageTypes.isDisjoint(with: $0.types) }) {
+          return nil
+        }
+      }
       self = .clipboard(board)
     }
   }
 
   // Stage the whole batch before publishing it. Release temporary TIFF
   // representations between files, especially for Retina screenshots.
-  @discardableResult func add(to chat: Chat) -> Bool {
+  @discardableResult func add(to chat: Chat, via editor: MessageView? = nil) -> Bool {
     guard !chat.ended else { return false }
     var pending: [Attachment] = []
     func append(_ image: NSImage?) -> Bool {
@@ -62,7 +87,7 @@ import UniformTypeIdentifiers
     case .files(let urls):
       for url in urls {
         guard autoreleasepool(invoking: { append(NSImage(contentsOf: url)) }) else {
-          chat.error = "无法读取「\(url.lastPathComponent)」，本次未添加图片。"
+          chat.error = Self.fileIssuePrefix + url.lastPathComponent + Self.fileIssueSuffix
           return false
         }
       }
@@ -70,12 +95,20 @@ import UniformTypeIdentifiers
       guard let images = board.readObjects(forClasses: [NSImage.self], options: [:]) as? [NSImage],
         !images.isEmpty, images.count == board.pasteboardItems?.count,
         images.allSatisfy({ image in autoreleasepool { append(image) } }) else {
-        chat.error = "无法读取剪贴板中的图片，本次未添加图片。"
+        chat.error = Self.clipboardIssue
         return false
       }
     }
     guard !pending.isEmpty else { return false }
-    chat.photos.append(contentsOf: pending)
+    if let editor, editor.chat === chat {
+      editor.appendToDraft("", photos: pending, in: chat)
+    } else {
+      chat.photos.append(contentsOf: pending)
+    }
+    if chat.error == Self.clipboardIssue
+      || (chat.error.hasPrefix(Self.fileIssuePrefix) && chat.error.hasSuffix(Self.fileIssueSuffix)) {
+      chat.error = ""
+    }
     return true
   }
 }
@@ -84,6 +117,16 @@ import UniformTypeIdentifiers
 // including a draft restored between SwiftUI updates.
 @MainActor final class ComposerSender {
   private weak var editor: MessageView?
+  func boundEditor(for chat: Chat) -> MessageView? {
+    guard let editor, editor.chat === chat, !chat.ended else { return nil }
+    return editor
+  }
+  func removePhoto(_ id: UUID, in chat: Chat) {
+    guard !chat.ended else { return }
+    if let input = boundEditor(for: chat) { input.removePhoto(id, in: chat) }
+    else { chat.photos.removeAll { $0.id == id } }
+    resumeTyping(in: chat)
+  }
   func bind(_ input: MessageView, firstPhoto: UUID?) {
     editor = input
     if firstPhoto == input.submittedPhoto { input.submittedPhoto = nil }
@@ -120,7 +163,7 @@ final class MessageView: NSTextView {
   // An undo group can restore the backing store without going through the
   // normal typing path. Publish only after the entire group has been applied.
   @objc private func historyChanged(_ note: Notification) {
-    publishDraft()
+    if !SourceText.identical(string, lastText) { publishDraft() }
   }
   // While the IME owns the marked range we cannot replace the NSTextView.
   private var lastText = ""
@@ -142,6 +185,52 @@ final class MessageView: NSTextView {
     } else if !SourceText.identical(chat.draft, value) { chat.draft = value }
   }
   override var undoManager: UndoManager? { edits }
+  // Retain only removed images for the inverse operation. In particular,
+  // appending a batch doesn't pin a second copy of the entire photo strip.
+  private func replacePhotos(_ range: Range<Int>, with added: [Attachment], in chat: Chat) {
+    var next = chat.photos
+    let removed = Array(next[range])
+    next.replaceSubrange(range, with: added)
+    if allowsUndo {
+      let expected = next.map(\.id)
+      let inverse = range.lowerBound..<(range.lowerBound + added.count)
+      edits.registerUndo(withTarget: self) { [weak chat] input in
+        guard let chat, !chat.ended, input.chat === chat,
+          let range = DraftRecovery.photoRange(inverse, expected: expected, current: chat.photos.map(\.id),
+            inserting: removed.map(\.id)) else { return }
+        input.replacePhotos(range, with: removed, in: chat)
+      }
+    }
+    chat.photos = next
+  }
+  func appendToDraft(_ text: String, photos: [Attachment], in chat: Chat) {
+    guard self.chat === chat, !chat.ended, !text.isEmpty || !photos.isEmpty else { return }
+    finishComposition()
+    syncDraft(chat.draft)
+    breakUndoCoalescing()
+    let grouped = allowsUndo && !photos.isEmpty
+    if grouped { edits.beginUndoGrouping() }
+    if !text.isEmpty {
+      insertText(text, replacementRange: NSRange(location: string.utf16.count, length: 0))
+    }
+    if !photos.isEmpty {
+      let end = chat.photos.endIndex
+      replacePhotos(end..<end, with: photos, in: chat)
+    }
+    breakUndoCoalescing()
+    if grouped {
+      edits.setActionName(text.isEmpty ? "添加图片" : "插入图文")
+      edits.endUndoGrouping()
+    }
+  }
+  func removePhoto(_ id: UUID, in chat: Chat) {
+    guard self.chat === chat, !chat.ended, let i = chat.photos.firstIndex(where: { $0.id == id }) else { return }
+    finishComposition()
+    syncDraft(chat.draft)
+    breakUndoCoalescing()
+    replacePhotos(i..<(i + 1), with: [], in: chat)
+    if allowsUndo { edits.setActionName("移除图片") }
+  }
   func syncDraft(_ draft: String) {
     guard !hasMarkedText() else { return }
     lastText = draft
@@ -177,7 +266,12 @@ final class MessageView: NSTextView {
     let first = chat.photos.first?.id
     if !restored && (first == nil || first != submittedPhoto) {
       send?()
-      if let first, chat.photos.isEmpty { submittedPhoto = first }
+      if let first, chat.photos.isEmpty {
+        submittedPhoto = first
+        // A photo-only submission leaves the editor string unchanged.
+        // Do not let Redo put an already submitted image back in a draft.
+        edits.removeAllActions()
+      }
     }
     // Display a recovered prompt before allowing the next send. On a
     // successful send, clear the editor before the next keystroke.
@@ -214,7 +308,7 @@ final class MessageView: NSTextView {
   override func keyDown(with event: NSEvent) {
     if [36, 76].contains(event.keyCode), !hasMarkedText() {
       let requireCommand = UserDefaults.standard.bool(forKey: "Tandem.commandReturn")
-      if !event.modifierFlags.isDisjoint(with: [.shift, .option])
+      if !event.modifierFlags.isDisjoint(with: [.shift, .option, .control])
         || (requireCommand && !event.modifierFlags.contains(.command)) {
         insertNewline(nil)
       } else if !event.isARepeat {
@@ -239,7 +333,7 @@ final class MessageView: NSTextView {
   }
   func attach(_ board: NSPasteboard) -> Bool {
     guard let chat, let images = ComposerImages(from: board) else { return false }
-    images.add(to: chat)
+    images.add(to: chat, via: self)
     // Consume failed image pastes too. Never insert the fallback filename.
     return true
   }
@@ -282,7 +376,7 @@ final class MessageView: NSTextView {
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     guard let images = imageDrag?.batch else { return super.performDragOperation(sender) }
     defer { imageDrag = nil }
-    guard imageOperation(sender) == .copy, let chat, images.add(to: chat) else { return false }
+    guard imageOperation(sender) == .copy, let chat, images.add(to: chat, via: self) else { return false }
     if let window, Self.automaticFocusAllowed(in: window) { window.makeFirstResponder(self) }
     return true
   }

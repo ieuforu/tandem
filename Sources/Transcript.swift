@@ -736,30 +736,22 @@ struct OutgoingBubble: View {
     }
     let input = editor(in: window?.contentView)
     input?.finishComposition()
+    var addition = ""
     if !source.text.isEmpty {
       let body = quoted
         ? source.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
           .map { "> " + $0 }.joined(separator: "\n") + "\n\n"
         : source.text
       let breaks = chat.draft.reversed().prefix(2).prefix(while: \.isNewline).count
-      let addition = String(repeating: "\n", count: chat.draft.isEmpty ? 0 : 2 - breaks) + body
-      if let input, source.photos.isEmpty {
-        // A model replacement clears typing history. Append text in one
-        // native edit without replacing any selected text in the draft.
-        input.syncDraft(chat.draft)
-        input.breakUndoCoalescing()
-        input.insertText(addition, replacementRange: NSRange(location: input.string.utf16.count, length: 0))
-        input.breakUndoCoalescing()
-      } else {
-        // TextKit cannot undo an accompanying change to the photo strip.
-        chat.draft += addition
-        input?.syncDraft(chat.draft)
-      }
+      addition = String(repeating: "\n", count: chat.draft.isEmpty ? 0 : 2 - breaks) + body
     }
-    if !source.photos.isEmpty {
-      // Each occurrence owns its thumbnail and removal ID. Keep the bytes
-      // and their order, including intentionally repeated images.
-      chat.photos.append(contentsOf: source.photos.map { Attachment(data: $0.data) })
+    // An image can occur more than once. Its new ID survives undo/redo.
+    let photos = source.photos.map { Attachment(data: $0.data) }
+    if let input {
+      input.appendToDraft(addition, photos: photos, in: chat)
+    } else {
+      if !addition.isEmpty { chat.draft += addition }
+      if !photos.isEmpty { chat.photos.append(contentsOf: photos) }
     }
     DispatchQueue.main.async { [weak input, weak chat] in
       guard let input, let chat, !chat.ended, input.chat === chat, !input.isHiddenOrHasHiddenAncestor,
@@ -875,8 +867,9 @@ struct Conversation: View {
     let panel = NSOpenPanel()
     panel.allowedContentTypes = [.image]
     panel.allowsMultipleSelection = true
+    defer { sender.resumeTyping(in: chat) }
     guard panel.runModal() == .OK else { return }
-    ComposerImages.files(panel.urls).add(to: chat)
+    ComposerImages.files(panel.urls).add(to: chat, via: sender.boundEditor(for: chat))
   }
   @State var follow = true
   @State private var returnControl = ReturnControl()
@@ -1046,8 +1039,7 @@ struct Conversation: View {
       VStack(spacing: 8) {
         if !chat.photos.isEmpty {
           PhotoStrip(items: chat.photos, remove: { id in
-            chat.photos.removeAll { $0.id == id }
-            sender.resumeTyping(in: chat)
+            sender.removePhoto(id, in: chat)
           }, onDismiss: { sender.resumeTyping(in: chat) })
         }
         let layout =

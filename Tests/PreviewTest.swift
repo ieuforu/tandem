@@ -455,6 +455,64 @@ import SwiftUI
     try await checkPhotos(window, root: root)
   }
 
+  @MainActor static func checkPhotoUndo(_ editor: MessageView, chat: Chat, sender: ComposerSender,
+    window: NSWindow, board: NSPasteboard, repeated: [Attachment]) async throws {
+    guard let undo = editor.undoManager, window.makeFirstResponder(editor)
+    else { throw Issue("Missing attachment undo manager") }
+    func settle() async throws {
+      editor.breakUndoCoalescing()
+      for _ in 0..<100 {
+        try await Task.sleep(for: .milliseconds(12))
+        if undo.groupingLevel == 0 { return }
+      }
+      throw Issue("Attachment undo group did not close")
+    }
+    let original = chat.photos
+    let ids = original.map(\.id)
+    editor.insertText("先写", replacementRange: NSRange(location: 0, length: 0))
+    try await settle()
+    editor.setSelectedRange(NSRange(location: 0, length: 2))
+    MessageTools.insertInDraft(Line(kind: .user, text: "问题", photos: repeated),
+      quoted: true, chat: chat, window: window)
+    try await settle()
+    let combined = chat.photos.map(\.id)
+    let quoted = "先写\n\n> 问题\n\n"
+    guard chat.draft == quoted, combined.count == ids.count + repeated.count,
+      Set(combined).count == combined.count, undo.canUndo else { throw Issue("Missing quoted photos") }
+    undo.undo()
+    guard editor.string == "先写", chat.draft == "先写", chat.photos.map(\.id) == ids,
+      undo.canRedo else { throw Issue("Quote did not undo as one edit") }
+    undo.redo()
+    guard chat.draft == quoted, chat.photos.map(\.id) == combined
+    else { throw Issue("Redo changed the order of identical images") }
+    undo.undo()
+    guard undo.canUndo else { throw Issue("Quote erased earlier typing history") }
+    undo.undo()
+    guard chat.draft.isEmpty, editor.string.isEmpty else { throw Issue("Earlier typing did not undo") }
+    sender.removePhoto(ids[1], in: chat)
+    try await settle()
+    guard chat.photos.map(\.id) == [ids[0], ids[2]] else { throw Issue("Wrong image removed") }
+    undo.undo()
+    guard chat.photos.map(\.id) == ids else { throw Issue("Undo changed photo order") }
+    guard MessageClipboard.copy(repeated, to: board), editor.attach(board)
+    else { throw Issue("Fixture image paste failed") }
+    try await settle()
+    let pasted = chat.photos.map(\.id)
+    undo.undo()
+    guard chat.photos.map(\.id) == ids else { throw Issue("Paste did not undo in one step") }
+    undo.redo()
+    guard chat.photos.map(\.id) == pasted, pasted.count == ids.count + repeated.count
+    else { throw Issue("Paste redo lost image identities") }
+    editor.send = { chat.photos = [] }
+    sender.submit(chat)
+    editor.send = nil
+    guard chat.photos.isEmpty, !undo.canUndo, !undo.canRedo
+    else { throw Issue("Photo-only send left a stale undo operation") }
+    chat.photos = original
+    sender.bind(editor, firstPhoto: ids.first)
+    print("PASS grouped photo paste, caption and typing undo, removal, redo and submission boundary")
+  }
+
   @MainActor static func checkPhotos(_ window: NSWindow, root: URL) async throws {
     func png(_ color: NSColor) -> Data {
       let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 120, pixelsHigh: 80,
@@ -507,9 +565,12 @@ import SwiftUI
     let scroll = NSScrollView(frame: NSRect(x: 40, y: 130, width: 300, height: 60))
     let editor = MessageView(frame: scroll.contentView.bounds)
     editor.chat = chat
+    editor.isRichText = false
+    editor.allowsUndo = true
     scroll.documentView = editor
     container.addSubview(scroll)
     sender.bind(editor, firstPhoto: photos.first?.id)
+    try await checkPhotoUndo(editor, chat: chat, sender: sender, window: window, board: board, repeated: repeated)
     let strip = NSHostingView(rootView: PhotoStrip(items: photos,
       remove: { id in chat.photos.removeAll { $0.id == id } },
       onDismiss: { sender.resumeTyping(in: chat) }))

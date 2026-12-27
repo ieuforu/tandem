@@ -1037,10 +1037,15 @@ import SwiftUI
       editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
       precondition(chat.draft.utf8.elementsEqual(text.utf8))
     }
-    func pressReturn(_ flags: NSEvent.ModifierFlags = [], repeating: Bool = false) {
-      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
-        windowNumber: window.windowNumber, context: nil, characters: "\r",
-        charactersIgnoringModifiers: "\r", isARepeat: repeating, keyCode: 36)!
+    func returnEvent(_ flags: NSEvent.ModifierFlags, repeating: Bool, keypad: Bool) -> NSEvent {
+      let characters = keypad ? "\u{3}" : "\r"
+      return NSEvent.keyEvent(with: .keyDown, location: .zero,
+        modifierFlags: keypad ? flags.union(.numericPad) : flags, timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: characters,
+        charactersIgnoringModifiers: characters, isARepeat: repeating, keyCode: keypad ? 76 : 36)!
+    }
+    func pressReturn(_ flags: NSEvent.ModifierFlags = [], repeating: Bool = false, keypad: Bool = false) {
+      let event = returnEvent(flags, repeating: repeating, keypad: keypad)
       if flags == .command {
         precondition(window.makeFirstResponder(editor))
         precondition(editor.performKeyEquivalent(with: event))
@@ -1173,12 +1178,31 @@ import SwiftUI
       chat.photos = [Attachment(data: photo.data)]
       pressReturn()
       precondition(sent.count == 6 && chat.photos.isEmpty && rpc.submitted.isEmpty)
+      for requireCommand in [false, true] {
+        defaults.set(requireCommand, forKey: "Tandem.commandReturn")
+        type("换行")
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        let count = sent.count
+        for keypad in [false, true] {
+          pressReturn(.control, keypad: keypad)
+          pressReturn([.command, .control], keypad: keypad)
+        }
+        let flags: NSEvent.ModifierFlags = requireCommand ? .command : []
+        pressReturn(flags, repeating: true, keypad: true)
+        precondition(sent.count == count && chat.draft == "换行\n\n\n\n")
+        pressReturn(flags, keypad: true)
+        precondition(sent.count == count + 1 && sent.last == "换行\n\n\n\n")
+      }
+      defaults.set(false, forKey: "Tandem.commandReturn")
+      print("PASS Control-Return inserts a newline and keypad Enter respects the send preference")
     }
     print("PASS Return, Command-Return and buttons reveal rejected drafts before resending")
     editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: 0, length: 0))
     editor.syncDraft("")
     precondition(editor.hasMarkedText() && editor.string == "周末")
+    precondition(!editor.performKeyEquivalent(with: returnEvent(.command, repeating: false, keypad: true)))
+    precondition(editor.hasMarkedText() && editor.string == "周末" && !chat.running)
     precondition(!MessageView.automaticFocusAllowed(in: window))
     let late = MessageView(frame: NSRect(x: 0, y: 0, width: 40, height: 20))
     late.chat = chat
