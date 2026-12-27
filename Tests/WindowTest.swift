@@ -46,6 +46,41 @@ import SwiftUI
     print("PASS final quit save, late task, image, competing writer and retry")
   }
 
+  private static func checkNotificationSheets(_ model: Model, window: NSWindow, current: Chat,
+    target: Chat, other: Chat) async throws {
+    let store = RecentStore()
+    store.start(model, network: false)
+    store.completionAlerts.owner = store
+    defer { store.stop(); model.alerts[target.id] = nil }
+    for mode in ["open", "selection", "account", "new turn"] {
+      model.focus(current)
+      model.alerts[target.id] = "回复完成"
+      let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 150),
+        styleMask: [.titled], backing: .buffered, defer: false)
+      window.beginSheet(sheet, completionHandler: nil)
+      for _ in 0..<100 where window.attachedSheet !== sheet { try await Task.sleep(for: .milliseconds(10)) }
+      guard window.attachedSheet === sheet else { throw Issue("missing preview sheet") }
+      store.completionAlerts.open(target.id)
+      guard !store.openNotice(target.id), model.chat === current, model.alerts[target.id] != nil
+      else { throw Issue("notification switched tabs beneath a sheet") }
+      switch mode {
+      case "selection": model.focus(other); model.focus(current)
+      case "account": store.accountDidChange.send()
+      case "new turn": target.running = true; target.running = false
+      default: break
+      }
+      window.endSheet(sheet)
+      for _ in 0..<150 where window.attachedSheet != nil || (mode == "open" && model.chat !== target) {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      try await Task.sleep(for: .milliseconds(80))
+      guard window.attachedSheet == nil, model.chat === (mode == "open" ? target : current),
+        (model.alerts[target.id] == nil) == (mode == "open")
+      else { throw Issue("deferred notification ignored a change in " + mode) }
+    }
+    print("PASS notification waits for sheet dismissal and respects changed selection, login and task")
+  }
+
   static func run(_ delegate: Delegate, chat: Chat, feed: FeedScroll, root: URL) async throws {
     try checkDeferredClose(root)
     let model = delegate.model
@@ -158,6 +193,31 @@ import SwiftUI
     else { throw Issue("project shortcuts replaced a draft or duplicated a blank page") }
     print("PASS Command-T reuses a blank project chat and shifted brackets cycle already open tabs")
 
+    let items = NSApp.mainMenu!.items.compactMap { $0.submenu }.flatMap { $0.items }
+    guard let settings = items.first(where: { $0.keyEquivalent == "," }), let settingsAction = settings.action,
+      NSApp.sendAction(settingsAction, to: settings.target, from: settings) else { throw Issue("missing settings") }
+    for _ in 0..<100 where NSApp.keyWindow == nil || NSApp.keyWindow === window {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    guard let panel = NSApp.keyWindow, panel !== window else { throw Issue("settings did not become key") }
+    model.alerts[spare.id] = "回复完成"
+    guard menu.items.filter({ $0.representedObject is Model.Command }).allSatisfy({ !delegate.validateMenuItem($0) }),
+      NSApp.sendAction(action, to: item.target, from: item), NSApp.keyWindow === panel,
+      model.chat === spare, model.alerts[spare.id] != nil
+    else { throw Issue("settings command exposed the workspace or acknowledged a hidden chat") }
+    guard let show = items.first(where: { $0.keyEquivalent == "0" }), let showAction = show.action,
+      NSApp.sendAction(showAction, to: show.target, from: show)
+    else { throw Issue("Command-0 did not return to the workspace") }
+    for _ in 0..<100 where !window.isKeyWindow { try await Task.sleep(for: .milliseconds(10)) }
+    guard window.isKeyWindow else { throw Issue("workspace did not regain focus") }
+    panel.orderOut(nil)
+    window.orderOut(nil)
+    model.alerts[spare.id] = "回复完成"
+    try open(nextTab, expecting: home)
+    guard window.isVisible, model.alerts[spare.id] != nil else { throw Issue("previous chat was marked read") }
+    model.focus(spare)
+    print("PASS settings retains focus, explicit return to workspace and unread alerts on hidden tab changes")
+
     // Finder opens the first directory. The second stays disconnected
     // until selected, even when another open event arrives immediately.
     let second = root.appendingPathComponent("第二个 # 项目", isDirectory: true)
@@ -180,6 +240,7 @@ import SwiftUI
     guard model.incomingFolders == nil, model.chat === home, model.tabs.count == count + 1
     else { throw Issue("A delayed folder request superseded an explicit selection") }
     print("PASS native folder events, selection during open, reused first page and lazy second project")
+    try await checkNotificationSheets(model, window: window, current: home, target: spare, other: work)
 
     // Save synchronously before the submit task has a chance to run.
     let waiting = blank(root.path)

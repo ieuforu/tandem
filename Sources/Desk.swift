@@ -1289,6 +1289,20 @@ struct Desk: View {
       model.workspaceWindow == nil
     #endif
   }
+  // SwiftUI can dispatch a key equivalent directly, without asking
+  // the app menu. Check the actual window at key time.
+  private var acceptsShortcut: Bool {
+    guard NSApp.modalWindow == nil else { return false }
+    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
+      return false
+    }
+    #if !LEGACY_WORKSPACE
+      if let window = model.workspaceWindow {
+        return window.attachedSheet == nil && (NSApp.keyWindow == nil || NSApp.keyWindow === window)
+      }
+    #endif
+    return NSApp.keyWindow?.attachedSheet == nil
+  }
   func navigate(_ forward: Bool) {
     navigation.move(forward: forward, model: model, store: store)
   }
@@ -1517,14 +1531,14 @@ struct Desk: View {
       .background {
           HStack {
             if useNavigationShortcuts {
-              Button("上一会话") { navigate(false) }.keyboardShortcut("[", modifiers: .command)
+              Button("上一会话") { if acceptsShortcut { navigate(false) } }.keyboardShortcut("[", modifiers: .command)
                 .disabled(!navigation.history.canGoBack)
-              Button("下一会话") { navigate(true) }.keyboardShortcut("]", modifiers: .command)
+              Button("下一会话") { if acceptsShortcut { navigate(true) } }.keyboardShortcut("]", modifiers: .command)
                 .disabled(!navigation.history.canGoForward)
             }
-            Button("新对话") { newChat() }.keyboardShortcut("n")
-            Button("搜索会话", action: searchConversations).keyboardShortcut("k")
-            Button("刷新") { store.refresh() }.keyboardShortcut("r")
+            Button("新对话") { if acceptsShortcut { newChat() } }.keyboardShortcut("n")
+            Button("搜索会话") { if acceptsShortcut { searchConversations() } }.keyboardShortcut("k")
+            Button("刷新") { if acceptsShortcut { store.refresh() } }.keyboardShortcut("r")
           }.frame(width: 0, height: 0).opacity(0).allowsHitTesting(false).accessibilityHidden(true)
       }
     }.frame(minWidth: 760, minHeight: 480).background(Color(nsColor: .textBackgroundColor))

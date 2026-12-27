@@ -47,37 +47,44 @@ import SwiftUI
       return !closing && !installing && !updates.installing
     }
     guard let command = menuItem.representedObject as? Model.Command else { return true }
-    guard !closing, !installing, let window, window.attachedSheet == nil, NSApp.modalWindow == nil
+    guard !closing, !installing, let window, window.attachedSheet == nil, NSApp.modalWindow == nil,
+      NSApp.keyWindow == nil || NSApp.keyWindow === window
     else { return false }
+    // A conversation command can remove the active search field. Next
+    // and Previous already ignore marked text without changing focus.
+    if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
+      switch command {
+      case .findNext, .findPrevious: break
+      default: return false
+      }
+    }
     switch command {
     case .goBack: return model.canGoBack
     case .goForward: return model.canGoForward
     case .newProjectChat, .adjacentTab:
-      guard NSApp.keyWindow == nil || NSApp.keyWindow === window else { return false }
-      if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
-        return false
-      }
       if case .adjacentTab(let forward) = command { return model.adjacentTab?(forward) != nil }
       guard let chat = model.chat, !chat.ended else { return false }
       return chat.cwd.hasPrefix("/") && !chat.cwd.utf8.contains(0)
     case .inspector(let tab):
       menuItem.state = model.chat?.inspector == tab ? .on : .off
-      guard model.chat?.ended == false, NSApp.keyWindow == nil || NSApp.keyWindow === window
-      else { return false }
-      // Removing a panel must not discard an input method candidate.
-      if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
-        return false
-      }
-      return true
+      return model.chat?.ended == false
     case .findInChat, .findNext, .findPrevious:
-      return model.chat?.ended == false && (NSApp.keyWindow == nil || NSApp.keyWindow === window)
+      return model.chat?.ended == false
     default: return true
     }
   }
   @objc private func performCommand(_ item: NSMenuItem) {
     guard let command = item.representedObject as? Model.Command, validateMenuItem(item) else { return }
-    showWorkspace(nil)
-    model.commands.send(command)
+    switch command {
+    case .newChat, .newProjectChat, .chooseFolder, .goBack, .goForward, .adjacentTab:
+      // Raising a hidden window marks its selection as read. Let Desk
+      // select the requested conversation before that callback runs.
+      model.commands.send(command)
+      showWorkspace(nil)
+    default:
+      showWorkspace(nil)
+      model.commands.send(command)
+    }
   }
   @objc private func preferencesAction(_ sender: Any?) { show(.general) }
   @objc private func updateAction(_ sender: Any?) {

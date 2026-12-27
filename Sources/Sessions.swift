@@ -518,6 +518,7 @@ struct RecentCache: Codable, Equatable {
 // Attach only to the installed app, never command-line tests or isolated previews.
 @MainActor final class CompletionAlerts: NSObject, UNUserNotificationCenterDelegate {
   weak var owner: RecentStore?
+  private var waitingForSheet: AnyCancellable?
   private var center: UNUserNotificationCenter? {
     guard Bundle.main.bundleIdentifier == "local.tandem.viewer",
       !CommandLine.arguments.contains("--check") else { return nil }
@@ -590,15 +591,37 @@ struct RecentCache: Codable, Equatable {
   }
 
   func open(_ id: UUID) {
+    waitingForSheet = nil
+    guard let owner, let window = owner.workspaceWindow, let (model, target) = owner.noticeTarget(id),
+      !target.running else { return }
+    #if !LEGACY_PROJECT_TABS
+      guard !model.previousLoginTabs.contains(id) else { return }
+    #endif
+    if window.attachedSheet != nil {
+      // A photo preview can outlive its conversation's completion.
+      // Keep the alert unread until the sheet releases the window.
+      let generation = owner.searchGeneration
+      let changed = owner.accountDidChange.merge(with:
+        model.$chat.dropFirst().map { _ in () }, target.$running.dropFirst().map { _ in () })
+      waitingForSheet = NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification, object: window)
+        .receive(on: DispatchQueue.main)
+        .prefix(untilOutputFrom: changed)
+        .first()
+        .sink { [weak self, weak owner, weak window] _ in
+          guard let self, let owner, self.owner === owner, let window, window === owner.workspaceWindow,
+            window.attachedSheet == nil, owner.searchGeneration == generation,
+            NSApp.keyWindow == nil || NSApp.keyWindow === window else { return }
+          self.open(id)
+        }
+      return
+    }
     // Select before raising the window. Otherwise its key-window callback
     // acknowledges the previous chat, even for a notification from a closed tab.
-    guard owner?.openNotice(id) == true else { return }
+    guard owner.openNotice(id) else { return }
     if NSApp.isHidden { NSApp.unhide(nil) }
     NSApp.activate(ignoringOtherApps: true)
-    if let window = owner?.workspaceWindow {
-      if window.isMiniaturized { window.deminiaturize(nil) }
-      window.makeKeyAndOrderFront(nil)
-    }
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    window.makeKeyAndOrderFront(nil)
   }
 }
 
@@ -894,9 +917,14 @@ struct RecentCache: Codable, Equatable {
     // Collapsing the sidebar unmounts the field while retaining its query.
     if !query.isEmpty { query = "" }
   }
-  @discardableResult func openNotice(_ id: UUID) -> Bool {
+  fileprivate func noticeTarget(_ id: UUID) -> (Model, Chat)? {
     guard let model, let c = model.tabs.first(where: { $0.id == id }), !c.ended,
-      !c.codex || c.sessionID != archivingID else { return false }
+      !c.codex || c.sessionID != archivingID else { return nil }
+    return (model, c)
+  }
+  @discardableResult func openNotice(_ id: UUID) -> Bool {
+    guard workspaceWindow?.attachedSheet == nil, NSApp.modalWindow == nil, NSApp.keyWindow?.sheetParent == nil,
+      let (model, c) = noticeTarget(id) else { return false }
     if model.chat === c {
       if live && stamp != signature("auth.json") {
         restart()
