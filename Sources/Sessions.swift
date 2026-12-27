@@ -526,6 +526,94 @@ struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+// A refresh either returns a complete replacement for the loaded pages or
+// fails before any row, cursor, pin or action permission can be published.
+struct RecentListing {
+  var rows = [RecentEntry]()
+  var pages = 0
+  var next = ""
+  var absent = Set<String>()
+
+  static var listParameters: JSON {
+    [
+      "limit": 50, "currentAccountOnly": true, "sortKey": "updated_at", "sortDirection": "desc",
+      "archived": false,
+    ]
+  }
+
+  static func parse(_ result: JSON) throws -> [RecentEntry] {
+    let raw = result.rows("data")
+    var states = [String: String]()
+    for r in raw {
+      states[r.str("id")] = RecentEntry.threadStatus(r.obj("status"))
+    }
+    let page = try Bridge.parse(.codex, reply: result)
+    guard page.count == raw.count, !page.contains(where: { $0.id.isEmpty })
+    else { throw HistorySearch.Page.Invalid.response }
+    return page.map {
+      RecentEntry($0, status: states[$0.id] ?? "")
+    }
+  }
+
+  @MainActor static func read(loadedPages: Int, revisit: Bool, after: String, supportsIncludedIDs: Bool,
+    known: [String], pins: [String], list: @MainActor (JSON, Int) async throws -> JSON
+  ) async throws -> Self {
+    // Before 0.171 the CLI silently ignores includedThreadIds and returns
+    // the first page again. Revisit only the user's loaded depth instead.
+    let more = !after.isEmpty
+    let depth = !more && (revisit || !supportsIncludedIDs) ? loadedPages : 1
+    var result = Self(next: after)
+    var cursors = Set<String>()
+    repeat {
+      try Task.checkCancellation()
+      var params = listParameters
+      if !result.next.isEmpty { params["cursor"] = result.next }
+      let reply = try await list(params, 12)
+      let next = try HistorySearch.Page.nextCursor(in: reply)
+      guard next.isEmpty || (next != after && cursors.insert(next).inserted)
+      else { throw HistorySearch.Page.Invalid.cursor }
+      result.rows += try parse(reply)
+      result.pages += 1
+      result.next = next
+    } while result.pages < depth && !result.next.isEmpty
+    guard !more else { return result }
+
+    if supportsIncludedIDs {
+      var seen = Set(result.rows.map(\.id))
+      let pending = (pins + known).filter { seen.insert($0).inserted && RecentEntry.canRequest($0) }
+      for start in stride(from: 0, to: pending.count, by: 50) {
+        try Task.checkCancellation()
+        let batch = Array(pending.dropFirst(start).prefix(50))
+        var params = listParameters
+        params["includedThreadIds"] = batch
+        let reply = try await list(params, 10)
+        let extra = try parse(reply)
+        let wanted = Set(batch.map(threadKey))
+        let received = Set(extra.map { threadKey($0.id) })
+        let next = try HistorySearch.Page.nextCursor(in: reply)
+        guard extra.allSatisfy({ RecentEntry.canRequest($0.id) }),
+          received.isSubset(of: wanted), next.isEmpty || received == wanted
+        else { throw HistorySearch.Page.Invalid.response }
+        result.rows += extra
+      }
+    }
+    // Absence is meaningful only after an explicit lookup or when the
+    // last page has been reached. Preserve deeper cached pins otherwise.
+    if supportsIncludedIDs || result.next.isEmpty {
+      let returned = Set(result.rows.map { threadKey($0.id) })
+      result.absent = Set(pins.filter { !returned.contains(threadKey($0)) })
+    }
+    return result
+  }
+
+  // Codex can normalize accepted UUID spellings when it echoes an ID.
+  private static func threadKey(_ id: String) -> String {
+    guard RecentEntry.canRequest(id) else { return id }
+    let hex = id.hasPrefix("urn:uuid:") ? id.dropFirst(9) : id[...]
+    return hex.filter { $0.isHexDigit }.lowercased()
+  }
+}
+
 extension Chat {
   // A supplement awaiting acknowledgment still blocks closing the tab,
   // but it's no longer an editable draft.
@@ -1641,6 +1729,14 @@ struct LoadedMessages: Sendable {
       refresh()
     }
   }
+  private func acceptFirst(_ entries: [RecentEntry]) {
+    if rows.isEmpty { merge(entries, more: false) }
+    // Startup can be showing a cache while account/read is pending.
+    // A matching ID alone cannot confirm the cached path or live status.
+    let received = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    validated = Set(rows.compactMap { received[$0.id] == $0 ? $0.id : nil })
+  }
+
   func restart() {
     guard live, let model else { return }
     epoch += 1
@@ -1740,13 +1836,12 @@ struct LoadedMessages: Sendable {
         // The first list is filtered by the server. Never wait on an account
         // network request just to show it. Check identity before persisting.
         let requestVersion = self.revision
-        let first = try await self.listThreads(source, Self.listParameters, 12)
+        let first = try await self.listThreads(source, RecentListing.listParameters, 12)
         guard self.continueStartup(source) else { return }
         let next = try HistorySearch.Page.nextCursor(in: first)
         let entries = try Self.parse(first)
         let localVersion = requestVersion
-        if self.rows.isEmpty && self.revision == requestVersion { self.merge(entries, more: false) }
-        if self.revision == requestVersion { self.validated = Set(entries.map(\.id)) }
+        if self.revision == requestVersion { self.acceptFirst(entries) }
         if self.loadedPages == 1 { self.cursor = next }
         let response = try await source.call("account/read", ["refreshToken": false], timeout: 8)
         guard self.continueStartup(source) else { return }
@@ -1776,7 +1871,7 @@ struct LoadedMessages: Sendable {
             self.accountDidChange.send()
           }
           if !account.isEmpty { self.restore(folder.appendingPathComponent(account + ".plist")) }
-          if self.rows.isEmpty && self.revision == localVersion { self.merge(entries, more: false) }
+          if self.revision == localVersion { self.acceptFirst(entries) }
         }
         if let marker = self.marker, !account.isEmpty {
           try? FileManager.default.createDirectory(
@@ -1808,12 +1903,6 @@ struct LoadedMessages: Sendable {
       self?.startRefresh()
     }
   }
-  static var listParameters: JSON {
-    [
-      "limit": 50, "currentAccountOnly": true, "sortKey": "updated_at", "sortDirection": "desc",
-      "archived": false,
-    ]
-  }
   func refresh(more: Bool = false) {
     if !more { pendingPages = true }
     startRefresh(more: more)
@@ -1836,7 +1925,12 @@ struct LoadedMessages: Sendable {
     if more && after.isEmpty { return }
     // Frequent status and token events can check known IDs cheaply. A
     // foreground refresh queued during this pass still needs every page.
-    let revisit = !more && (pendingPages || loadedPages == 1
+    #if LEGACY_INCLUDED_IDS
+      let supportsIDs = false
+    #else
+      let supportsIDs = source.supportsIncludedThreadIDs
+    #endif
+    let revisit = !more && (!supportsIDs || pendingPages || loadedPages == 1
       || (NSApp.isActive && Date().timeIntervalSince(lastSync) >= 45))
     if !more {
       pendingPages = false
@@ -1863,62 +1957,44 @@ struct LoadedMessages: Sendable {
       }
       do {
         guard !workspaceSuspended, epoch == ticket, rpc === source, revision == version else { return }
-        var params = Self.listParameters
-        // Refresh through the user's loaded pages. Rechecking only known
-        // IDs loses an older thread restored elsewhere once paging ended.
-        let depth = revisit ? loadedPages : 1
-        var pages = 0, next = after
-        var cursors = Set<String>()
-        var page = [RecentEntry]()
-        repeat {
-          if !next.isEmpty { params["cursor"] = next }
-          let reply = try await listThreads(source, params, 12)
-          guard !workspaceSuspended, rpc === source, revision == version else { return }
-          next = try HistorySearch.Page.nextCursor(in: reply)
-          guard next.isEmpty || (next != after && cursors.insert(next).inserted)
-          else { throw HistorySearch.Page.Invalid.cursor }
-          page += try Self.parse(reply)
-          pages += 1
-        } while pages < depth && !next.isEmpty
-        params["cursor"] = nil
-        let checkedPins = Set(pins)
-        // Retain older pages and pins only if the server still considers them visible.
-        if !more {
-          var seen = Set(page.map(\.id))
-          let prior = (pins + rows.map(\.id)).filter { seen.insert($0).inserted && RecentEntry.canRequest($0) }
-          for start in stride(from: 0, to: prior.count, by: 50) {
-            params["includedThreadIds"] = Array(prior.dropFirst(start).prefix(50))
-            let extra = try await listThreads(source, params, 10)
-            guard !workspaceSuspended, rpc === source, revision == version else { return }
-            page += try Self.parse(extra)
-          }
+        let listing = try await RecentListing.read(loadedPages: loadedPages, revisit: revisit,
+          after: after, supportsIncludedIDs: supportsIDs, known: more || !supportsIDs ? [] : rows.map(\.id), pins: pins
+        ) { params, timeout in
+          let reply = try await self.listThreads(source, params, timeout)
+          guard !self.workspaceSuspended, self.rpc === source, self.revision == version
+          else { throw CancellationError() }
+          return reply
         }
+        guard !workspaceSuspended, rpc === source, revision == version else { return }
         guard stamp == signature("auth.json") else {
           restart()
           return
         }
-        merge(page, more: more)
-        validated = Set(rows.map(\.id))
-        if !more {
-          // Only a complete list checked the older IDs. Don't restore a
-          // confirmed omission from disk on a later unrelated metadata save.
-          let absent = checkedPins.subtracting(validated)
-          if absent != absentPins { absentPins = absent; lastCache = nil }
+        merge(listing.rows, more: more)
+        // A prior cache write can supply a pin beyond the loaded range.
+        // Only IDs actually returned on this connection authorize actions.
+        let confirmed = Set(listing.rows.map(\.id))
+        if more {
+          validated.formUnion(confirmed)
+          absentPins.subtract(confirmed)
+        } else {
+          validated = confirmed
+          if listing.absent != absentPins { absentPins = listing.absent; lastCache = nil }
         }
         persist()
         if more { loadedPages += 1 }
         if revisit {
-          loadedPages = pages
+          loadedPages = listing.pages
           lastSync = Date()
         }
-        if (more || revisit) && cursor != next { cursor = next }
+        if (more || revisit) && cursor != listing.next { cursor = listing.next }
         if !more {
           indexedLogRevision = requestedLogs
           resetRetry()
         }
         failure = nil
       } catch {
-        guard epoch == ticket, rpc === source else { return }
+        guard epoch == ticket, rpc === source, !(error is CancellationError) else { return }
         if error is RPCTimeout {
           disconnect(source, "最近会话同步超时，将自动重连")
         } else {
@@ -1927,31 +2003,28 @@ struct LoadedMessages: Sendable {
       }
     }
   }
-  static func parse(_ result: JSON) throws -> [RecentEntry] {
-    let raw = result.rows("data")
-    var states = [String: String]()
-    for r in raw {
-      states[r.str("id")] = RecentEntry.threadStatus(r.obj("status"))
-    }
-    return try Bridge.parse(.codex, reply: result).filter { !$0.id.isEmpty }.map {
-      RecentEntry($0, status: states[$0.id] ?? "")
-    }
-  }
+  static func parse(_ result: JSON) throws -> [RecentEntry] { try RecentListing.parse(result) }
   func merge(_ page: [RecentEntry], more: Bool) {
     var byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
     var ids = Set<String>()
     var next = [RecentEntry]()
     let running = Set(model?.tabs.filter { $0.codex && $0.running }.map(\.sessionID) ?? [])
-    for var r in (more ? rows + page : page) where ids.insert(r.id).inserted {
+    // A pin recovered from disk can precede its first real page. Never
+    // authorize the cached path or activity in place of the fresh row.
+    let newlyVerified = more && live ? Set(page.map(\.id)).subtracting(validated) : []
+    let combined = more ? rows.filter { !newlyVerified.contains($0.id) } + page : page
+    for var r in combined where ids.insert(r.id).inserted {
       let old = byID.removeValue(forKey: r.id)
       // A rollout may be touched on every streamed chunk. Re-rank once on
       // turn start and once on completion. Continue to merge live flags.
-      if let old, running.contains(r.id) || (old.isActive && r.isActive) {
-        r.updated = old.updated
-      }
-      if let old, let a = old.updated, let b = r.updated, a > b {
-        next.append(old)
-        continue
+      if let old, !live || validated.contains(r.id) {
+        if running.contains(r.id) || (old.isActive && r.isActive) {
+          r.updated = old.updated
+        }
+        if let a = old.updated, let b = r.updated, a > b {
+          next.append(old)
+          continue
+        }
       }
       next.append(r)
       if old?.title != r.title || old?.updated != r.updated,

@@ -388,6 +388,7 @@ import SwiftUI
     var holdOne = false, repeatCursor = false, heldBack = "", pageRequests = 0
     var timedOut = [RPC]()
     var activateDuringEvent: (@MainActor () -> Void)?
+    var cachedDuringPage: (@MainActor (String) -> Void)?
     let index = RecentStore { source, params, timeout in
       // Fault injection leaves the real CLI process running. This is the
       // difference between a stalled pipe on wake and an ordinary EOF.
@@ -401,7 +402,8 @@ import SwiftUI
         malformed = false
         return ["data": [JSON](), "nextCursor": 17]
       }
-      if params["includedThreadIds"] != nil, let activate = activateDuringEvent {
+      if params["includedThreadIds"] != nil || (!source.supportsIncludedThreadIDs && params["cursor"] != nil),
+        let activate = activateDuringEvent {
         activateDuringEvent = nil
         for _ in 0..<3 { activate() }
       }
@@ -414,6 +416,11 @@ import SwiftUI
           holdOne = false
           var rows = result.rows("data")
           heldBack = rows.popLast()?.str("id") ?? ""
+          guard !rows.isEmpty else { throw Issue("Missing older page") }
+          cachedDuringPage?(rows[0].str("id"))
+          cachedDuringPage = nil
+          rows[0]["cwd"] = "/from-current-page"
+          rows[0]["status"] = ["type": "active", "activeFlags": ["waitingOnApproval"]] as JSON
           result["data"] = rows
         }
         if repeatCursor {
@@ -534,8 +541,28 @@ import SwiftUI
     try await settle()
     precondition(index.cursor == after && index.failure != nil)
     holdOne = true
+    // Simulate peer pin metadata arriving from disk while the older
+    // page is in flight. Only one of these two IDs is on that page.
+    var returned = ""
+    let pendingPin = UUID().uuidString.lowercased()
+    cachedDuringPage = { [weak index] id in
+      guard let index else { return }
+      returned = id
+      for key in [id, pendingPin] {
+        index.pins.append(key)
+        index.rows.append(RecentEntry(Session(id: key, title: "过期", cwd: "/cached", updated: .distantFuture)))
+        precondition(!index.canManage(key))
+      }
+    }
     index.refresh(more: true)
     try await settle()
+    let verified = index.rows.filter { $0.id == returned }
+    guard verified.count == 1, verified[0].cwd == "/from-current-page",
+      verified[0].status == "waitingOnApproval", index.canManage(returned), !index.canManage(pendingPin)
+    else { throw Issue("The older page authorized an unchecked pin or reused its cached directory") }
+    index.rows.removeAll { $0.id == pendingPin }
+    index.pins = existingPins
+    print("PASS paging validates only returned pins and replaces stale paths and approval state")
     let partial = index.rows, pages = pageRequests
     precondition(partial.count == 51 && !heldBack.isEmpty && index.cursor.isEmpty && index.failure == nil)
     repeatCursor = true
