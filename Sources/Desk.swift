@@ -603,6 +603,12 @@ private struct WorkspaceStatus: View {
         Button { _ = model.save() } label: {
           Label("草稿保存失败，重试", systemImage: "arrow.clockwise")
         }.foregroundStyle(.red).padding(.bottom, 6)
+          .help("请检查磁盘空间和工作区目录的写入权限，确认没有其他实例正在保存，然后重试。")
+        Button {
+          NSWorkspace.shared.activateFileViewerSelecting([model.storage.deletingLastPathComponent()])
+        } label: {
+          Image(systemName: "folder").frame(width: 22, height: 22).contentShape(Rectangle())
+        }.padding(.bottom, 6).help("在访达中显示工作区目录").accessibilityLabel("在访达中显示工作区目录")
       }
       #if !LEGACY_WORKSPACE_RECOVERY
         if let backup = model.workspaceRecovery {

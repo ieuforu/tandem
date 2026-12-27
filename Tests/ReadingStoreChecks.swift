@@ -76,6 +76,42 @@ import Glibc
     precondition(damaged.clear() && damaged.clear() && damaged.position("Codex/pending") == nil)
     print("PASS bookmark reset preserves directories, symbolic links and pending edits on failure")
     try await checkPeers(root)
+    try checkBackupNotice(root)
+  }
+
+  private static func checkBackupNotice(_ root: URL) throws {
+    let fs = FileManager.default
+    let suite = "Tandem.recovery-tests." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let url = root.appendingPathComponent("last-save.plist")
+    var workspace = WorkspaceFile(url)
+    func conflict() throws -> URL {
+      try Data("invalid workspace".utf8).write(to: url, options: .atomic)
+      precondition(workspace.read().isEmpty && workspace.needsBackup)
+      let chat = SavedChat(engine: "Codex", id: "", title: "测试", path: root.path,
+        draft: "留到下次打开", images: [], active: true)
+      return try workspace.write([chat])!
+    }
+    let first = try conflict()
+    let notice = WorkspaceRecoveryHint(url, defaults: defaults)
+    notice.update(from: nil, to: first)
+    let reopened = WorkspaceRecoveryHint(url, defaults: UserDefaults(suiteName: suite)!)
+    precondition(reopened.pending == first)
+    let newer = try conflict()
+    reopened.update(from: first, to: newer)
+    notice.update(from: first, to: nil)
+    precondition(notice.pending == newer)
+    notice.update(from: newer, to: nil)
+    precondition(reopened.pending == nil && fs.fileExists(atPath: newer.path))
+    notice.update(from: nil, to: url)
+    precondition(notice.pending == nil)
+    notice.update(from: nil, to: first)
+    try fs.removeItem(at: first)
+    precondition(reopened.pending == nil)
+    try fs.createSymbolicLink(at: first, withDestinationURL: newer)
+    precondition(reopened.pending == nil)
+    print("PASS quit-time recovery notice, dismissal, newer backup, missing file and redirected path")
   }
 
   private static func checkPeers(_ root: URL) async throws {

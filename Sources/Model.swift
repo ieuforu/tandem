@@ -44,7 +44,11 @@ import SwiftUI
   @Published var tabs = [Chat]()
   @Published var alerts = [UUID: String]()
   @Published var saveError = false
-  @Published var workspaceRecovery: URL?
+  @Published var workspaceRecovery: URL? {
+    didSet {
+      WorkspaceRecoveryHint(storage).update(from: oldValue, to: workspaceRecovery)
+    }
+  }
   let meter = Meter()
   var storage = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
     "Library/Application Support/Tandem/workspace.plist")
@@ -75,6 +79,7 @@ import SwiftUI
   }
   private var wakeObserver: AnyCancellable?
   func start() {
+    workspaceRecovery = WorkspaceRecoveryHint(storage).pending
     wakeObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
       .receive(on: DispatchQueue.main).sink { [weak self] _ in
         guard let self, !self.workspaceSuspended else { return }
@@ -87,6 +92,45 @@ import SwiftUI
 }
 
 #endif
+
+// A conflicting workspace can be backed up during the last synchronous
+// save on quit. Keep only its random identifier until the user dismisses
+// the notice. Resolve it inside the workspace, never as an arbitrary path.
+struct WorkspaceRecoveryHint {
+  private let workspace: URL
+  private let defaults: UserDefaults
+  private let key = "Tandem.workspaceRecoveryID"
+
+  init(_ workspace: URL, defaults: UserDefaults = .standard) {
+    self.workspace = workspace
+    self.defaults = defaults
+  }
+  private func file(_ id: UUID) -> URL {
+    workspace.deletingPathExtension().appendingPathExtension("recovery-\(id.uuidString).plist")
+  }
+  private var remembered: URL? {
+    guard let token = defaults.string(forKey: key), let id = UUID(uuidString: token) else { return nil }
+    return file(id)
+  }
+  var pending: URL? {
+    guard let url = remembered else { return nil }
+    var info = stat()
+    guard lstat(url.path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+    else { return nil }
+    return url
+  }
+  func update(from old: URL?, to next: URL?) {
+    if let next {
+      let tag = next.deletingPathExtension().pathExtension
+      guard let id = UUID(uuidString: String(tag.dropFirst("recovery-".count))),
+        next == file(id), next != remembered else { return }
+      defaults.set(id.uuidString, forKey: key)
+    } else if let old, old == remembered {
+      // Another instance may have published a newer backup in the meantime.
+      defaults.removeObject(forKey: key)
+    }
+  }
+}
 
 // Bookmarks are independent of the open-tab list. A Codex conversation can
 // leave the workspace and be reopened later from the sidebar. Keep only

@@ -178,7 +178,12 @@ import SwiftUI
     guard model.save() else {
       let a = NSAlert()
       a.messageText = quitting ? "草稿保存失败，已取消退出" : "草稿保存失败，已取消关闭窗口"
-      a.runModal()
+      a.informativeText = "草稿仍在 Tandem 中。请检查磁盘空间和工作区目录的写入权限，确认没有其他实例正在保存，然后重试。"
+      a.addButton(withTitle: "返回")
+      a.addButton(withTitle: "在访达中显示")
+      if a.runModal() == .alertSecondButtonReturn {
+        NSWorkspace.shared.activateFileViewerSelecting([model.storage.deletingLastPathComponent()])
+      }
       return false
     }
     return true
