@@ -171,6 +171,29 @@ import Foundation
     precondition(loaded.next.isEmpty && loaded.hits.map(\.id) == many.map(\.id))
     print("PASS local transcript hits, stable server ordering and cursor, tab revisions and bounded snippets")
   }
+  static func checkArchivePagination() throws {
+    var listing = ArchivePagination()
+    func accept(_ ids: [String], _ next: String, _ expected: [Int]) throws {
+      let indices = try listing.accept(ids: ids, next: next)
+      precondition(indices == expected && listing.cursor == next)
+    }
+    precondition(listing.cursor.isEmpty)
+    try accept(["one", "one", "two"], "A", [0, 2])
+    try accept([], "B", [])
+    for next in ["B", "A"] {
+      precondition((try? listing.accept(ids: ["three"], next: next)) == nil && listing.cursor == "B")
+    }
+    precondition((try? listing.accept(ids: ["three", ""], next: "C")) == nil && listing.cursor == "B")
+    try accept(["two", "three", "three"], "C", [1])
+    listing.restored("one")
+    listing.restored("four")
+    try accept(["one", "four", "two"], "D", [])
+    try accept(["four", "five"], "", [1])
+    listing = ArchivePagination()
+    try accept(["one", "four"], "A", [0, 1])
+    try accept([], "", [])
+    print("PASS archive deduplication, empty pages, cursor cycles, retries and restores until refresh")
+  }
   static func checkArchiveTitles() throws {
     typealias Page = HistorySearch.Page
     let old = "旧名 Cafe\u{301}"
@@ -243,6 +266,7 @@ import Foundation
     checkExcerpts()
     try checkSearchSpelling()
     try checkLoadedHits()
+    try checkArchivePagination()
     try checkArchiveTitles()
     for raw in ["  café", "café\r\n", "\tcafé  ", "　café　"] {
       let term = HistorySearch.Term(raw)

@@ -91,6 +91,24 @@ struct ConversationHistory: Equatable {
   }
 }
 
+// One archive listing. An empty page may still have a valid continuation.
+struct ArchivePagination {
+  private(set) var cursor = ""
+  private var cursors = Set<String>()
+  private var seen = Set<String>()
+
+  mutating func accept(ids: [String], next: String) throws -> [Int] {
+    // Reject the whole page before recording any IDs so a retry is safe.
+    guard !ids.contains("") else { throw HistorySearch.Page.Invalid.response }
+    guard next.isEmpty || cursors.insert(next).inserted else { throw HistorySearch.Page.Invalid.cursor }
+    cursor = next
+    return ids.indices.filter { seen.insert(ids[$0]).inserted }
+  }
+
+  // A restore from search may precede the item's first appearance here.
+  mutating func restored(_ id: String) { seen.insert(id) }
+}
+
 // Keep search results ephemeral. Never put message bodies, snippets, or
 // queries into RecentCache. The CLI owns account isolation and pagination.
 enum HistorySearch {
