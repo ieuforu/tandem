@@ -1,3 +1,67 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
+// Keep the UTF-8 storage and one offset per row. LazyVStack requests
+// text only for visible lines, even for a multi-megabyte patch.
+struct DiffLines: Sendable {
+  let source: String
+  private let starts: [Int]
+  var indices: Range<Int> { starts.indices }
+
+  init(_ value: String) throws {
+    var text = value
+    starts = try text.withUTF8 { bytes in
+      var offsets = [0]
+      for chunk in stride(from: 0, to: bytes.count, by: 16_384) {
+        try Task.checkCancellation()
+        for i in chunk..<min(chunk + 16_384, bytes.count) where bytes[i] == 10 {
+          offsets.append(i + 1)
+        }
+      }
+      return offsets
+    }
+    source = text
+  }
+
+  subscript(_ row: Int) -> String {
+    var text = source
+    return text.withUTF8 { bytes in
+      let start = starts[row]
+      var end = bytes.count
+      if row + 1 < starts.count {
+        end = starts[row + 1] - 1
+        if end > start && bytes[end - 1] == 13 { end -= 1 } // CRLF
+      }
+      return String(decoding: bytes[start..<end], as: UTF8.self)
+    }
+  }
+}
+
+struct BrowserRequest: Hashable, Sendable {
+  let root: URL
+  let directory: URL
+  let file: URL?
+  let revision: Int
+  var target: URL { file ?? directory }
+}
+
+// Keep previews, directory listings and errors tied to the exact item
+// they describe, including the frame before SwiftUI cancels an old task.
+struct BrowserPreview: Sendable {
+  let request: BrowserRequest
+  var entries: [ProjectEntry] = []
+  var content: String?
+  var image = false
+  var error = ""
+
+  func matching(_ key: BrowserRequest) -> Self? { request == key ? self : nil }
+}
+
+#if !PROJECT_READER_TEST
 import ImageIO
 import SwiftUI
 
@@ -62,6 +126,70 @@ struct InspectorButtons: View {
   }
 }
 
+#endif
+
+// Propagate cancellation into directory reads and filters. A cancelled
+// caller must not publish a result even if a filesystem call just finished.
+func readProject<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value) async throws -> Value {
+  try Task.checkCancellation()
+  let work = Task.detached(priority: .userInitiated) {
+    try Task.checkCancellation()
+    return try operation()
+  }
+  let value = try await withTaskCancellationHandler {
+    try await work.value
+  } onCancel: { work.cancel() }
+  try Task.checkCancellation()
+  return value
+}
+
+struct GitChangeFilter: Equatable, Sendable {
+  enum Scope: String, CaseIterable, Sendable {
+    case all = "全部"
+    case staged = "已暂存"
+    case unstaged = "未暂存"
+    case untracked = "未跟踪"
+    case conflicts = "合并冲突"
+
+    func includes(_ status: String) -> Bool {
+      if self == .all { return true }
+      if status == "??" { return self == .untracked }
+      // Porcelain v1 uses two non-space letters for unmerged files too.
+      // A normal MM, by contrast, belongs in both change lists.
+      if status == "AA" || status == "DD" || status.contains("U") { return self == .conflicts }
+      guard status.utf8.count == 2, status != "!!" else { return false }
+      return (self == .staged && status.first != " ") || (self == .unstaged && status.last != " ")
+    }
+  }
+  var scope = Scope.all
+  var query = ""
+  var active: Bool { scope != .all || !query.isEmpty }
+  func matches(_ changes: [Change]) throws -> [Change] {
+    guard active else { return changes }
+    return try changes.filter { change in
+      try Task.checkCancellation()
+      return scope.includes(change.status)
+        && (query.isEmpty || change.path.localizedCaseInsensitiveContains(query))
+    }
+  }
+
+  // Prefer the same Git entry (a deletion can share its path with a
+  // replacement). Follow a status change only for a single exact path.
+  func refresh(_ selected: Change, in changes: [Change]) -> Change? {
+    var candidate: Change?
+    var ambiguous = false
+    for change in changes {
+      if change.id == selected.id { return change }
+      guard change.readable, selected.readable,
+        change.path.utf8.elementsEqual(selected.path.utf8) else { continue }
+      if candidate != nil { ambiguous = true }
+      candidate = change
+    }
+    guard !ambiguous, let candidate, scope.includes(candidate.status) else { return nil }
+    return candidate
+  }
+}
+
 struct ProjectEntry: Identifiable, Sendable {
   let url: URL
   let directory: Bool
@@ -69,7 +197,19 @@ struct ProjectEntry: Identifiable, Sendable {
 }
 struct Change: Identifiable, Sendable {
   let path: String, status: String
-  var id: String { path }
+  let id: Data
+  let readable: Bool
+
+  init(path: String, status: String) { self.init(bytes: Data(path.utf8), status: status) }
+  fileprivate init(bytes: Data, status: String) {
+    let name = String(validating: bytes, as: UTF8.self)
+    self.path = name ?? String(decoding: bytes, as: UTF8.self) + "（文件名不是 UTF-8）"
+    self.status = status
+    readable = name != nil
+    // Git can list a staged deletion and an untracked file at the same
+    // path. It also distinguishes canonically equivalent spellings.
+    id = Data(status.utf8) + bytes
+  }
 }
 enum ProjectReader {
   static func local(_ path: String, root: URL) -> URL? {
@@ -84,39 +224,101 @@ enum ProjectReader {
   // may have become a symlink since the last directory refresh.
   static func canBrowse(_ url: URL, root: URL) -> Bool {
     let path = url.path
-    guard url.isFileURL, path == root.path || path.hasPrefix(root.path == "/" ? "/" : root.path + "/"),
-      url.resolvingSymlinksInPath().path == path else { return false }
+    let prefix = root.path == "/" ? "/" : root.path + "/"
+    guard url.isFileURL, path.utf8.elementsEqual(root.path.utf8) || path.utf8.starts(with: prefix.utf8),
+      url.resolvingSymlinksInPath().path.utf8.elementsEqual(path.utf8) else { return false }
     return FileManager.default.fileExists(atPath: path)
   }
   static func entries(_ dir: URL) throws -> [ProjectEntry] {
+    try Task.checkCancellation()
     let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
     return try FileManager.default.contentsOfDirectory(
       at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
     )
     .compactMap { url -> ProjectEntry? in
+      try Task.checkCancellation()
       guard let a = try? url.resourceValues(forKeys: Set(keys)), a.isSymbolicLink != true,
         a.isDirectory == true || a.isRegularFile == true
       else { return nil }
       return ProjectEntry(url: url, directory: a.isDirectory == true)
     }.sorted { a, b in
-      a.directory != b.directory
+      try Task.checkCancellation()
+      return a.directory != b.directory
         ? a.directory
         : a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent)
           == .orderedAscending
     }
   }
   static func text(_ file: URL) throws -> String {
-    guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-      throw Issue("无法预览这个文件")
+    guard file.isFileURL else { throw Issue("无法预览这个文件") }
+    return try preview(file.path, addition: false)
+  }
+  // The project root was resolved when selected. Open each component
+  // relative to the last checked directory, even if a listing is stale.
+  private static func preview(_ path: String, addition: Bool) throws -> String {
+    let slash = UInt8(ascii: "/")
+    let parts = path.utf8.split(separator: slash).map { String(decoding: $0, as: UTF8.self) }
+    guard path.utf8.first == slash, let name = parts.last, !parts.contains(".."), !path.utf8.contains(0)
+    else { throw Issue("文件不在当前目录内") }
+    let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+    var dir = open("/", flags | O_DIRECTORY)
+    guard dir >= 0 else { throw Issue("无法打开目录") }
+    defer { close(dir) }
+    for part in parts.dropLast() {
+      let next = openat(dir, part, flags | O_DIRECTORY)
+      guard next >= 0 else { throw Issue("目录不可用或已变为符号链接，请刷新") }
+      close(dir)
+      dir = next
     }
-    let handle = try FileHandle(forReadingFrom: file)
+    let fd = openat(dir, name, flags)
+    if fd < 0 && errno == ELOOP && addition {
+      // Git records the link text, never the destination's contents.
+      var link = [CChar](repeating: 0, count: Int(PATH_MAX))
+      let n = readlinkat(dir, name, &link, Int(PATH_MAX))
+      guard n > 0, n < link.count,
+        let target = String(validating: link.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+      else { throw Issue("无法预览此符号链接") }
+      return "符号链接 → " + String(reflecting: target)
+    }
+    guard fd >= 0 else { throw Issue("无法打开文件，请刷新") }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { try? handle.close() }
-    let data = try handle.read(upToCount: 262145) ?? Data()
-    guard !data.contains(0) else { throw Issue("二进制文件，无法显示文本") }
-    return String(decoding: data.prefix(262144), as: UTF8.self)
-      + (data.count > 262144 ? "\n… 已截取前 256 KB" : "")
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+    else { throw Issue("无法预览这个文件") }
+    let limit = 256 * 1024
+    let data = try handle.read(upToCount: limit + 1) ?? Data()
+    let little = data.starts(with: [0xff, 0xfe])
+    let utf16 = little || data.starts(with: [0xfe, 0xff])
+    var end = min(data.count, limit)
+    if data.count > limit {
+      // Do not cut a UTF-8 scalar or a UTF-16 surrogate pair in half.
+      if utf16 {
+        if (0xd8...0xdb).contains(data[end - (little ? 1 : 2)]) { end -= 2 }
+      } else {
+        while end > limit - 3 && data[end] & 0xc0 == 0x80 { end -= 1 }
+      }
+    }
+    guard var text = String(data: data.prefix(end), encoding: utf16 ? .utf16 : .utf8),
+      !text.utf8.contains(0) else { throw Issue("二进制文件或不支持的文本编码，无法预览") }
+    if addition {
+      if data.isEmpty { return "空文件" }
+      var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+      if text.last?.isNewline == true { lines.removeLast() }
+      text = lines.map { "+" + $0 }.joined(separator: "\n")
+    }
+    return text + (data.count > limit ? "\n… 已截取前 256 KB" : "")
   }
   static func git(_ root: URL, _ args: [String]) throws -> String {
+    guard let result = String(validating: try gitData(root, args).data, as: UTF8.self) else {
+      throw Issue("Git 输出不是 UTF-8，请在 Git 客户端中查看")
+    }
+    return result
+  }
+  private static func gitData(_ root: URL, _ args: [String], statusLimit: Int? = nil) throws
+    -> (data: Data, omitted: Int)
+  {
+    try Task.checkCancellation()
     let process = Process()
     let pipe = Pipe()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
@@ -134,35 +336,61 @@ enum ProjectReader {
     process.standardError = FileHandle.nullDevice
     process.standardInput = FileHandle.nullDevice
     try process.run()
+    let reader = pipe.fileHandleForReading
+    defer {
+      try? reader.close()
+      if process.isRunning { process.terminate() }
+    }
+    let limit = statusLimit ?? 2_000_000
     var data = Data()
-    while let chunk = try pipe.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
-      if data.count + chunk.count > 2_000_000 {
-        process.terminate()
-        try? pipe.fileHandleForReading.close()
-        throw Issue("差异过大，请在 Git 客户端中查看")
+    var omitted = 0
+    var deadline: ContinuousClock.Instant?
+    var event = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+    while true {
+      try Task.checkCancellation()
+      if let deadline, .now >= deadline { throw Issue("改动过多，统计超时，请在 Git 客户端中查看") }
+      let ready = poll(&event, 1, 100)
+      if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+      guard ready > 0 else { throw Issue("无法读取 Git 输出") }
+      guard let chunk = try reader.read(upToCount: 65536), !chunk.isEmpty else { break }
+      let keep = min(limit - data.count, chunk.count)
+      data.append(chunk.prefix(keep))
+      if keep < chunk.count {
+        guard statusLimit != nil else { throw Issue("差异过大，请在 Git 客户端中查看") }
+        // Count remaining NUL-terminated status records without retaining
+        // their paths. A split record belongs to the omitted tail.
+        if deadline == nil { deadline = .now + .seconds(2) }
+        for byte in chunk.dropFirst(keep) where byte == 0 { omitted += 1 }
       }
-      data.append(chunk)
     }
-    process.waitUntilExit()
+    while process.isRunning {
+      try Task.checkCancellation()
+      Thread.sleep(forTimeInterval: 0.005)
+    }
     guard process.terminationStatus == 0 else { throw Issue("没有可读取的 Git 工作区，或 Git 命令执行失败。") }
-    return String(decoding: data, as: UTF8.self)
+    if omitted > 0 { data = data.prefix((data.lastIndex(of: 0) ?? -1) + 1) }
+    return (data, omitted)
   }
-  static func changes(_ root: URL) throws -> [Change] {
-    let prefix = try git(root, ["rev-parse", "--show-prefix"]).dropLast()
-    let raw = try git(
-      root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "."])
-    return raw.split(separator: "\0").compactMap {
+  static func changes(_ root: URL, limit: Int = 2_000_000) throws -> (items: [Change], total: Int) {
+    let prefix = try gitData(root, ["rev-parse", "--show-prefix"]).data.dropLast()
+    let (raw, omitted) = try gitData(root,
+      ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "."],
+      statusLimit: max(0, limit))
+    // Porcelain offsets are bytes. A leading combining mark in a filename
+    // can join the preceding space or slash into a single Swift Character.
+    let items = try raw.split(separator: 0).map {
+      try Task.checkCancellation()
       let file = $0.dropFirst(3)
-      guard file.hasPrefix(prefix) else { return nil }
-      return Change(path: String(file.dropFirst(prefix.count)), status: String($0.prefix(2)))
+      guard file.starts(with: prefix) else { throw Issue("项目目录已变化，请刷新") }
+      return Change(bytes: file.dropFirst(prefix.count), status: String(decoding: $0.prefix(2), as: UTF8.self))
     }
+    guard omitted == 0 || !items.isEmpty else { throw Issue("工作区有 \(omitted) 项改动，请在 Git 客户端中查看") }
+    return (items, items.count + omitted)
   }
   static func patch(_ root: URL, _ change: Change) throws -> String {
+    guard change.readable else { throw Issue("文件名不是 UTF-8，请在 Git 客户端中查看") }
     if change.status == "??" {
-      guard let file = local(change.path, root: root) else { throw Issue("文件不在当前目录内") }
-      return try text(file).split(separator: "\n", omittingEmptySubsequences: false).map {
-        "+" + String($0)
-      }.joined(separator: "\n")
+      return try preview(root.path + "/" + change.path, addition: true)
     }
     let flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
     var output = [String]()
@@ -174,6 +402,7 @@ enum ProjectReader {
   }
 }
 
+#if !PROJECT_READER_TEST
 struct ImageReference {
   let alt: String, path: String
   static func parse(_ line: String) -> Self? {
@@ -349,21 +578,39 @@ struct Picture: View {
 
 struct DiffText: View {
   let value: String
+  private struct Request: Equatable, Sendable {
+    let text: String
+    static func == (lhs: Self, rhs: Self) -> Bool { SourceText.identical(lhs.text, rhs.text) }
+  }
+  @State private var indexed: DiffLines?
+
   var body: some View {
-    let lines = value.components(separatedBy: "\n")
+    let request = Request(text: value)
     ScrollView([.horizontal, .vertical]) {
-      LazyVStack(alignment: .leading, spacing: 0) {
-        ForEach(lines.indices, id: \.self) { i in
-          let line = lines[i]
-          let tint: Color =
-            line.hasPrefix("+")
-            ? .green : line.hasPrefix("-") ? .red : line.hasPrefix("@@") ? .blue : .clear
-          Text(line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
-            .fixedSize().padding(.horizontal, 6).padding(.vertical, 2)
-            .background(tint.opacity(0.16))
-        }
-      }.textSelection(.enabled)
+      if let lines = indexed, SourceText.identical(lines.source, value) {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          ForEach(lines.indices, id: \.self) { i in
+            let line = lines[i]
+            let tint: Color =
+              line.hasPrefix("+")
+              ? .green : line.hasPrefix("-") ? .red : line.hasPrefix("@@") ? .blue : .clear
+            Text(line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
+              .fixedSize().padding(.horizontal, 6).padding(.vertical, 2)
+              .background(tint.opacity(0.16))
+          }
+        }.textSelection(.enabled)
+      } else if !value.isEmpty {
+        ProgressView().controlSize(.small)
+      }
     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .task(id: request) {
+        guard !Task.isCancelled else { return }
+        if let indexed, SourceText.identical(indexed.source, request.text) { return }
+        guard let lines = try? await readProject({ try DiffLines(request.text) }), !Task.isCancelled else {
+          return
+        }
+        indexed = lines
+      }
   }
 }
 // Subscribe only while Activity is visible. Read the records here so a stdout
@@ -444,27 +691,31 @@ struct FileBrowser: View {
   let revision: Int
   @State private var folder: URL?
   @State private var selected: URL?
-  @State private var entries = [ProjectEntry]()
   @State private var search = ""
-  @State private var content = ""
-  @State private var error = ""
-  @State private var loading = false
-  @State private var imageKey = ""
+  @State private var preview: BrowserPreview?
   private var dir: URL { folder ?? root }
+  private var request: BrowserRequest {
+    BrowserRequest(root: root, directory: dir, file: selected, revision: revision)
+  }
   @ViewBuilder private func actions(_ url: URL) -> some View {
     Button("在访达中显示", systemImage: "folder") {
-      guard ProjectReader.canBrowse(url, root: root) else { error = "项目内容已变化，请刷新"; return }
+      guard preview?.request == request else { return }
+      guard ProjectReader.canBrowse(url, root: root) else { preview?.error = "项目内容已变化，请刷新"; return }
       NSWorkspace.shared.activateFileViewerSelecting([url])
     }
     Button("复制路径", systemImage: "doc.on.doc") {
-      guard ProjectReader.canBrowse(url, root: root) else { error = "项目内容已变化，请刷新"; return }
+      guard preview?.request == request else { return }
+      guard ProjectReader.canBrowse(url, root: root) else { preview?.error = "项目内容已变化，请刷新"; return }
       NSPasteboard.general.clearContents()
       NSPasteboard.general.setString(url.path, forType: .string)
     }
   }
   var body: some View {
-    let target = selected ?? dir
-    let key = target.path + "#" + String(revision)
+    let key = request
+    let target = key.target
+    let current = preview?.matching(key)
+    let loading = current == nil
+    let error = current?.error ?? ""
     VStack(alignment: .leading, spacing: 10) {
       HStack {
         if selected != nil || dir.path != root.path {
@@ -479,26 +730,27 @@ struct FileBrowser: View {
             Image(systemName: "chevron.left")
           }.buttonStyle(.plain).help("返回上一级").accessibilityLabel("返回上一级")
         }
-        Text((selected ?? dir).lastPathComponent).lineLimit(1).truncationMode(.middle).font(
+        Text(target.lastPathComponent).lineLimit(1).truncationMode(.middle).font(
           .headline
-        ).help((selected ?? dir).path)
+        ).help(target.path)
         Spacer()
         if loading { ProgressView().controlSize(.small) }
         Menu { actions(target) } label: { Image(systemName: "ellipsis.circle") }
-          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+          .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(loading)
           .help("在访达中显示或复制路径").accessibilityLabel("文件与目录操作")
       }
       if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
-      if let selected {
-        if Picture.extensions.contains(selected.pathExtension.lowercased()) {
-          if imageKey == key { Picture(url: selected, alt: selected.lastPathComponent).id(key) }
-        } else {
+      if let selected = key.file {
+        if current?.image == true {
+          Picture(url: selected, alt: selected.lastPathComponent).id(key)
+        } else if let content = current?.content {
           ScrollView([.vertical, .horizontal]) {
             Text(content).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
               .fixedSize()
-          }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).id(key)
         }
       } else {
+        let entries = current?.entries ?? []
         let visible = search.isEmpty ? entries : entries.filter {
           $0.url.lastPathComponent.localizedCaseInsensitiveContains(search)
         }
@@ -514,6 +766,7 @@ struct FileBrowser: View {
           LazyVStack(spacing: 2) {
             ForEach(visible) { entry in
               Button {
+                guard request == key else { return }
                 if entry.directory {
                   folder = entry.url
                   search = ""
@@ -542,43 +795,150 @@ struct FileBrowser: View {
       }
       Spacer(minLength: 0)
     }.task(id: key) {
-      loading = true
-      error = ""
-      content = ""
-      entries = []
-      defer { if !Task.isCancelled { loading = false } }
-      imageKey = ""
-      guard ProjectReader.canBrowse(target, root: root) else {
-        error = "项目内容已变化或超出项目范围，请刷新"
-        return
-      }
+      guard !Task.isCancelled, request == key else { return }
+      let result: BrowserPreview
       do {
-        if selected == nil {
-          let list = try await Task.detached { try ProjectReader.entries(target) }.value
-          if !Task.isCancelled { entries = list }
-        } else if Picture.extensions.contains(target.pathExtension.lowercased()) {
-          imageKey = key
-        } else {
-          let text = try await Task.detached { try ProjectReader.text(target) }.value
-          if !Task.isCancelled { content = text }
+        result = try await readProject {
+          guard ProjectReader.canBrowse(target, root: key.root) else {
+            return BrowserPreview(request: key, error: "项目内容已变化或超出项目范围，请刷新")
+          }
+          if key.file == nil {
+            return BrowserPreview(request: key, entries: try ProjectReader.entries(target))
+          }
+          if Picture.extensions.contains(target.pathExtension.lowercased()) {
+            return BrowserPreview(request: key, image: true)
+          }
+          return BrowserPreview(request: key, content: try ProjectReader.text(target))
         }
-      } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+      } catch { result = BrowserPreview(request: key, error: error.localizedDescription) }
+      guard !Task.isCancelled, request == key else { return }
+      preview = result
     }
   }
 }
+private struct GitPatch: View {
+  let directory: URL
+  let change: Change
+  let back: () -> Void
+  @State private var text: String?
+  @State private var failure: String?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Button(action: back) {
+          Label(change.path, systemImage: "chevron.left").lineLimit(2).truncationMode(.middle)
+        }.buttonStyle(.plain).help("返回变更列表")
+        Spacer()
+        if let text, !text.isEmpty {
+          ClipboardButton(title: "复制所示差异") { MessageClipboard.copy(text, to: .general) }
+            .labelStyle(.iconOnly).buttonStyle(.plain)
+        }
+      }
+      if let failure { Text(failure).foregroundStyle(.secondary).textSelection(.enabled) }
+      else if let text { DiffText(value: text) }
+      else { ProgressView().controlSize(.small).accessibilityLabel("正在读取差异") }
+    }.task {
+      do {
+        let value = try await readProject { [directory, change] in try ProjectReader.patch(directory, change) }
+        if !Task.isCancelled { text = value }
+      } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    }
+  }
+}
+
+private struct GitChangeList: View {
+  let changes: [Change]
+  @Binding var filter: GitChangeFilter
+  let returningTo: Change.ID?
+  let select: (Change) -> Void
+  @State private var filtered: (filter: GitChangeFilter, items: [Change])?
+
+  private var visible: [Change]? {
+    if !filter.active { return changes }
+    return filtered?.filter == filter ? filtered?.items : nil
+  }
+  @ViewBuilder private func actions(_ change: Change) -> some View {
+    Button("复制相对路径", systemImage: "doc.on.doc") {
+      _ = MessageClipboard.copy(change.path, to: .general)
+    }.disabled(!change.readable)
+  }
+  var body: some View {
+    let request = filter
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        TextField("筛选变更路径", text: $filter.query).textFieldStyle(.roundedBorder)
+          .onExitCommand { filter.query = "" }
+        Picker("变更类型", selection: $filter.scope) {
+          ForEach(GitChangeFilter.Scope.allCases, id: \.self) { scope in
+            Text(scope.rawValue).tag(scope)
+          }
+        }.labelsHidden().pickerStyle(.menu).fixedSize()
+      }
+      HStack {
+        if let visible {
+          Text(filter.active ? "匹配 \(visible.count) 项，共 \(changes.count) 项" : "工作区改动 · \(changes.count) 项")
+            .foregroundStyle(.secondary).monospacedDigit()
+        } else { Text("筛选中…").foregroundStyle(.secondary) }
+        Spacer()
+        if filter.active {
+          Button("清除筛选") { filter = GitChangeFilter() }.buttonStyle(.link)
+        }
+      }.font(.caption)
+      if let visible {
+        if visible.isEmpty {
+          Text("没有匹配的改动").foregroundStyle(.secondary)
+        } else {
+          ScrollViewReader { proxy in
+            ScrollView {
+              LazyVStack(spacing: 4) {
+                ForEach(visible) { change in
+                  Button { select(change) } label: {
+                    HStack {
+                      Text(verbatim: change.status).font(.system(.caption, design: .monospaced).bold())
+                        .foregroundStyle(change.status.contains("D") ? Color.red : Color.accentColor)
+                      Text(verbatim: change.path).lineLimit(2).truncationMode(.middle)
+                      Spacer()
+                      Image(systemName: "chevron.right").font(.caption)
+                    }.padding(.vertical, 5).contentShape(Rectangle())
+                  }.buttonStyle(.plain).help(change.path)
+                    .contextMenu { actions(change) }.accessibilityActions { actions(change) }
+                }
+              }
+            }.onAppear {
+              if let returningTo { proxy.scrollTo(returningTo, anchor: .center) }
+            }
+          }
+        }
+      }
+    }.task(id: request) {
+      guard request.active else { return }
+      do {
+        if !request.query.isEmpty { try await Task.sleep(for: .milliseconds(90)) }
+        let rows = try await readProject { [changes] in try request.matches(changes) }
+        if request == filter { filtered = (request, rows) }
+      } catch { return } // Typing or switching repositories cancels pending work.
+    }
+  }
+}
+
 struct GitReview: View {
   let running: Bool
   let root: URL
   let revision: Int
   let records: [Line]
+  private struct Source: Hashable {
+    let directory: URL
+    let revision: Int
+  }
   @State private var repo: URL?
-  @State private var changes = [Change]()
+  @State private var listing: (source: Source, changes: [Change], total: Int, failure: String?)?
   @State private var selected: Change?
-  @State private var patch = ""
-  @State private var error = ""
-  @State private var loading = false
+  @State private var returningTo: Change.ID?
+  @State private var filter = GitChangeFilter()
   private var directory: URL { repo ?? root }
   var body: some View {
+    let request = Source(directory: directory, revision: revision)
     VStack(alignment: .leading, spacing: 10) {
       HStack {
         Text(directory.lastPathComponent).font(.headline).lineLimit(1).help(directory.path)
@@ -587,76 +947,64 @@ struct GitReview: View {
           let panel = NSOpenPanel()
           panel.canChooseFiles = false
           panel.canChooseDirectories = true
-          if panel.runModal() == .OK {
-            repo = panel.url
+          if panel.runModal() == .OK, let url = panel.url {
+            repo = url.resolvingSymlinksInPath()
             selected = nil
+            returningTo = nil
+            filter = GitChangeFilter()
           }
         }.controlSize(.small)
       }
-      if let selected {
-        Button {
-          self.selected = nil
-        } label: {
-          Label(selected.path, systemImage: "chevron.left").lineLimit(2).truncationMode(.middle)
-        }.buttonStyle(.plain)
-        DiffText(value: patch)
-      } else {
-        Text("工作区全部改动 · 含已暂存和未跟踪文件").font(.caption).foregroundStyle(.secondary)
-        if !error.isEmpty {
-          Text(error).foregroundStyle(.secondary)
-        } else if changes.isEmpty && !loading {
+      if let listing, listing.source == request {
+        if let failure = listing.failure {
+          Text(failure).foregroundStyle(.secondary)
+        } else if let selected {
+          GitPatch(directory: directory, change: selected) {
+            returningTo = selected.id
+            self.selected = nil
+          }.id(selected.id).id(request)
+        } else if listing.total == 0 {
           Label("工作区干净", systemImage: "checkmark.circle").foregroundStyle(.secondary)
         } else {
-          ScrollView {
-            LazyVStack(spacing: 4) {
-              ForEach(changes) { change in
-                Button {
-                  selected = change
-                } label: {
-                  HStack {
-                    Text(change.status).font(.system(.caption, design: .monospaced).bold())
-                      .foregroundStyle(change.status.contains("D") ? Color.red : Color.accentColor)
-                    Text(change.path).lineLimit(2).truncationMode(.middle)
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.caption)
-                  }.padding(.vertical, 5).contentShape(Rectangle())
-                }.buttonStyle(.plain).help(change.path)
-              }
-            }
+          if listing.total > listing.changes.count {
+            Text("共 \(listing.total) 项改动，仅显示和筛选前 \(listing.changes.count) 项。请在 Git 客户端查看全部改动。")
+              .font(.caption).foregroundStyle(.secondary)
           }
+          GitChangeList(changes: listing.changes, filter: $filter, returningTo: returningTo) {
+            selected = $0
+          }.id(request)
         }
-        if !records.isEmpty && repo == nil {
-          Divider()
-          Text("本会话报告的文件变更").font(.headline)
-          ActivityFeed(records: records, running: running)
-        }
+      } else {
+        ProgressView().controlSize(.small).accessibilityLabel("正在读取工作区改动")
       }
-      if loading { ProgressView().controlSize(.small) }
+      if selected == nil && !records.isEmpty && repo == nil {
+        Divider()
+        Text("本会话报告的文件变更").font(.headline)
+        ActivityFeed(records: records, running: running)
+      }
       Spacer(minLength: 0)
-    }.task(id: directory.path + "#" + (selected?.path ?? "") + "#" + String(revision)) {
-      let path = directory
-      loading = true
-      error = ""
-      patch = ""
-      changes = []
-      defer { if !Task.isCancelled { loading = false } }
+    }.onChange(of: filter) { _, _ in returningTo = nil }
+    .task(id: request) {
       do {
+        let files = try await readProject { try ProjectReader.changes(request.directory) }
+        guard !Task.isCancelled, request.directory == directory else { return }
+        // A refresh may stage or remove a previously untracked file. Never
+        // request the new diff with the previous two-letter status.
         if let selected {
-          let value = try await Task.detached { try ProjectReader.patch(path, selected) }.value
-          if !Task.isCancelled { patch = value }
-        } else {
-          let files = try await Task.detached { try ProjectReader.changes(path) }.value
-          if !Task.isCancelled { changes = files }
+          self.selected = listing?.source.directory == request.directory
+            ? filter.refresh(selected, in: files.items) : nil
         }
+        listing = (request, files.items, files.total, nil)
       } catch {
-        if !Task.isCancelled {
-          self.error = error.localizedDescription
-          patch = error.localizedDescription
+        if !Task.isCancelled && request.directory == directory {
+          selected = nil
+          listing = (request, [], 0, error.localizedDescription)
         }
       }
     }
   }
 }
+
 struct InspectorPane: View {
   @ObservedObject var chat: Chat
   @Binding var selection: InspectorTab?
@@ -691,12 +1039,15 @@ struct InspectorPane: View {
       switch tab {
       case .activity:
         LiveActivityFeed(chat: chat)
-      case .files: FileBrowser(root: root, revision: revision)
+      // A symlink used as the working directory can be repointed while
+      // the inspector is open. Its previous subfolder no longer belongs here.
+      case .files: FileBrowser(root: root, revision: revision).id(root)
       case .diff:
         GitReview(
           running: chat.running,
           root: root, revision: revision,
           records: chat.lines.filter { $0.kind == .tool && $0.label.hasPrefix("文件变更") })
+          .id(root)
       }
       Spacer(minLength: 0)
     }.padding(15).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -709,3 +1060,4 @@ struct InspectorPane: View {
       .onChange(of: chat.running) { _, running in if !running { revision += 1 } }
   }
 }
+#endif

@@ -15,7 +15,7 @@ mkdir -p "$CODEX_HOME"
 # Keep this local run independent of Cargo and the user's CLI installation.
 export TANDEM_RUST="${TANDEM_RUST:-0}"
 export TANDEM_CI_SUITE=functional
-for suite in pipe preview send-path usage frame-clock scroll; do
+for suite in pipe project-reader preview send-path usage frame-clock scroll; do
   echo "== Tests/$suite.sh =="
   bash "Tests/$suite.sh" || {
     status=$?

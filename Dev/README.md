@@ -2,7 +2,9 @@
 
 先跑 `bash Dev/quick.sh`。工作区用例在独立目录覆盖首次启动、损坏文件、未知引擎、多个实例交错保存、备份权限和无变化时跳过写入。草稿用例同时模拟输入法逐次发布候选文字和确认后才发布两种情况。还会检查阅读位置的合并、清除与重试，以及本地用量日志的时区、轮换和截断。单测日志可运行 `bash Tests/usage.sh --logs`。这些检查可以在 Linux 运行。
 
-在 Mac 上跑 `bash Tests/daily.sh`，依次验证进程通信、原生窗口、发送失败和撤销、用量、刷新时钟及滚动。脚本使用临时目录和合成会话，默认用 Swift 解码，截图保存在 `build/previews`。需要验证真实 CLI 时另跑 `bash Tests/recents.sh` 和 `bash Tests/history.sh`。替换正在运行的开发版时请用 ⌘Q 退出，⌘W 会保留进程。
+独立运行 `bash Tests/project-reader.sh` 可在 Linux 或 Mac 上验证文件和 Git 面板。测试用临时仓库模拟同一文件的两段差异、带换行或组合字符的路径、符号链接和读取期间取消。预览单个文本文件最多读取前 256 KiB，Git 状态保留前 2,000,000 字节内的完整条目，按 Git 输出的记录数提示省略范围。工作目录内的差异按 UTF-8 字节定位换行，列表只在显示时构造对应行的字符串。
+
+在 Mac 上跑 `bash Tests/daily.sh`，依次验证进程通信、文件与 Git、原生窗口、发送失败和撤销、用量、刷新时钟及滚动。脚本使用临时目录和合成会话，默认用 Swift 解码，截图保存在 `build/previews`。需要验证真实 CLI 时另跑 `bash Tests/recents.sh` 和 `bash Tests/history.sh`。替换正在运行的开发版时请用 ⌘Q 退出，⌘W 会保留进程。
 
 单独验证断线恢复可在 Mac 或 Linux 上运行 `bash Tests/history.sh --cli`。脚本需要本机已安装 Codex CLI，使用临时主目录和空的 `CODEX_HOME`，写入 100 轮合成记录后启动真实子进程，检查断线、分页补读和草稿，期间不发起模型请求。Linux 默认用 Swift，可加 `TANDEM_RUST=1` 验证 Rust 解码。Linux 下使用无窗口的合批计时器，首屏耗时计到会话打开结束。显示刷新、输入法、窗口和原生时间线仍需在 Mac 上测。
 

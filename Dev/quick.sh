@@ -31,6 +31,7 @@ swiftc "${flags[@]}" -D WORKSPACE_TEST Sources/{Features,Model,Streaming}.swift 
 swiftc "${flags[@]}" -D DRAFT_TEST Sources/Composer.swift Tests/DraftTest.swift -o "$tmp/draft"
 "$tmp/draft"
 bash Tests/usage.sh --logs
+bash Tests/project-reader.sh
 
 # The 0.15 branch predates both modules. If any part of the new suite is
 # present, require all of it so deleting one source/test cannot hide a failure.
