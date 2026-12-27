@@ -31,7 +31,7 @@ private extension View {
 private struct SessionIndicator: View {
   @ObservedObject var chat: Chat
   let unread: Bool
-  let waitingForInput: Bool
+  let status: String
   var body: some View {
     Group {
       if !chat.requests.isEmpty {
@@ -45,7 +45,9 @@ private struct SessionIndicator: View {
         #else
           Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
         #endif
-      } else if waitingForInput {
+      } else if !chat.running && status == "waitingOnApproval" {
+        Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
+      } else if !chat.running && status == "waitingOnUserInput" {
         Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
       } else if chat.running {
         ProgressView().controlSize(.mini).sessionStatus(chat.stopping ? "正在停止" : "运行中")
@@ -56,7 +58,7 @@ private struct SessionIndicator: View {
         Image(systemName: "exclamationmark.circle").foregroundStyle(.red).sessionStatus("执行失败或连接错误")
       } else if unread {
         Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
-      } else if chat.hasDraft {
+      } else if chat.hasEditorDraft {
         Image(systemName: "pencil").sessionStatus("有草稿")
       }
     }.font(.system(size: 12)).foregroundStyle(.secondary)
@@ -103,7 +105,7 @@ private struct RowHitArea: NSViewRepresentable {
 }
 @MainActor private struct SessionFilter {
   let term: HistorySearch.Term
-  let mode: String
+  let mode: SessionScope
   let selected: UUID?
   let alerts: [UUID: String]
   let store: RecentStore
@@ -112,11 +114,8 @@ private struct RowHitArea: NSViewRepresentable {
     guard let id = entry?.id ?? tab?.sessionID else { return false }
     if entry != nil || tab?.codex == true, id == store.archivingID { return false }
     if entry == nil, let tab, tab.codex, !id.isEmpty, !tab.running, tab.id != selected, !tab.hasDraft,
-      !store.isUnread(id, tab: tab, alerts: alerts) { return false }
-    if mode == "运行中", tab?.running != true, entry?.isActive != true {
-      return false
-    }
-    if mode == "未读", !store.isUnread(id, tab: tab, alerts: alerts) { return false }
+      tab.requests.isEmpty, !store.isUnread(id, tab: tab, alerts: alerts) { return false }
+    guard mode.includes(entry, tab, unread: store.isUnread(id, tab: tab, alerts: alerts)) else { return false }
     return term.matches(entry?.title ?? tab?.title ?? "", tab?.cwd ?? entry?.cwd ?? "")
   }
 }
@@ -132,7 +131,7 @@ struct RecentRow: View, Equatable {
   let store: RecentStore
   let sessions: Sessions
   let model: Model
-  var filter = "全部"
+  var filter = SessionScope.all
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.query == rhs.query && lhs.filter == rhs.filter && lhs.generation == rhs.generation && lhs.item == rhs.item
@@ -244,10 +243,10 @@ struct RecentRow: View, Equatable {
           .accessibilityHidden(true)
       }
       ZStack {
-        if item.status == "waitingOnApproval" {
+        if let chat {
+          SessionIndicator(chat: chat, unread: unread, status: item.status)
+        } else if item.status == "waitingOnApproval" {
           Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
-        } else if let chat {
-          SessionIndicator(chat: chat, unread: unread, waitingForInput: item.status == "waitingOnUserInput")
         } else if item.status == "waitingOnUserInput" {
           Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
         } else if item.status == "active" {
@@ -770,7 +769,7 @@ private struct Recents: View {
   @State private var choice: (query: String, row: HistorySearch.Row)?
   private var preferred: HistorySearch.Row? { choice?.query == store.query ? choice?.row : nil }
   @State private var showSearch = false
-  @State private var filter = "全部"
+  @State private var filter = SessionScope.all
   @StateObject private var history = HistoryLookup()
   @AppStorage("Tandem.search.fullText") private var fullText = true
   @AppStorage("Tandem.search.archived") private var searchArchived = true
@@ -781,7 +780,7 @@ private struct Recents: View {
   @State private var archivedHit: RestoreConfirmation?
   @State private var searchError: String?
   private var request: HistorySearch.Query? {
-    guard showSearch, fullText, filter == "全部", let generation = store.searchGeneration else { return nil }
+    guard showSearch, fullText, filter == .all, let generation = store.searchGeneration else { return nil }
     let query = HistorySearch.Query(store.query, includeArchived: searchArchived, generation: generation)
     return query.text.isEmpty ? nil : query
   }
@@ -1001,7 +1000,7 @@ private struct Recents: View {
         if showSearch {
           Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
           SessionSearchField(
-            prompt: fullText && filter == "全部" ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径",
+            prompt: fullText && filter == .all ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径",
             // Dismantling the field can deliver a final editing notification
             // after Escape, a conversation switch, or an account change.
             text: Binding(get: { store.query }, set: { value in
@@ -1025,13 +1024,13 @@ private struct Recents: View {
           Spacer()
           Menu {
             Picker("筛选会话", selection: $filter) {
-              ForEach(["全部", "运行中", "未读"], id: \.self) { Text($0).tag($0) }
+              ForEach(SessionScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.inline)
           } label: {
-            Image(systemName: filter == "全部" ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
-              .foregroundStyle(filter == "全部" ? Color.secondary : Color.blue).frame(width: 26, height: 28)
-          }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("筛选会话 · " + filter)
-            .accessibilityLabel("筛选会话").accessibilityValue(filter)
+            Image(systemName: filter == .all ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+              .foregroundStyle(filter == .all ? Color.secondary : Color.blue).frame(width: 26, height: 28)
+          }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("筛选会话 · " + filter.rawValue)
+            .accessibilityLabel("筛选会话").accessibilityValue(filter.rawValue)
           Button(action: beginSearch) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 26, height: 28).contentShape(
               Rectangle())
@@ -1053,6 +1052,17 @@ private struct Recents: View {
             .frame(width: 32, height: 32).contentShape(Rectangle())
         }.help("选择文件夹新建对话  ⇧⌘N").accessibilityLabel("选择文件夹新建对话")
       }.buttonStyle(.plain).font(.system(size: 15, weight: .regular))
+      if filter != .all {
+        HStack(spacing: 6) {
+          Label(filter.rawValue, systemImage: "line.3.horizontal.decrease.circle.fill")
+            .foregroundStyle(Color.accentColor)
+          Spacer()
+          Button("取消筛选") {
+            filter = .all
+            if showSearch { searching = true }
+          }.buttonStyle(.link)
+        }.font(.callout).padding(.horizontal, 9).padding(.vertical, 3)
+      }
       sessionList(reveal: reveal()) {
         LazyVStack(spacing: 1) {
           if !local.isEmpty {
@@ -1067,7 +1077,7 @@ private struct Recents: View {
             ForEach(pinned) { r in row(r, opened[r.id], id: titleID(r.id), highlight: highlight) }
           }
           if store.query.isEmpty {
-            label(filter == "全部" ? "最近活跃" : filter)
+            if filter == .all || !recents.isEmpty { label("最近活跃") }
           } else if !recents.isEmpty {
             label("匹配的最近会话 · \(recents.count)")
           }
@@ -1088,19 +1098,12 @@ private struct Recents: View {
               VStack(spacing: 8) {
                 if !store.query.isEmpty {
                   Text(store.cursor.isEmpty ? "没有匹配的会话" : "已加载的会话中没有匹配项")
-                } else {
-                  Text(filter == "全部" ? "暂无会话" : filter == "未读" ? "暂无未读会话" : "暂无运行中的会话")
-                }
-                if filter != "全部" {
-                  Button("取消筛选") {
-                    filter = "全部"
-                    if showSearch { searching = true }
-                  }.buttonStyle(.link)
-                } else if !store.query.isEmpty {
                   Button("清空搜索") {
                     store.query = ""
                     searching = true
                   }.buttonStyle(.link)
+                } else {
+                  Text(filter.emptyMessage)
                 }
               }.foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.vertical, 12)
             }

@@ -375,9 +375,8 @@ struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
     self.status = status
   }
   var session: Session { Session(id: id, title: title, cwd: cwd, updated: updated) }
-  var isActive: Bool {
-    status == "active" || status == "waitingOnApproval" || status == "waitingOnUserInput"
-  }
+  var waiting: Bool { status == "waitingOnApproval" || status == "waitingOnUserInput" }
+  var isActive: Bool { status == "active" || waiting }
   // The list and live notifications carry the same status object. An
   // approval takes precedence even when the server reports both flags.
   static func threadStatus(_ value: JSON) -> String {
@@ -407,6 +406,46 @@ struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
       && SourceText.identical(lhs.status, rhs.status)
   }
 }
+
+extension Chat {
+  // A supplement awaiting acknowledgment still blocks closing the tab,
+  // but it's no longer an editable draft.
+  var hasEditorDraft: Bool {
+    #if !LEGACY_IMAGE_IMPORT_QUEUE
+      if importingImages { return true }
+    #endif
+    return !draft.isEmpty || !photos.isEmpty
+  }
+}
+
+enum SessionScope: String, CaseIterable, Sendable {
+  case all = "全部", running = "运行中", waiting = "待回应", drafts = "有草稿", unread = "未读"
+
+  var emptyMessage: String {
+    switch self {
+    case .all: "暂无会话"
+    case .running: "暂无运行中的会话"
+    case .waiting: "当前列表中没有待回应的会话"
+    case .drafts: "没有未发送的草稿"
+    case .unread: "暂无未读会话"
+    }
+  }
+
+  @MainActor func includes(_ entry: RecentEntry?, _ tab: Chat?, unread: @autoclosure () -> Bool) -> Bool {
+    switch self {
+    case .all: return true
+    case .running: return tab?.running == true || entry?.isActive == true
+    case .waiting:
+      // The chat owns the live requests. The list comes from a separate
+      // CLI and can lag behind an approval or miss a nonblocking question.
+      if let tab, tab.running || !tab.requests.isEmpty { return !tab.requests.isEmpty }
+      return entry?.waiting == true
+    case .drafts: return tab?.hasEditorDraft == true
+    case .unread: return unread()
+    }
+  }
+}
+
 struct RecentCache: Codable, Equatable {
   static let byteLimit = 4 << 20
   var rows: [RecentEntry]
@@ -1632,6 +1671,19 @@ struct RecentCache: Codable, Equatable {
     watches = watches.filter { ids.contains($0.key) }
     for c in tabs where watches[c.id] == nil {
       var bag = Set<AnyCancellable>()
+      // A row may not be mounted when it first starts matching. Forward
+      // only transitions across the filter boundary, not every keystroke.
+      func observeFlag<T>(_ values: Published<T>.Publisher, _ flag: @escaping (T) -> Bool) {
+        values.map(flag).removeDuplicates().dropFirst().sink { [weak self] _ in
+          self?.objectWillChange.send()
+        }.store(in: &bag)
+      }
+      observeFlag(c.$requests, \.isEmpty)
+      observeFlag(c.$draft, \.isEmpty)
+      observeFlag(c.$photos, \.isEmpty)
+      #if !LEGACY_IMAGE_IMPORT_QUEUE
+        observeFlag(c.$importingImages) { $0 }
+      #endif
       c.$running.removeDuplicates().dropFirst().sink { [weak self, weak c] running in
         guard let self, let c else { return }
         self.notices.removeAll { $0.chatID == c.id }

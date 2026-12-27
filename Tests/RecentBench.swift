@@ -403,6 +403,41 @@ import SwiftUI
     precondition(manager.failure != nil && manager.archived.isEmpty && !index.loading)
     print("PASS stale pin menu ignored, account change dismisses old archives before restore or paging")
   }
+  @MainActor static func testScopeChanges() {
+    let index = RecentStore()
+    let tab = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+    tab.running = true
+    tab.activeTurn = "t"
+    index.observe([tab])
+    var updates = 0
+    let token = index.objectWillChange.sink { updates += 1 }
+    defer { token.cancel(); tab.close(); index.stop() }
+    tab.draft = "先写"
+    tab.draft += "下一轮"
+    precondition(updates == 1)
+    tab.draft = ""
+    tab.photos = [Attachment(data: Data([1]))]
+    tab.photos.append(Attachment(data: Data([2])))
+    tab.photos.removeAll()
+    precondition(updates == 4)
+    tab.enqueueImageImport {}
+    tab.cancelImageImports()
+    precondition(updates == 6)
+    for id in ["first", "second"] {
+      tab.event("item/commandExecution/requestApproval",
+        ["threadId": "demo", "turnId": "t", "command": "swift test"], id)
+    }
+    precondition(updates == 7)
+    for id in ["first", "second"] {
+      tab.event("serverRequest/resolved", ["threadId": "demo", "requestId": id], nil)
+    }
+    precondition(updates == 8)
+    index.observe([])
+    let closed = updates
+    tab.draft = "已关闭"
+    precondition(updates == closed)
+    print("PASS sidebar updates only when requests or draft fields become empty or nonempty")
+  }
   @MainActor static func testRowDirectories(in dir: URL) throws {
     let model = Model(), index = RecentStore(), sessions = Sessions()
     model.storage = dir.appendingPathComponent("row-folders.plist")
@@ -430,6 +465,12 @@ import SwiftUI
     tab.draft = "尚未发送"
     model.register(tab)
     let active = row(latest, tab: tab)
+    var pendingDraft = active
+    pendingDraft.filter = .drafts
+    tab.draft = ""
+    pendingDraft.select()
+    guard model.chat == nil else { throw Issue("Selected a draft after it was cleared") }
+    tab.draft = "尚未发送"
     active.select()
     guard model.chat === tab, active.menuDirectory == old.cwd, active.item.cwd == tab.cwd,
       index.rows.first?.cwd == latest.cwd, tab.draft == "尚未发送"
@@ -447,10 +488,16 @@ import SwiftUI
     index.rows = [running]
     index.query = "搜索测试"
     var pending = row(running)
-    pending.filter = "运行中"
+    pending.filter = .running
     index.rows[0].status = ""
     pending.select()
     guard model.chat?.sessionID == latest.id else { throw Issue("Opened a stale running result") }
+    index.rows[0].status = "waitingOnUserInput"
+    var waiting = row(index.rows[0])
+    waiting.filter = .waiting
+    index.rows[0].status = "active"
+    waiting.select()
+    guard model.chat?.sessionID == latest.id else { throw Issue("Opened an already answered result") }
     index.query = "  /alpha  beta\r\n"
     row(running).select()
     guard model.chat?.sessionID == running.id else { throw Issue("Pasted path failed to open") }
@@ -697,6 +744,7 @@ import SwiftUI
     else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
     if !performance {
       try testRecentCache(in: dir)
+      testScopeChanges()
       try testRowDirectories(in: dir)
       try await testPinPersistence(in: dir)
       try await testHistorySearch(in: root)

@@ -3,7 +3,48 @@ import Foundation
 // Exercise the same binary cache and serial writer as the sidebar without
 // an AppKit window, account, network or external CLI.
 enum RecentCacheChecks {
-  static func run(in root: URL) throws {
+  @MainActor private static func checkScopes() {
+    let session = Session(id: "demo", title: "并行任务", cwd: "/tmp")
+    let chat = Chat(.codex, session, session.cwd)
+    let blank = Chat(.codex, nil, "/tmp")
+    defer { chat.close(); blank.close() }
+    let entry = RecentEntry(session, status: "waitingOnApproval")
+    let other = RecentEntry(session, status: "waitingOnUserInput")
+    let running = RecentEntry(session, status: "active")
+    precondition(SessionScope.waiting.includes(entry, nil, unread: false))
+    precondition(SessionScope.waiting.includes(other, chat, unread: false))
+    precondition(!SessionScope.waiting.includes(running, chat, unread: true))
+    precondition(SessionScope.running.includes(other, nil, unread: false))
+    precondition(SessionScope.unread.includes(running, nil, unread: true))
+    precondition(!SessionScope.unread.includes(other, chat, unread: false))
+    precondition(!SessionScope.drafts.includes(entry, nil, unread: true))
+    chat.running = true
+    chat.activeTurn = "t"
+    precondition(!SessionScope.waiting.includes(entry, chat, unread: false))
+    chat.event("item/tool/requestUserInput", ["threadId": "demo", "turnId": "t", "isBlocking": false,
+      "questions": [["id": "scope", "question": "还有要求吗？"]]], "ask")
+    precondition(SessionScope.waiting.includes(nil, chat, unread: false))
+    chat.event("item/commandExecution/requestApproval",
+      ["threadId": "demo", "turnId": "t", "command": "swift test"], "approve")
+    chat.event("serverRequest/resolved", ["threadId": "demo", "requestId": "ask"], nil)
+    precondition(SessionScope.waiting.includes(running, chat, unread: false))
+    chat.event("serverRequest/resolved", ["threadId": "demo", "requestId": "approve"], nil)
+    precondition(!SessionScope.waiting.includes(entry, chat, unread: false))
+    chat.draft = "下一条"
+    precondition(SessionScope.drafts.includes(running, chat, unread: false))
+    blank.enqueueImageImport { preconditionFailure("cancelled import ran") }
+    precondition(SessionScope.drafts.includes(nil, blank, unread: false))
+    blank.cancelImageImports()
+    precondition(!SessionScope.drafts.includes(nil, blank, unread: false))
+    blank.photos = [Attachment(data: Data([1]))]
+    precondition(SessionScope.drafts.includes(nil, blank, unread: false))
+    blank.photos = []
+    precondition(!SessionScope.drafts.includes(nil, blank, unread: false))
+    print("PASS pending questions, approvals, stale status, text, image-only drafts and cancelled imports")
+  }
+
+  @MainActor static func run(in root: URL) throws {
+    checkScopes()
     let id = "019b5e88-5123-751b-8de8-123456780001"
     let compact = id.replacingOccurrences(of: "-", with: "")
     let good = [id, id.uppercased(), compact, "urn:uuid:" + id, "{\(id)}"]
