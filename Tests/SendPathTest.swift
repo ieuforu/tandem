@@ -982,6 +982,58 @@ import SwiftUI
     chat.draft = ""
     chat.photos = []
   }
+  @MainActor static func checkRestoredPhotoUndo(_ window: NSWindow) async throws {
+    let caption = "> 图 e\u{301} 📸\n\n"
+    for (original, addition, rebound) in [("", "", false), ("", caption, true), ("\t上次\r\n", caption, false)] {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      chat.ready = true
+      chat.attached = true
+      let editor = MessageView(frame: window.contentView!.bounds)
+      editor.chat = chat
+      editor.isRichText = false
+      editor.allowsUndo = true
+      editor.send = { chat.submit() }
+      window.contentView = editor
+      precondition(window.makeFirstResponder(editor))
+      let undo = editor.undoManager!
+      let sender = ComposerSender()
+      func batch() -> [Attachment] { [1, 1].map { Attachment(data: Data([$0])) } }
+      let first = batch()
+      chat.photos = first
+      chat.draft = original
+      editor.syncDraft(original)
+      sender.bind(editor, firstPhoto: first[0].id)
+      sender.submit(chat)
+      try await waitFor("photo submission") { chat.rpc.start != nil }
+      let second = batch(), third = batch()
+      for photos in [second, third] {
+        editor.appendToDraft(addition, photos: photos, in: chat)
+        try await waitFor("close draft insertion") { undo.groupingLevel == 0 }
+      }
+      undo.undo()
+      undo.undo()
+      precondition(chat.photos.isEmpty && chat.draft.isEmpty && undo.canRedo)
+      chat.rpc.start?.resume(throwing: Issue("rejected"))
+      chat.rpc.start = nil
+      try await waitFor("photo restoration") { !chat.running }
+      precondition(chat.photos.map(\.id) == first.map(\.id) && chat.draft == original)
+      // Rebinding clears the double-submit guard. Redo must work on
+      // either side of that update, without splitting text and images.
+      if rebound {
+        sender.bind(editor, firstPhoto: first[0].id)
+        editor.syncDraft(chat.draft)
+      }
+      undo.redo()
+      precondition(chat.photos.map(\.id) == (first + second).map(\.id))
+      undo.redo()
+      precondition(chat.photos.map(\.id) == (first + second + third).map(\.id))
+      let expected = [original, addition + addition].filter { !$0.isEmpty }.joined(separator: "\n")
+      editor.syncDraft(chat.draft)
+      precondition(editor.string.utf8.elementsEqual(expected.utf8) && chat.draft.utf8.elementsEqual(expected.utf8))
+    }
+    print("PASS rejected photo send, repeated paste and grouped quote redo around editor sync")
+  }
   @MainActor static func run() async throws {
     let root = CommandLine.arguments[1]
     try await checkSupplements()
@@ -1005,6 +1057,7 @@ import SwiftUI
     let host = NSHostingView(rootView: Conversation(chat: chat, collapsed: false, meter: Meter()))
     let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 840, height: 680),
       styleMask: .borderless, backing: .buffered, defer: false)
+    try await checkRestoredPhotoUndo(window)
     window.contentView = host
     window.alphaValue = 0
     window.ignoresMouseEvents = true

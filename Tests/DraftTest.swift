@@ -55,6 +55,13 @@ import Foundation
     precondition(DraftRecovery.photoRange(0..<3, expected: recovered, current: recovered, inserting: []) == nil)
     precondition(DraftRecovery.photoRange(0..<1, expected: recovered, current: recovered.reversed(),
       inserting: []) == nil)
+    let next = [UUID(), UUID()]
+    for current in [[], recovered, [recovered[0]], Array(recovered.reversed()), recovered + [UUID()], [UUID(), UUID()]] {
+      let redo = DraftRecovery.photoRange(0..<0, expected: [], current: current, inserting: next, pending: recovered)
+      precondition(redo == (current.isEmpty || current == recovered ? current.count..<current.count : nil))
+    }
+    precondition(DraftRecovery.photoRange(0..<0, expected: [], current: recovered,
+      inserting: [recovered[0]], pending: recovered) == nil)
     print("PASS attachment undo ranges, recovered prefixes, stale replacements and duplicate prevention")
   }
 }

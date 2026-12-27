@@ -8,9 +8,9 @@ enum DraftRecovery {
   // draft. Match by occurrence, never by image bytes, and leave that
   // recovered prefix untouched. Unrelated replacements invalidate undo.
   static func photoRange(_ range: Range<Int>, expected: [UUID], current: [UUID],
-    inserting ids: [UUID]) -> Range<Int>? {
+    inserting ids: [UUID], pending: [UUID] = []) -> Range<Int>? {
     guard range.lowerBound >= 0, range.upperBound <= expected.count,
-      current.count >= expected.count, !expected.isEmpty || current.isEmpty,
+      current.count >= expected.count, !expected.isEmpty || current.isEmpty || current == pending,
       current.suffix(expected.count).elementsEqual(expected),
       ids.isEmpty || Set(current).isDisjoint(with: ids) else { return nil }
     let shift = current.count - expected.count
@@ -193,11 +193,18 @@ final class MessageView: NSTextView {
     next.replaceSubrange(range, with: added)
     if allowsUndo {
       let expected = next.map(\.id)
+      // Undoing the first paste leaves no suffix to match. Redo may
+      // follow a rejection only if the entire pending batch came back.
+      #if LEGACY_PROMPT
+        let pending = [UUID]()
+      #else
+        let pending = expected.isEmpty ? chat.pendingUser?.photos.map(\.id) ?? [] : []
+      #endif
       let inverse = range.lowerBound..<(range.lowerBound + added.count)
       edits.registerUndo(withTarget: self) { [weak chat] input in
         guard let chat, !chat.ended, input.chat === chat,
           let range = DraftRecovery.photoRange(inverse, expected: expected, current: chat.photos.map(\.id),
-            inserting: removed.map(\.id)) else { return }
+            inserting: removed.map(\.id), pending: pending) else { return }
         input.replacePhotos(range, with: removed, in: chat)
       }
     }
