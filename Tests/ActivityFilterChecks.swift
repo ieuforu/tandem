@@ -153,6 +153,131 @@ enum ActivityFilterChecks {
     print("PASS web actions, complete query lists, searchable URLs and live replay")
   }
 
+  @MainActor private static func checkExternalTools() throws {
+    let hidden = "VEVTVF9QQVlMT0FE"
+    let first = "Cafe\u{301}\r\n  保留缩进"
+    let content: [JSON] = [
+      ["type": "text", "text": first, "_meta": ["text": hidden]],
+      ["type": "text", "text": hidden, "annotations": ["audience": ["assistant"]]],
+      ["type": "text", "text": hidden, "annotations": ["audience": "user"]],
+      ["type": "text", "text": hidden, "annotations": ["audience": ["user", "unknown"]]],
+      ["type": "image", "data": hidden, "mimeType": "image/png"],
+      ["type": "resource", "resource": ["uri": "fixture://image", "blob": hidden]],
+      ["type": "text", "text": "可见结果", "annotations": ["audience": ["assistant", "user"]]],
+    ]
+    let result: JSON = ["content": content, "_meta": ["text": hidden], "structuredContent": ["text": hidden]]
+    let mcp: JSON = ["type": "mcpToolCall", "id": "ok", "server": "library", "tool": "resolve",
+      "arguments": ["input": hidden], "status": "completed", "result": result]
+    // A tool failure can carry an MCP result instead of a transport error.
+    let failed: JSON = ["type": "mcpToolCall", "id": "fail", "server": "library", "tool": "save",
+      "arguments": [:], "status": "failed", "result": ["content": [["type": "text", "text": "保存失败"]]]]
+    let offline: JSON = ["type": "mcpToolCall", "id": "offline", "server": "remote", "tool": "fetch",
+      "arguments": [:], "status": "failed", "result": NSNull(), "error": ["message": "连接断开"]]
+    let dynamic: JSON = ["type": "dynamicToolCall", "id": "dyn", "namespace": "notes", "tool": "collect",
+      "arguments": ["text": hidden], "status": "completed", "success": true, "contentItems": [
+        ["type": "inputText", "text": "首段"], ["type": "inputImage", "imageUrl": "data:image/png;base64," + hidden],
+        ["type": "inputAudio", "audioUrl": "data:audio/wav;base64," + hidden], ["type": "inputText", "text": "末段"],
+      ]]
+    let items = [mcp, failed, offline, dynamic]
+    let rows = HistoryPage([["id": "t", "status": "completed", "items": items]]).lines
+    precondition(rows.count == 4 && rows.allSatisfy { $0.kind == .tool && $0.photos.isEmpty })
+    precondition(rows[0].label == "MCP 工具" && rows[0].activity?.title == "library · resolve")
+    precondition(rows[0].text.utf8.elementsEqual("library · resolve · completed\n\(first)\n可见结果".utf8))
+    precondition(rows[1].activity?.state == .failed && rows[1].text.contains("保存失败"))
+    precondition(rows[2].activity?.state == .failed && rows[2].text.contains("连接断开"))
+    precondition(rows[3].label == "动态工具" && rows[3].activity?.title == "notes · collect")
+    precondition(rows[3].text == "notes · collect · completed\n首段\n末段")
+    precondition(ActivityDigest(rows, running: false).failures == 2)
+    var rejected = dynamic
+    rejected["namespace"] = NSNull()
+    rejected["success"] = false
+    let rejection = Chat.line(rejected, turn: "t")!
+    precondition(rejection.activity?.state == .failed && rejection.activity?.title == "collect")
+    for (term, ids) in [("library", ["t/fail", "t/ok"]), ("可见结果", ["t/ok"]), ("保存失败", ["t/fail"]),
+      ("连接断开", ["t/offline"]), ("动态工具", ["t/dyn"]), ("notes", ["t/dyn"]), ("末段", ["t/dyn"]), (hidden, [])] {
+      let request = ActivityFilter.Request(query: term, records: rows)
+      let hits = try request.scan(after: nil)
+      precondition(request.visible(hits).map(\.id) == ids)
+    }
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.sessionID = "parent"
+    chat.running = true
+    for item in items {
+      chat.event("item/completed", ["threadId": "parent", "turnId": "t", "item": item], nil)
+    }
+    precondition(rows.elementsEqual(chat.lines) { $0.sameContent(as: $1) })
+    print("PASS MCP and dynamic tool results, failure details, audience filtering and searchable live replay")
+  }
+
+  @MainActor private static func checkMCPProgress() throws {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.sessionID = "parent"
+    chat.running = true
+    func progress(_ message: Any, item: String = "m", thread: String = "parent", turn: String = "t") {
+      chat.event("item/mcpToolCall/progress",
+        ["threadId": thread, "turnId": turn, "itemId": item, "message": message], nil)
+    }
+    func emit(_ item: JSON, completed: Bool = false) {
+      chat.event(completed ? "item/completed" : "item/started",
+        ["threadId": "parent", "turnId": "t", "item": item], nil)
+    }
+    progress("不能认领下一轮")
+    precondition(chat.activeTurn.isEmpty && chat.lines.isEmpty)
+    chat.event("turn/started", ["threadId": "parent", "turn": ["id": "t"]], nil)
+    progress("尚未开始")
+    precondition(chat.lines.isEmpty)
+    var mcp: JSON = ["type": "mcpToolCall", "id": "m", "server": "library", "tool": "read",
+      "status": "inProgress", "arguments": [:]]
+    emit(mcp)
+    emit(["type": "dynamicToolCall", "id": "d", "tool": "read", "status": "inProgress", "arguments": [:]])
+    precondition(chat.lines.count == 2 && chat.lines[0].text.isEmpty)
+    progress("第一阶段")
+    let request = ActivityFilter.Request(query: "第一阶段", records: chat.lines)
+    let hits = try request.scan(after: nil)
+    precondition(request.visible(hits).map(\.id) == ["t/m"])
+    let byName = ActivityFilter.Request(query: "library", records: chat.lines)
+    let named = try byName.scan(after: nil)
+    precondition(byName.visible(named).map(\.id) == ["t/m"])
+    progress("第二阶段 Café")
+    progress("第二阶段 Cafe\u{301}")
+    let latest = chat.lines
+    precondition(latest.count == 2 && latest[0].activity?.state == .active)
+    precondition(latest[0].text.utf8.elementsEqual("第二阶段 Cafe\u{301}".utf8))
+    precondition(latest[0].activityTitle.contains("第二阶段"))
+    precondition(ActivityFilter.Request(query: request.query, records: latest).visible(hits).isEmpty)
+    // The old progress hit disappeared, but the service still matches.
+    let visible = ActivityFilter.Request(query: byName.query, records: latest).visible(named)
+    precondition(visible.count == 1 && visible[0].sameContent(as: latest[0]))
+    emit(mcp)
+    precondition(latest.elementsEqual(chat.lines) { $0.sameContent(as: $1) })
+    let revision = chat.revision, commands = chat.commandOutput.value
+    progress("第二阶段 Cafe\u{301}")
+    progress("错误线程", thread: "other")
+    progress("错误轮次", turn: "old")
+    progress("空轮次", turn: "")
+    progress("非 MCP", item: "d")
+    progress("未知调用", item: "missing")
+    progress(NSNull())
+    chat.event("item/mcpToolCall/progress", ["threadId": "parent", "turnId": "t", "itemId": "m"], nil)
+    precondition(chat.revision == revision && chat.commandOutput.value == commands)
+    precondition(latest.elementsEqual(chat.lines) { $0.sameContent(as: $1) })
+    progress("")
+    precondition(chat.lines[0].text.isEmpty)
+    progress("收尾")
+    mcp["status"] = "completed"
+    mcp["result"] = ["content": [["type": "text", "text": "最终内容"]]]
+    emit(mcp, completed: true)
+    progress("结束后的进度")
+    let final = Chat.line(mcp, turn: "t")!
+    precondition(chat.lines.count == 2 && chat.lines[0].sameContent(as: final) && final.text.contains("最终内容"))
+    chat.event("turn/completed", ["threadId": "parent", "turn": ["id": "t", "status": "completed"]], nil)
+    progress("迟到的进度")
+    precondition(chat.lines.count == 2 && chat.lines[0].sameContent(as: final))
+    print("PASS MCP progress replaces one active call and ignores premature, unrelated and late notifications")
+  }
+
   @MainActor private static func checkFileChanges() {
     func change(_ kind: String, _ path: String, _ diff: String) -> JSON {
       ["kind": ["type": kind], "path": path, "diff": diff]
@@ -274,6 +399,8 @@ enum ActivityFilterChecks {
     checkTurnDiff()
     checkPlans()
     try checkWebSearch()
+    try checkExternalTools()
+    try checkMCPProgress()
     checkFileChanges()
     try checkAgents()
     typealias Request = ActivityFilter.Request
