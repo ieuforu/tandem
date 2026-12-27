@@ -275,11 +275,18 @@ import SwiftUI
     try await waitForPage(history)
     precondition(history.contains(title, for: query) && history.contains(body, for: query))
 
-    let bodyRevision = history.revision(for: body)
     history.page(.titles, forward: true)
     try await waitForPage(history, failure: true)
     precondition(history.number(.titles) == 1 && history.revision(for: title) == revision)
     precondition(history.contains(title, for: query) && history.contains(body, for: query))
+    // Success in another section must not clear the failed title move.
+    history.page(.archived, forward: true)
+    try await waitForPage(history, failure: true)
+    precondition(history.number(.archived) == 2 && history.number(.titles) == 1)
+    history.page(.archived, forward: false)
+    try await waitForPage(history, failure: true)
+    precondition(history.contains(title, for: query) && history.revision(for: title) == revision)
+    let bodyRevision = history.revision(for: body)
     history.retry(query)
     try await waitForPage(history)
     guard history.number(.titles) == 2, history.revision(for: title) != revision,
@@ -293,7 +300,7 @@ import SwiftUI
     precondition(history.number(.titles) == 3 && history.number(.archived) == 1)
     precondition(history.displayedPages[true]?.hits.map(\.id) == [shared, last])
     precondition(!history.contains(title, for: query) && history.revision(for: body) == bodyRevision)
-    precondition(history.pages[true]?.next == "body-2" && bodies == ["", "body-2", ""])
+    precondition(history.pages[true]?.next == "body-2" && bodies == ["", "body-2", "", "body-2", ""])
     precondition(titles == ["", "titles-2", "titles-2", "titles-3"])
     print("PASS independent archived title and body pages, retry, duplicate precedence and late restore")
 
