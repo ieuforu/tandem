@@ -65,6 +65,49 @@ import SwiftUI
     for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
     guard ready() else { throw Issue("timeout: " + note) }
   }
+  @MainActor static func checkCancelledModelChange() async throws {
+    for key in ["", "model"] {
+      let chat = Chat(.agy, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      chat.ready = true
+      chat.agyConfigKey = key
+      chat.appliedModel = "old"
+      chat.select("new")
+      chat.draft = "question"
+      var models = [String](), prompts = [String]()
+      var waiting: CheckedContinuation<Void, Never>?
+      var server = "old"
+      chat.rpc.read = { method, params in
+        precondition(params.str("sessionId") == "demo")
+        if method == "session/prompt" {
+          prompts.append(server)
+          return ["stopReason": "end_turn"]
+        }
+        precondition(method == (key.isEmpty ? "session/set_model" : "session/set_config_option"))
+        precondition(params.str("configId") == key)
+        server = params.str(key.isEmpty ? "modelId" : "value")
+        models.append(server)
+        await withCheckedContinuation { waiting = $0 }
+        return [:]
+      }
+      chat.submit()
+      try await waitFor("changing model") { waiting != nil }
+      chat.stop()
+      chat.select("old")
+      waiting?.resume()
+      waiting = nil
+      precondition(!chat.running && chat.draft == "question" && chat.appliedModel.isEmpty)
+      chat.submit()
+      chat.select("between")
+      try await waitFor("restoring model") { waiting != nil }
+      chat.select("next")
+      waiting?.resume()
+      try await waitFor("restored model prompt") { !chat.running }
+      precondition(models == ["new", "old"] && prompts == ["old"])
+      precondition(chat.selected == "next" && chat.appliedModel == "old")
+    }
+    print("PASS cancelled ACP model changes, submit snapshot and later selection")
+  }
   @MainActor static func checkStopOrder() async throws {
     func fixture() -> Chat {
       let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
@@ -462,6 +505,7 @@ import SwiftUI
   }
   @MainActor static func run() async throws {
     let root = CommandLine.arguments[1]
+    try await checkCancelledModelChange()
     try await checkStopOrder()
     checkApprovals()
     try await checkStartFailure()

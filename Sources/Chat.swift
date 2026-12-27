@@ -1428,6 +1428,7 @@ struct HistoryPage: Sendable {
       return
     }
     let pics = photos
+    let requestedModel = selected
     let user = Line(kind: .user, text: question, photos: pics)
     syncing?.cancel()
     submission &+= 1
@@ -1474,18 +1475,21 @@ struct HistoryPage: Sendable {
           if fresh || !thread.rows("turns").isEmpty { try hydrate(thread) }
           attached = true
         }
-        if !codex && !selected.isEmpty && selected != appliedModel {
+        if !codex && !requestedModel.isEmpty && requestedModel != appliedModel {
+          // Cancelling the prompt cannot undo an ACP change in flight.
+          // Only a successful reply for this submission confirms the model.
+          appliedModel = ""
           if agyConfigKey.isEmpty {
             _ = try await rpc.call(
-              "session/set_model", ["sessionId": sessionID, "modelId": selected])
+              "session/set_model", ["sessionId": sessionID, "modelId": requestedModel])
           } else {
             _ = try await rpc.call(
               "session/set_config_option",
-              ["sessionId": sessionID, "configId": agyConfigKey, "value": selected])
+              ["sessionId": sessionID, "configId": agyConfigKey, "value": requestedModel])
           }
         }
         guard !ended, running, submission == ticket else { return }
-        if !codex { appliedModel = selected }
+        if !codex { appliedModel = requestedModel }
         if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
         // A cancelled or rejected resume cannot settle an earlier turn.
         uncertainTurn = nil
