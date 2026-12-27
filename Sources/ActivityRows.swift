@@ -8,6 +8,49 @@ import SwiftUI
   @testable import TandemCore
 #endif
 
+enum ReplyState: Equatable {
+  case idle, working, approval, question, stopping, done, stopped, failed, unknown
+  @MainActor static func current(_ chat: Chat, fallback: Self = .idle) -> Self {
+    if chat.running {
+      if chat.stopping { return .stopping }
+      #if !LEGACY_QUESTIONS
+        if let form = chat.requests.first?.form { return form.blocking ? .question : .working }
+      #endif
+      return chat.requests.isEmpty ? .working : .approval
+    }
+    #if !LEGACY_RUNTIME
+      if chat.lastStatus == "unknown" { return .unknown }
+    #endif
+    guard chat.ready, !chat.lines.isEmpty else { return .idle }
+    #if LEGACY_CORE
+      return fallback
+    #else
+      return chat.lastStatus.isEmpty ? .idle : ReplyState.result(chat.lastStatus)
+    #endif
+  }
+  static func result(_ status: String) -> Self {
+    switch status {
+    case "completed": return .done
+    case "interrupted", "cancelled": return .stopped
+    case "failed": return .failed
+    default: return .unknown
+    }
+  }
+
+  // A question does not settle parallel tools. An approval can gate a
+  // command itself, but never a concurrent wait for another agent.
+  func tracks(_ kind: ToolActivity.Kind) -> Bool {
+    #if !LEGACY_COLLABORATION
+      if self == .approval && kind == .collaboration { return true }
+    #endif
+    return self == .working || self == .question
+  }
+
+  func showsBadge(liveTool: Bool) -> Bool {
+    self != .idle && self != .done && !(self == .working && liveTool)
+  }
+}
+
 extension Line {
   // Only an entire agent message can be a completion marker. Never interpret
   // a quoted example, a code block, user input or tool output as UI metadata.

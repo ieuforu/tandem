@@ -597,5 +597,31 @@ import SwiftUI
     chat.upsert(Line(id: "other/tool", kind: .tool, text: "跨轮"))
     compare(false)
     print("PASS incremental tool rendering matched full grouping, outputs, durations, badges and fallback")
+
+    item("wait", type: "collabAgentToolCall")
+    func checkWaiting(_ phase: ReplyState, live: Bool) {
+      precondition(ReplyState.current(chat) == phase)
+      let state = Timeline(chat: chat, pending: nil, arriving: nil, phase: phase,
+        jump: 0, footer: 86, follow: .constant(true))
+      feed.update(state) { _ in }
+      feed.layoutSubtreeIfNeeded()
+      precondition(feed.projectedLive("m/t/wait") == live)
+      precondition((feed.projectedOffset(for: "phase") != nil) == (phase != .working))
+    }
+    checkWaiting(.working, live: true)
+    chat.event("item/tool/requestUserInput", ["threadId": "demo", "turnId": "t", "isBlocking": true,
+      "questions": [["id": "scope", "question": "复测范围？"]]], "ask")
+    checkWaiting(.question, live: true)
+    chat.event("item/commandExecution/requestApproval",
+      ["threadId": "demo", "turnId": "t", "command": "swift test"], "approve")
+    chat.event("serverRequest/resolved", ["threadId": "demo", "requestId": "ask"], nil)
+    checkWaiting(.approval, live: true)
+    chat.event("serverRequest/resolved", ["threadId": "demo", "requestId": "approve"], nil)
+    checkWaiting(.working, live: true)
+    chat.event("item/tool/requestUserInput", ["threadId": "demo", "turnId": "t", "isBlocking": true,
+      "questions": [["id": "scope", "question": "复测范围？"]]], "next")
+    item("wait", type: "collabAgentToolCall", final: true)
+    checkWaiting(.question, live: false)
+    print("PASS agent status and question or approval badges update independently")
   }
 }

@@ -26,6 +26,25 @@ enum ActivityFilterChecks {
     precondition(chat.lines[1].activity?.state == .active && chat.lines[1].activityTitle == "等待 2 个子代理")
     let live = ActivityDigest(chat.lines, running: true)
     precondition(live.icon == "person.2" && live.live == "正在等待 2 个子代理…" && live.title == row.activityTitle)
+    func checkPhase(_ expected: ReplyState, badge: Bool) {
+      let phase = ReplyState.current(chat)
+      precondition(phase == expected && phase.showsBadge(liveTool: true) == badge)
+      let summary = ActivityDigest(chat.lines, running: phase.tracks(chat.lines[1].activityKind))
+      precondition(summary.live == live.live && summary.unresolved == 0)
+    }
+    checkPhase(.working, badge: false)
+    chat.event("item/tool/requestUserInput", ["threadId": "parent", "turnId": "t", "isBlocking": true,
+      "questions": [["id": "scope", "question": "复测范围？"]]], "ask")
+    checkPhase(.question, badge: true)
+    chat.event("item/commandExecution/requestApproval",
+      ["threadId": "parent", "turnId": "t", "command": "swift test"], "approve")
+    chat.event("serverRequest/resolved", ["threadId": "parent", "requestId": "ask"], nil)
+    checkPhase(.approval, badge: true)
+    precondition(!ReplyState.approval.tracks(.shell))
+    chat.event("serverRequest/resolved", ["threadId": "parent", "requestId": "approve"], nil)
+    checkPhase(.working, badge: false)
+    precondition(!ReplyState.stopped.tracks(.collaboration) && !ReplyState.done.showsBadge(liveTool: false))
+    print("PASS live agent waits remain visible alongside questions and approvals")
     wait["status"] = "completed"
     wait["agentsStates"] = [
       "A": ["status": "errored", "message": "编译失败"],

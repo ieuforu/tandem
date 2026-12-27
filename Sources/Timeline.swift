@@ -384,6 +384,11 @@ private final class PageCanvas: NSView {
     func projectedOffset(for id: String) -> CGFloat? {
       rows.firstIndex { $0.id == id }.map { offsets[$0] }
     }
+    func projectedLive(_ id: String) -> Bool {
+      guard let row = rows.first(where: { $0.id == id }), case .group(let group, _, _) = row.content
+      else { return false }
+      return group.live
+    }
     func renderedText(for id: String) -> String {
       rows.compactMap { row -> String? in
         guard case .reply(let line, _, let text, _, _) = row.content, line.id == id else { return nil }
@@ -1800,10 +1805,10 @@ private final class PageCanvas: NSView {
             durationTurn = key
           }
         #endif
-        if state.phase == .working, line.kind == .tool, index > lastUser,
+        if line.kind == .tool, index > lastUser,
           !chat.codex || line.activityTurn == chat.activeTurn[...]
         {
-          group.live = group.rows.contains { $0.activity?.state == .active }
+          group.live = state.phase.tracks(line.activityKind) && group.rows.contains { $0.activity?.state == .active }
           if group.live { liveTool = true }
         }
         let landing = group.userIndex != nil && group.userIndex == landingUser
@@ -1828,7 +1833,7 @@ private final class PageCanvas: NSView {
     projectedUsers = prepend == 0 && !ambiguousReply
       ? (lastUser < 0 ? 0 : (groups[lastUser].userIndex ?? -1) + 1) : nil
     flushOutputs()
-    if prepend == 0 && state.phase != .idle && state.phase != .done && !liveTool {
+    if prepend == 0 && state.phase.showsBadge(liveTool: liveTool) {
       next.append(TimelineRow(id: "phase", content: .badge(state.phase), estimate: 20))
     }
     previewLookup = nil

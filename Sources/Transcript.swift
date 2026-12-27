@@ -587,34 +587,7 @@ struct Bubble: View {
     }
   }
 }
-enum ReplyState: Equatable {
-  case idle, working, approval, question, stopping, done, stopped, failed, unknown
-  @MainActor static func current(_ chat: Chat, fallback: Self = .idle) -> Self {
-    if chat.running {
-      if chat.stopping { return .stopping }
-      #if !LEGACY_QUESTIONS
-        if let form = chat.requests.first?.form { return form.blocking ? .question : .working }
-      #endif
-      return chat.requests.isEmpty ? .working : .approval
-    }
-    #if !LEGACY_RUNTIME
-      if chat.lastStatus == "unknown" { return .unknown }
-    #endif
-    guard chat.ready, !chat.lines.isEmpty else { return .idle }
-    #if LEGACY_CORE
-      return fallback
-    #else
-      return chat.lastStatus.isEmpty ? .idle : ReplyState.result(chat.lastStatus)
-    #endif
-  }
-  static func result(_ status: String) -> Self {
-    switch status {
-    case "completed": return .done
-    case "interrupted", "cancelled": return .stopped
-    case "failed": return .failed
-    default: return .unknown
-    }
-  }
+extension ReplyState {
   var badge: (String, String, Color) {
     switch self {
     case .idle: return ("", "circle", .secondary)
