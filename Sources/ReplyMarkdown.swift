@@ -199,6 +199,9 @@ enum ReplyMarkdown {
     }
     return parts
   }
+  // Linux Foundation can exercise the block and table parser, but lacks
+  // the Markdown initializer used to prepare styled runs for display.
+  #if !os(Linux)
   static func inline(_ text: String) -> AttributedString {
     (try? AttributedString(markdown: text,
       options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
@@ -255,4 +258,5 @@ enum ReplyMarkdown {
     }
     return result
   }
+  #endif
 }

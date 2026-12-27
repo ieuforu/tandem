@@ -187,6 +187,23 @@ import SwiftUI
     precondition(Formula.spans(#"价格 $5 到 $10，转义 \$x\$，`$a$`"#).isEmpty)
     precondition(Formula.spans(#"```$a$``` 和 $x$"#).count == 1)
     precondition(Formula.spans(#"[link](https://example.org/?q=$x$)"#).isEmpty)
+    let priced = #"价格$5，公式$x^2$一共有两项。"#
+    precondition(ReplyTypography.prose(priced).string == "价格$5，公式\u{FFFC}一共有两项。")
+    for (source, expected) in [
+      (priced, "x^2"), (#"预算$5或$10，计算$x+y$"#, "x+y"),
+      (#"Price $12.50 and \(\alpha\)."#, #"\alpha"#),
+      (#"$5 or $10 \[\frac{a}{b}\]"#, #"\frac{a}{b}"#),
+      (#"价格$5，[链接](https://example.org/?q=$x$)，再看$y$"#, "y"),
+      (#"Total $1,234.50, formula:$x$."#, "x"),
+      (#"未配对 ` 与 ``$hidden$``，$x$①"#, "x"),
+      (#"$x$两边同乘，`$y$` 是代码"#, "x"),
+      (#"$5!$是阶乘"#, "5!"), (#"$2,xy$是数对"#, "2,xy"), (#"$2:ab$是比例"#, "2:ab"),
+      (#"$2,3$"#, "2,3"), (#"$2，3$"#, "2，3"), (#"$2\pi$"#, #"2\pi"#),
+    ] {
+      let matches = Formula.spans(source)
+      precondition(matches.map(\.body) == [expected] && matches[0].closed && Formula.parse(expected) != nil)
+    }
+    precondition(Formula.spans(#"价格$５到$１０，$5-$10，`$x$`"#).isEmpty)
     precondition(Formula.block(["$$x =", "2$$"], at: 0)?.raw == "$$x =\n2$$")
     let start = String(repeating: "A", count: 500) + "\n1\n2\n3\n"
     for (open, close) in [("$$", "$$"), ("\\[", "\\]")] {
@@ -202,6 +219,7 @@ import SwiftUI
     guard parts.count == 3, case .formula(let expression) = parts[1], expression == block,
       case .formula(let matrix) = parts[2], matrix == raw else { preconditionFailure() }
     precondition(ReplyMarkdown.cells("| $|x|$ | `a|b` |") == ["$|x|$", "`a|b`"])
+    precondition(ReplyMarkdown.cells("|$5.50|$x^2$|$2|x|$|") == ["$5.50", "$x^2$", "$2|x|$"])
     for literal in ["`", "` ``a|b``", "``a|b`` `"] {
       let row = "| \(literal) | $|x|$ |"
       let table = ReplyMarkdown.parse(row + "\n|---|---|\n|甲|乙|")
@@ -252,7 +270,7 @@ import SwiftUI
     precondition(Formula.parse(String(repeating: "{", count: 100)) == nil)
     precondition(Formula.parse(String(repeating: "\\sqrt", count: 100) + "1") == nil)
     precondition(Formula.parse(String(repeating: "x", count: 5000)) == nil)
-    for source in [inline, math, quadratic, block, raw] {
+    for source in [inline, math, quadratic, block, raw, priced] {
       let value = ReplyTypography.prose(source)
       let view = SelectableRun.makeTextView()
       view.textStorage!.setAttributedString(value)

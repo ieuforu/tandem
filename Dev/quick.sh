@@ -55,6 +55,10 @@ import Foundation
 let line = #"价格 $5 到 $10，`$x$` 和 $\frac{\alpha_i}{\sqrt{x^2}}$"#
 let spans = Formula.spans(line)
 precondition(spans.count == 1 && spans[0].closed && Formula.parse(spans[0].body) != nil)
+let mixed = #"价格$5，公式$x^2$一共有两项。Price $3.50 and \(y\)."#
+precondition(Formula.spans(mixed).map(\.body) == ["x^2", "y"])
+precondition(Formula.spans("` 文字 ``$code$``，$x$").map(\.body) == ["x"])
+precondition(ReplyMarkdown.cells("|$5.50|$x^2$|$2|x|$|") == ["$5.50", "$x^2$", "$2|x|$"])
 precondition(Formula.spans(#"\(x^"#).first?.closed == false)
 precondition(Formula.parse(#"\unknown{a}"#) == nil)
 precondition(Formula.parse(String(repeating: "{", count: 100)) == nil)
@@ -72,7 +76,7 @@ let match = find.match("第二次\n ABC")
 precondition(match?.preferred == true && match?.range == NSRange(location: 5, length: 3))
 print("PASS formulas, streaming display blocks and contextual search")
 SWIFT
-  swiftc "${flags[@]}" Sources/{Formula,Streaming,TimelinePolicy}.swift "$tmp/main.swift" -o "$tmp/parser"
+  swiftc "${flags[@]}" Sources/{Formula,Streaming,TimelinePolicy,ReplyMarkdown}.swift "$tmp/main.swift" -o "$tmp/parser"
   "$tmp/parser"
 else
   echo "SKIP history search and formula tests (pre-0.16 sources)"

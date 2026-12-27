@@ -25,6 +25,29 @@ enum Formula {
     text.utf8.contains(36) || text.utf8.contains(92)
   }
 
+  // Character.isNumber also includes 一, 两 and ①, which frequently
+  // follow a closing dollar in Chinese prose.
+  private static func digit(_ c: Character) -> Bool {
+    if let ascii = c.asciiValue { return (48...57).contains(ascii) }
+    return c.isNumber && c.unicodeScalars.first?.properties.numericType == .decimal
+  }
+
+  // An amount before prose can otherwise consume the opening dollar of
+  // the next formula or a dollar in a link. Keep numeric lists like $2,3$.
+  private static func priceBeforeProse(_ input: Substring, table: Bool) -> Bool {
+    var tail = input.drop(while: digit)
+    while let mark = tail.first, mark == "," || mark == ".",
+      let next = tail.dropFirst().first, digit(next) {
+      tail = tail.dropFirst().drop(while: digit)
+    }
+    if table && tail == "|" { return true }
+    guard let mark = tail.first, "，。；！？：、,.;!?:".contains(mark) else { return false }
+    let rest = tail.dropFirst().drop(while: \.isWhitespace)
+    guard let c = rest.first else { return "，。；：、".contains(mark) }
+    return c.unicodeScalars.first?.properties.isIdeographic == true
+      || (c == "[" && rest.contains("](")) || (c.isLetter && rest.last == ":")
+  }
+
   // Scan outside inline code. Treat a closing dollar followed by a digit
   // as the start of another price, e.g. "$5 to $10".
   static func spans(_ text: String, tableTicks: [Int: String.Index]? = nil) -> [Span] {
@@ -32,7 +55,19 @@ enum Formula {
     var result = [Span]()
     var cursor = text.startIndex
     var code = 0
-    while cursor < text.endIndex {
+    var afterTicks = cursor
+    var ticks = tableTicks
+    var skipped = [Int: String.Index]()
+    while cursor < text.endIndex || code != 0 {
+      if cursor == text.endIndex {
+        // An unmatched opener is literal. Revisit its suffix once, using
+        // the last skipped run of each width to rule out further misses.
+        guard ticks == nil else { break }
+        cursor = afterTicks
+        ticks = skipped
+        code = 0
+        continue
+      }
       let i = cursor
       let c = text[i]
       cursor = text.index(after: i)
@@ -44,13 +79,12 @@ enum Formula {
         }
         if width == code { code = 0 }
         else if code == 0 {
-          // In tables an unmatched run is literal. Use the cell parser's
-          // existing index so a stray tick cannot hide math in later cells.
-          if let tableTicks {
-            guard let close = tableTicks[width], close > i else { continue }
+          if let ticks {
+            guard let close = ticks[width], close > i else { continue }
           }
+          afterTicks = cursor
           code = width
-        }
+        } else if ticks == nil { skipped[width] = i }
         continue
       }
       if code != 0 { continue }
@@ -89,6 +123,11 @@ enum Formula {
         cursor = text.index(after: here)
         let token = text[here]
         if token == "\\" {
+          // A stray dollar (e.g. a price) cannot enclose a new TeX span.
+          if close == "$", cursor < text.endIndex, text[cursor] == "(" || text[cursor] == "[" {
+            cursor = here
+            break
+          }
           if close.hasPrefix("\\"), text[here...].hasPrefix(close) {
             end = here
             cursor = text.index(after: cursor)
@@ -100,8 +139,13 @@ enum Formula {
             guard cursor < text.endIndex, text[cursor] == "$" else { continue }
             cursor = text.index(after: cursor)
           } else if here > start, text[text.index(before: here)].isWhitespace ||
-              (cursor < text.endIndex && (text[cursor].isNumber || text[cursor] == "$")) {
+              (cursor < text.endIndex && (digit(text[cursor]) || text[cursor] == "$")) {
             cursor = here
+            break
+          } else if cursor < text.endIndex, digit(text[start]), !text[cursor].isWhitespace,
+            priceBeforeProse(text[start..<here], table: tableTicks != nil) {
+            // Revisit the prose so the outer scanner can skip link destinations.
+            cursor = start
             break
           }
           end = here
