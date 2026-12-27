@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 // Exercise the same disk format and delayed writer in the native scroll
 // suite and the offline workspace tests. Both supply a temporary folder.
@@ -70,5 +75,78 @@ import Foundation
     precondition(ReadingStore(url).position("Codex/pending")?.offset == 4)
     precondition(damaged.clear() && damaged.clear() && damaged.position("Codex/pending") == nil)
     print("PASS bookmark reset preserves directories, symbolic links and pending edits on failure")
+    try await checkPeers(root)
+  }
+
+  private static func checkPeers(_ root: URL) async throws {
+    let fs = FileManager.default
+    let url = root.appendingPathComponent("peers.plist")
+    let first = ReadingStore(url), second = ReadingStore(url)
+    let shared = "Codex/shared", other = "Codex/other"
+    // A clear before the first checkpoint must also invalidate pending edits.
+    second.set(.init(row: "m/old", offset: 1), for: shared)
+    precondition(first.clear())
+    second.flush()
+    precondition(!fs.fileExists(atPath: first.file.path))
+    second.set(.init(row: "m/early", offset: 2), for: shared)
+    try await Task.sleep(for: .milliseconds(2))
+    first.set(.init(row: "m/new", offset: 3), for: shared)
+    first.flush()
+    second.set(.init(row: "m/other", offset: 4), for: other)
+    second.flush()
+    let merged = ReadingStore(url)
+    precondition(merged.position(shared)?.offset == 3 && merged.position(other)?.offset == 4)
+    second.set(.init(row: "m/stale", offset: 5), for: shared)
+    precondition(first.clear())
+    second.set(.init(row: "m/after", offset: 6), for: other)
+    second.flush()
+    precondition(ReadingStore(url).position(shared) == nil && ReadingStore(url).position(other)?.offset == 6)
+
+    let lock = root.appendingPathComponent(".\(first.file.lastPathComponent).lock")
+    let stamp = try Data(contentsOf: lock)
+    let attrs = try fs.attributesOfItem(atPath: lock.path)
+    precondition(stamp.count == MemoryLayout<TimeInterval>.size &&
+      (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    let unsafe = ReadingStore(root.appendingPathComponent(UUID().uuidString + ".plist"))
+    let badLock = root.appendingPathComponent(".\(unsafe.file.lastPathComponent).lock")
+    try fs.linkItem(at: lock, to: badLock)
+    precondition(!unsafe.clear())
+    try fs.removeItem(at: badLock)
+    let original = try Data(contentsOf: lock)
+    precondition(original == stamp)
+    precondition(mkfifo(badLock.path, 0o600) == 0 && !unsafe.clear())
+    try fs.removeItem(at: badLock)
+    let fd = open(lock.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+    precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+    defer { close(fd) }
+    first.set(.init(row: "m/held", offset: 7), for: shared)
+    first.flush()
+    precondition(!first.clear() && ReadingStore(url).position(shared) == nil)
+    precondition(flock(fd, LOCK_UN) == 0)
+    for _ in 0..<40 where ReadingStore(url).position(shared) == nil {
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    precondition(ReadingStore(url).position(shared)?.offset == 7)
+    precondition(flock(fd, LOCK_EX | LOCK_NB) == 0)
+    first.set(.init(row: "m/cancel", offset: 8), for: shared)
+    first.flush()
+    precondition(flock(fd, LOCK_UN) == 0 && first.clear())
+    try await Task.sleep(for: .milliseconds(150))
+    precondition(!fs.fileExists(atPath: first.file.path))
+    print("PASS peer bookmark merge, pending reset, nonblocking retry and cancellation")
+
+    let left = ReadingStore(url), right = ReadingStore(url)
+    precondition(left.position(shared) == nil && right.position(shared) == nil)
+    let start = Date()
+    for i in 0..<300 {
+      let mark = ReadingStore.Position(row: "m/\(i)", offset: 1, touched: start.addingTimeInterval(Double(i)))
+      (i < 150 ? left : right).set(mark, for: "Codex/\(i)")
+    }
+    left.flush()
+    right.flush()
+    let both = ReadingStore(url)
+    for i in 0..<300 { precondition((both.position("Codex/\(i)") != nil) == (i >= 44)) }
+    precondition(both.clear())
+    print("PASS merged bookmark limit across two independent stores")
   }
 }

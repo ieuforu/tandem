@@ -108,7 +108,8 @@ import SwiftUI
   // its ID. Keep this intent separate from the durable bookmark file.
   private var provisional = [String: Position]()
   private var loaded = false
-  private var dirty = false
+  private var dirty = [String: Date]()
+  private var retried = false
   private var deadline = ContinuousClock.now
   private var writer: Task<Void, Never>?
   private static let limit = 256
@@ -132,14 +133,47 @@ import SwiftUI
     return info.st_size
   }
 
+  private func disk() throws -> [String: Position] {
+    guard let size = try fileSize(), size <= 2_000_000 else { return [:] }
+    let bytes = try Data(contentsOf: file)
+    guard let saved = try? PropertyListDecoder().decode([String: Position].self, from: bytes),
+      saved.count <= Self.limit else { return [:] }
+    return saved.filter { $0.key.utf8.count <= 512 && $0.value.valid }
+  }
+
   private func load() {
     guard !loaded else { return }
     loaded = true
-    guard let size = try? fileSize(),
-      size <= 2_000_000, let bytes = try? Data(contentsOf: file),
-      let saved = try? PropertyListDecoder().decode([String: Position].self, from: bytes),
-      saved.count <= Self.limit else { return }
-    entries = saved.filter { $0.key.utf8.count <= 512 && $0.value.valid }
+    entries = (try? disk()) ?? [:]
+  }
+
+  private struct Busy: Error {}
+  private static let stampSize = MemoryLayout<TimeInterval>.size
+
+  // Serialize only the disk update. The lock stores a clear time, never a
+  // session ID. Even a reset before the first write invalidates older edits.
+  private func locked(_ update: (Int32, Date) throws -> Void) throws {
+    let folder = file.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let path = folder.appendingPathComponent(".\(file.lastPathComponent).lock")
+    let fd = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+      info.st_nlink == 1, info.st_size == 0 || info.st_size == Self.stampSize
+    else { throw CocoaError(.fileWriteUnknown) }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+      if errno == EWOULDBLOCK { throw Busy() }
+      throw CocoaError(.fileWriteUnknown)
+    }
+    var stamp = Date.distantPast.timeIntervalSinceReferenceDate
+    let count = pread(fd, &stamp, Self.stampSize, 0)
+    guard count == 0 || (count == Self.stampSize && stamp.isFinite) else {
+      throw CocoaError(.fileReadUnknown)
+    }
+    try update(fd, Date(timeIntervalSinceReferenceDate: stamp))
   }
 
   func position(_ key: String, includingProvisional: Bool = false) -> Position? {
@@ -161,11 +195,17 @@ import SwiftUI
     let position = isLocal ? nil : mark
     guard entries[key]?.row != position?.row || entries[key]?.offset != position?.offset else { return }
     entries[key] = position
+    dirty[key] = Date()
     if entries.count > Self.limit, let oldest = entries.min(by: { $0.value.touched < $1.value.touched }) {
       entries[oldest.key] = nil
+      dirty[oldest.key] = nil
     }
-    dirty = true
-    deadline = .now.advanced(by: .milliseconds(700))
+    retried = false
+    schedule(after: .milliseconds(700))
+  }
+
+  private func schedule(after delay: Duration) {
+    deadline = .now.advanced(by: delay)
     guard writer == nil else { return }
     // One sleeper per scroll burst, not one new task per wheel event.
     writer = Task { [weak self] in
@@ -181,18 +221,41 @@ import SwiftUI
   }
 
   func flush() {
-    guard dirty, enabled else { return }
+    guard !dirty.isEmpty, enabled else { return }
+    writer?.cancel()
+    writer = nil
     do {
-      _ = try fileSize()
-      try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
-        withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      let bytes = try PropertyListEncoder().encode(entries)
-      try bytes.write(to: file, options: .atomic)
-      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-      dirty = false
+      try locked { _, cleared in
+        // Merge per conversation. A stale process must not undo a reset
+        // or replace a more recent position saved by another instance.
+        var merged = try disk()
+        let now = Date()
+        var changed = false
+        // Ignore dates from a clock that was subsequently set back.
+        for (key, time) in dirty where time > cleared || cleared > now {
+          if let saved = merged[key], saved.touched > time && saved.touched <= now { continue }
+          if merged[key] == nil && entries[key] == nil { continue }
+          merged[key] = entries[key]
+          changed = true
+        }
+        if changed {
+          if merged.count > Self.limit {
+            let oldest = merged.sorted { $0.value.touched < $1.value.touched }.dropLast(Self.limit)
+            for (key, _) in oldest { merged[key] = nil }
+          }
+          let bytes = try PropertyListEncoder().encode(merged)
+          try bytes.write(to: file, options: .atomic)
+          try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+        entries = merged
+        dirty.removeAll()
+      }
+    } catch is Busy where !retried {
+      retried = true
+      schedule(after: .milliseconds(80))
     } catch {
       // A transient cache failure must never block saving a draft or quitting.
-      // Leave dirty set so the workspace's next save retries this write.
+      // Keep the changes for the next workspace save.
     }
   }
 
@@ -200,14 +263,25 @@ import SwiftUI
     // Never recursively delete a directory. Keep the in-memory positions
     // and pending edits intact if the file cannot be removed.
     do {
-      if try fileSize() != nil, unlink(file.path) != 0, errno != ENOENT { return false }
+      try locked { fd, previous in
+        let exists = try fileSize() != nil
+        var stamp = Date().timeIntervalSinceReferenceDate
+        guard pwrite(fd, &stamp, Self.stampSize, 0) == Self.stampSize else {
+          throw CocoaError(.fileWriteUnknown)
+        }
+        if exists, unlink(file.path) != 0, errno != ENOENT {
+          stamp = previous.timeIntervalSinceReferenceDate
+          _ = pwrite(fd, &stamp, Self.stampSize, 0)
+          throw CocoaError(.fileWriteNoPermission)
+        }
+      }
     } catch { return false }
     writer?.cancel()
     writer = nil
     loaded = true
     entries.removeAll()
     provisional.removeAll()
-    dirty = false
+    dirty.removeAll()
     return true
   }
 }
