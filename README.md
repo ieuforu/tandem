@@ -80,7 +80,9 @@
 
 在 GitHub Actions 的成功运行中下载 `Tandem-macOS`，解压外层归档和其中的应用压缩包。构建适用于 Apple Silicon，使用本机临时签名，没有 Apple 开发者签名或公证。macOS 可能阻止首次打开。仅在确认来源和内容后，通过「系统设置 → 隐私与安全性」核对系统提示。也可按下方步骤从代码构建。
 
-先等待任务结束，再退出运行中的旧版。首次试用可把新应用放在独立目录，保留原来的开发版。两版使用同一份工作区和草稿，避免同时运行。登录使用本机 Codex CLI，启动程序会从 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 等路径查找 `codex`。
+先等待任务结束，再退出运行中的旧版。首次试用可把新应用放在独立目录，保留原来的开发版。两版使用同一份工作区和草稿，避免同时运行。
+
+Tandem 使用本机已登录的 Codex CLI。从访达或 Dock 启动时，先查 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 和系统目录，再查 Volta、pnpm、`~/.npm-global/bin` 和 nvm 的常用安装目录。nvm 优先使用 `current` 链接，其次按版本从高到低查找同时装有 `codex` 和 `node` 的目录。要固定版本，可以在 `~/.local/bin/codex` 创建指向目标启动器的符号链接。Tandem 不会执行 shell 启动脚本。
 
 用带 Swift 6 的 Xcode 工具链，在项目根目录执行 `./build.sh build`。生成的 `build/Tandem.app` 是独立本机签名版本。先退出已打开的 Tandem，再启动这个版本。此命令不会更新 Dock。
 

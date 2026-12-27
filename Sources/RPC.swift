@@ -93,25 +93,17 @@ struct WireUserMessage: Sendable {
   var onLoss: ((String) -> Void)?
 
   func connect(_ engine: Engine, cwd: String) async throws {
-    let home = NSHomeDirectory()
-    let dirs = [
-      home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin",
-      "/sbin",
-    ]
-    guard
-      let exe = dirs.map({ $0 + "/" + engine.command }).first(
-        where: FileManager.default.isExecutableFile)
-    else { throw Issue("缺少 " + engine.command) }
+    let tool = try await AgentExecutable.locate(engine)
     let child = Process()
-    child.executableURL = URL(fileURLWithPath: exe)
+    child.executableURL = tool.url
     child.arguments =
       engine == .codex ? ["app-server"] : ["acp", "--disable-telemetry", "--sandbox"]
-    child.currentDirectoryURL = URL(fileURLWithPath: cwd)
+    child.currentDirectoryURL = URL(fileURLWithPath: cwd, isDirectory: true)
     var env = ProcessInfo.processInfo.environment.filter {
       ["HOME", "USER", "LANG", "TMPDIR", "LOGNAME", "SHELL", "CODEX_HOME", "XDG_CONFIG_HOME"]
         .contains($0.key)
     }
-    env["PATH"] = dirs.joined(separator: ":")
+    env["PATH"] = tool.path
     // Finder-launched apps may not inherit a shell's proxy variables.
     #if canImport(CFNetwork)
       let system = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? JSON ?? [:]

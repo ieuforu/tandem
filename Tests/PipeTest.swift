@@ -24,6 +24,7 @@ struct HistoryPage {
       try peer(CommandLine.arguments[2])
       return
     }
+    try checkLaunchers()
     unusedDrafts()
     try await idleConnections()
     try await orderedOutput(rust: false)
@@ -34,6 +35,74 @@ struct HistoryPage {
     #endif
     try await timeoutAndClose()
     try await peerLifecycle()
+  }
+
+  static func checkLaunchers() throws {
+    let fs = FileManager.default
+    let home = fs.temporaryDirectory.appendingPathComponent("开发 目录 \(UUID())", isDirectory: true)
+    defer { try? fs.removeItem(at: home) }
+    let project = home.appendingPathComponent("project")
+    let brew = home.appendingPathComponent("homebrew/bin")
+    let local = home.appendingPathComponent(".local/bin")
+    let versions = home.appendingPathComponent(".nvm/versions/node")
+    let pnpm = home.appendingPathComponent("Library/pnpm/bin")
+    func stub(_ folder: URL, _ name: String, _ result: Int? = nil) throws {
+      try fs.createDirectory(at: folder, withIntermediateDirectories: true)
+      let file = folder.appendingPathComponent(name)
+      let script = result.map { "#!/bin/sh\nexit \($0)\n" } ?? "#!/usr/bin/env node\n"
+      try Data(script.utf8).write(to: file)
+      try fs.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+    }
+    func find(_ engine: Engine = .codex) throws -> AgentExecutable {
+      try AgentExecutable.find(engine, home: home.path, system: [brew.path])
+    }
+    // The launcher needs its own node even when another one is installed.
+    // Use the kernel's actual shebang handling with no inherited PATH.
+    func check(_ folder: URL, exit: Int32) throws {
+      let tool = try find()
+      precondition(tool.url.path == folder.appendingPathComponent("codex").path)
+      let proc = Process()
+      proc.executableURL = tool.url
+      proc.currentDirectoryURL = project
+      proc.environment = ["PATH": tool.path]
+      try proc.run()
+      proc.waitUntilExit()
+      precondition(proc.terminationReason == .exit && proc.terminationStatus == exit)
+    }
+    try stub(project, "codex", 99)
+    try stub(project, "node", 99)
+    try stub(home, ".zshrc", 99)
+    try fs.createDirectory(at: local.appendingPathComponent("codex"), withIntermediateDirectories: true)
+    try stub(versions.appendingPathComponent("v999.invalid/bin"), "codex", 99)
+    do { _ = try find(); preconditionFailure("accepted a non-command") }
+    catch AgentExecutable.Missing.command(.codex) {}
+    try fs.removeItem(at: local.appendingPathComponent("codex"))
+    try stub(local, "codex")
+    do { _ = try find(); preconditionFailure("missing npm runtime") }
+    catch AgentExecutable.Missing.node {}
+    try stub(brew, "codex", 22)
+    try check(brew, exit: 22)
+    try fs.removeItem(at: brew.appendingPathComponent("codex"))
+    try fs.removeItem(at: local.appendingPathComponent("codex"))
+    let older = versions.appendingPathComponent("v22.9.0/bin")
+    let newer = versions.appendingPathComponent("v22.10.0/bin")
+    try stub(older, "node", 19)
+    try stub(newer, "node", 20)
+    try stub(older, "codex")
+    try stub(newer, "codex")
+    try check(newer, exit: 20)
+    try stub(pnpm, "codex")
+    try check(pnpm, exit: 20)
+    try stub(brew, "codex", 31)
+    try stub(brew, "node", 32)
+    try check(brew, exit: 31)
+    try fs.createSymbolicLink(at: local.appendingPathComponent("codex"),
+      withDestinationURL: older.appendingPathComponent("codex"))
+    try check(local, exit: 19)
+    try stub(pnpm, "agy", 99)
+    do { _ = try find(.agy); preconditionFailure("changed ACP discovery") }
+    catch AgentExecutable.Missing.command(.agy) {}
+    print("PASS Finder CLI discovery, nvm version order, paired node, pnpm, local and Homebrew precedence")
   }
 
   // Reuse this binary as an offline server. Stop reading until the parent

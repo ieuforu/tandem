@@ -31,29 +31,141 @@ struct Issue: LocalizedError {
 }
 private typealias Object = [String: Any]
 
+// Finder doesn't source the user's shell profile. Use the same absolute
+// locations for the sidebar, chat, quota and one-shot sessions. Never
+// consult the project directory or run a shell to discover a command.
+struct AgentExecutable: Sendable {
+  let url: URL
+  let path: String
+  enum Missing: LocalizedError {
+    case command(Engine), node
+    var errorDescription: String? {
+      switch self {
+      case .command(let engine): "未找到 \(engine.command)，请先安装官方 CLI。"
+      case .node: "已找到 codex，但缺少启动它所需的 Node.js。请安装 Node.js 或在 ~/.local/bin 中链接 node 后重试。"
+      }
+    }
+    var retry: String {
+      switch self {
+      case .command(let engine): "未找到 \(engine.command)，安装后重试"
+      case .node: "缺少 Node.js，安装后重试"
+      }
+    }
+  }
+  static func locate(_ engine: Engine) async throws -> Self {
+    try Task.checkCancellation()
+    let tool = try await Task.detached(priority: .userInitiated) { try find(engine) }.value
+    try Task.checkCancellation()
+    return tool
+  }
+
+  private static func needsNode(_ url: URL) -> Bool {
+    let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var bytes = [UInt8](repeating: 0, count: 80)
+    let size = read(fd, &bytes, bytes.count)
+    guard size > 0, bytes[0] == UInt8(ascii: "#") else { return false }
+    let line = bytes.prefix(size).prefix { $0 != 10 && $0 != 13 }
+    return String(decoding: line, as: UTF8.self).split(whereSeparator: \.isWhitespace)
+      == ["#!/usr/bin/env", "node"]
+  }
+
+  static func find(_ engine: Engine, home: String = NSHomeDirectory(),
+    system: [String] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+  ) throws -> Self {
+    func installed(_ name: String, in directory: String) -> Bool {
+      let file = directory + "/" + name
+      var info = stat()
+      return fstatat(AT_FDCWD, file, &info, 0) == 0 && info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+        && access(file, X_OK) == 0
+    }
+    func valid(_ directory: String) -> Bool {
+      directory.utf8.first == UInt8(ascii: "/") && !directory.utf8.contains(UInt8(ascii: ":"))
+        && !directory.utf8.contains(0)
+    }
+    let standard = ([home + "/.local/bin"] + system).filter(valid)
+    let packages = engine == .codex ? [
+      "/.volta/bin", "/Library/pnpm/bin", "/Library/pnpm", "/.local/share/pnpm/bin",
+      "/.local/share/pnpm", "/.npm-global/bin", "/.nvm/current/bin",
+    ].map { home + $0 }.filter(valid) : []
+    let nvm = home + "/.nvm/versions/node"
+    func nodeVersions() -> [String] {
+      guard valid(nvm), let names = try? FileManager.default.contentsOfDirectory(atPath: nvm) else { return [] }
+      // Limit discovery to nvm's installed version directories. A local
+      // .nvmrc or an alias file is never interpreted as a path.
+      return names.filter { name in
+        guard name.first == "v" else { return false }
+        let parts = name.dropFirst().split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 3 && parts.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
+      }.sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        .map { nvm + "/" + $0 + "/bin" }
+        .filter { installed("node", in: $0) }
+    }
+
+    var versions: [String]?
+    var directory = (standard + packages).first { installed(engine.command, in: $0) }
+    if directory == nil && engine == .codex {
+      versions = nodeVersions()
+      directory = versions?.first { installed(engine.command, in: $0) }
+    }
+    guard let directory else { throw Missing.command(engine) }
+    let url = URL(fileURLWithPath: directory + "/" + engine.command, isDirectory: false)
+    var directories = standard
+    if !standard.contains(directory) { directories.insert(directory, at: 0) }
+    if engine == .codex {
+      // npm's #!/usr/bin/env node is resolved by the child. A symlink
+      // in ~/.local/bin may still point to a version-specific launcher.
+      let actual = url.resolvingSymlinksInPath().path
+      let root = URL(fileURLWithPath: nvm, isDirectory: true).resolvingSymlinksInPath().path + "/"
+      if actual.utf8.starts(with: root.utf8) {
+        let bins = versions ?? nodeVersions()
+        versions = bins
+        if let bin = bins.first(where: {
+          let parent = URL(fileURLWithPath: $0, isDirectory: true).deletingLastPathComponent()
+            .resolvingSymlinksInPath().path
+          return actual.utf8.starts(with: (parent + "/").utf8)
+        }) {
+          directories.removeAll { $0 == bin }
+          directories.insert(bin, at: 0)
+        }
+      }
+      if !directories.contains(where: { installed("node", in: $0) }) {
+        if let node = packages.first(where: { installed("node", in: $0) }) ?? (versions ?? nodeVersions()).first {
+          directories.append(node)
+        } else if needsNode(url) {
+          // A stale npm link can survive a switch to Homebrew. Skip
+          // only a launcher whose required interpreter is unavailable.
+          for alternate in standard where alternate != directory && installed(engine.command, in: alternate) {
+            let file = URL(fileURLWithPath: alternate + "/" + engine.command, isDirectory: false)
+            guard !needsNode(file) else { continue }
+            let path = [alternate] + standard.filter { $0 != alternate }
+            return Self(url: file, path: path.joined(separator: ":"))
+          }
+          throw Missing.node
+        }
+      }
+    }
+    return Self(url: url, path: directories.joined(separator: ":"))
+  }
+}
+
 // One short-lived stdio connection per operation. Never answer a server request
 // with approval, and never start a turn, log in, or request credential values.
 struct Bridge {
   static func run(_ engine: Engine, list: Bool) throws -> Snapshot {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    let dirs = [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-    guard
-      let exe = dirs.map({ $0 + "/" + engine.command }).first(
-        where: FileManager.default.isExecutableFile)
-    else {
-      throw Issue("未找到 " + engine.command + "，请先安装官方 CLI。")
-    }
+    let tool = try AgentExecutable.find(engine)
     let proc = Process()
     let input = Pipe()
     let output = Pipe()
-    proc.executableURL = URL(fileURLWithPath: exe)
+    proc.executableURL = tool.url
     proc.arguments = engine == .codex ? ["app-server"] : ["acp", "--disable-telemetry"]
     proc.currentDirectoryURL = URL(fileURLWithPath: "/")
     var env = ProcessInfo.processInfo.environment.filter {
       ["HOME", "USER", "LANG", "TMPDIR", "LOGNAME", "SHELL", "CODEX_HOME", "XDG_CONFIG_HOME"]
         .contains($0.key)
     }
-    env["PATH"] = dirs.joined(separator: ":")
+    env["PATH"] = tool.path
     proc.environment = env
     proc.standardInput = input
     proc.standardOutput = output

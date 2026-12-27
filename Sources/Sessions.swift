@@ -1419,6 +1419,12 @@ struct RecentCache: Codable, Equatable {
         self.pending = false
         self.refresh()
       } catch {
+        #if !LEGACY_CLI_DISCOVERY
+          if let missing = error as? AgentExecutable.Missing {
+            self.disconnect(source, missing.retry)
+            return
+          }
+        #endif
         self.disconnect(source, "索引连接失败，点击重试")
       }
     }

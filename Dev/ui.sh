@@ -8,6 +8,7 @@ if [[ ! -f "$1/inspector-menu" ]]; then flags+=(-DLEGACY_INSPECTOR); fi
 if [[ ! -f "$1/finder-folders" ]]; then flags+=(-DLEGACY_FOLDER_OPEN); fi
 if [[ ! -f "$1/project-tabs" ]]; then flags+=(-DLEGACY_PROJECT_TABS); fi
 if [[ ! -f "$1/numbered-tabs" ]]; then flags+=(-DLEGACY_NUMBERED_TABS); fi
+if [[ ! -f "$1/cli-discovery" ]]; then flags+=(-DLEGACY_CLI_DISCOVERY); fi
 if [[ ! -f "$1/project-check" ]]; then flags+=(-DLEGACY_PROJECT_CHECK); fi
 if [[ ! -f "$1/image-import-notice" ]]; then flags+=(-DLEGACY_IMAGE_IMPORT_NOTICE); fi
 if [[ ! -f "$1/image-import-queue" ]]; then flags+=(-DLEGACY_IMAGE_IMPORT_QUEUE); fi
