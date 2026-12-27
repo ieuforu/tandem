@@ -89,6 +89,10 @@ struct ReplyFence {
       // Mixed runs such as two backticks and a tilde cannot open a block.
       if let offset = bytes.withContiguousStorageIfAvailable({ buffer -> Int in
         var i = bytes.distance(from: bytes.startIndex, to: index)
+        // Most live paragraphs have neither backticks nor tildes. Check
+        // just once so repeated examples cannot rescan the entire tail.
+        if i == 0, buffer.count > 480, let p = buffer.baseAddress,
+          memchr(p, 0x60, buffer.count) == nil, memchr(p, 0x7E, buffer.count) == nil { return buffer.count }
         while i + 2 < buffer.count {
           let byte = buffer[i + 2]
           if !Self.isMarker(byte) { i += 3 }
@@ -147,6 +151,20 @@ struct ReplySlices: Sendable {
   private var last = ""
   private(set) var pieces = [String]()
 
+  // Before the length threshold, a reply can receive dozens of small
+  // appends. Check the pipe and both kinds of fence in a single pass.
+  private static func hasBlockMarker(_ text: String) -> Bool {
+    var source = text
+    return source.withUTF8 { buffer in
+      for i in buffer.indices {
+        let byte = buffer[i]
+        if byte == UInt8(ascii: "|") { return true }
+        if ReplyFence.isMarker(byte), i >= 2, buffer[i - 1] == byte, buffer[i - 2] == byte { return true }
+      }
+      return false
+    }
+  }
+
   private static func possibleDisplay(_ line: Substring) -> Bool {
     guard line.utf8.count <= 4096 else { return false }
     let rest = line.utf8.drop(while: { $0 == 32 })
@@ -182,15 +200,11 @@ struct ReplySlices: Sendable {
     let bytes = text.utf8
     // Once enabled, keep scanning even when the mutable slice is short.
     // Otherwise streaming and loading the same history can split differently.
-    if searched > 0 || bytes.count > 480 || bytes.contains(UInt8(ascii: "|"))
-      || (bytes.contains(UInt8(ascii: "`")) && bytes.firstRange(of: "```".utf8) != nil)
-      || (bytes.contains(UInt8(ascii: "~")) && bytes.firstRange(of: "~~~".utf8) != nil)
-    {
+    if searched > 0 || bytes.count > 480 || Self.hasBlockMarker(text) {
       var begin = bytes.index(bytes.startIndex, offsetBy: consumed)
       var cursor = bytes.index(bytes.startIndex, offsetBy: searched)
       searched = bytes.count
       // UTF-8 lead bytes for LF...CR, NEL, line and paragraph separators.
-      // Only decode non-ASCII candidates that might actually be a break.
       func nextBreak(from index: String.Index) -> String.Index? {
         func possible(_ b: UInt8) -> Bool { (10...13).contains(b) || b == 0xC2 || b == 0xE2 }
         if let offset = bytes.withContiguousStorageIfAvailable({ buffer -> Int in
@@ -202,9 +216,19 @@ struct ReplySlices: Sendable {
         return bytes[index...].firstIndex(where: possible)
       }
       while let newline = nextBreak(from: cursor) {
-        if bytes[newline] >= 0x80 && !Character(text.unicodeScalars[newline]).isNewline {
-          cursor = text.unicodeScalars.index(after: newline)
-          continue
+        // Check complete UTF-8 from String. Common symbols such as © and →
+        // share a lead byte with NEL and LS/PS, but never end a line.
+        if bytes[newline] >= 0x80 {
+          let second = bytes.index(after: newline)
+          if bytes[newline] == 0xC2 {
+            if bytes[second] != 0x85 { cursor = bytes.index(after: second); continue }
+          } else {
+            let third = bytes.index(after: second)
+            if bytes[second] != 0x80 || !(0xA8...0xA9).contains(bytes[third]) {
+              cursor = bytes.index(after: third)
+              continue
+            }
+          }
         }
         // LF is one byte. Advance other candidates as Characters for CRLF.
         // Revisit a terminal newline in case a lone CR gains its LF.

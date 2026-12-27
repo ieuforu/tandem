@@ -19,6 +19,8 @@ import Foundation
     let code = "```swift\n" + String(repeating: "let x = a * b\n", count: 9000)
     print("Swift splitter only, 9000 source lines, no UI or text layout")
     measure("fence catch-up", "", [code], repeats: 100)
+    let prose = String(repeating: "可以直接点开右上角的按钮展示更多细节……也可以按 ⌘K → 更多。\n", count: 1800)
+    measure("punctuated CJK catch-up", "", [prose], repeats: 100)
     // The renderer looks for a closing marker on every live update. Exercise
     // that work separately from the incremental timeline splitter above.
     let script = "```js\n" + String(repeating: "let x = `a + b`;\n", count: 9000)

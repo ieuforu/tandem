@@ -138,6 +138,12 @@ import Foundation
       check([intro, table, code, "结束"])
     }
     check(["foo\n\n", "|\u{301}foo|"])
+    let short = "a\nb\nc\nd\ne\n\n"
+    for literal in ["~~", "``", "~~`", "``~"] { check([short + literal]) }
+    for marker in ["~~~", "```", "|"] { check([short, marker]) }
+    for symbol in ["\u{84}", "\u{86}", "\u{2027}", "\u{202A}", "\u{20A8}", "→", "©"] {
+      check(["|\na\nb\nc\nd\n" + symbol + "\n\n", "尾" + symbol])
+    }
     check(["```swift\n" + String(repeating: "长🙂", count: 100) + "\n```\r\n", "done"])
     check([String(repeating: "无换行🙂", count: 100)])
     // Exercise both UTF-8 scans across partial lines. Four leading spaces
