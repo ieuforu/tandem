@@ -204,6 +204,45 @@ import Glibc
     print("PASS confirmed question photos, matching supplements, synthetic IDs and stable history replay")
   }
 
+  @MainActor static func checkInterruptedTools() {
+    for type in ["mcpToolCall", "dynamicToolCall"] {
+      for status in ["completed", "failed", "declined"] {
+        let chat = Chat(.codex, nil, "/tmp")
+        defer { chat.close() }
+        chat.sessionID = "fixture"
+        chat.running = true
+        func apply(_ item: JSON, status: String) -> Bool {
+          chat.accept(HistoryPage([["id": "t", "status": status, "items": [item]]]))
+        }
+        let active: JSON = ["type": type, "id": "call", "status": "inProgress",
+          "server": "docs", "namespace": "docs", "tool": "read"]
+        var result = active
+        result["status"] = status
+        if type == "mcpToolCall" {
+          result["result"] = ["content": [["type": "text", "text": "confirmed"]]]
+        } else {
+          result["contentItems"] = [["type": "inputText", "text": "confirmed"]]
+        }
+        chat.event("item/completed", ["threadId": "fixture", "turnId": "t", "item": result], nil)
+        let prior = chat.lines[0], revision = chat.revision
+        precondition(prior.text.contains("confirmed"))
+        chat.rpc.onLoss?("fixture")
+        for turn in ["inProgress", "interrupted", "completed", "failed"] {
+          precondition(apply(active, status: turn) && chat.lines[0].sameContent(as: prior))
+          precondition(chat.revision == revision)
+        }
+        var corrected = active
+        corrected["status"] = "completed"
+        precondition(apply(corrected, status: "completed") && !chat.lines[0].text.contains("confirmed"))
+        precondition(chat.lines[0].activity?.state == .done && chat.revision == revision + 1)
+        var different = active
+        different["tool"] = "write"
+        precondition(apply(different, status: "interrupted") && chat.lines[0].activity?.state == .active)
+      }
+    }
+    print("PASS stale active MCP and dynamic calls after loss, final corrections and changed tools")
+  }
+
   // Synchronous, simulated transport loss. Close cancels automatic recovery
   // before yielding the main actor. Only synthetic pages enter this Chat.
   @MainActor static func checkInterruptedCommand() {
@@ -492,6 +531,7 @@ import Glibc
     checkUnsentResume()
     try await checkImageImports()
     checkInterruptedCommand()
+    checkInterruptedTools()
     checkOrderedHistory()
     checkPromptPhotos()
     await checkPreparedHistory()

@@ -102,12 +102,17 @@ extension Line {
   }
   mutating func reconcileText(with old: Line, final: Bool) {
     if activity?.external != nil || old.activity?.external != nil {
-      // A duplicate start or an active history snapshot lacks progress.
-      // Never carry a previous tool's output into an empty final result.
-      if !final, activity?.external == .mcp, old.activity?.external == .mcp,
-        activity?.state == .active, old.activity?.state == .active, text.isEmpty,
-        SourceText.identical(id, old.id), SourceText.identical(activity?.title ?? "", old.activity?.title ?? "") {
-        text = old.text
+      // The rollout can still list a completed call as active, even in
+      // an interrupted turn. An explicit final snapshot always replaces it,
+      // including corrections which remove all previously visible output.
+      guard let current = activity, let source = current.external, current.state == .active,
+        let previous = old.activity, previous.external == source, !current.title.isEmpty,
+        !id.hasSuffix("/"), !id.hasPrefix("/"), SourceText.identical(id, old.id),
+        SourceText.identical(current.title, previous.title) else { return }
+      switch previous.state {
+      case .done, .failed, .declined: self = old
+      case .active where !final && source == .mcp && text.isEmpty: text = old.text
+      default: break
       }
       return
     }
