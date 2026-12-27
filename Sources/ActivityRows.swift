@@ -14,7 +14,7 @@ enum ReplyState: Equatable {
     if chat.running {
       if chat.stopping { return .stopping }
       #if !LEGACY_QUESTIONS
-        if let form = chat.requests.first?.form { return form.blocking ? .question : .working }
+        if chat.requests.first?.form != nil { return .question }
       #endif
       return chat.requests.isEmpty ? .working : .approval
     }

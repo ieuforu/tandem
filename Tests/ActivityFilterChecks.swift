@@ -175,6 +175,11 @@ enum ActivityFilterChecks {
       precondition(summary.live == live.live && summary.unresolved == 0)
     }
     checkPhase(.working, badge: false)
+    chat.event("item/tool/requestUserInput", ["threadId": "parent", "turnId": "t", "isBlocking": false,
+      "questions": [["id": "extra", "question": "有其他要求吗？"]]], "optional")
+    checkPhase(.question, badge: true)
+    chat.event("serverRequest/resolved", ["threadId": "parent", "requestId": "optional"], nil)
+    checkPhase(.working, badge: false)
     chat.event("item/tool/requestUserInput", ["threadId": "parent", "turnId": "t", "isBlocking": true,
       "questions": [["id": "scope", "question": "复测范围？"]]], "ask")
     checkPhase(.question, badge: true)
