@@ -307,11 +307,19 @@ enum WireJSON {
   // three bytes at each possible offset, including across vector edges.
   // A zero lane means either EF BB BF or the beginning of "\\u[Ff]".
   private static func candidate(_ raw: UnsafeRawBufferPointer) -> Int? {
-    guard raw.count >= 3, let p = raw.baseAddress,
-      (memchr(p, 0xef, raw.count) != nil && memchr(p, 0xbb, raw.count) != nil)
-        || memchr(p, 0x5c, raw.count) != nil
-    else { return nil }
+    guard raw.count >= 3, let p = raw.baseAddress else { return nil }
     var i = 0
+    if memchr(p, 0xef, raw.count) == nil || memchr(p, 0xbb, raw.count) == nil {
+      // A newline next to a base64 attachment shouldn't put all of its
+      // megabytes through the vector loop. Skip a few sparse escapes,
+      // then resume the dense scan at the first unchecked byte.
+      for _ in 0..<8 {
+        guard i + 2 < raw.count, let hit = memchr(p + i, 0x5c, raw.count - i - 2) else { return nil }
+        i = p.distance(to: UnsafeRawPointer(hit))
+        if raw[i + 1] == 0x75 && raw[i + 2] | 0x20 == 0x66 { return i }
+        i += 1
+      }
+    }
     while i + 18 <= raw.count {
       let a = (p + i).loadUnaligned(as: SIMD16<UInt8>.self)
       let b = (p + i + 1).loadUnaligned(as: SIMD16<UInt8>.self)

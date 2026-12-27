@@ -25,6 +25,7 @@ struct HistoryPage {
       return
     }
     try checkLaunchers()
+    checkEscapes()
     unusedDrafts()
     try await idleConnections()
     try await orderedOutput(rust: false)
@@ -35,6 +36,21 @@ struct HistoryPage {
     #endif
     try await timeoutAndClose()
     try await peerLifecycle()
+  }
+
+  static func checkEscapes() {
+    // Exercise both sides of the sparse/dense scan boundary. A literal
+    // backslash followed by uFEFF must stay distinct from the scalar.
+    for count in [0, 1, 7, 8, 9, 31] {
+      let prefix = String(repeating: #"x\n"#, count: count)
+      let actual = String(repeating: "x\n", count: count)
+      for marker in [#"\uFeFF"#, "\u{feff}"] {
+        let line = #"{"params":{"delta":"\#(prefix)\#(marker)\\uFEFF"}}"#
+        let decoded = WireJSON.object(Data(line.utf8))?.obj("params").str("delta")
+        precondition(decoded?.utf8.elementsEqual((actual + "\u{feff}\\uFEFF").utf8) == true)
+      }
+    }
+    print("PASS sparse and dense JSON escapes, raw marker and literal backslash")
   }
 
   static func checkLaunchers() throws {
