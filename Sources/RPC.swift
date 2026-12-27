@@ -284,8 +284,8 @@ struct WireUserMessage: Sendable {
         packet["params"] = params
       }
     }
-    if let id = packet["id"] as? Int, packet["method"] == nil,
-      requests.isPage(id), let result = packet["result"] as? JSON,
+    if let id = WireJSON.replyID(packet), requests.isPage(id),
+      let result = packet["result"] as? JSON,
       let turns = result["data"] as? [JSON]
     {
       // A malformed cursor must not turn an earlier page into the end
@@ -314,7 +314,7 @@ struct WireUserMessage: Sendable {
       }
       return
     }
-    guard let id = value["id"] as? Int, let callback = pending.removeValue(forKey: id) else {
+    guard let id = WireJSON.replyID(value), let callback = pending.removeValue(forKey: id) else {
       return
     }
     if let error = value["error"] as? JSON {

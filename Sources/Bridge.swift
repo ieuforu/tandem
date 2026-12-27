@@ -1,3 +1,5 @@
+import func CoreFoundation.CFGetTypeID
+import func CoreFoundation.CFBooleanGetTypeID
 import Foundation
 #if canImport(Darwin)
   import Darwin
@@ -201,7 +203,7 @@ struct Bridge {
             }
             continue
           }
-          guard obj["id"] as? Int == id else { continue }
+          guard WireJSON.replyID(obj) == id else { continue }
           if let result = obj["result"] as? Object { return result }
           let code = (obj["error"] as? Object)?["code"] as? Int ?? -1
           throw Issue("请求失败（\(code)）。请检查 CLI 版本和登录状态。")
@@ -263,6 +265,14 @@ struct Bridge {
 // each actual scalar with one extra ASCII space. Removing exactly that
 // space is reversible even for repeated markers and existing spaces.
 enum WireJSON {
+  // We issue only numeric IDs. Foundation also bridges JSON true to
+  // Int(1), which must never satisfy the first call (initialize).
+  static func replyID(_ packet: [String: Any]) -> Int? {
+    guard packet["method"] == nil, let number = packet["id"] as? NSNumber,
+      CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    return number as? Int
+  }
+
   private enum Markers { case firstHalf, secondHalf, multiple }
 
   static func object(_ line: Data) -> [String: Any]? {

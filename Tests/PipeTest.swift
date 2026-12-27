@@ -328,7 +328,14 @@ struct HistoryPage {
       else { received.append(params.str("delta")) }
     }
     rpc.startReading(pipe.fileHandleForReading, engine: .codex, useRust: rust)
-    let page = Data("{\"id\":1,\"result\":{\"data\":[{\"id\":\"b\"},{\"id\":\"a\"}],\"nextCursor\":\"more\"}}\n".utf8)
+    // JSON booleans bridge to 0/1 in Foundation. Neither they nor a
+    // malformed server method may complete the local numeric call.
+    let page = Data("""
+      {"id":true,"result":{"data":[]}}
+      {"id":1,"method":false,"result":{"data":[]}}
+      {"id":1,"result":{"data":[{"id":"b"},{"id":"a"}],"nextCursor":"more"}}
+
+      """.utf8)
     let first = Task { @MainActor in try writer.write(contentsOf: page) }
     let reply = try await rpc.call("thread/turns/list", [:], timeout: 3)
     try await first.value
