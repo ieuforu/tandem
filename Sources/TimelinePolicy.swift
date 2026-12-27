@@ -331,7 +331,7 @@ struct TranscriptMatches: Sendable {
 // first. Context disambiguates repeated hits but can never exclude one.
 struct TranscriptLocator: Sendable {
   let query: String
-  private let context: NSRegularExpression?
+  private let contexts: [NSRegularExpression]
   static func excerptTerm(_ query: String) -> String {
     query.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
   }
@@ -352,7 +352,7 @@ struct TranscriptLocator: Sendable {
   }
   init(_ query: String, snippet: String = "") {
     self.query = query
-    guard !snippet.isEmpty else { context = nil; return }
+    guard !snippet.isEmpty else { contexts = []; return }
     // Only the excerpt collapses whitespace. Keep literal punctuation at
     // either end of a query such as ".git" or "config.".
     let term = Self.excerptTerm(query)
@@ -361,12 +361,22 @@ struct TranscriptLocator: Sendable {
       trim.insert(charactersIn: mark)
     }
     let body = String(snippet.prefix(224)).trimmingCharacters(in: trim)
-    if let match = body.range(of: term, options: .caseInsensitive, locale: .current),
-      match != body.startIndex..<body.endIndex {
-      let parts = body.split(whereSeparator: { $0.isWhitespace })
+    // A literal query can also contain the clipping mark added by Tandem
+    // ("…") or the CLI ("... "). Try the intact excerpt first, then omit
+    // at most one mark per edge, and only if the query is still present.
+    var candidates = [body[...]]
+    if body.hasPrefix("…") { candidates.append(body.dropFirst()) }
+    else if body.hasPrefix("... ") { candidates.append(body.dropFirst(4)) }
+    let end = body.hasSuffix("…") ? 1 : body.hasSuffix(" ...") ? 4 : 0
+    if end > 0 { candidates += candidates.map { $0.dropLast(end) } }
+    contexts = candidates.compactMap { excerpt in
+      let candidate = excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let match = candidate.range(of: term, options: .caseInsensitive, locale: .current),
+        match != candidate.startIndex..<candidate.endIndex else { return nil }
+      let parts = candidate.split(whereSeparator: { $0.isWhitespace })
       let pattern = parts.map(Self.pattern).joined(separator: "\\s+")
-      context = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
-    } else { context = nil }
+      return try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+    }
   }
 
   func match(_ text: String) -> (range: NSRange, preferred: Bool)? {
@@ -374,15 +384,17 @@ struct TranscriptLocator: Sendable {
     let all = NSRange(location: 0, length: source.length)
     let first = source.range(of: query, options: .caseInsensitive, range: all, locale: .current)
     guard first.location != NSNotFound else { return nil }
-    guard let context else { return (first, true) }
     // An earlier copy of the excerpt may differ in the query's own
     // indentation. Keep looking for one containing the literal term.
-    var specific: NSRange?
-    context.enumerateMatches(in: text, range: all) { excerpt, _, stop in
-      guard let excerpt else { return }
-      let hit = source.range(of: query, options: .caseInsensitive, range: excerpt.range, locale: .current)
-      if hit.location != NSNotFound { specific = hit; stop.pointee = true }
+    for context in contexts {
+      var specific: NSRange?
+      context.enumerateMatches(in: text, range: all) { excerpt, _, stop in
+        guard let excerpt else { return }
+        let hit = source.range(of: query, options: .caseInsensitive, range: excerpt.range, locale: .current)
+        if hit.location != NSNotFound { specific = hit; stop.pointee = true }
+      }
+      if let specific { return (specific, true) }
     }
-    return (specific ?? first, specific != nil)
+    return (first, contexts.isEmpty)
   }
 }

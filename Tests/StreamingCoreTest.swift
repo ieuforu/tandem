@@ -20,14 +20,33 @@ import Foundation
     }
     for (term, snippet, text) in [
       ("…", "目标 …", "前面 …，目标 …"),
+      ("…", "…目标 …", "前面 …，目标 …"),
+      ("…", "…目标…", "前面 …，…目标 后缀"),
+      ("…内容", "…目标 …内容…", "前面 …内容，目标 …内容 后缀"),
+      ("👩🏽‍💻…", "…目标 👩🏽‍💻…", "前面 👩🏽‍💻…，目标 👩🏽‍💻…"),
+      ("…Café", "…目标 …Cafe\u{301}…", "前面 …Café，目标 …Café 后缀"),
+      (".git", ".git 目录 ...", "其他 .git，目标 .git 目录内容"),
+      ("config.", "... 目标 config. ...", "前面 config.，目标 config.文件"),
+      (".", "... 目标 .", "其他 .，目标 ."),
+      ("...", "... 目标 ...", "其他 ...，目标 ..."),
       ("…内容", "…内容 目标", "…内容 其他，…内容 目标"),
       ("命中", "目标 命中 Café", "前面 命中，目标 命中 Cafe\u{301}"),
       ("命中", "…Cafe\u{301} 命中…", "前面 命中，Café\n  命中"),
       ("命中", "目标éé命中", "前面命中，目标ée\u{301}命中"),
     ] {
-      let found = TranscriptLocator(term, snippet: snippet).match(text)
+      let locator = TranscriptLocator(term, snippet: snippet)
+      let found = locator.match(text)
       precondition(found?.preferred == true && found?.range == (text as NSString).range(of: term, options: .backwards))
+      precondition(locator.match("其他消息 \(term)")?.preferred == false)
     }
+    // Both marks can be literal. Prefer the intact context over an
+    // earlier occurrence that only fits after removing the first mark.
+    let text = "目标 …，原文 …目标 …"
+    let literal = TranscriptLocator("…", snippet: "…目标 …").match(text)
+    let start = (text as NSString).range(of: "…目标 …").location
+    precondition(literal?.preferred == true && literal?.range == NSRange(location: start, length: 1))
+    let repeated = TranscriptLocator("…", snippet: "… …")
+    precondition(repeated.match("其他 …")?.preferred == false && repeated.match("…\n…")?.preferred == true)
     print("PASS literal history jumps across collapsed whitespace, punctuation and combining marks")
   }
 
