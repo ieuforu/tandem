@@ -261,6 +261,20 @@ struct HistoryPage: Sendable {
   @Published fileprivate(set) var value = 0
 }
 
+enum InspectorTab: String, CaseIterable, Sendable {
+  case activity = "动态"
+  case files = "文件"
+  case diff = "差异"
+
+  var key: String {
+    switch self {
+    case .activity: "1"
+    case .files: "2"
+    case .diff: "3"
+    }
+  }
+}
+
 @MainActor final class Chat: ObservableObject, Identifiable {
   weak var workspace: Model?
   weak var readingStore: ReadingStore?
@@ -272,6 +286,8 @@ struct HistoryPage: Sendable {
   private(set) var rpc = RPC()
   let engine: Engine
   let cwd: String
+  // Keep only the open tab. The inspector owns the transient file data.
+  @Published var inspector: InspectorTab?
   @Published var title: String
   @Published var sessionID: String
   // Publish a scalar so appending to uniquely held storage doesn't copy

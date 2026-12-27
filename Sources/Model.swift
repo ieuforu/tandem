@@ -15,6 +15,7 @@ import SwiftUI
   enum Command {
     case newChat, chooseFolder, search, focusComposer, goBack, goForward
     case findInChat, findNext, findPrevious
+    case inspector(InspectorTab)
   }
   // The navigation stacks live with Desk. AppKit asks for their current
   // availability whenever it validates the menu or a key equivalent.

@@ -69,10 +69,14 @@ import SwiftUI
   @testable import TandemCore
 #endif
 
-enum InspectorTab: String, CaseIterable {
-  case activity = "动态"
-  case files = "文件"
-  case diff = "差异"
+#if LEGACY_INSPECTOR
+  enum InspectorTab: String, CaseIterable {
+    case activity = "动态"
+    case files = "文件"
+    case diff = "差异"
+  }
+#endif
+extension InspectorTab {
   var icon: String {
     switch self {
     case .activity: "waveform.path.ecg"
@@ -122,6 +126,9 @@ struct InspectorButtons: View {
       if inside { hover = tab } else if hover == tab { hover = nil }
     }
     .accessibilityLabel(tab.rawValue)
+    #if !LEGACY_INSPECTOR
+      .help("\(tab.rawValue)  ⌥⌘\(tab.key)")
+    #endif
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }

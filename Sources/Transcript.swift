@@ -858,7 +858,12 @@ extension Chat {
 
 struct Conversation: View {
   static let findSpace: CGFloat = 88
-  @State private var inspector: InspectorTab?
+  #if LEGACY_INSPECTOR
+    @State private var legacyInspector: InspectorTab?
+    private var panel: Binding<InspectorTab?> { $legacyInspector }
+  #else
+    private var panel: Binding<InspectorTab?> { $chat.inspector }
+  #endif
   @State private var available: CGFloat = 0
   private var inspectorWidth: CGFloat { min(490, max(340, available * 0.37)) }
   @ObservedObject var chat: Chat
@@ -984,7 +989,7 @@ struct Conversation: View {
       if phase != .idle && phase != .done && available > 820 {
         WhileReadingHistory(follow: $follow) { ReplyBadge(state: phase) }
       }
-      InspectorButtons(selection: $inspector)
+      InspectorButtons(selection: panel)
     }.frame(height: 52).padding(.leading, collapsed ? 140 : 16).padding(.trailing, 16)
   }
   private var placeholder: String {
@@ -1156,17 +1161,18 @@ struct Conversation: View {
     }
   }
   var body: some View {
+    let inspector = panel.wrappedValue
     feed
       // Keep the first message reachable even when the scroller is at
       // zero. The feed already reserves the title bar's height.
       .padding(.top, finding ? Self.findSpace : 0)
       .padding(.trailing, inspector != nil && available > 920 ? inspectorWidth + 10 : 0)
       .onChange(of: finding) { _, active in
-        if active && available <= 920 { inspector = nil }
+        if active && available <= 920 { panel.wrappedValue = nil }
       }
       .overlay(alignment: .trailing) {
         if inspector != nil {
-          InspectorPane(chat: chat, selection: $inspector)
+          InspectorPane(chat: chat, selection: panel)
             .frame(width: inspectorWidth).padding(.trailing, 10).padding(.bottom, 10).padding(
               .top, 53 + (finding ? Self.findSpace : 0)
             )

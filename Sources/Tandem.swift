@@ -27,6 +27,15 @@ import SwiftUI
     switch command {
     case .goBack: return model.canGoBack
     case .goForward: return model.canGoForward
+    case .inspector(let tab):
+      menuItem.state = model.chat?.inspector == tab ? .on : .off
+      guard model.chat?.ended == false, NSApp.keyWindow == nil || NSApp.keyWindow === window
+      else { return false }
+      // Removing a panel must not discard an input method candidate.
+      if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
+        return false
+      }
+      return true
     case .findInChat, .findNext, .findPrevious:
       return model.chat?.ended == false && (NSApp.keyWindow == nil || NSApp.keyWindow === window)
     default: return true
@@ -148,6 +157,14 @@ import SwiftUI
     conversations.addItem(.separator())
     add(.goBack, "后退", "[")
     add(.goForward, "前进", "]")
+    conversations.addItem(.separator())
+    for tab in InspectorTab.allCases {
+      let item = conversations.addItem(withTitle: tab.rawValue + "面板",
+        action: #selector(performCommand(_:)), keyEquivalent: tab.key)
+      item.keyEquivalentModifierMask = [.command, .option]
+      item.target = self
+      item.representedObject = Model.Command.inspector(tab)
+    }
     let conversationItem = NSMenuItem(title: conversations.title, action: nil, keyEquivalent: "")
     conversationItem.submenu = conversations
     menu.addItem(conversationItem)

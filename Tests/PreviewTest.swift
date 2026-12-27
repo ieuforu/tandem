@@ -247,9 +247,19 @@ import SwiftUI
           $0.keyEquivalent == key && $0.keyEquivalentModifierMask == flags
         }), delegate.validateMenuItem(item), let action = item.action,
           NSApp.sendAction(action, to: item.target, from: item)
-        else { throw Issue("missing or disabled Find command " + key) }
+        else { throw Issue("missing or disabled conversation command " + key) }
       }
       let draft = chat.draft
+      for (key, tab) in [("1", InspectorTab.activity), ("2", .files), ("3", .diff)] {
+        try invoke(key, [.command, .option])
+        guard let item = menu.items.first(where: { $0.keyEquivalent == key }),
+          delegate.validateMenuItem(item), item.state == .on,
+          chat.inspector == tab, chat.draft == draft, model.chat === chat
+        else { throw Issue("panel shortcut changed the conversation or lost menu state") }
+      }
+      try invoke("3", [.command, .option])
+      guard chat.inspector == nil else { throw Issue("repeating the panel shortcut did not close it") }
+      print("PASS activity, file and diff menu shortcuts, checkmarks and repeated toggle")
       composer.setMarkedText("保留我的草稿", selectedRange: NSRange(location: 6, length: 0),
         replacementRange: NSRange(location: draft.utf16.count, length: 0))
       try invoke("f")
@@ -273,7 +283,9 @@ import SwiftUI
       let position = feed.y
       try invoke("g")
       try await Task.sleep(for: .milliseconds(200))
-      guard editor.hasMarkedText(), abs(feed.y - position) < 2 else { throw Issue("Find interrupted IME") }
+      guard editor.hasMarkedText(), abs(feed.y - position) < 2,
+        let panel = menu.items.first(where: { $0.keyEquivalent == "1" }),
+        !delegate.validateMenuItem(panel) else { throw Issue("Find or a panel command interrupted IME") }
       editor.unmarkText()
       searchKey("\u{1b}", 53)
       try await wait("Esc returns from Find") { window.firstResponder === composer }
@@ -392,7 +404,11 @@ import SwiftUI
     try navigate(back, to: first)
     try navigate(back, to: other)
     try navigate(forward, to: first)
+    model.commands.send(.inspector(.files))
     try navigate(forward, to: last)
+    model.commands.send(.inspector(.diff))
+    guard first.inspector == .files, last.inspector == .diff, other.inspector == nil
+    else { throw Issue("a cached conversation received another tab's panel command") }
     model.dismiss(first)
     try navigate(back, to: other)
     model.dismiss(last)

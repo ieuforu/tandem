@@ -1456,6 +1456,11 @@ struct Desk: View {
           case .newChat: newChat()
           case .chooseFolder: chooseFolder()
           case .search: searchConversations()
+          #if !LEGACY_INSPECTOR
+            case .inspector(let tab):
+              guard let chat = model.chat, !chat.ended else { return }
+              chat.inspector = chat.inspector == tab ? nil : tab
+          #endif
           #if !LEGACY_CHAT_FIND
             case .findInChat: findInChat()
             case .findNext: findInChat(1)
