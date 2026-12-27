@@ -43,6 +43,21 @@ import SwiftUI
       delegate.saveForClose(allowRunning: false) == nil, !model.saveError,
       try saved().restoredDraft == chat.draft, try saved().images == [image]
     else { throw Issue("Deferred quit ignored a failed save or lost the retry") }
+    let background = Chat(.codex, nil, root.path)
+    model.register(background)
+    defer { background.close() }
+    background.enqueueImageImport { preconditionFailure("synchronous quit check ran a queued import") }
+    guard let warning = delegate.quitWarning(running: false),
+      warning.messageText.contains("图片"), warning.informativeText.contains("⌘W"),
+      warning.buttons.first?.title == "取消", warning.buttons.last?.title == "放弃导入并退出",
+      delegate.quitWarning(running: true)?.messageText.contains("任务") == true,
+      delegate.saveForClose(allowRunning: false) == .importStarted,
+      delegate.saveForClose(allowRunning: true) == nil, background.importingImages,
+      model.chat === chat, try saved().images == [image]
+    else { throw Issue("Deferred quit missed an import in another tab") }
+    background.cancelImageImports()
+    guard delegate.quitWarning(running: false) == nil, delegate.saveForClose(allowRunning: false) == nil
+    else { throw Issue("Cancelled import still prevents quit") }
     print("PASS final quit save, late task, image, competing writer and retry")
   }
 
@@ -91,15 +106,18 @@ import SwiftUI
     delegate.installMenu()
     let original = chat.draft
     chat.running = true
+    chat.enqueueImageImport { try? await Task.sleep(for: .seconds(10)) }
     editor.setMarkedText("中文", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: original.utf16.count, length: 0))
     window.performClose(nil)
     let bytes = try Data(contentsOf: model.storage)
     let saved = try PropertyListDecoder().decode([SavedChat].self, from: bytes)
     guard !window.isVisible, model.workspaceSuspended, !model.workspaceIsFront, !chat.ended, chat.running,
+      chat.importingImages,
       !editor.hasMarkedText(), chat.draft == original + "中文",
       saved.first(where: { $0.active })?.restoredDraft == chat.draft
-    else { throw Issue("closing must commit the IME and keep the running chat") }
+    else { throw Issue("closing must commit the IME and keep the running chat and import") }
+    chat.cancelImageImports()
     let stamp = feed.stamp
     for chunk in ["窗", "口", "已收起"] {
       chat.event("item/agentMessage/delta", ["threadId": chat.sessionID, "turnId": "bg",

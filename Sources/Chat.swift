@@ -767,10 +767,40 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private func clearImageErrorIfEmpty() {
     if !imageImportError.isEmpty && draft.isEmpty && photos.isEmpty { imageImportError = "" }
   }
+  // Keep paste order local to the draft, even if its editor is unmounted.
+  @Published private(set) var importingImages = false
+  private var imageImports = [@MainActor () async -> Void]()
+  private var imageImporter: Task<Void, Never>?
+  func enqueueImageImport(_ job: @escaping @MainActor () async -> Void) {
+    guard !ended else { return }
+    imageImports.append(job)
+    guard imageImporter == nil else { return }
+    imageImporter = Task { [weak self] in
+      // Cancellation retires this drain before a replacement can start.
+      // A late decode must neither take its jobs nor clear its busy flag.
+      while !Task.isCancelled, let next = self?.nextImageImport() {
+        await next()
+      }
+    }
+    importingImages = true
+  }
+  private func nextImageImport() -> (@MainActor () async -> Void)? {
+    if !imageImports.isEmpty { return imageImports.removeFirst() }
+    imageImporter = nil
+    importingImages = false
+    return nil
+  }
+  func cancelImageImports() {
+    guard let imageImporter else { return }
+    imageImporter.cancel()
+    self.imageImporter = nil
+    imageImports.removeAll()
+    importingImages = false
+  }
   @Published var effort = ""
   var choice: Choice? { choices.first { $0.id == selected } }
   var canSend: Bool {
-    ready && !running
+    ready && !running && !importingImages
       && (!photos.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
   }
   var manualModel = false
@@ -1532,10 +1562,10 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   @Published private var supplements = [Supplement]()
   @Published private(set) var supplementNotice = ""
-  var hasDraft: Bool { !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty }
+  var hasDraft: Bool { importingImages || !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty }
   var awaitingSupplement: Bool { supplements.contains { !$0.failed } }
   var canSupplement: Bool {
-    codex && running && !stopping && !ended && ready && !activeTurn.isEmpty
+    codex && running && !stopping && !ended && ready && !importingImages && !activeTurn.isEmpty
       && !sessionID.isEmpty && photos.isEmpty && !supplements.contains { $0.ticket == submission }
       && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
@@ -1828,6 +1858,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   func close() {
     ended = true
+    cancelImageImports()
     generation &+= 1
     stopDeadline?.cancel()
     stopDeadline = nil

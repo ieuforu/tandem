@@ -237,7 +237,7 @@ import SwiftUI
     NSApp.mainMenu = menu
     NSApp.windowsMenu = windows
   }
-  enum CloseBlocker { case saveFailed, taskStarted }
+  enum CloseBlocker { case saveFailed, taskStarted, importStarted }
   func saveForClose(allowRunning: Bool) -> CloseBlocker? {
     // MessageView lives in a separate library in a hot-reload build.
     if let editor = window?.firstResponder as? NSTextView, !editor.isFieldEditor, editor.hasMarkedText() {
@@ -246,6 +246,7 @@ import SwiftUI
     }
     guard model.save() else { return .saveFailed }
     if !allowRunning && model.tabs.contains(where: { $0.running }) { return .taskStarted }
+    if !allowRunning && model.tabs.contains(where: { $0.importingImages }) { return .importStarted }
     return nil
   }
   private func saveWorkspace(quitting: Bool, allowRunning: Bool = true) -> Bool {
@@ -266,6 +267,11 @@ import SwiftUI
     case .taskStarted:
       a.messageText = "有新任务正在执行，已取消退出"
       a.informativeText = status + "请等待任务完成后再退出。"
+      a.addButton(withTitle: "返回")
+      a.runModal()
+    case .importStarted:
+      a.messageText = "还有图片正在导入，已取消退出"
+      a.informativeText = status + "请等待图片导入完成，或取消导入后再退出。"
       a.addButton(withTitle: "返回")
       a.runModal()
     }
@@ -323,23 +329,36 @@ import SwiftUI
     model.setWorkspaceSuspended(true)
     return false
   }
+  func quitWarning(running: Bool) -> NSAlert? {
+    let importing = model.tabs.contains(where: { $0.importingImages })
+    guard running || importing else { return nil }
+    let alert = NSAlert()
+    if importing {
+      alert.messageText = running ? "退出会断开任务连接并取消图片导入" : "图片还在导入，确定退出吗？"
+      alert.informativeText = "尚未导入的图片不会保存到草稿。按 ⌘W 可以收起窗口，让导入在后台继续。"
+    } else {
+      alert.messageText = "还有任务执行中，退出会断开连接。"
+      alert.informativeText = "只想收起主窗口时，可以按 ⌘W 保留后台任务。"
+    }
+    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: importing ? "放弃导入并退出" : "退出")
+    return alert
+  }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     if closing { return .terminateNow }
     if installing { return .terminateLater }
     let running = model.tabs.contains(where: { $0.running })
-    if running {
-      let alert = NSAlert()
-      alert.messageText = "还有任务执行中，退出会断开连接。"
-      alert.informativeText = "只想收起主窗口时，可以按 ⌘W 保留后台任务。"
-      alert.addButton(withTitle: "取消")
-      alert.addButton(withTitle: "退出")
-      guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+    if let alert = quitWarning(running: running), alert.runModal() != .alertSecondButtonReturn {
+      return .terminateCancel
     }
     guard saveWorkspace(quitting: true) else { return .terminateCancel }
     guard !running, updates.beginInstallation() else {
       closeWorkspace()
       return .terminateNow
     }
+    // Only discard confirmed imports after saving. A new import during
+    // installation is protected by the final saveForClose check.
+    model.tabs.forEach { $0.cancelImageImports() }
     let manual = updates.installRequested
     installing = true
     Task { @MainActor in

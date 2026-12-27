@@ -123,9 +123,52 @@ import UniformTypeIdentifiers
     return bitmap.representation(using: .png, properties: [:])
   }
 
+  // Snapshot pasteboard bytes during paste/drop. Only immutable byte
+  // buffers and file locations cross the boundary to the decoder.
+  private enum Input: Sendable {
+    case file(URL)
+    case clipboard(Data, png: Bool)
+  }
+  private enum Prepared: Sendable {
+    case png(Data)
+    case other(Data)
+    case otherFile(URL)
+  }
+  private func inputs() -> [Input]? {
+    switch self {
+    case .files(let urls): return urls.map(Input.file)
+    case .clipboard(let board, let change):
+      guard board.changeCount == change, let items = board.pasteboardItems, !items.isEmpty else { return nil }
+      let types = [.png] + NSImage.readableTypes(for: board)
+      var inputs = [Input]()
+      for item in items {
+        let available = item.types
+        guard let type = types.first(where: available.contains), let data = item.data(forType: type)
+        else { return nil }
+        inputs.append(.clipboard(data, png: type == .png))
+      }
+      return board.changeCount == change ? inputs : nil
+    }
+  }
+  nonisolated private static func prepare(_ input: Input) -> Prepared? {
+    autoreleasepool {
+      switch input {
+      case .file(let url):
+        switch DraftPNG.read(url) {
+        case .png(let data): return screenshot(data)
+        case .other: return .otherFile(url)
+        case nil: return nil
+        }
+      case .clipboard(let data, let png):
+        if png || data.starts(with: DraftPNG.signature) { return screenshot(data) }
+        return .other(data)
+      }
+    }
+  }
+
   // Static screenshots can skip the full-size TIFF round trip. Encode
   // pixels with their color space and resolution, never source metadata.
-  private static func screenshot(_ data: Data) -> Data? {
+  nonisolated private static func screenshot(_ data: Data) -> Prepared? {
     guard data.count <= DraftPNG.byteLimit, data.starts(with: DraftPNG.signature),
       data.suffix(12).elementsEqual([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]),
       let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -134,7 +177,7 @@ import UniformTypeIdentifiers
       let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
       DraftPNG.fits(width: width, height: height) else { return nil }
     guard CGImageSourceGetCount(source) == 1, (info[kCGImagePropertyOrientation] as? Int ?? 1) == 1
-    else { return converted(NSImage(data: data)) }
+    else { return .other(data) }
     let options = [kCGImageSourceShouldCache: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
     guard let image = CGImageSourceCreateImageAtIndex(source, 0, options),
       CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
@@ -147,62 +190,73 @@ import UniformTypeIdentifiers
     }
     CGImageDestinationAddImage(target, image, resolution as CFDictionary)
     guard CGImageDestinationFinalize(target) else { return nil }
-    return bytes as Data
+    return .png(bytes as Data)
   }
 
-  // Stage the whole batch before publishing it. Release temporary
-  // representations between files, especially for Retina screenshots.
-  @discardableResult func add(to chat: Chat, via editor: MessageView? = nil) -> Bool {
-    guard !chat.ended else { return false }
-    var pending: [Attachment] = []
-    func append(_ png: Data?) -> Bool {
-      guard let png else { return false }
-      pending.append(Attachment(data: png))
-      return true
-    }
-    switch self {
-    case .files(let urls):
-      for url in urls {
-        guard autoreleasepool(invoking: {
-          switch DraftPNG.read(url) {
-          case .png(let data): return append(Self.screenshot(data))
-          case .other: return append(Self.converted(NSImage(contentsOf: url)))
-          case nil: return false
-          }
-        }) else {
-          Self.report("无法读取「\(url.lastPathComponent)」，本次未添加图片。", to: chat)
-          return false
-        }
-      }
-    case .clipboard(let board, let change):
-      // Drag entry and drop can straddle a pasteboard ownership change.
-      let items = board.changeCount == change ? board.pasteboardItems ?? [] : []
-      // Asking AppKit for the whole batch of NSImages would materialize
-      // PNGs before their dimensions are checked, even on a mixed paste.
-      let types = [.png] + NSImage.readableTypes(for: board)
-      for item in items {
-        let added = autoreleasepool {
-          let available = item.types
-          guard let type = types.first(where: available.contains), let data = item.data(forType: type)
-          else { return false }
-          if type == .png || data.starts(with: DraftPNG.signature) { return append(Self.screenshot(data)) }
-          return append(Self.converted(NSImage(data: data)))
-        }
-        if !added { break }
-      }
-      guard !pending.isEmpty, pending.count == items.count, board.changeCount == change else {
-        Self.report(Self.clipboardIssue, to: chat)
-        return false
+  // Leave special formats, including rotated and animated images, to
+  // AppKit. No NSImage or pasteboard item is shared between threads.
+  private static func attachment(_ prepared: Prepared?, from input: Input, in chat: Chat) -> Attachment? {
+    let png: Data? = autoreleasepool {
+      switch prepared {
+      case .png(let data): return data
+      case .other(let data): return converted(NSImage(data: data))
+      case .otherFile(let url): return converted(NSImage(contentsOf: url))
+      case nil: return nil
       }
     }
-    guard !pending.isEmpty, !chat.ended else { return false }
-    if let editor {
-      guard editor.chat === chat else { return false }
-      editor.appendToDraft("", photos: pending, in: chat)
+    if let png { return Attachment(data: png) }
+    switch input {
+    case .file(let url): report("无法读取「\(url.lastPathComponent)」，本次未添加图片。", to: chat)
+    case .clipboard: report(clipboardIssue, to: chat)
+    }
+    return nil
+  }
+
+  private static func publish(_ batch: [Attachment], to chat: Chat, via editor: MessageView?) {
+    if let editor, editor.chat === chat {
+      editor.appendToDraft("", photos: batch, in: chat)
     } else {
-      chat.photos.append(contentsOf: pending)
+      // The original conversation can still own its draft after the
+      // editor has been unmounted or rebound to another conversation.
+      chat.photos.append(contentsOf: batch)
     }
-    Self.report("", to: chat)
+  }
+
+  // Accepted batches are staged privately and published as one undo
+  // action. A failed item never leaves a partial set in the draft.
+  @discardableResult func add(to chat: Chat, via editor: MessageView? = nil) -> Bool {
+    guard !chat.ended, editor == nil || editor?.chat === chat else { return false }
+    guard let inputs = inputs(), !inputs.isEmpty else {
+      Self.report(Self.clipboardIssue, to: chat)
+      return false
+    }
+    #if LEGACY_IMAGE_IMPORT_QUEUE
+      var batch = [Attachment]()
+      for input in inputs {
+        guard let photo = Self.attachment(Self.prepare(input), from: input, in: chat) else { return false }
+        batch.append(photo)
+      }
+      Self.publish(batch, to: chat, via: editor)
+      Self.report("", to: chat)
+    #else
+      if !chat.importingImages { Self.report("", to: chat) }
+      chat.enqueueImageImport { [weak chat, weak editor] in
+        var batch = [Attachment]()
+        for input in inputs {
+          guard !Task.isCancelled, chat?.ended == false else { return }
+          let prepared: Prepared? = await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+              done.resume(returning: Self.prepare(input))
+            }
+          }
+          guard !Task.isCancelled, let chat, !chat.ended,
+            let photo = Self.attachment(prepared, from: input, in: chat) else { return }
+          batch.append(photo)
+        }
+        guard !Task.isCancelled, let chat, !chat.ended else { return }
+        Self.publish(batch, to: chat, via: editor)
+      }
+    #endif
     return true
   }
 }
@@ -306,8 +360,11 @@ final class MessageView: NSTextView {
   }
   func appendToDraft(_ text: String, photos: [Attachment], in chat: Chat) {
     guard self.chat === chat, !chat.ended, !text.isEmpty || !photos.isEmpty else { return }
-    finishComposition()
-    syncDraft(chat.draft)
+    // An image can finish while the user is choosing an IME candidate.
+    if !text.isEmpty {
+      finishComposition()
+      syncDraft(chat.draft)
+    }
     breakUndoCoalescing()
     let grouped = allowsUndo && !photos.isEmpty
     if grouped { edits.beginUndoGrouping() }
@@ -362,6 +419,9 @@ final class MessageView: NSTextView {
   fileprivate var submittedPhoto: UUID?
   fileprivate func submitVisibleDraft() {
     guard let chat, !chat.ended else { return }
+    #if !LEGACY_IMAGE_IMPORT_QUEUE
+      guard !chat.importingImages else { return }
+    #endif
     let restored = DraftRecovery.prompt(in: chat.draft, before: lastText) != nil
     finishComposition()
     let first = chat.photos.first?.id

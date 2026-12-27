@@ -1017,6 +1017,16 @@ struct Conversation: View {
   }
   private var composer: some View {
     VStack(spacing: 8) {
+      #if !LEGACY_IMAGE_IMPORT_QUEUE
+        if chat.importingImages {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在添加图片…")
+            Spacer()
+            Button("取消") { chat.cancelImageImports() }.accessibilityLabel("取消添加图片")
+          }.font(.callout)
+        }
+      #endif
       #if !LEGACY_IMAGE_IMPORT_NOTICE
         if !chat.imageImportError.isEmpty {
           HStack(spacing: 6) {

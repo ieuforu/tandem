@@ -289,6 +289,84 @@ import Glibc
     print("PASS stale turn ignored during resume, unsent draft and image restored on loss")
   }
 
+  @MainActor static func checkImageImports() async throws {
+    func wait(_ ready: () -> Bool) async throws {
+      for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
+      guard ready() else { throw Issue("Timed out waiting for image queue") }
+    }
+    let chat = Chat(.codex, nil, "/tmp"), other = Chat(.codex, nil, "/tmp")
+    defer { chat.close(); other.close() }
+    chat.ready = true
+    chat.sessionID = "fixture"
+    var gate: CheckedContinuation<Void, Never>?
+    var order = [Int]()
+    chat.enqueueImageImport {
+      await withCheckedContinuation { gate = $0 }
+      order.append(1)
+    }
+    precondition(chat.importingImages && chat.hasDraft && chat.workspaceDraft.text.isEmpty)
+    chat.draft = "first"
+    precondition(!chat.canSend)
+    chat.running = true
+    chat.activeTurn = "live"
+    precondition(!chat.canSupplement)
+    chat.enqueueImageImport { order.append(2) }
+    other.enqueueImageImport { order.append(0) }
+    try await wait { gate != nil && !other.importingImages }
+    precondition(order == [0] && !other.hasDraft)
+    chat.enqueueImageImport { order.append(3) }
+    gate?.resume()
+    try await wait { !chat.importingImages }
+    precondition(order == [0, 1, 2, 3] && chat.canSupplement)
+    chat.finish()
+
+    // A cancelled decode can return after a new batch starts. It must
+    // not consume the new batch's second job or release its send guard.
+    var stale: CheckedContinuation<Void, Never>?, fresh: CheckedContinuation<Void, Never>?
+    var returned = false
+    chat.enqueueImageImport {
+      await withCheckedContinuation { stale = $0 }
+      precondition(Task.isCancelled)
+      returned = true
+    }
+    chat.enqueueImageImport { preconditionFailure("cancelled paste ran") }
+    try await wait { stale != nil }
+    chat.error = "offline"
+    chat.imageImportError = "earlier failure"
+    chat.cancelImageImports()
+    precondition(chat.canSend && chat.error == "offline" && chat.imageImportError == "earlier failure")
+    chat.enqueueImageImport { await withCheckedContinuation { fresh = $0 } }
+    chat.enqueueImageImport { order.append(4) }
+    try await wait { fresh != nil }
+    stale?.resume()
+    try await wait { returned }
+    precondition(chat.importingImages && !chat.canSend && order.last == 3)
+    fresh?.resume()
+    try await wait { !chat.importingImages }
+    precondition(order.last == 4 && chat.canSend && chat.draft == "first" && chat.error == "offline")
+
+    // Cancelling before launch and closing during a decode must both
+    // discard queued work, including attempts to enqueue after close.
+    other.enqueueImageImport { preconditionFailure("cancel before launch") }
+    other.cancelImageImports()
+    precondition(!other.hasDraft && !other.importingImages)
+    gate = nil
+    returned = false
+    other.enqueueImageImport {
+      await withCheckedContinuation { gate = $0 }
+      precondition(Task.isCancelled)
+      returned = true
+    }
+    other.enqueueImageImport { preconditionFailure("closed chat drained its queue") }
+    try await wait { gate != nil }
+    other.close()
+    other.enqueueImageImport { preconditionFailure("closed chat accepted a paste") }
+    gate?.resume()
+    try await wait { returned }
+    precondition(!other.importingImages && !other.hasDraft && !chat.importingImages)
+    print("PASS per-chat image order, send guard, cancellation, late decoder and closed chat")
+  }
+
   @MainActor static func main() async throws {
     signal(SIGPIPE, SIG_IGN)
     let old = ProcessInfo.processInfo.environment
@@ -299,6 +377,7 @@ import Glibc
       try FileManager.default.contentsOfDirectory(atPath: path).isEmpty
     else { throw Issue("History test requires an empty isolated CODEX_HOME") }
     checkUnsentResume()
+    try await checkImageImports()
     checkInterruptedCommand()
     checkOrderedHistory()
     checkPromptPhotos()

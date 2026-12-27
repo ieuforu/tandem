@@ -2,7 +2,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @main struct ActivityTest {
-  @MainActor static func checkScreenshots(_ folder: URL, other: Data) throws {
+  @MainActor static func waitForImages(_ chat: Chat) async throws {
+    for _ in 0..<500 where chat.importingImages { try await Task.sleep(for: .milliseconds(10)) }
+    guard !chat.importingImages else { throw Issue("Image import did not finish") }
+  }
+  @MainActor static func checkScreenshots(_ folder: URL, other: Data) async throws {
     // 8 × 4, 144 DPI, four colors, one translucent row and a private PNG comment.
     let source = Data(base64Encoded:
       "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAYAAACzzX7wAAAAG3RFWHRDb21tZW50AFBSSVZBVEUudGFuZGVtLnRlc3Q0UdZx"
@@ -17,6 +21,8 @@ import UniformTypeIdentifiers
     let url = folder.appendingPathComponent("sample.PNG")
     try source.write(to: url)
     precondition(ComposerImages.files([url]).add(to: chat))
+    precondition(chat.importingImages && chat.photos.isEmpty)
+    try await waitForImages(chat)
     board.setData(source, forType: .png)
     let stale = ComposerImages(from: board)!
     board.clearContents()
@@ -24,10 +30,20 @@ import UniformTypeIdentifiers
     precondition(!stale.add(to: chat) && chat.photos.count == 1)
     board.clearContents()
     board.setData(source, forType: .png)
-    precondition(input.attach(board) && chat.photos.count == 2 && chat.error.isEmpty && chat.imageImportError.isEmpty)
+    precondition(input.attach(board))
+    // Changing the pasteboard after paste must not affect the batch
+    // already in the queue, even if the editor changes conversations.
+    board.clearContents()
+    board.setData(other, forType: .png)
+    let next = Chat(.codex, nil, folder.path)
+    defer { next.close() }
+    input.chat = next
     let renamed = folder.appendingPathComponent("copy.jpg")
     try source.write(to: renamed)
-    precondition(ComposerImages.files([renamed]).add(to: chat) && chat.photos.count == 3)
+    precondition(ComposerImages.files([renamed]).add(to: chat))
+    try await waitForImages(chat)
+    precondition(next.photos.isEmpty && chat.photos.count == 3 && chat.error.isEmpty && chat.imageImportError.isEmpty)
+    input.chat = chat
     for photo in chat.photos {
       precondition(source.range(of: marker) != nil && photo.data.range(of: marker) == nil)
       let result = NSBitmapImageRep(data: photo.data)!
@@ -48,21 +64,38 @@ import UniformTypeIdentifiers
     let tiff = NSImage(data: other)!.tiffRepresentation!
     board.clearContents()
     precondition(board.writeObjects([item(tiff, .tiff), item(source, .png)]))
-    precondition(input.attach(board) && chat.photos.count == 5)
+    precondition(input.attach(board))
+    try await waitForImages(chat)
+    precondition(chat.photos.count == 5)
     precondition(chat.photos.suffix(2).map { NSBitmapImageRep(data: $0.data)!.pixelsWide } == [128, 8])
     let ids = chat.photos.map(\.id)
     let incomplete = source.dropLast(12)
     for name in ["incomplete.png", "incomplete.jpg"] {
       let cut = folder.appendingPathComponent(name)
       try incomplete.write(to: cut)
-      precondition(!ComposerImages.files([url, cut]).add(to: chat))
+      precondition(ComposerImages.files([url, cut]).add(to: chat))
+      try await waitForImages(chat)
       precondition(chat.photos.map(\.id) == ids && chat.imageImportError.contains(name) && chat.error.isEmpty)
     }
     board.clearContents()
     precondition(board.writeObjects([item(tiff, .tiff), item(incomplete, .tiff)]))
-    precondition(input.attach(board) && chat.photos.map(\.id) == ids)
+    precondition(input.attach(board))
+    try await waitForImages(chat)
+    precondition(chat.photos.map(\.id) == ids)
     precondition(chat.imageImportError.contains("剪贴板") && chat.error.isEmpty)
+    precondition(ComposerImages.files([url, url]).add(to: chat))
+    chat.cancelImageImports()
+    precondition(!chat.importingImages && chat.photos.map(\.id) == ids)
+    board.clearContents()
+    board.setData(other, forType: .png)
+    precondition(input.attach(board))
+    board.clearContents()
+    board.setData(source, forType: .png)
+    precondition(input.attach(board))
+    try await waitForImages(chat)
+    precondition(chat.photos.count == 7 && chat.photos.suffix(2).map { NSBitmapImageRep(data: $0.data)!.pixelsWide } == [128, 8])
     print("PASS PNG resolution, metadata removal, mixed order and renamed or mislabeled truncated images")
+    print("PASS pasteboard snapshots, editor rebinding, cancellation and ordered consecutive pastes")
   }
   @MainActor static func main() async throws {
     try await ActivityFilterChecks.run()
@@ -189,7 +222,7 @@ import UniformTypeIdentifiers
     NSRect(x: 0, y: 0, width: 128, height: 80).fill()
     NSGraphicsContext.restoreGraphicsState()
     let png = bitmap.representation(using: .png, properties: [:])!
-    try checkScreenshots(scratch, other: png)
+    try await checkScreenshots(scratch, other: png)
     try png.write(to: temp)
     let source = ViewedImageSource(itemID: "t/photo", path: temp.path)
     precondition(ImageReference(alt: "", path: temp.path).url(root) == nil)
@@ -230,10 +263,14 @@ import UniformTypeIdentifiers
       return item
     }
     board.writeObjects([copiedFile(), copiedFile()])
-    precondition(input.attach(board) && draft.photos.count == 2)
+    precondition(input.attach(board))
+    try await waitForImages(draft)
+    precondition(draft.photos.count == 2)
     board.clearContents()
     board.setData(png, forType: .png)
-    precondition(input.attach(board) && draft.photos.count == 3)
+    precondition(input.attach(board))
+    try await waitForImages(draft)
+    precondition(draft.photos.count == 3)
     for photo in draft.photos {
       let rep = NSBitmapImageRep(data: photo.data)!
       precondition(rep.pixelsWide == 128 && rep.pixelsHigh == 80)
@@ -264,11 +301,15 @@ import UniformTypeIdentifiers
     // a text paste, even when a different image can be decoded.
     board.clearContents()
     precondition(board.writeObjects([copiedBitmap(png), copiedBitmap(Data([0, 1, 2]))]))
-    precondition(input.attach(board) && draft.photos.map(\.id) == beforeMixed)
+    precondition(input.attach(board))
+    try await waitForImages(draft)
+    precondition(draft.photos.map(\.id) == beforeMixed)
     precondition(draft.imageImportError.contains("剪贴板") && draft.error.isEmpty)
     board.clearContents()
     precondition(board.writeObjects([copiedBitmap(png)]))
-    precondition(input.attach(board) && draft.imageImportError.isEmpty && draft.photos.count == beforeMixed.count + 1)
+    precondition(input.attach(board))
+    try await waitForImages(draft)
+    precondition(draft.imageImportError.isEmpty && draft.photos.count == beforeMixed.count + 1)
     let existing = draft.photos.map(\.id)
     print("PASS separate text items fall back to native paste and corrupt images reject the entire batch")
     let document = scratch.appendingPathComponent("notes.txt")
@@ -287,19 +328,26 @@ import UniformTypeIdentifiers
     try fs.removeItem(at: removed)
     input.insertText("说明", replacementRange: NSRange(location: 0, length: 0))
     input.setSelectedRange(NSRange(location: 0, length: 1))
-    precondition(!drop.add(to: draft) && draft.imageImportError.contains("removed.png"))
+    precondition(drop.add(to: draft))
+    try await waitForImages(draft)
+    precondition(draft.imageImportError.contains("removed.png"))
     precondition(draft.photos.map(\.id) == existing && draft.draft == "说明")
     precondition(ComposerImages.files([temp, temp]).add(to: draft))
+    try await waitForImages(draft)
     precondition(draft.imageImportError.isEmpty && draft.error.isEmpty)
     precondition(draft.photos.count == existing.count + 2 && Set(draft.photos.map(\.id)).count == draft.photos.count)
     draft.error = "连接已断开"
-    precondition(!drop.add(to: draft, via: input) && draft.imageImportError.contains("removed.png"))
+    precondition(drop.add(to: draft, via: input))
+    try await waitForImages(draft)
+    precondition(draft.imageImportError.contains("removed.png"))
     precondition(draft.error == "连接已断开" && !draft.ready && !draft.running)
     precondition(ComposerImages.files([temp]).add(to: draft, via: input))
+    try await waitForImages(draft)
     precondition(draft.error == "连接已断开" && draft.imageImportError.isEmpty)
     precondition(draft.photos.count == existing.count + 3)
     precondition(input.selectedRange() == NSRange(location: 0, length: 1))
-    precondition(!drop.add(to: draft))
+    precondition(drop.add(to: draft))
+    try await waitForImages(draft)
     draft.draft = ""
     precondition(!draft.imageImportError.isEmpty)
     draft.photos = []

@@ -540,6 +540,14 @@ import SwiftUI
     guard chat.photos.map(\.id) == ids else { throw Issue("Undo changed photo order") }
     guard MessageClipboard.copy(repeated, to: board), editor.attach(board)
     else { throw Issue("Fixture image paste failed") }
+    var sent = false
+    editor.send = { sent = true }
+    sender.submit(chat)
+    editor.send = nil
+    guard !sent, chat.importingImages, chat.photos.map(\.id) == ids
+    else { throw Issue("Return submitted only part of a pending photo batch") }
+    for _ in 0..<500 where chat.importingImages { try await Task.sleep(for: .milliseconds(10)) }
+    guard !chat.importingImages else { throw Issue("Fixture image paste did not finish") }
     try await settle()
     let pasted = chat.photos.map(\.id)
     undo.undo()
@@ -554,6 +562,19 @@ import SwiftUI
     else { throw Issue("Photo-only send left a stale undo operation") }
     chat.photos = original
     sender.bind(editor, firstPhoto: ids.first)
+    guard editor.attach(board) else { throw Issue("Second image paste failed") }
+    editor.setMarkedText("shuoming", selectedRange: NSRange(location: 8, length: 0),
+      replacementRange: NSRange(location: 0, length: 0))
+    let marked = editor.markedRange()
+    for _ in 0..<500 where chat.importingImages { try await Task.sleep(for: .milliseconds(10)) }
+    guard !chat.importingImages, editor.hasMarkedText(), editor.markedRange() == marked,
+      editor.string == "shuoming", chat.photos.count == ids.count + repeated.count
+    else { throw Issue("An asynchronous image paste interrupted composition") }
+    editor.finishComposition()
+    chat.draft = ""
+    editor.syncDraft("")
+    chat.photos = original
+    print("PASS pending photo import blocks submission and preserves marked text")
     print("PASS grouped photo paste, caption and typing undo, removal, redo and submission boundary")
   }
 
