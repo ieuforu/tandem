@@ -106,6 +106,43 @@ import Foundation
     let last = (source as NSString).range(of: "命中", options: .backwards)
     let shown = TranscriptMatches.renderedHit(last, query: "命中", source: source, runs: ["命中", "🙂 命中，再次命中"])
     precondition(shown?.row == 1 && shown?.range == NSRange(location: 8, length: 2))
+    let identical = ["一、命中", "一、命中"]
+    let selection = (identical[0] as NSString).range(of: "命中")
+    for separator in ["\n", "\r\n", "\r\n\r\n"] {
+      for lines in [["一、**命中**", "一、命中"], ["一、命中", "**一、命中**"]] {
+        let body = lines.joined(separator: separator)
+        let found = try TranscriptMatches.scan("命中", count: 1) { _ in ("", body) }
+        for row in identical.indices {
+          let range = TranscriptMatches.sourceRange(selection, row: row, source: body, runs: identical)
+          precondition(range == found.hits[row].range)
+          let roundTrip = TranscriptMatches.renderedHit(range!, query: "命中", source: body, runs: identical)
+          precondition(roundTrip?.row == row && roundTrip?.range == selection)
+        }
+      }
+    }
+    let hidden = "[标题](https://site/命中)\n命**中**"
+    let destination = (hidden as NSString).range(of: "命中")
+    let visible = ["标题", "命中"]
+    precondition(TranscriptMatches.renderedHit(destination, query: "命中", source: hidden, runs: visible) == nil)
+    precondition(TranscriptMatches.sourceRange(NSRange(location: 0, length: 2),
+      row: 1, source: hidden, runs: visible) == nil)
+    let inline = hidden.replacingOccurrences(of: "\n", with: "")
+    precondition(TranscriptMatches.renderedHit(destination, query: "命中", source: inline, runs: ["标题命中"]) == nil)
+    precondition(TranscriptMatches.sourceRange(selection, row: 0, source: inline, runs: ["标题命中"]) == nil)
+    let file = "[源文件](Sources/Test.swift)"
+    let label = (file as NSString).range(of: "源文件")
+    precondition(TranscriptMatches.renderedHit(label, query: "源文件", source: file,
+      runs: ["\u{FFFC}\u{2009}源文件"])?.range.location == 2)
+    precondition(TranscriptMatches.sourceRange(selection, row: 0, source: "## 标题\n一、命中\n---\n一、**命中**",
+      runs: identical) == nil)
+    for value in ["𠮷x", "x🙂", "👩🏽‍💻x", "x👩🏽‍💻"] {
+      let body = "- [x] \(value)\n- \(value)"
+      let found = try TranscriptMatches.scan("x", count: 1) { _ in ("", body) }
+      let rows = found.hits.map {
+        TranscriptMatches.renderedHit($0.range, query: "x", source: body, runs: [value, value])?.row
+      }
+      precondition(rows == [nil, 0, 1])
+    }
     let list = "- [x] 取值 x\n- 取值 x"
     let checks = try TranscriptMatches.scan("x", count: 1) { _ in ("list", list) }
     let rows = checks.hits.map {

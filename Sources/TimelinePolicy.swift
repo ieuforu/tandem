@@ -216,6 +216,62 @@ struct TranscriptMatches: Sendable {
     index = (index + delta % hits.count + hits.count) % hits.count
   }
 
+  // A rendered paragraph can occur literally in a *different* source
+  // paragraph. Only pair rows when each nonempty line produced one run.
+  private static func paragraph(_ row: Int, source: String, runs: [String]) -> NSRange? {
+    let lines = source.split(whereSeparator: \.isNewline)
+    guard lines.count == runs.count,
+      runs.allSatisfy({ !$0.isEmpty && !$0.contains(where: \.isNewline) }) else { return nil }
+    let line = lines[row]
+    return NSRange(line.startIndex..<line.endIndex, in: source)
+  }
+
+  static func sourceRange(_ selection: NSRange, row: Int, source: String, runs: [String]) -> NSRange? {
+    guard source.utf8.count <= 131_072, runs.indices.contains(row),
+      runs.reduce(0, { $0 + $1.utf8.count }) <= 131_072,
+      selection.location >= 0, selection.length > 0,
+      selection.location <= runs[row].utf16.count - selection.length else { return nil }
+    let value = runs[row], raw = source as NSString
+    if let line = paragraph(row, source: source, runs: runs) {
+      return aligned(selection, in: value, source: raw, line: line)
+    }
+    // A heading, table or image can break the one-to-one correspondence.
+    // Only use an entire run unique in both the source and the view tree.
+    guard !runs.indices.contains(where: { $0 != row && runs[$0] == value }) else { return nil }
+    let exact = raw.range(of: value, options: .literal)
+    guard exact.location != NSNotFound,
+      exact == raw.range(of: value, options: [.literal, .backwards]) else { return nil }
+    return NSRange(location: exact.location + selection.location, length: selection.length)
+  }
+
+  private static func aligned(_ selection: NSRange, in value: String, source: NSString, line: NSRange) -> NSRange? {
+    let exact = source.range(of: value, options: .literal, range: line)
+    if exact.location != NSNotFound {
+      guard exact == source.range(of: value, options: [.literal, .backwards], range: line) else { return nil }
+      return NSRange(location: exact.location + selection.location, length: selection.length)
+    }
+    // Inline formatting removes delimiters. Find the earliest possible
+    // first unit and latest possible last unit of the selection. Require
+    // them to bound exactly the selected text, with no gaps or ambiguity.
+    let body = Array(source.substring(with: line).utf16), shown = Array(value.utf16)
+    let end = NSMaxRange(selection)
+    var first = 0, last = body.count
+    for unit in shown.prefix(selection.location + 1) {
+      while first < last && body[first] != unit { first += 1 }
+      guard first < last else { return nil }
+      first += 1
+    }
+    first -= 1
+    for unit in shown[(end - 1)...].reversed() {
+      while last > first && body[last - 1] != unit { last -= 1 }
+      guard last > first else { return nil }
+      last -= 1
+    }
+    last += 1
+    guard body[first..<last].elementsEqual(shown[selection.location..<end]) else { return nil }
+    return NSRange(location: line.location + first, length: selection.length)
+  }
+
   // Use the same occurrence in rendered text only if it is unambiguous.
   // Task checkboxes, link destinations and table rules can contain the
   // query without producing a corresponding TextKit range. A short piece
@@ -229,12 +285,25 @@ struct TranscriptMatches: Sendable {
       let index = raw.hits.firstIndex(where: { $0.range == target }),
       let shown = try? scan(query, count: runs.count, limit: 512, message: { ("", runs[$0]) }),
       !shown.clipped, !shown.hits.isEmpty else { return nil }
-    if raw.hits.count == shown.hits.count { return shown.hits[index] }
+    if raw.hits.count == shown.hits.count {
+      let candidate = shown.hits[index]
+      if let line = paragraph(candidate.row, source: source, runs: runs) {
+        guard NSIntersectionRange(target, line) == target else { return nil }
+        let value = runs[candidate.row]
+        // Link icons and typeset math insert attachments absent in the
+        // source. Keep the paragraph check but don't try to align those.
+        if !value.contains("\u{FFFC}"),
+          aligned(candidate.range, in: value, source: source as NSString, line: line) != target { return nil }
+      }
+      return candidate
+    }
     guard raw.hits.count > shown.hits.count else { return nil }
     let body = source as NSString
     let rendered = runs.map { $0 as NSString }
-    for (left, right) in [(1, 0), (0, 1), (1, 1), (4, 0), (0, 4), (4, 4)] {
-      guard target.location >= left, NSMaxRange(target) + right <= body.length else { continue }
+    for (left, right) in [(1, 0), (0, 1), (1, 1), (2, 0), (0, 2), (2, 2), (4, 0), (0, 4), (4, 4)] {
+      guard target.location >= left, NSMaxRange(target) + right <= body.length,
+        !UTF16.isTrailSurrogate(body.character(at: target.location - left)),
+        !UTF16.isLeadSurrogate(body.character(at: NSMaxRange(target) + right - 1)) else { continue }
       let sample = body.substring(with: NSRange(location: target.location - left,
         length: left + target.length + right))
       func matches(_ range: NSRange, in text: NSString) -> Bool {

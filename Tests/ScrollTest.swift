@@ -620,6 +620,24 @@ import SwiftUI
       }
       print("PASS same-piece duplicate literal and cross-line excerpt")
 
+      let styled = "一、**命中**\n一、命中"
+      let styledID = "runs/styled"
+      reopened.lines.insert(Line(id: styledID, kind: .agent, text: styled), at: 0)
+      Timeline.find("命中", in: reopened, snippet: "一、**命中**")
+      try await Task.sleep(for: .milliseconds(300))
+      guard let styledHost = second.visibleHost("a/" + styledID + "/0")
+      else { throw Issue("Missing styled paragraphs") }
+      let duplicates = runs(styledHost).filter { $0.string == "一、命中" }
+      guard duplicates.count == 2 else { throw Issue("Expected two matching paragraphs") }
+      for (i, view) in duplicates.enumerated() {
+        view.setSelectedRange((view.string as NSString).range(of: "命中"))
+        let expected = (styled as NSString).range(of: "命中", options: i == 0 ? [] : .backwards)
+        precondition(Timeline.findSelection(view, in: reopened)?.offset == expected.location)
+      }
+      precondition(second.returnToLatest() && second.reading == nil)
+      reopened.lines.removeAll { $0.id == styledID }
+      print("PASS Find selection maps identical styled and literal paragraphs to their own offsets")
+
       // The full-text result includes the closing marker. The code
       // text view omits both fences and the language header.
       let fenceLines = (0..<120).map { i in

@@ -772,13 +772,18 @@ private final class PageCanvas: NSView {
     } else if literal.location != NSNotFound, view.isCode, let start = fencedStart(view.string, in: piece) {
       offset = start + literal.location
     } else if literal.location != NSNotFound, piece.utf8.count <= 131_072 {
-      let raw = piece as NSString
-      let span = raw.range(of: view.string, options: .literal)
-      if span.location != NSNotFound, span == raw.range(of: view.string, options: [.literal, .backwards]) {
-        offset = span.location + literal.location
-      } else if span.location != NSNotFound,
-        let (_, run) = literalRun(in: entry.view, source: piece, matching: { text, _ in text === view }) {
-        offset = run.location + literal.location
+      var selected: Int?, runs = [String]()
+      func visit(_ node: NSView) {
+        if let text = node as? SelectionView {
+          if text === view { selected = runs.count }
+          runs.append(text.string)
+          return
+        }
+        for child in node.subviews where !child.isHidden { visit(child) }
+      }
+      visit(entry.view)
+      if let selected {
+        offset = TranscriptMatches.sourceRange(literal, row: selected, source: piece, runs: runs)?.location
       }
     }
     if let parts = slices[line.id]?.pieces, let i = entry.row.id.split(separator: "/").last.flatMap({ Int($0) }),
@@ -952,7 +957,7 @@ private final class PageCanvas: NSView {
     return position(text, range) ?? fallback
   }
 
-  // Resolve a selected run or an excerpt only if the entire visible
+  // Resolve an excerpt only if the entire visible
   // sequence matches the source literally, apart from CR/LF separators.
   private func literalRun(in node: NSView, source: String, matching: (SelectionView, NSRange) -> Bool)
     -> (SelectionView, NSRange)? {
