@@ -1,6 +1,13 @@
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+#if HISTORY_OFFLINE
+import Foundation
+#else
 import Combine
 import CryptoKit
-import Darwin
 import SwiftUI
 @preconcurrency import UserNotifications
 
@@ -355,6 +362,8 @@ struct SessionSheet: View {
   }
 }
 
+#endif
+
 // Index entries contain metadata only. Never serialize chat bodies or previews.
 struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
   let id: String
@@ -515,6 +524,7 @@ struct RecentCache: Codable, Equatable {
   }
 }
 
+#if !HISTORY_OFFLINE
 // Attach only to the installed app, never command-line tests or isolated previews.
 @MainActor final class CompletionAlerts: NSObject, UNUserNotificationCenterDelegate {
   weak var owner: RecentStore?
@@ -1690,3 +1700,4 @@ struct RecentCache: Codable, Equatable {
     }
   }
 }
+#endif

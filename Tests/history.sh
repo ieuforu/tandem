@@ -26,7 +26,8 @@ if [[ ${TANDEM_CI_SUITE:-} != performance || $# == 1 ]]; then
   if (( native )); then core+=(Sources/{Model,Usage}.swift)
   else core+=(Tests/HistoryHeadless.swift); fi
   if [[ ${1:-} == --offline ]]; then
-    core+=(-D HISTORY_OFFLINE -D PROJECT_READER_TEST Sources/{ActivityRows,Workspace}.swift Tests/ActivityFilterChecks.swift)
+    core+=(-D HISTORY_OFFLINE -D PROJECT_READER_TEST Sources/{ActivityRows,Workspace,Sessions}.swift
+      Tests/{ActivityFilterChecks,RecentCacheChecks}.swift)
   fi
   swiftc -swift-version 6 -whole-module-optimization ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
     "${core[@]}" Tests/HistoryTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/history"

@@ -304,6 +304,7 @@ import Glibc
     checkPromptPhotos()
     await checkPreparedHistory()
     #if HISTORY_OFFLINE
+    try RecentCacheChecks.run(in: root)
     try await ActivityFilterChecks.run()
     #else
     let id = "019b5e88-5123-751b-8de8-123456789012"
