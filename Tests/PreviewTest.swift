@@ -109,8 +109,20 @@ import SwiftUI
     precondition(chat.requests.isEmpty && ReplyState.current(chat) == .working)
     window.setContentSize(NSSize(width: 1024, height: 670))
     window.appearance = NSAppearance(named: .aqua)
+    let steps = [
+      ["step": "检查历史消息分页", "status": "completed"],
+      ["step": "复测长对话里的选区和搜索跳转", "status": "inProgress"],
+      ["step": "汇总滚动测试结果", "status": "pending"],
+    ]
+    chat.event("turn/plan/updated", ["threadId": chat.sessionID, "turnId": "t",
+      "explanation": "优先复测日常阅读场景。", "plan": steps], nil)
+    chat.inspector = .activity
+    try await capture("plan")
+    precondition(chat.turnPlan?.completed == 1 && chat.turnPlan?.steps.count == 3)
+    chat.inspector = nil
     chat.running = false
     chat.activeTurn = ""
+    precondition(chat.turnPlan == nil)
     chat.lines = [
       Line(id: "u2", kind: .user, text: "用 Swift 统计一下这周的任务进度。"),
       Line(id: "a2", kind: .agent, text: """

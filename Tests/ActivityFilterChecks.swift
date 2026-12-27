@@ -1,6 +1,49 @@
 import Foundation
 
 enum ActivityFilterChecks {
+  @MainActor private static func checkPlans() {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.sessionID = "parent"
+    chat.running = true
+    chat.draft = "稍后继续"
+    let draft: JSON = ["step": "查找 Cafe\u{301}", "status": "completed"]
+    let live: JSON = ["step": "对照结果", "status": "inProgress"]
+    let next: JSON = ["step": "对照结果", "status": "pending"]
+    func update(_ rows: Any, thread: String = "parent", turn: String = "t", note: String = "当前范围") {
+      chat.event("turn/plan/updated", ["threadId": thread, "turnId": turn, "plan": rows, "explanation": note], nil)
+    }
+    update([draft])
+    precondition(chat.activeTurn.isEmpty && chat.turnPlan == nil)
+    chat.event("turn/started", ["threadId": "parent", "turn": ["id": "t"]], nil)
+    let before = chat.commandOutput.value, revision = chat.revision
+    update([draft, live, next])
+    let plan = chat.turnPlan!
+    precondition(plan.turn == "t" && plan.completed == 1 && plan.steps.count == 3)
+    let text = "当前范围\n\n1. [已完成] 查找 Cafe\u{301}\n2. [进行中] 对照结果\n3. [待办] 对照结果"
+    precondition(plan.copyText.utf8.elementsEqual(text.utf8))
+    update([draft, live, next])
+    update([draft], thread: "different")
+    update([next], turn: "stale")
+    update([["status": "unknown", "step": "无效"]])
+    update([draft, ["step": " ", "status": "pending"]])
+    update(NSNull())
+    precondition(chat.turnPlan == plan && chat.commandOutput.value == before + 1)
+    update([["step": "查找 Café", "status": "completed"]], note: "")
+    precondition(chat.turnPlan?.copyText.utf8.elementsEqual("1. [已完成] 查找 Café".utf8) == true)
+    update([JSON]())
+    precondition(chat.turnPlan == nil && chat.commandOutput.value == before + 3)
+    precondition(chat.revision == revision && chat.lines.isEmpty && chat.draft == "稍后继续")
+    chat.event("item/started", ["threadId": "parent", "turnId": "t",
+      "item": ["type": "plan", "id": "text", "text": "计划正文"]], nil)
+    update([live])
+    precondition(chat.lines.count == 1 && chat.lines[0].text == "计划正文" && chat.turnPlan?.completed == 0)
+    chat.event("turn/completed", ["threadId": "parent", "turn": ["id": "t", "status": "completed"]], nil)
+    update([next])
+    precondition(chat.turnPlan == nil && chat.lines.count == 1 && chat.draft == "稍后继续")
+    print("PASS live plan replacement, exact copy, independent item text and stale or malformed updates")
+  }
+
   @MainActor private static func checkFileChanges() {
     func change(_ kind: String, _ path: String, _ diff: String) -> JSON {
       ["kind": ["type": kind], "path": path, "diff": diff]
@@ -114,6 +157,7 @@ enum ActivityFilterChecks {
   }
 
   @MainActor static func run() async throws {
+    checkPlans()
     checkFileChanges()
     try checkAgents()
     typealias Request = ActivityFilter.Request

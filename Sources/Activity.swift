@@ -20,6 +20,57 @@ import Foundation
   }
 #endif
 
+// turn/plan/updated replaces a live checklist. It has no transcript item
+// ID and is independent of the assistant's streamed plan text.
+struct TurnPlan: Sendable, Equatable {
+  enum Status: String, Sendable {
+    case pending, inProgress, completed
+    var title: String {
+      switch self {
+      case .pending: "待办"
+      case .inProgress: "进行中"
+      case .completed: "已完成"
+      }
+    }
+  }
+  struct Step: Sendable {
+    let text: String
+    let status: Status
+  }
+  let turn: String
+  let explanation: String
+  let steps: [Step]
+  let completed: Int
+
+  init?(_ params: JSON) {
+    guard let rows = params["plan"] as? [JSON] else { return nil }
+    var steps = [Step](), done = 0
+    for row in rows {
+      let text = row.str("step")
+      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let status = Status(rawValue: row.str("status")) else { return nil }
+      steps.append(Step(text: text, status: status))
+      if status == .completed { done += 1 }
+    }
+    turn = params.str("turnId")
+    explanation = params.str("explanation")
+    self.steps = steps
+    completed = done
+  }
+
+  static func == (a: Self, b: Self) -> Bool {
+    a.turn == b.turn && a.explanation.utf8.elementsEqual(b.explanation.utf8)
+      && a.steps.elementsEqual(b.steps) { $0.status == $1.status && $0.text.utf8.elementsEqual($1.text.utf8) }
+  }
+
+  var copyText: String {
+    let items = steps.enumerated().map { i, step in
+      "\(i + 1). [\(step.status.title)] \(step.text)"
+    }
+    return (explanation.isEmpty ? "" : explanation + "\n\n") + items.joined(separator: "\n")
+  }
+}
+
 // One record per server item. The display groups these records but never
 // creates extra transcript items or replaces the original command/output.
 struct ToolActivity: Sendable, Equatable {

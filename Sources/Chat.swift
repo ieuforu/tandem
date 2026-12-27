@@ -401,8 +401,14 @@ enum InspectorTab: String, CaseIterable, Sendable {
   // A revision barrier, not a boolean "last change": two events may
   // straddle an unrelated replacement before the next display frame.
   private(set) var toolBarrier = 0
-  // Only Activity needs the contents of a running command outside the timeline.
+  // Publish command output and transient plan changes only to Activity.
   let commandOutput = TranscriptRevision()
+  private(set) var turnPlan: TurnPlan?
+  private func updatePlan(_ plan: TurnPlan?) {
+    guard plan != turnPlan else { return }
+    turnPlan = plan
+    commandOutput.value &+= 1
+  }
   private enum LineEdit {
     case structural, newReply, reply(String), toolSuffix, commandOutput, toolsAndReply, revisedReply
   }
@@ -963,6 +969,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
       if activeTurn.isEmpty && !newValue.isEmpty && !draft.isEmpty { objectWillChange.send() }
     }
     didSet {
+      if oldValue != activeTurn, turnPlan != nil { updatePlan(nil) }
       if oldValue.isEmpty && !activeTurn.isEmpty { restoreFailedSupplements() }
     }
   }
@@ -1966,6 +1973,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   func close() {
     ended = true
+    turnPlan = nil
     cancelImageImports()
     generation &+= 1
     stopDeadline?.cancel()
@@ -2061,6 +2069,14 @@ enum InspectorTab: String, CaseIterable, Sendable {
       return
     }
     guard running, p.str("threadId") == sessionID else { return }
+    if method == "turn/plan/updated" {
+      // An unsolicited snapshot cannot confirm a pending turn or claim
+      // the next prompt after a cancelled send.
+      guard !sessionID.isEmpty, !activeTurn.isEmpty, p.str("turnId") == activeTurn,
+        let plan = TurnPlan(p) else { return }
+      updatePlan(plan.steps.isEmpty ? nil : plan)
+      return
+    }
     let turn = p.obj("turn")
     if !turn.str("id").isEmpty, !p.str("turnId").isEmpty, turn.str("id") != p.str("turnId") { return }
     let tid = p.str("turnId").isEmpty ? turn.str("id") : p.str("turnId")

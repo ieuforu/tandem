@@ -893,6 +893,59 @@ struct DiffText: View {
       }
   }
 }
+#if !LEGACY_TURN_PLAN
+private struct LivePlanCard: View {
+  let plan: TurnPlan
+  @State private var expanded = true
+
+  @ViewBuilder private func marker(_ status: TurnPlan.Status) -> some View {
+    switch status {
+    case .completed: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+    case .inProgress: Image(systemName: "circle.dotted").foregroundStyle(Color.accentColor)
+    case .pending: Image(systemName: "circle").foregroundStyle(.secondary)
+    }
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Button {
+          expanded.toggle()
+        } label: {
+          HStack {
+            Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption)
+            Text("本轮计划").font(.callout.bold())
+            Text("\(plan.completed) / \(plan.steps.count)").monospacedDigit().foregroundStyle(.secondary)
+            Spacer()
+          }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
+        ClipboardButton(title: "复制计划") { MessageClipboard.copy(plan.copyText, to: .general) }
+          .labelStyle(.iconOnly).controlSize(.small)
+      }
+      if expanded {
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 7) {
+            if !plan.explanation.isEmpty {
+              Text(verbatim: plan.explanation).font(.callout).foregroundStyle(.secondary)
+            }
+            ForEach(plan.steps.indices, id: \.self) { index in
+              let step = plan.steps[index]
+              HStack(alignment: .firstTextBaseline, spacing: 7) {
+                marker(step.status).accessibilityLabel(step.status.title)
+                Text(verbatim: step.text).fontWeight(step.status == .inProgress ? .medium : .regular)
+                  .fixedSize(horizontal: false, vertical: true)
+              }.accessibilityElement(children: .combine)
+            }
+          }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }.hoverScroll().frame(maxHeight: 190)
+      } else if let current = plan.steps.first(where: { $0.status == .inProgress }) {
+        Text(verbatim: current.text).lineLimit(2).font(.callout).foregroundStyle(.secondary)
+      }
+    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 11))
+  }
+}
+#endif
+
 // Subscribe only while Activity is visible. Read the records here so a stdout
 // batch refreshes previews, filters and expanded output without resetting them.
 private struct LiveActivityFeed: View {
@@ -905,7 +958,17 @@ private struct LiveActivityFeed: View {
     }
   #endif
   var body: some View {
-    ActivityFeed(records: chat.lines.filter { $0.kind == .tool }, running: chat.running)
+    let records = chat.lines.filter { $0.kind == .tool }
+    #if LEGACY_TURN_PLAN
+      ActivityFeed(records: records, running: chat.running)
+    #else
+      if let plan = chat.turnPlan {
+        LivePlanCard(plan: plan).id(plan.turn)
+      }
+      if chat.turnPlan == nil || !records.isEmpty {
+        ActivityFeed(records: records, running: chat.running)
+      }
+    #endif
   }
 }
 
