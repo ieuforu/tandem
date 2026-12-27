@@ -129,13 +129,17 @@ struct HistoryPage {
     try reply(["id": 2, "result": JSON()])
     while !FileManager.default.fileExists(atPath: gate) { usleep(5_000) }
     var late = false, bulk = false, answered = false, received = false
+    var pageID: Int?
     while let p = packet() {
       switch p.str("method") {
       case "fixture/bulk":
         bulk = p.obj("params").str("text").utf8.count == 1 << 20
         try reply(["id": p["id"]!, "result": ["intact": bulk]])
-      case "fixture/expired": late = true
+      case "fixture/expired", "thread/list": late = true
       case "fixture/no-reply": received = true
+      case "thread/turns/list":
+        pageID = p["id"] as? Int
+        try reply(["method": "fixture/reading"])
       case "fixture/prompt":
         let params = p.obj("params")
         let bytes = Data(base64Encoded: params.str("photo"))
@@ -143,6 +147,10 @@ struct HistoryPage {
           params.str("text") == "图/片\n🙂" && params["responsive"] as? Bool == true
         try reply(["id": p["id"]!, "result": ["intact": intact]])
       case "fixture/check":
+        if let id = pageID {
+          try reply(["id": id, "result": ["data": [["id": "stale"]]]])
+          pageID = nil
+        }
         try reply(["id": p["id"]!, "result": [
           "bulk": bulk, "late": late, "answered": answered, "received": received,
         ]])
@@ -188,22 +196,48 @@ struct HistoryPage {
           preconditionFailure("expected timeout behind a blocked writer")
         } catch let error as RPCTimeout { precondition(error.unsent) }
         precondition(rpc.hasUnwrittenPrompt && writes == 0)
+        // Cancel both tasks while blocked. Only the history read may
+        // disappear. The prompt must still finish and get its receipt.
+        var queued = false
+        let cancelled = Task {
+          queued = true
+          _ = try await rpc.call("thread/list", [:], timeout: 2)
+        }
+        for _ in 0..<200 where !queued { try await Task.sleep(for: .milliseconds(5)) }
+        precondition(queued)
+        cancelled.cancel()
+        upload.cancel()
         // Replies to server requests have their own independent ID space.
         rpc.send(["id": 3, "result": ["answer": "ok"]])
         try Data().write(to: URL(fileURLWithPath: mode))
+        do { try await cancelled.value; preconditionFailure("cancelled call succeeded") }
+        catch is CancellationError {}
         let intact = try await upload.value
         for _ in 0..<200 where writes == 0 { try await Task.sleep(for: .milliseconds(5)) }
         precondition(intact && !rpc.hasUnwrittenPrompt && writes == 1)
         print("PASS queued timeout leaves a partial upload pending until its final byte is written")
         let check = try await rpc.call("fixture/check", [:], timeout: 4)
         precondition(check["bulk"] as? Bool == true && check["answered"] as? Bool == true)
-        precondition(check["late"] as? Bool == false, "expired request reached server")
+        precondition(check["late"] as? Bool == false, "expired or cancelled read reached server")
         do {
           _ = try await rpc.call("fixture/no-reply", [:], timeout: 1)
           preconditionFailure("expected timeout after writing")
         } catch let error as RPCTimeout { precondition(!error.unsent) }
         let last = try await rpc.call("fixture/check", [:], timeout: 4)
         precondition(last["received"] as? Bool == true)
+        // Sending a prompt cancels an in-flight history refresh. The
+        // server may still reply to that read on the shared connection.
+        var reading = false
+        rpc.onEvent = { method, _, _ in reading = method == "fixture/reading" }
+        let history = Task { _ = try await rpc.call("thread/turns/list", [:], timeout: 0) }
+        for _ in 0..<200 where !reading { try await Task.sleep(for: .milliseconds(5)) }
+        precondition(reading)
+        history.cancel()
+        do { try await history.value; preconditionFailure("cancelled read succeeded") }
+        catch is CancellationError {}
+        let fresh = try await rpc.call("fixture/check", [:], timeout: 4)
+        precondition(fresh["bulk"] as? Bool == true && rpc.connected)
+        print("PASS queued and in-flight cancellation, late page reply and shared pipe reuse")
         try await checkPreparation(rpc)
         rpc.close()
       }

@@ -370,29 +370,50 @@ struct WireUserMessage: Sendable {
     try willSend()
     return try await submit(data, id: id, method: method, timeout: timeout, didWrite: didWrite)
   }
+  // A superseded history read can be abandoned on a shared connection.
+  // Writes (including prompts) need their original acknowledgement even
+  // if the caller's task is cancelled after submission.
+  private static let historyReads: Set<String> = [
+    "thread/turns/list", "thread/read", "thread/list", "thread/search",
+  ]
   private func submit(_ data: Data, id: Int, method: String, timeout: Int,
     didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
+    let canCancel = Self.historyReads.contains(method)
+    if canCancel { try Task.checkCancellation() }
     requests.add(id, page: method == "thread/turns/list", prompt: didWrite != nil)
-    let reply = try await withCheckedThrowingContinuation {
-      (continuation: CheckedContinuation<Reply, Error>) in
-      let timer = Task { [weak self] in
-        guard timeout > 0 else { return }
-        do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
-        self?.pending.removeValue(forKey: id)?(.failure(RPCTimeout(method: method)))
-      }
-      pending[id] = { [requests] result in
-        let unsent = requests.finish(id)
-        timer.cancel()
-        switch result {
-        case .success(let json): continuation.resume(returning: Reply(json))
-        case .failure(var timeout as RPCTimeout):
-          timeout.unsent = unsent
-          continuation.resume(throwing: timeout)
-        case .failure(let error): continuation.resume(throwing: error)
+    let reply = try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation {
+        (continuation: CheckedContinuation<Reply, Error>) in
+        let timer = Task { [weak self] in
+          guard timeout > 0 else { return }
+          do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
+          self?.pending.removeValue(forKey: id)?(.failure(RPCTimeout(method: method)))
         }
+        pending[id] = { [requests] result in
+          let phase = requests.finish(id)
+          timer.cancel()
+          // A reply or timeout can reach this actor before the cancellation
+          // callback, even though the task has already abandoned the read.
+          if phase == .cancelled { continuation.resume(throwing: CancellationError()); return }
+          switch result {
+          case .success(let json): continuation.resume(returning: Reply(json))
+          case .failure(var timeout as RPCTimeout):
+            timeout.unsent = phase == .queued
+            continuation.resume(throwing: timeout)
+          case .failure(let error): continuation.resume(throwing: error)
+          }
+        }
+        enqueue(data, request: id, didWrite: didWrite)
       }
-      enqueue(data, request: id, didWrite: didWrite)
+    } onCancel: { [weak self, requests] in
+      guard canCancel else { return }
+      // Withdraw synchronously before a blocked writer can claim the call.
+      // A claimed packet must finish, but its caller need not await a reply.
+      requests.cancel(id)
+      Task { @MainActor in
+        self?.pending.removeValue(forKey: id)?(.failure(CancellationError()))
+      }
     }
     return reply.body
   }
@@ -426,9 +447,13 @@ struct WireUserMessage: Sendable {
 // A large attachment can block stdin past the next call's timeout. Once
 // a line is being written we must finish it to preserve JSON framing.
 private final class RPCRequests: Sendable {
+  enum Phase: Sendable { case queued, claimed, cancelled }
+  private struct Request: Sendable {
+    let page: Bool
+    var phase = Phase.queued
+  }
   private struct State: Sendable {
-    var queued = Set<Int>()
-    var pages = Set<Int>()
+    var requests = [Int: Request]()
     var prompt: Int?
     var closed = false
   }
@@ -440,8 +465,7 @@ private final class RPCRequests: Sendable {
 
   func add(_ id: Int, page: Bool, prompt: Bool) {
     state.withLock {
-      $0.queued.insert(id)
-      if page { $0.pages.insert(id) }
+      $0.requests[id] = Request(page: page)
       if prompt { $0.prompt = id }
     }
   }
@@ -459,16 +483,21 @@ private final class RPCRequests: Sendable {
     state.withLock {
       guard !$0.closed else { return false }
       guard let id else { return true }
-      return $0.queued.remove(id) != nil
+      guard $0.requests[id]?.phase == .queued else { return false }
+      $0.requests[id]?.phase = .claimed
+      return true
     }
   }
-  func isPage(_ id: Int) -> Bool { state.withLock { $0.pages.contains(id) } }
-  func finish(_ id: Int) -> Bool {
+  func cancel(_ id: Int) {
+    state.withLock { $0.requests[id]?.phase = .cancelled }
+  }
+  func isPage(_ id: Int) -> Bool {
     state.withLock {
-      $0.pages.remove(id)
-      return $0.queued.remove(id) != nil
+      guard let request = $0.requests[id] else { return false }
+      return request.page && request.phase != .cancelled
     }
   }
+  func finish(_ id: Int) -> Phase? { state.withLock { $0.requests.removeValue(forKey: id)?.phase } }
   func close() { state.withLock { $0.closed = true } }
 }
 
