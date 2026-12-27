@@ -197,12 +197,13 @@ enum HistorySearch {
     let cwd: String
     let updated: Date?
     let archived: Bool
+    let archiveTitle: Bool
     let bodyMatch: Bool
     let snippet: String
     let loaded: Loaded?
 
     init?(thread: [String: Any], body: String, query: String, archived: Bool,
-      fromFullTextSearch: Bool = false, loaded: Loaded? = nil) {
+      fromFullTextSearch: Bool = false, loaded: Loaded? = nil, archiveTitle: Bool = false) {
       guard let key = thread["id"] as? String, !key.isEmpty else { return nil }
       id = key
       let name = ["name", "title", "preview"].compactMap { thread[$0] as? String }
@@ -211,7 +212,17 @@ enum HistorySearch {
       cwd = thread["cwd"] as? String ?? ""
       updated = (thread["updatedAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
       self.archived = archived
+      self.archiveTitle = archiveTitle
       self.loaded = loaded
+      // A renamed thread may only match its older title or preview. Show
+      // that context without asking the timeline to find a message.
+      if archiveTitle {
+        bodyMatch = false
+        let visible = (thread["name"] as? String)?.isEmpty == false
+          && title.localizedCaseInsensitiveContains(query)
+        snippet = visible ? "" : HistorySearch.excerpt(body, matching: query)
+        return
+      }
       // thread/search is body-only. The older list-and-scan fallback
       // passes an empty body for metadata hits. A displayed excerpt can
       // truncate a long query or collapse its whitespace.
@@ -294,6 +305,27 @@ enum HistorySearch {
       guard let cursor = value as? String else { throw Invalid.cursor }
       return cursor
     }
+
+    // thread/list returns bare threads. Older servers may ignore its
+    // searchTerm, so verify each match before exposing an archived row.
+    init(archiveTitles result: [String: Any], query: String, cursor: String) throws {
+      guard let rows = result["data"] as? [[String: Any]], rows.count <= 50 else { throw Invalid.response }
+      next = try Self.nextCursor(in: result)
+      guard next.isEmpty || next != cursor else { throw Invalid.cursor }
+      let term = Term(query).text
+      var seen = Set<String>()
+      for thread in rows {
+        guard let id = thread["id"] as? String, !id.isEmpty else { throw Invalid.response }
+        guard !term.isEmpty, !seen.contains(id),
+          let match = ["name", "title", "preview"].lazy.compactMap({ thread[$0] as? String })
+            .first(where: { $0.localizedCaseInsensitiveContains(term) }),
+          let hit = Hit(thread: thread, body: match, query: term, archived: true, archiveTitle: true)
+        else { continue }
+        seen.insert(id)
+        hits.append(hit)
+      }
+    }
+
     init(_ result: [String: Any], query: String, archived: Bool, cursor: String) throws {
       guard let rows = result["data"] as? [[String: Any]], rows.count <= 50 else { throw Invalid.response }
       var seen = Set<String>()

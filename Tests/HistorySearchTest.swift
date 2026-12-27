@@ -171,6 +171,45 @@ import Foundation
     precondition(loaded.next.isEmpty && loaded.hits.map(\.id) == many.map(\.id))
     print("PASS local transcript hits, stable server ordering and cursor, tab revisions and bounded snippets")
   }
+  static func checkArchiveTitles() throws {
+    typealias Page = HistorySearch.Page
+    let old = "旧名 Cafe\u{301}"
+    let preview = String(repeating: "前", count: 220) + "🧑🏽‍💻 Café\n关键" + String(repeating: "后", count: 220)
+    let rows: [[String: Any]] = [
+      ["id": "a", "name": "改名 Café", "title": old, "preview": preview, "cwd": "/tmp", "updatedAt": 100],
+      ["id": "a", "name": "重复 Café"],
+      ["id": "b", "name": "新名称", "title": old, "preview": preview],
+      ["id": "c", "name": "研究笔记", "preview": preview],
+      ["id": "d", "cwd": "/tmp/Café", "name": "目录命中"],
+      ["id": "e", "name": "第一行\nCafé"],
+      ["id": "f", "name": NSNull(), "preview": "独立 Café"],
+      ["id": "g", "preview": "不相关"],
+    ]
+    let page = try Page(archiveTitles: ["data": rows, "nextCursor": "next"], query: " \tCAFÉ\n", cursor: "now")
+    let hits = page.hits
+    precondition(page.next == "next" && hits.map(\.id) == ["a", "b", "c", "e", "f"])
+    precondition(hits.allSatisfy { $0.archived && $0.archiveTitle && !$0.bodyMatch && $0.loaded == nil })
+    precondition(hits[0].title == "改名 Café" && hits[0].snippet.isEmpty && hits[0].cwd == "/tmp")
+    precondition(hits[0].updated == Date(timeIntervalSince1970: 100))
+    precondition(hits[1].title == "新名称" && hits[1].snippet.utf8.elementsEqual(old.utf8))
+    precondition(hits[2].snippet.contains("🧑🏽‍💻 Café 关键") && hits[2].snippet.count <= 114)
+    precondition(hits[3].title == "第一行" && hits[3].snippet == "第一行 Café")
+    precondition(hits[4].snippet == "独立 Café")
+    let full = (0..<50).map { ["id": "\($0)", "name": "测试"] }
+    let last = try Page(archiveTitles: ["data": full, "nextCursor": NSNull()], query: "测试", cursor: "now")
+    precondition(last.hits.count == 50 && last.next.isEmpty)
+    for term in [" \t\n", "无关"] {
+      let empty = try Page(archiveTitles: ["data": rows, "nextCursor": "next"], query: term, cursor: "")
+      precondition(empty.hits.isEmpty && empty.next == "next")
+    }
+    for bad: [String: Any] in [
+      [:], ["data": full + [full[0]]], ["data": [["thread": rows[0]]]], ["data": [["id": ""]]],
+      ["data": rows, "nextCursor": "now"], ["data": rows, "nextCursor": 42],
+    ] {
+      precondition((try? Page(archiveTitles: bad, query: "测试", cursor: "now")) == nil)
+    }
+    print("PASS archived names and preview context, title-only navigation, deduplication and strict paging")
+  }
   static func checkSearchSpelling() throws {
     // thread/search distinguishes these spellings even though Swift's
     // default equality and the local title filter consider them equal.
@@ -204,6 +243,7 @@ import Foundation
     checkExcerpts()
     try checkSearchSpelling()
     try checkLoadedHits()
+    try checkArchiveTitles()
     for raw in ["  café", "café\r\n", "\tcafé  ", "　café　"] {
       let term = HistorySearch.Term(raw)
       precondition(term.text == HistorySearch.Query(raw, includeArchived: false, generation: 1).text)
@@ -227,6 +267,7 @@ import Foundation
       query: query.text, archived: true, cursor: "page-2")
     let hit = page.hits[0]
     precondition(page.hits.count == 1 && page.next == "page-3" && hit.archived && hit.title == "会话")
+    precondition(hit.bodyMatch && !hit.archiveTitle)
     precondition(hit.snippet.contains("子串🧑🏽‍💻AbC 继续") && hit.snippet.count <= 114)
     precondition(!hit.snippet.contains("\n") && hit.snippet.hasPrefix("…") && hit.snippet.hasSuffix("…"))
     for text in ["两处  空格", String(repeating: "长", count: 150)] {
