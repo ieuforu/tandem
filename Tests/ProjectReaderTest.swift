@@ -137,6 +137,7 @@ import Glibc
     print("PASS partial status counts, directory cancellation and Git cancellation before and after output")
     try checkRenames(tmp.appendingPathComponent("renames"))
     try checkExactPatches(tmp.appendingPathComponent("replacements"))
+    try checkConflicts(tmp.appendingPathComponent("conflicts"))
     try checkSubmodule(tmp.appendingPathComponent("parent"))
   }
 
@@ -144,6 +145,45 @@ import Glibc
     _ = try ProjectReader.git(root, ["add", "-A"])
     _ = try ProjectReader.git(root, ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
       "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture"])
+  }
+
+  static func checkConflicts(_ root: URL) throws {
+    let fs = FileManager.default
+    try fs.createDirectory(at: root, withIntermediateDirectories: true)
+    func git(_ args: String...) throws {
+      _ = try ProjectReader.git(root, ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null"] + args)
+    }
+    func write(_ file: String, _ value: String) throws {
+      try Data(value.utf8).write(to: root.appendingPathComponent(file))
+    }
+    try git("init", "--quiet")
+    for file in ["both", "removed"] { try write(file, "base\n") }
+    try snapshot(root)
+    try git("checkout", "-qb", "incoming")
+    try write("both", "incoming edit\n")
+    try fs.removeItem(at: root.appendingPathComponent("removed"))
+    try snapshot(root)
+    try git("checkout", "-q", "-")
+    for file in ["both", "removed"] { try write(file, "local edit\n") }
+    try snapshot(root)
+    try? git("merge", "--no-edit", "incoming") // Expected conflict exit status.
+    let rows = try ProjectReader.changes(root).items
+    guard let both = rows.first(where: { $0.status == "UU" }),
+      let removed = rows.first(where: { $0.status == "UD" }) else { preconditionFailure("Missing conflicts") }
+    let combined = try ProjectReader.patch(root, both)
+    let deletion = try ProjectReader.patch(root, removed)
+    for patch in [combined, deletion] {
+      precondition(patch.hasPrefix("合并冲突") && !patch.contains("已暂存") && !patch.contains("未暂存"))
+    }
+    precondition(combined.contains("local edit") && combined.contains("incoming edit"))
+    precondition(deletion.contains("删除") && deletion.components(separatedBy: "Unmerged path").count <= 2)
+    try write("both", "resolved\n")
+    try git("add", "--", "both")
+    try write("both", "next edit\n")
+    let stale = try ProjectReader.patch(root, both)
+    precondition(stale.contains("刷新") && !stale.contains("next edit"))
+    print("PASS single merge conflict previews, modify/delete and stale resolved entries")
   }
 
   static func checkExactPatches(_ root: URL) throws {

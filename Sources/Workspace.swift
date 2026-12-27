@@ -180,7 +180,7 @@ struct GitChangeFilter: Equatable, Sendable {
       if status == "??" { return self == .untracked }
       // Porcelain v1 uses two non-space letters for unmerged files too.
       // A normal MM, by contrast, belongs in both change lists.
-      if status == "AA" || status == "DD" || status.contains("U") { return self == .conflicts }
+      if Change.conflict(status) != nil { return self == .conflicts }
       guard status.utf8.count == 2, status != "!!" else { return false }
       return (self == .staged && status.first != " ") || (self == .unstaged && status.last != " ")
     }
@@ -231,6 +231,20 @@ struct Change: Identifiable, Sendable {
   let originalPath: String?
   let id: Data
   let readable: Bool
+
+  // In an unmerged entry the columns describe the two sides of the merge.
+  static func conflict(_ status: String) -> String? {
+    switch status {
+    case "DD": "双方删除"
+    case "AU": "我方新增"
+    case "UD": "对方删除"
+    case "UA": "对方新增"
+    case "DU": "我方删除"
+    case "AA": "双方新增"
+    case "UU": "双方修改"
+    default: nil
+    }
+  }
 
   func samePaths(as other: Self) -> Bool {
     // Strip only the two status bytes. Compare both names byte for byte.
@@ -571,6 +585,14 @@ enum ProjectReader {
     // on a literal exclusion would match a submodule itself as well.
     let depth = change.path.utf8.split(separator: slash).count
     let deeper = ":(exclude,glob)" + String(repeating: "*/", count: depth) + "**"
+    let exact = ["--", ":(literal)" + change.path, deeper]
+    let fileDiff = ["--no-literal-pathspecs"] + flags + ["--no-renames"]
+    if let reason = Change.conflict(change.status) {
+      // Show one combined diff. A resolution staged before the next
+      // refresh must not appear here as an outstanding conflict.
+      let delta = try git(root, fileDiff + ["-c", "--diff-filter=U", "--ignore-submodules=none"] + exact)
+      return delta.isEmpty ? "文件状态已改变，请刷新。" : "合并冲突 · " + reason + "\n" + delta
+    }
     var output = [String]()
     for cached in [true, false] {
       let status = cached ? change.status.first : change.status.last
@@ -590,9 +612,7 @@ enum ProjectReader {
         else { return "文件状态已改变，请刷新。" }
         delta = String(decoding: parts[4], as: UTF8.self)
       } else {
-        delta = try git(root, ["--no-literal-pathspecs"] + flags + [
-          "--no-renames", mode, "--", ":(literal)" + change.path, deeper,
-        ])
+        delta = try git(root, fileDiff + [mode] + exact)
       }
       if !delta.isEmpty { output.append((cached ? "已暂存" : "未暂存") + "\n" + delta) }
     }
