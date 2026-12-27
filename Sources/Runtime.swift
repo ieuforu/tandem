@@ -202,7 +202,7 @@ extension HistoryPage {
   // Otherwise keep the original rows up to the first differing item.
   private func orderedTail(_ old: [Line], from start: Int) -> [Line]? {
     var previous: Substring?
-    var cursor = 0, terminal = false, changed = false
+    var cursor = 0, terminal = false, changed = false, omittedPhoto = false
     var edits = [Line]()
     for i in lines.indices {
       let id = lines[i].id
@@ -211,7 +211,14 @@ extension HistoryPage {
         while cursor < turnIDs.count && turnIDs[cursor] != key { cursor += 1 }
         guard cursor < turnIDs.count else { return nil }
         terminal = results[turnIDs[cursor]]?.terminal == true
+        omittedPhoto = false
         previous = key.endIndex == id.endIndex ? nil : id[...key.endIndex]
+      }
+      if terminal, lines[i].kind == .user {
+        // A later item can identify the true owner of a local image.
+        // The full join checks all the user items of this turn together.
+        if omittedPhoto && !lines[i].photos.isEmpty { return nil }
+        if lines[i].photos.isEmpty && !old[start + i].photos.isEmpty { omittedPhoto = true }
       }
       if old[start + i].sameContent(as: lines[i]) {
         if !edits.isEmpty { edits.append(old[start + i]) }
@@ -226,6 +233,45 @@ extension HistoryPage {
       }
     }
     return changed ? edits : []
+  }
+
+  // A text-only echo can temporarily hold the question's local images
+  // when supplements use the same text. Reconcile only within one turn.
+  private func promptPhotos(_ old: [Line], previous: [Int], fresh: [Int],
+    byID: [String: Int], turn: String) -> (source: Int, target: Int)?
+  {
+    guard let source = previous.first(where: { old[$0].kind == .user }),
+      !old[source].photos.isEmpty else { return nil }
+    let local = old[source]
+    let prior = previous.filter { old[$0].kind == .user }
+    let users = fresh.filter { lines[$0].kind == .user }
+    guard prior.count > 1, prior.dropFirst().allSatisfy({
+      old[$0].photos.isEmpty && old[$0].id != local.id
+    }) else { return nil }
+    let pictured = users.filter { !lines[$0].photos.isEmpty }
+    if let target = pictured.first {
+      // No other user item had photos. The full original image sequence
+      // is now explicit on a different, previously text-only item.
+      guard !local.text.isEmpty, pictured.count == 1, lines[target].id != local.id,
+        SourceText.identical(lines[target].text, local.text),
+        lines[target].photos.elementsEqual(local.photos, by: { $0.data == $1.data }),
+        prior.dropFirst().contains(where: { SourceText.identical(old[$0].id, lines[target].id)
+          && SourceText.identical(old[$0].text, local.text) }),
+        users.contains(where: { SourceText.identical(lines[$0].id, local.id)
+          && SourceText.identical(lines[$0].text, local.text) }) else { return nil }
+      return (source, target)
+    }
+    // A synthetic pending ID has no server counterpart. Require one new
+    // first user item and the same other user IDs and source bytes,
+    // regardless of the order in which their live echoes arrived.
+    guard SourceText.identical(local.id, turn + "/pending"), let target = users.first,
+      byID.count == previous.count, byID[lines[target].id] == nil, users.count == prior.count,
+      SourceText.identical(lines[target].text, local.text),
+      users.dropFirst().allSatisfy({ j in
+        guard let i = byID[lines[j].id], i != source, old[i].kind == .user else { return false }
+        return SourceText.identical(old[i].id, lines[j].id) && SourceText.identical(old[i].text, lines[j].text)
+      }) else { return nil }
+    return (source, target)
   }
 
   // Persisted items can be renumbered by Codex after the live process exits.
@@ -287,6 +333,8 @@ extension HistoryPage {
       let byID = aligned ? [:] : Dictionary(
         previous.map { (old[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
       let terminal = results[id]?.terminal == true
+      let photos = terminal
+        ? promptPhotos(old, previous: previous, fresh: fresh, byID: byID, turn: id) : nil
       for (offset, current) in fresh.enumerated() {
         var row = lines[current]
         if let index = aligned ? previous[offset] : byID[row.id] {
@@ -294,9 +342,11 @@ extension HistoryPage {
           if live.sameContent(as: row) {
             row = live
           } else {
-            row.inheritMissingImages(from: live)
+            if photos?.source != index { row.inheritMissingImages(from: live) }
             row.reconcileText(with: live, final: terminal)
           }
+        } else if let photos, photos.target == current {
+          row.inheritMissingImages(from: old[photos.source])
         }
         merged.append(row)
       }

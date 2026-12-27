@@ -64,6 +64,46 @@ import Combine
     print("PASS ordered history, canonical edit, held rows, image identity, interleaving and duplicate IDs")
   }
 
+  @MainActor static func checkPromptPhotos() {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    let a = Attachment(data: Data([1])), b = Attachment(data: Data([2]))
+    func user(_ id: String, _ photos: [Attachment] = [], text: String = "e\u{301}") -> Line {
+      Line(id: "t/" + id, kind: .user, text: text, photos: photos)
+    }
+    func check(_ live: [Line], _ fresh: [Line], _ expected: [[Attachment]], status: String = "completed") {
+      var page = HistoryPage([["id": "t", "status": status]])
+      page.lines = fresh
+      chat.lines = live
+      precondition(chat.accept(page))
+      precondition(chat.lines.map(\.id) == fresh.map(\.id))
+      precondition(chat.lines.map { $0.photos.map(\.id) } == expected.map { $0.map(\.id) })
+      let stamp = chat.revision
+      precondition(chat.accept(page) && chat.revision == stamp)
+    }
+    // The attachment ID changes on the wire, but the bytes identify the original photo.
+    let wire = Attachment(data: a.data)
+    let live = [user("z", [a]), user("q")]
+    check(live, [user("q", [wire]), user("z")], [[wire], []])
+    check(live, [user("z"), user("q", [wire])], [[], [wire]], status: "interrupted")
+    check(live + [user("a", text: "other")], [user("q", [wire]), user("z")], [[wire], []])
+    // A complete set of stable supplement IDs can resolve a synthetic alias.
+    let pending = [user("pending", [a, b]), user("z"), user("a", text: "next")]
+    check(pending, [user("q"), user("z"), user("a", text: "next")], [[a, b], [], []])
+    check(pending, [user("q"), user("a", text: "next"), user("z")], [[a, b], [], []])
+    check(pending, [user("q"), user("z"), user("new", text: "next")], [[], [], []])
+    check(pending, [user("q"), user("z"), user("a", text: "changed")], [[], [], []])
+    check(pending, [user("q", text: "é"), user("z"), user("a", text: "next")], [[], [], []])
+    check([user("pending", [a])], [user("q")], [[]])
+    // Never move photos merely because two text-only items changed order.
+    check(live, [user("q"), user("z")], [[], [a]])
+    check(live, [user("q", [b]), user("z")], [[b], [a]])
+    check(live, [user("q", [wire], text: "é"), user("z")], [[wire], [a]])
+    check(live, [user("q", [wire]), user("z")], [[wire], [a]], status: "inProgress")
+    check([user("z", [a]), user("q", [a])], [user("q", [wire]), user("z")], [[a], [a]])
+    print("PASS confirmed question photos, matching supplements, synthetic IDs and stable history replay")
+  }
+
   // Synchronous, simulated transport loss. Close cancels automatic recovery
   // before yielding the main actor. Only synthetic pages enter this Chat.
   @MainActor static func checkInterruptedCommand() {
@@ -195,6 +235,7 @@ import Combine
     checkUnsentResume()
     checkInterruptedCommand()
     checkOrderedHistory()
+    checkPromptPhotos()
     await checkPreparedHistory()
     let id = "019b5e88-5123-751b-8de8-123456789012"
     let d = URL(fileURLWithPath: path).appendingPathComponent("sessions/2026/12/25")
