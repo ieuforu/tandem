@@ -236,6 +236,42 @@ import SwiftUI
       precondition(chat.lines.dropFirst().allSatisfy { $0.photos.isEmpty })
       if different { precondition(chat.lines[0].photos.first?.id == photo.id) }
     }
+    // Only a timeout still in the writer queue proves that the single
+    // matching echo is the question. A partially written request can arrive.
+    for (unsent, finishedFirst) in [(true, false), (true, true), (false, false), (false, true)] {
+      let chat = fixture(), rpc = chat.rpc
+      defer { chat.close() }
+      chat.running = false
+      chat.activeTurn = ""
+      chat.draft = "base"
+      let photo = Attachment(data: Data([9]))
+      chat.photos = [photo]
+      var reply: CheckedContinuation<Void, Error>?
+      rpc.read = { method, _ in
+        if method == "turn/start" { return ["turn": ["id": "t", "status": "inProgress"]] }
+        precondition(method == "turn/steer")
+        try await withCheckedThrowingContinuation { reply = $0 }
+        return ["turnId": "t"]
+      }
+      chat.submit()
+      try await waitFor("initial prompt") { chat.activeTurn == "t" && !chat.promptID.isEmpty }
+      chat.draft = " base\r\n"
+      chat.supplement()
+      try await waitFor("steer write") { reply != nil }
+      chat.draft = "\tnext"
+      func finish() {
+        echo(rpc, "q", "base")
+        rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+      }
+      if finishedFirst { finish() }
+      reply?.resume(throwing: RPCTimeout(method: "turn/steer", unsent: unsent))
+      try await waitFor("steer timeout") { !chat.awaitingSupplement }
+      if !finishedFirst { finish() }
+      let expected = unsent ? ["t/q"] : ["t/pending", "t/q"]
+      precondition(chat.lines.map(\.id) == expected && chat.promptReceipt?.echo?.id == expected.first)
+      precondition(chat.lines.flatMap(\.photos).map(\.id) == [photo.id] && !chat.lines[0].photos.isEmpty)
+      precondition(chat.draft.utf8.elementsEqual(" base\r\n\n\tnext".utf8) && !chat.supplementNotice.isEmpty)
+    }
     enum Batch: CaseIterable { case missing, lateImage, partial, rejectLast, rejectDuringImage }
     for order in Batch.allCases {
       let chat = fixture(), rpc = chat.rpc

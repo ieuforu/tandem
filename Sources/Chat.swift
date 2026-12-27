@@ -1333,8 +1333,8 @@ struct HistoryPage: Sendable {
     return true
   }
 
-  // Only explicit rejection rules out this particular supplement. The
-  // question may still be provisional or have a synthetic turn alias.
+  // An explicit rejection or a timeout before the writer claimed the
+  // request rules out this supplement, even after the turn has finished.
   private func rejectSteer(_ local: String, turn: String, previous: PromptSteers) {
     guard !ended, let receipt = promptReceipt, receipt.local == local else { return }
     if promptID == local { promptSteers = previous }
@@ -1522,7 +1522,10 @@ struct HistoryPage: Sendable {
         })
         settleSupplement(ticket, accepted: response.str("turnId") == turn)
       } catch {
-        if !local.isEmpty, error is Issue { rejectSteer(local, turn: turn, previous: previous) }
+        let timeout = error as? RPCTimeout
+        if !local.isEmpty, error is Issue || (timeout?.method == "turn/steer" && timeout?.unsent == true) {
+          rejectSteer(local, turn: turn, previous: previous)
+        }
         settleSupplement(ticket, accepted: false)
       }
     }
