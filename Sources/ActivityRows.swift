@@ -98,6 +98,9 @@ extension Line {
     #if !LEGACY_COLLABORATION
     case .collaboration: return "person.2"
     #endif
+    #if !LEGACY_REVIEW
+    case .review: return "doc.text.magnifyingglass"
+    #endif
     case .other: return "wrench.and.screwdriver"
     }
   }
@@ -154,6 +157,9 @@ extension Line {
       return a.paths.isEmpty ? "修改文件" : "修改 \(a.paths.count) 个文件"
     #if !LEGACY_COLLABORATION
     case .collaboration: return a.title
+    #endif
+    #if !LEGACY_REVIEW
+    case .review: return a.title
     #endif
     case .other:
       #if !LEGACY_EXTERNAL_TOOLS
@@ -372,6 +378,12 @@ struct ActivityDigest {
       if settled > 0, let last = records.last(where: { !running || $0.activity?.state != .active }) {
         parts.append(settled == 1 ? last.activityTitle : "\(settled) 条子代理动态 · \(last.activityTitle)")
       }
+      unknown = 0
+    #endif
+    #if !LEGACY_REVIEW
+    case .review:
+      icon = records[0].activityIcon
+      parts = records.map(\.activityTitle)
       unknown = 0
     #endif
     case .other:

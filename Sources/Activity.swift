@@ -74,7 +74,7 @@ struct TurnPlan: Sendable, Equatable {
 // One record per server item. The display groups these records but never
 // creates extra transcript items or replaces the original command/output.
 struct ToolActivity: Sendable, Equatable {
-  enum Kind: Sendable { case shell, image, edit, web, plan, collaboration, other }
+  enum Kind: Sendable { case shell, image, edit, web, plan, collaboration, review, other }
   enum External: String, Sendable, Equatable {
     case mcp = "mcpToolCall", dynamic = "dynamicToolCall"
 
@@ -290,6 +290,11 @@ struct ToolActivity: Sendable, Equatable {
     case "webSearch":
       record.kind = .web
       (record.webAction, record.title) = WebAction.read(item)
+    case "enteredReviewMode", "exitedReviewMode":
+      // Both are mode changes. Leaving review mode reports no verdict.
+      record.kind = .review
+      record.state = .unspecified
+      record.title = type == "enteredReviewMode" ? "开始代码审查" : "结束代码审查"
     case "plan": record.kind = .plan
     case "functionCallOutput": record.title = item.str("name")
     case "contextCompaction": record.title = "压缩上下文"

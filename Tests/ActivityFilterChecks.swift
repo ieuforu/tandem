@@ -153,6 +153,30 @@ enum ActivityFilterChecks {
     print("PASS web actions, complete query lists, searchable URLs and live replay")
   }
 
+  @MainActor private static func checkReview() throws {
+    let detail = "[P1] Cafe\u{301}.swift:7\r\n  缺少边界检查"
+    let enter: JSON = ["type": "enteredReviewMode", "id": "in", "review": "未提交的更改"]
+    let exit: JSON = ["type": "exitedReviewMode", "id": "out", "review": detail]
+    let rows = HistoryPage([["id": "t", "status": "completed", "items": [enter, exit]]]).lines
+    precondition(rows.map(\.activityTitle) == ["开始代码审查", "结束代码审查"])
+    precondition(rows.allSatisfy { $0.kind == .tool && $0.activityKind == .review
+      && $0.activity?.state == .unspecified && $0.label == $0.activityTitle })
+    precondition(rows[0].text == "未提交的更改" && rows[1].text.utf8.elementsEqual(detail.utf8))
+    precondition(Chat.line(enter, turn: "t", started: true)!.sameContent(as: rows[0]))
+    precondition(Chat.line(exit, turn: "t", completed: true)!.sameContent(as: rows[1]))
+    let summary = ActivityDigest(rows, running: true)
+    precondition(summary.title == "开始代码审查，结束代码审查" && summary.live == nil)
+    precondition(summary.icon == "doc.text.magnifyingglass" && rows.allSatisfy { $0.activityIcon == summary.icon })
+    precondition(summary.failures == 0 && summary.declined == 0 && summary.unresolved == 0)
+    precondition(ActivityDigest([rows[1]], running: false).title == "结束代码审查")
+    for (term, ids) in [("代码审查", ["t/out", "t/in"]), ("未提交", ["t/in"]), ("Café.swift", ["t/out"])] {
+      let search = ActivityFilter.Request(query: term, records: rows)
+      let hits = try search.scan(after: nil)
+      precondition(search.visible(hits).map(\.id) == ids)
+    }
+    print("PASS review boundaries, searchable details and neutral status on exit")
+  }
+
   @MainActor private static func checkExternalTools() throws {
     let hidden = "VEVTVF9QQVlMT0FE"
     let first = "Cafe\u{301}\r\n  保留缩进"
@@ -399,6 +423,7 @@ enum ActivityFilterChecks {
     checkTurnDiff()
     checkPlans()
     try checkWebSearch()
+    try checkReview()
     try checkExternalTools()
     try checkMCPProgress()
     checkFileChanges()

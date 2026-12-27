@@ -45,6 +45,7 @@ if [[ ! -f "$1/suggestions" ]]; then flags+=(-DLEGACY_SUGGESTIONS); fi
 if [[ ! -f "$1/question-progress" ]]; then flags+=(-DLEGACY_QUESTION_PROGRESS); fi
 if [[ ! -f "$1/questions" ]]; then flags+=(-DLEGACY_QUESTIONS); fi
 if [[ -f "$1/activity" && ! -f "$1/collaboration" ]]; then flags+=(-DLEGACY_COLLABORATION); fi
+if [[ -f "$1/activity" && ! -f "$1/review" ]]; then flags+=(-DLEGACY_REVIEW); fi
 if [[ ! -f "$1/runtime" ]]; then flags+=(-DLEGACY_RUNTIME); fi
 if [[ ! -f "$1/usage" ]]; then flags+=(-DLEGACY_USAGE); fi
 if [[ ! -f "$1/paged" ]]; then flags+=(-DLEGACY_CORE); fi
