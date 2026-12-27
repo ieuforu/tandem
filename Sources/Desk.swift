@@ -89,7 +89,7 @@ private struct RowHitArea: NSViewRepresentable {
   }
   return Text(label)
 }
-private struct RecentRow: View, Equatable {
+struct RecentRow: View, Equatable {
   let item: RecentEntry
   let query: String
   let generation: Int?
@@ -109,22 +109,65 @@ private struct RecentRow: View, Equatable {
   }
   var engine: Engine { chat?.engine ?? .codex }
   var canManage: Bool { !item.id.isEmpty }
+  // A restored tab owns its working directory and its draft. The same
+  // thread can have a newer directory on disk, used after the tab closes.
+  static func displayed(_ item: RecentEntry, in chat: Chat?) -> RecentEntry {
+    guard let chat else { return item }
+    var row = item
+    row.cwd = chat.cwd
+    return row
+  }
+  static func validDirectory(_ path: String) -> Bool {
+    path.hasPrefix("/") && !path.utf8.contains(0)
+  }
+  static let invalidDirectory = "会话的工作目录无效，请同步最近会话后再试。"
+  static func canOpen(_ row: RecentEntry, in model: Model) -> Bool {
+    row.cwd.isEmpty || validDirectory(row.cwd)
+      || model.tabs.contains { $0.codex && !$0.ended && $0.sessionID == row.id }
+  }
+  // Resolve only at action time. A menu can outlive a refresh, a closed
+  // tab or even the login that supplied its original directory.
+  private var current: RecentEntry? {
+    guard generation == store.searchGeneration else { return nil }
+    if engine == .codex {
+      guard item.id != store.archivingID else { return nil }
+      if let generation, !store.searchIsCurrent(generation) { return nil }
+    }
+    let fresh = engine == .codex && canManage ? store.rows.first { $0.id == item.id } : nil
+    if let chat {
+      guard !chat.ended, chat.sessionID == item.id, model.tabs.contains(where: { $0 === chat }) else { return nil }
+      return Self.displayed(fresh ?? item, in: chat)
+    }
+    guard let fresh else { return nil }
+    let opened = model.tabs.first { $0.codex && !$0.ended && $0.sessionID == item.id }
+    return Self.displayed(fresh, in: opened)
+  }
+  private var menuItem: RecentEntry? {
+    guard let current, SourceText.identical(current.cwd, item.cwd) else { return nil }
+    return current
+  }
+  var menuDirectory: String? {
+    guard let path = menuItem?.cwd, Self.validDirectory(path) else { return nil }
+    return path
+  }
   func action(_ op: Sessions.Operation) {
-    guard canManage, generation == store.searchGeneration else { return }
-    if engine == .codex, let generation, !store.searchIsCurrent(generation) { return }
-    sessions.present(op, engine, item.session)
+    guard canManage, let row = menuItem else { return }
+    sessions.present(op, engine, row.session)
   }
   func togglePin() {
+    guard menuItem != nil, pinned == store.pins.contains(item.id) else { return }
     store.toggle(item.id, generation: generation)
   }
   func select() {
-    guard query == store.query, generation == store.searchGeneration,
-      engine != .codex || item.id != store.archivingID else { return }
-    if let chat {
-      guard !chat.ended, model.tabs.contains(where: { $0 === chat }) else { return }
-    } else if !store.rows.contains(where: { $0.id == item.id }) { return }
+    guard query == store.query, let row = current,
+      query.isEmpty || row.title.localizedCaseInsensitiveContains(query) || row.cwd.localizedCaseInsensitiveContains(query)
+    else { return }
+    guard chat != nil || Self.canOpen(row, in: model) else {
+      sessions.operationNotice = Self.invalidDirectory
+      return
+    }
     model.finishComposition()
-    store.choose(item, tab: chat)
+    store.choose(row, tab: chat)
     if isSearchResult {
       if let chat {
         guard model.chat === chat else { return }
@@ -213,28 +256,34 @@ private struct RecentRow: View, Equatable {
         if engine == .codex && canManage {
           Button(pinned ? "取消置顶" : "置顶", systemImage: "pin", action: togglePin)
         }
-        if item.cwd.hasPrefix("/") {
+        if Self.validDirectory(item.cwd) {
           Button("在此目录新建对话", systemImage: "folder.badge.plus") {
-            model.beginConversation(in: item.cwd, store: store)
+            guard let path = menuDirectory else { return }
+            model.beginConversation(in: path, store: store)
           }
           Button("在访达中显示目录", systemImage: "folder") {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.cwd, isDirectory: true)])
+            guard let path = menuDirectory else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
           }
           Button("复制目录路径", systemImage: "doc.on.doc") {
+            guard let path = menuDirectory else { return }
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(item.cwd, forType: .string)
+            NSPasteboard.general.setString(path, forType: .string)
           }
           Divider()
         }
         if canManage { SessionActions(action: action) }
         if canManage {
           Button("复制会话 ID", systemImage: "doc.on.doc") {
+            guard menuItem != nil else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(item.id, forType: .string)
           }
         }
         if let chat {
-          Button("关闭会话", systemImage: "xmark") { model.dismiss(chat) }.disabled(chat.running)
+          Button("关闭会话", systemImage: "xmark") {
+            if menuItem != nil { model.dismiss(chat) }
+          }.disabled(chat.running)
         }
         Divider()
         Button("已归档…", systemImage: "archivebox") { sessions.present(.library, engine) }
@@ -710,7 +759,9 @@ private struct Recents: View {
         guard current(afterRestore: true) else { return }
         if let error = sessions.failure { searchError = error; return }
       }
-      store.choose(RecentEntry(row))
+      let entry = RecentEntry(row)
+      guard RecentRow.canOpen(entry, in: model) else { searchError = RecentRow.invalidDirectory; return }
+      store.choose(entry)
       guard let chat = model.chat, chat.codex, chat.sessionID == hit.id else { return }
       closeSearch()
       if hit.bodyMatch {
@@ -776,6 +827,7 @@ private struct Recents: View {
       guard model.chat === c else { return }
     case .recent(let id):
       guard let r = store.rows.first(where: { $0.id == id }), id != store.archivingID else { return }
+      guard RecentRow.canOpen(r, in: model) else { searchError = RecentRow.invalidDirectory; return }
       store.choose(r)
       guard model.chat?.codex == true, model.chat?.sessionID == id else { return }
     case .history(let id, let archived):
@@ -852,12 +904,14 @@ private struct Recents: View {
       default: return true
       }
     }
-    let pinned = store.pins.compactMap { index[$0] }.filter {
-      included($0) && matches($0.title, $0.cwd)
+    func match(_ entry: RecentEntry) -> RecentEntry? {
+      guard included(entry) else { return nil }
+      let row = RecentRow.displayed(entry, in: opened[entry.id])
+      return matches(row.title, row.cwd) ? row : nil
     }
-    let recents = store.rows.filter {
-      included($0) && !store.pins.contains($0.id) && matches($0.title, $0.cwd)
-    }
+    let pinned = store.pins.compactMap { index[$0].flatMap(match) }
+    let pinnedIDs = Set(store.pins)
+    let recents = store.rows.compactMap { pinnedIDs.contains($0.id) ? nil : match($0) }
     let local = tabs.filter { c in
       let unread = store.isUnread(c.sessionID, tab: c, alerts: alerts)
       return (!c.codex || c.sessionID != store.archivingID) && (!c.codex || c.sessionID.isEmpty

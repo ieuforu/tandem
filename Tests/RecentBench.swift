@@ -345,6 +345,59 @@ import SwiftUI
     precondition(manager.failure != nil && manager.archived.isEmpty && !index.loading)
     print("PASS stale pin menu ignored, account change dismisses old archives before restore or paging")
   }
+  @MainActor static func testRowDirectories(in dir: URL) throws {
+    let model = Model(), index = RecentStore(), sessions = Sessions()
+    model.storage = dir.appendingPathComponent("row-folders.plist")
+    index.start(model, network: false)
+    defer {
+      // This synchronous fixture must not start a CLI for the newly selected tab.
+      index.stop()
+      model.pendingSave?.cancel()
+      for chat in model.tabs { chat.close() }
+    }
+    func row(_ item: RecentEntry, tab: Chat? = nil, generation: Int? = nil) -> RecentRow {
+      RecentRow(item: RecentRow.displayed(item, in: tab), query: index.query, generation: generation,
+        isSearchResult: false, chat: tab, selected: false, pinned: false, unread: false,
+        store: index, sessions: sessions, model: model)
+    }
+    let old = RecentEntry(Session(id: "one", title: "Same name", cwd: dir.path + "/source"))
+    var latest = old
+    latest.cwd = dir.path + "/other"
+    index.rows = [old]
+    let delayed = row(old)
+    index.merge([latest], more: false)
+    precondition(delayed.menuDirectory == nil && row(latest, generation: 7).menuDirectory == nil)
+
+    let tab = Chat(.codex, old.session, old.cwd)
+    tab.draft = "尚未发送"
+    model.register(tab)
+    let active = row(latest, tab: tab)
+    active.select()
+    guard model.chat === tab, active.menuDirectory == old.cwd, active.item.cwd == tab.cwd,
+      index.rows.first?.cwd == latest.cwd, tab.draft == "尚未发送"
+    else { throw Issue("Sidebar and open draft disagree about their working directory") }
+    tab.draft = ""
+    model.dismiss(tab)
+    guard active.menuDirectory == nil, row(latest).menuDirectory == latest.cwd else {
+      throw Issue("A closed tab retained its directory actions")
+    }
+    delayed.select()
+    guard model.chat?.cwd == latest.cwd else { throw Issue("A stale click opened the former directory") }
+
+    var variant = RecentEntry(Session(id: "two", title: "Same name", cwd: dir.path + "/é"))
+    index.rows = [variant]
+    let menu = row(variant)
+    variant.cwd = dir.path + "/e\u{301}"
+    index.merge([variant], more: false)
+    precondition(menu.menuDirectory == nil)
+    for path in ["", "relative", "/invalid\0tail"] {
+      variant.cwd = path
+      index.rows = [variant]
+      precondition(row(variant).menuDirectory == nil && RecentRow.canOpen(variant, in: model) == path.isEmpty)
+    }
+    print("PASS working directories follow open drafts, closed tabs and stale folder menus")
+  }
+
   @MainActor static func testRecentCache(in dir: URL) throws {
     let first = RecentEntry(Session(id: "first", title: "会话-é", cwd: dir.path + "/é"))
     let next = RecentEntry(Session(id: "会话-e\u{301}", title: "会话-e\u{301}", cwd: dir.path + "/e\u{301}",
@@ -572,6 +625,7 @@ import SwiftUI
     else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
     if !performance {
       try testRecentCache(in: dir)
+      try testRowDirectories(in: dir)
       try await testPinPersistence(in: dir)
       try await testHistorySearch(in: root)
       try await testSidebarLifecycle(in: dir)
