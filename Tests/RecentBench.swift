@@ -249,17 +249,17 @@ import SwiftUI
       return ["data": [row], "nextCursor": cursor.isEmpty ? "body-2" : ""]
     })
     defer { history.stop() }
-    func waitForPage(failure: Bool = false) async throws {
+    func waitForPage(_ history: HistoryLookup, failure: Bool = false) async throws {
       for _ in 0..<600 where history.busy { try await Task.sleep(for: .milliseconds(50)) }
       guard !history.busy, history.failure == failure else { throw Issue("Unexpected archive title status") }
     }
     let regular = HistorySearch.Query(term, includeArchived: false, generation: 5)
     history.start(regular)
-    try await waitForPage()
+    try await waitForPage(history)
     precondition(titles.isEmpty && bodies.isEmpty && history.displayedPage(.titles) == nil)
 
     history.start(query)
-    try await waitForPage()
+    try await waitForPage(history)
     guard let body = history.pages[true]?.hits.first, body.bodyMatch, body.id == shared,
       let title = history.displayedPage(.titles)?.hits.first, title.archived, !title.bodyMatch,
       title.id == fixture, history.contains(title, for: query), !history.contains(title, for: regular),
@@ -267,21 +267,21 @@ import SwiftUI
     else { throw Issue("Archived titles did not supplement body matches") }
     let revision = history.revision(for: title)
     history.page(.archived, forward: true)
-    try await waitForPage()
+    try await waitForPage(history)
     precondition(history.displayedPages[true]?.hits.map(\.id) == [fixture, shared])
     precondition(!history.contains(title, for: query) && !history.contains(body, for: query))
     precondition(history.number(.titles) == 1 && history.revision(for: title) == revision)
     history.page(.archived, forward: false)
-    try await waitForPage()
+    try await waitForPage(history)
     precondition(history.contains(title, for: query) && history.contains(body, for: query))
 
     let bodyRevision = history.revision(for: body)
     history.page(.titles, forward: true)
-    try await waitForPage(failure: true)
+    try await waitForPage(history, failure: true)
     precondition(history.number(.titles) == 1 && history.revision(for: title) == revision)
     precondition(history.contains(title, for: query) && history.contains(body, for: query))
     history.retry(query)
-    try await waitForPage()
+    try await waitForPage(history)
     guard history.number(.titles) == 2, history.revision(for: title) != revision,
       let empty = history.displayedPage(.titles), empty.hits.isEmpty, empty.next == "titles-3"
     else { throw Issue("A duplicate-only title page lost its next cursor") }
@@ -289,13 +289,46 @@ import SwiftUI
     history.page(.titles, forward: true)
     precondition(history.busy)
     history.archiveChanged(fixture, archived: false)
-    try await waitForPage()
+    try await waitForPage(history)
     precondition(history.number(.titles) == 3 && history.number(.archived) == 1)
     precondition(history.displayedPages[true]?.hits.map(\.id) == [shared, last])
     precondition(!history.contains(title, for: query) && history.revision(for: body) == bodyRevision)
     precondition(history.pages[true]?.next == "body-2" && bodies == ["", "body-2", ""])
     precondition(titles == ["", "titles-2", "titles-2", "titles-3"])
     print("PASS independent archived title and body pages, retry, duplicate precedence and late restore")
+
+    // The first four batches have no matches. No other section can
+    // keep the pager visible, and the second page starts at cursor 4.
+    var cursors = [String]()
+    let sparse = HistoryLookup(searchTitles: { _, params in
+      let cursor = params.str("cursor")
+      cursors.append(cursor)
+      let batch = Int(cursor) ?? 0
+      let row: JSON = batch == 5 ? thread(last) : ["id": "other-\(batch)", "name": "无关会话"]
+      // The third page cycles inside the batch scan (6 → 7 → 8 → 7).
+      return ["data": [row], "nextCursor": batch == 8 ? "7" : String(batch + 1)]
+    }, searchThreads: { _, _ in ["data": [JSON]()] })
+    defer { sparse.stop() }
+    sparse.start(query)
+    try await waitForPage(sparse)
+    let firstBatch = ["", "1", "2", "3"]
+    precondition(cursors == firstBatch && sparse.hasSearchRows && sparse.number(.titles) == 1)
+    precondition(sparse.displayedPage(.titles)?.hits.isEmpty == true && sparse.displayedPage(.titles)?.next == "4")
+    sparse.page(.titles, forward: true)
+    try await waitForPage(sparse)
+    guard let result = sparse.displayedPage(.titles)?.hits.first, result.id == last,
+      cursors == firstBatch + ["4", "5"], sparse.number(.titles) == 2
+    else { throw Issue("Archive title search did not continue after empty batches") }
+    let beforeCycle = sparse.revision(for: result)
+    sparse.page(.titles, forward: true)
+    try await waitForPage(sparse, failure: true)
+    precondition(cursors.suffix(3) == ["6", "7", "8"] && sparse.number(.titles) == 2)
+    precondition(sparse.contains(result, for: query) && sparse.revision(for: result) == beforeCycle)
+    sparse.page(.titles, forward: false)
+    try await waitForPage(sparse)
+    precondition(Array(cursors.suffix(4)) == firstBatch && sparse.number(.titles) == 1)
+    precondition(!sparse.contains(result, for: query) && sparse.displayedPage(.titles)?.next == "4")
+    print("PASS sparse archived titles, bounded scan, cycle rejection and back navigation")
   }
 
   @MainActor static func testSidebarLifecycle(in dir: URL) async throws {
