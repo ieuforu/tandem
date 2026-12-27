@@ -1,6 +1,67 @@
 import Foundation
 
 enum ActivityFilterChecks {
+  @MainActor private static func checkTurnDiff() {
+    let chat = Chat(.codex, nil, "/tmp")
+    chat.sessionID = "parent"
+    chat.draft = "继续"
+    func update(_ value: Any, thread: String = "parent", turn: String = "t") {
+      chat.event("turn/diff/updated", ["threadId": thread, "turnId": turn, "diff": value], nil)
+    }
+    func begin(_ id: String) {
+      chat.running = true
+      chat.event("turn/started", ["threadId": "parent", "turn": ["id": id]], nil)
+      precondition(chat.turnDiff.text.isEmpty && chat.activeTurn == id)
+    }
+    func end(_ id: String, _ status: String) {
+      chat.event("turn/completed", ["threadId": "parent", "turn": ["id": id, "status": status]], nil)
+    }
+    chat.running = true
+    update("unexpected")
+    precondition(chat.activeTurn.isEmpty && chat.turnDiff.text.isEmpty)
+    begin("t")
+    let initial = "+Cafe\u{301}\r\n"
+    let replaced = "+Café\r\n"
+    let revision = chat.revision, commands = chat.commandOutput.value
+    update(initial)
+    update("", thread: "foreign")
+    update("", turn: "other")
+    update("", turn: "")
+    update(NSNull())
+    chat.event("turn/diff/updated", ["threadId": "parent", "turnId": "t"], nil)
+    precondition(chat.turnDiff.text.utf8.elementsEqual(initial.utf8))
+    update(replaced)
+    precondition(chat.turnDiff.text.utf8.elementsEqual(replaced.utf8))
+    update("")
+    precondition(chat.turnDiff.text.isEmpty)
+    let large = String(repeating: "+0123456789\n", count: 100_000)
+    update(large)
+    update(large)
+    precondition(chat.lines.isEmpty && chat.revision == revision && chat.commandOutput.value == commands)
+    end("t", "completed")
+    update("")
+    chat.accept(HistoryPage([["id": "t", "status": "completed"]]))
+    precondition(chat.turnDiff.text == large && !chat.running)
+    chat.accept(HistoryPage([["id": "later", "status": "completed"]]))
+    precondition(chat.turnDiff.text.isEmpty)
+    begin("second")
+    update("second", turn: "second")
+    end("second", "completed")
+    precondition(chat.turnDiff.text == "second")
+    begin("third")
+    update("late", turn: "second")
+    precondition(chat.turnDiff.text.isEmpty)
+    update("third", turn: "third")
+    end("third", "interrupted")
+    precondition(chat.turnDiff.text.isEmpty)
+    begin("fourth")
+    update("partial", turn: "fourth")
+    chat.rpc.onLoss?("offline")
+    precondition(chat.turnDiff.text.isEmpty && chat.draft == "继续")
+    chat.close()
+    print("PASS latest turn patch, byte-exact replacement, invalidation, history refresh and late events")
+  }
+
   @MainActor private static func checkPlans() {
     let chat = Chat(.codex, nil, "/tmp")
     defer { chat.close() }
@@ -157,6 +218,7 @@ enum ActivityFilterChecks {
   }
 
   @MainActor static func run() async throws {
+    checkTurnDiff()
     checkPlans()
     checkFileChanges()
     try checkAgents()

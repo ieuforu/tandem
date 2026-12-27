@@ -364,6 +364,17 @@ struct HistoryPage: Sendable {
   @Published fileprivate(set) var value = 0
 }
 
+// Codex publishes a replacement patch. It cannot be reconstructed from
+// history or Git. Only the diff inspector subscribes to these updates.
+@MainActor final class TurnDiff: ObservableObject {
+  @Published private(set) var text = ""
+
+  fileprivate func replace(_ value: String) {
+    guard !SourceText.identical(text, value) else { return }
+    text = value
+  }
+}
+
 enum InspectorTab: String, CaseIterable, Sendable {
   case activity = "动态"
   case files = "文件"
@@ -392,7 +403,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
   // Keep only the open tab. The inspector owns the transient file data.
   @Published var inspector: InspectorTab?
   @Published var title: String
-  @Published var sessionID: String
+  @Published var sessionID: String {
+    didSet { if oldValue != sessionID { turnDiff.replace("") } }
+  }
   // Publish a scalar so appending to uniquely held storage doesn't copy
   // every historical Line through @Published's get/set accessor.
   let transcript = TranscriptRevision()
@@ -403,6 +416,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private(set) var toolBarrier = 0
   // Publish command output and transient plan changes only to Activity.
   let commandOutput = TranscriptRevision()
+  let turnDiff = TurnDiff()
   private(set) var turnPlan: TurnPlan?
   private func updatePlan(_ plan: TurnPlan?) {
     guard plan != turnPlan else { return }
@@ -699,6 +713,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if !keepCursor && !SourceText.identical(earlier, page.next) { earlier = page.next }
     if !olderError.isEmpty { olderError = "" }
     durations.merge(page.durations) { _, fresh in fresh }
+    if !running && page.turnIDs.last != lastTurnID { turnDiff.replace("") }
     lastTurnID = page.turnIDs.last ?? ""
     // A read before turn/start can already include an interrupted request
     // whose ID we never received. Even with an unknown status it cannot
@@ -852,9 +867,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var running = false {
     didSet {
       if running && !oldValue {
+        turnDiff.replace("")
         activePage = nil
         flushClock.prepare()
       } else if !running && lastStatus != "completed" {
+        turnDiff.replace("")
         activePage = nil
       }
     }
@@ -2046,6 +2063,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   func close() {
     ended = true
     turnPlan = nil
+    turnDiff.replace("")
     cancelImageImports()
     generation &+= 1
     stopDeadline?.cancel()
@@ -2141,12 +2159,16 @@ enum InspectorTab: String, CaseIterable, Sendable {
       return
     }
     guard running, p.str("threadId") == sessionID else { return }
-    if method == "turn/plan/updated" {
+    if method == "turn/plan/updated" || method == "turn/diff/updated" {
       // An unsolicited snapshot cannot confirm a pending turn or claim
       // the next prompt after a cancelled send.
-      guard !sessionID.isEmpty, !activeTurn.isEmpty, p.str("turnId") == activeTurn,
-        let plan = TurnPlan(p) else { return }
-      updatePlan(plan.steps.isEmpty ? nil : plan)
+      guard !sessionID.isEmpty, !activeTurn.isEmpty, p.str("turnId") == activeTurn else { return }
+      if method == "turn/diff/updated" {
+        // Empty is authoritative, including when the tracker is invalidated.
+        if let text = p["diff"] as? String { turnDiff.replace(text) }
+      } else if let plan = TurnPlan(p) {
+        updatePlan(plan.steps.isEmpty ? nil : plan)
+      }
       return
     }
     let turn = p.obj("turn")

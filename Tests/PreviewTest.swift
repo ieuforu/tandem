@@ -119,10 +119,14 @@ import SwiftUI
     chat.inspector = .activity
     try await capture("plan")
     precondition(chat.turnPlan?.completed == 1 && chat.turnPlan?.steps.count == 3)
+    let patch = "diff --git a/Test.swift b/Test.swift\n@@ -1 +1 @@\n-old\n+new\n"
+    chat.event("turn/diff/updated", ["threadId": chat.sessionID, "turnId": "t", "diff": patch], nil)
+    chat.inspector = .diff
+    try await capture("turn-diff")
+    precondition(chat.turnDiff.text == patch)
     chat.inspector = nil
-    chat.running = false
-    chat.activeTurn = ""
-    precondition(chat.turnPlan == nil)
+    chat.event("turn/completed", ["threadId": chat.sessionID, "turn": ["id": "t", "status": "completed"]], nil)
+    precondition(chat.turnPlan == nil && chat.turnDiff.text == patch)
     chat.lines = [
       Line(id: "u2", kind: .user, text: "用 Swift 统计一下这周的任务进度。"),
       Line(id: "a2", kind: .agent, text: """

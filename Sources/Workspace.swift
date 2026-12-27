@@ -1191,6 +1191,49 @@ struct FileBrowser: View {
     }
   }
 }
+#if !LEGACY_TURN_DIFF
+private struct TurnDiffPreview: View {
+  @ObservedObject var patch: TurnDiff
+  @Environment(\.dismiss) private var dismiss
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("Codex 本轮差异").font(.headline)
+        Spacer()
+        ClipboardButton(title: "复制差异") { MessageClipboard.copy(patch.text, to: .general) }
+          .disabled(patch.text.isEmpty)
+        Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+      }
+      Text("仅显示 Codex 跟踪的补丁，可能不含命令或其他来源的改动。")
+        .font(.callout).foregroundStyle(.secondary)
+      Divider()
+      DiffText(value: patch.text)
+    }.padding(18).frame(minWidth: 560, idealWidth: 760, minHeight: 340, idealHeight: 520)
+  }
+}
+
+private struct TurnDiffButton: View {
+  @ObservedObject var patch: TurnDiff
+  @State private var showing = false
+  var body: some View {
+    if !patch.text.isEmpty {
+      Button {
+        showing = true
+      } label: {
+        HStack {
+          Label("查看本轮差异", systemImage: "doc.text.magnifyingglass")
+          Spacer()
+          Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain).foregroundStyle(.tint)
+        .help("查看 Codex 本轮跟踪的补丁")
+        .sheet(isPresented: $showing) { TurnDiffPreview(patch: patch) }
+        .onDisappear { showing = false }
+    }
+  }
+}
+#endif
+
 private struct GitPatch: View {
   let directory: URL
   let change: Change
@@ -1425,6 +1468,9 @@ struct InspectorPane: View {
       // the inspector is open. Its previous subfolder no longer belongs here.
       case .files: FileBrowser(root: root, revision: revision).id(root)
       case .diff:
+        #if !LEGACY_TURN_DIFF
+          TurnDiffButton(patch: chat.turnDiff).id(chat.id)
+        #endif
         GitReview(
           running: chat.running,
           root: root, revision: revision,
