@@ -92,7 +92,58 @@ enum RecentCacheChecks {
     print("PASS latest loaded messages, async prompts, bounded Unicode excerpts, hidden content and cancellation")
   }
 
+  private static func checkArchive() throws {
+    var list = ArchiveLibrary()
+    let first: JSON = ["id": "a-001", "name": "同名 Café", "cwd": "/alpha", "updatedAt": 100]
+    let second: JSON = ["id": "b-002", "name": "同名 Café", "cwd": "/Beta\n目录"]
+    try list.append(["data": [first, first, second], "nextCursor": "1"])
+    precondition(list.matching(" \n同名 cafe\u{301}  ").map(\.id) == ["a-001", "b-002"])
+    precondition(list.matching(" /beTA ").map(\.id) == ["b-002"])
+    precondition(list.matching("A-001").map(\.id) == ["a-001"])
+    precondition(list.matching("Beta 目录").first?.cwd == "/Beta\n目录")
+    precondition(list.matching("Beta\r\n目录").first?.cwd == "/Beta\n目录")
+    precondition(list.matching(" \t ").count == 2 && list.matching("gamma").isEmpty)
+    try list.append(["data": [JSON](), "nextCursor": "2"])
+    let extra: JSON = ["id": "c-003", "title": "Gamma"]
+    let invalid: [JSON] = [
+      ["data": [extra], "nextCursor": "1"], ["data": [extra], "nextCursor": 3],
+      ["data": [extra, ["name": "无编号"]]], ["data": Array(repeating: extra, count: 51)],
+    ]
+    for reply in invalid {
+      do {
+        try list.append(reply)
+        preconditionFailure("Invalid archive page accepted")
+      } catch let e as Issue {
+        precondition(e.message.contains("归档列表"))
+      }
+      precondition(list.cursor == "2" && list.rows.count == 2)
+    }
+    let old = list.rows[0]
+    list.restored(old.id)
+    try list.append(["data": [first, extra, second]])
+    precondition(list.rows.map(\.id) == ["b-002", "c-003"] && list.cursor.isEmpty)
+    precondition(list.matching("gamma").map(\.id) == ["c-003"])
+
+    let latest: JSON = ["id": old.id, "name": "外部改名", "cwd": "/new", "updatedAt": 200]
+    let updated = try ArchiveLibrary.restoredSession(["thread": latest], previous: old)
+    precondition(updated.id == old.id && updated.title == "外部改名" && updated.cwd == "/new")
+    precondition(updated.updated == Date(timeIntervalSince1970: 200))
+    for invalidPath in ["", "relative", "/project\0invalid"] {
+      let partial: JSON = ["id": old.id, "preview": "首条提问", "cwd": invalidPath]
+      let kept = try ArchiveLibrary.restoredSession(["thread": partial], previous: old)
+      precondition(kept.title == old.title && kept.cwd == old.cwd && kept.updated == old.updated)
+    }
+    for response: JSON in [[:], ["thread": second]] {
+      do {
+        _ = try ArchiveLibrary.restoredSession(response, previous: old)
+        preconditionFailure("Unrelated restore accepted")
+      } catch is Issue {}
+    }
+    print("PASS archive title/path/ID filters, retry, duplicate pages and authoritative restore metadata")
+  }
+
   @MainActor static func run(in root: URL) async throws {
+    try checkArchive()
     checkScopes()
     try await checkLoadedMessages()
     let id = "019b5e88-5123-751b-8de8-123456780001"

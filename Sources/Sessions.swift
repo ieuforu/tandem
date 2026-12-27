@@ -60,8 +60,8 @@ extension Model {
         if self.operationNotice != nil { self.operationNotice = Self.checkResult }
         guard self.selection?.engine != .agy else { return }
         self.selection = nil
-        self.archived = []
-        self.cursor = ""
+        self.library = ArchiveLibrary()
+        self.loadFailed = false
         self.failure = nil
       }
     }
@@ -81,13 +81,22 @@ extension Model {
   @Published var selection: Selection?
   @Published var working = false
   @Published var failure: String?
-  @Published var archived = [Session]()
-  @Published var cursor = ""
+  @Published private var library = ArchiveLibrary()
+  @Published private(set) var loadFailed = false
+  var archived: [Session] { library.rows }
+  var cursor: String { library.cursor }
+  func matchingArchive(_ query: String) -> [Session] { library.matching(query) }
+
+  private let listArchives: @MainActor (RPC, JSON) async throws -> JSON
   private let defaults: UserDefaults
   private let namesKey = "Tandem.agy.names", archiveKey = "Tandem.agy.archive"
   private var names: [String: String]
   private var hidden: [String: [String: String]]
-  init(defaults: UserDefaults = .standard) {
+  init(defaults: UserDefaults = .standard,
+    listArchives: @escaping @MainActor (RPC, JSON) async throws -> JSON = {
+      try await $0.call("thread/list", $1)
+    }) {
+    self.listArchives = listArchives
     self.defaults = defaults
     names = defaults.dictionary(forKey: namesKey) as? [String: String] ?? [:]
     hidden = defaults.dictionary(forKey: archiveKey) as? [String: [String: String]] ?? [:]
@@ -106,8 +115,8 @@ extension Model {
   func present(_ op: Operation, _ engine: Engine, _ row: Session? = nil) {
     guard !working else { return }
     failure = nil
-    archived = []
-    cursor = ""
+    library = ArchiveLibrary()
+    loadFailed = false
     selection = Selection(engine: engine, operation: op, row: row,
       generation: engine == .codex ? recent?.searchGeneration : nil)
   }
@@ -121,8 +130,8 @@ extension Model {
   }
   private func report(_ error: Error, generation: Int?, requested: Bool = false) {
     guard !isCurrent(generation) else { failure = error.localizedDescription; return }
-    archived = []
-    cursor = ""
+    library = ArchiveLibrary()
+    loadFailed = false
     failure = requested ? Self.checkResult : Self.expired
     if requested {
       // The account change can dismiss the sheet or search before the
@@ -141,6 +150,7 @@ extension Model {
     try verify(generation)
     guard !Task.isCancelled else { throw Issue("操作已取消。") }
     try beforeSend()
+    if method == "thread/list" { return try await listArchives(rpc, params) }
     return try await rpc.call(method, params)
   }
 
@@ -149,10 +159,11 @@ extension Model {
     working = true
     defer { working = false }
     failure = nil
+    loadFailed = false
     if engine == .agy {
-      archived = hidden.map { id, item in
+      library = ArchiveLibrary(hidden.map { id, item in
         Session(id: id, title: names[id] ?? item["title"] ?? id, cwd: item["cwd"] ?? "")
-      }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+      }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending })
       return
     }
     let generation = generation ?? selection?.generation ?? recent?.searchGeneration
@@ -164,13 +175,12 @@ extension Model {
       if !cursor.isEmpty { params["cursor"] = cursor }
       let reply = try await request("thread/list", params, generation: generation)
       try verify(generation)
-      let page = try Bridge.parse(.codex, reply: reply)
-      let next = try HistorySearch.Page.nextCursor(in: reply)
-      guard next.isEmpty || next != cursor else { throw Issue("归档列表未前进，请重试。") }
-      let ids = Set(archived.map(\.id))
-      archived += page.filter { !ids.contains($0.id) }
-      cursor = next
-    } catch { report(error, generation: generation) }
+      try Task.checkCancellation()
+      try library.append(reply)
+    } catch {
+      loadFailed = isCurrent(generation)
+      report(error, generation: generation)
+    }
   }
 
   func apply(_ item: Selection, row: Session, name: String = "", model: Model, generation: Int? = nil) async {
@@ -178,6 +188,7 @@ extension Model {
     working = true
     defer { working = false }
     failure = nil
+    loadFailed = false
     let e = item.engine
     let expected = e == .codex ? generation ?? item.generation ?? recent?.searchGeneration : nil
     let id = row.id
@@ -187,6 +198,7 @@ extension Model {
     var requested = false
     defer { if archive { recent?.archivingID = nil } }
     let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    var changed = row
     func checkArchive() throws {
       if e == .codex && recent?.rows.contains(where: { $0.id == id && $0.isActive }) == true {
         throw Issue("请等待任务结束后再归档。")
@@ -219,10 +231,14 @@ extension Model {
           selection = nil
         case .library: method = "thread/unarchive"
         }
-        _ = try await request(method, params, generation: expected) {
+        let reply = try await request(method, params, generation: expected) {
           // Another client can start a turn while our CLI is connecting.
           if archive { try checkArchive() }
           requested = true
+        }
+        if item.operation == .library {
+          try verify(expected)
+          changed = try ArchiveLibrary.restoredSession(reply, previous: row)
         }
       } else {
         switch item.operation {
@@ -260,13 +276,12 @@ extension Model {
           model.dismiss(tab)
         }
       case .library:
-        archived.removeAll { $0.id == id }
+        library.restored(id)
         rows?.removeAll { $0.id == id }
-        rows?.insert(row, at: 0)
+        rows?.insert(changed, at: 0)
       }
       model.snapshots[e]?.sessions = rows
       if e == .codex {
-        var changed = row
         if item.operation == .rename { changed.title = title }
         recent?.didChange(item.operation, row: changed)
       }
@@ -291,7 +306,70 @@ struct SessionSheet: View {
   @ObservedObject var sessions: Sessions
   @ObservedObject var model: Model
   @State private var name = ""
+  @State private var archiveQuery = ""
   @FocusState private var editing: Bool
+
+  private func loadArchive() {
+    Task { await sessions.load(item.engine, generation: item.generation) }
+  }
+
+  private func archivedRow(_ row: Session) -> some View {
+    HStack(spacing: 12) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(ArchiveLibrary.displayLine(row.title)).lineLimit(1).help(row.title)
+        Text(ArchiveLibrary.displayLine(row.cwd)).lineLimit(1).truncationMode(.middle).font(.caption)
+          .foregroundStyle(.secondary).help(row.cwd)
+      }.frame(maxWidth: .infinity, alignment: .leading)
+      VStack(alignment: .trailing, spacing: 3) {
+        if let date = row.updated {
+          Text(date.formatted(date: .numeric, time: .shortened)).help(date.formatted())
+        }
+        Text(String(row.id.suffix(8))).monospaced().help(row.id)
+          .accessibilityLabel("会话编号 " + row.id)
+      }.fixedSize().font(.caption).foregroundStyle(.secondary)
+      Button("恢复") { Task { await sessions.apply(item, row: row, model: model) } }
+        .buttonStyle(.bordered).accessibilityIdentifier("archive.restore." + row.id)
+    }.padding(.vertical, 5)
+  }
+
+  @ViewBuilder private var archivedList: some View {
+    let matches = sessions.matchingArchive(archiveQuery)
+    let filtering = !HistorySearch.Term(archiveQuery).text.isEmpty
+    VStack(spacing: 8) {
+      HStack {
+        TextField("筛选已加载会话的标题、路径或编号", text: $archiveQuery)
+          .textFieldStyle(.roundedBorder).accessibilityLabel("筛选已加载的归档会话")
+        if !archiveQuery.isEmpty {
+          Button { archiveQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
+            .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清空筛选")
+        }
+      }
+      List(matches) { row in archivedRow(row) }
+        .overlay {
+          if matches.isEmpty && !sessions.working && !sessions.loadFailed {
+            let empty = sessions.cursor.isEmpty ? "暂无已归档会话" : "本页没有会话，可继续加载"
+            ContentUnavailableView(filtering ? "已加载的会话中没有匹配项" : empty,
+              systemImage: filtering ? "magnifyingglass" : "archivebox")
+          }
+        }
+        .frame(height: 300)
+      HStack {
+        Text(filtering ? "匹配 \(matches.count) 个，已加载 \(sessions.archived.count) 个"
+          : "已加载 \(sessions.archived.count) 个").foregroundStyle(.secondary)
+        Spacer()
+        if sessions.loadFailed {
+          Button("重试加载", action: loadArchive)
+        } else if !sessions.cursor.isEmpty {
+          Button("加载更多", action: loadArchive)
+        }
+      }.font(.callout)
+    }.task(id: item.id) {
+      if sessions.archived.isEmpty && sessions.cursor.isEmpty && !sessions.loadFailed {
+        await sessions.load(item.engine, generation: item.generation)
+      }
+    }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text(
@@ -303,29 +381,7 @@ struct SessionSheet: View {
           .font(.callout).foregroundStyle(.secondary)
       }
       if item.operation == .library {
-        List {
-          ForEach(sessions.archived) { row in
-            HStack {
-              VStack(alignment: .leading) {
-                Text(row.title).lineLimit(1)
-                Text(row.cwd).lineLimit(1).truncationMode(.middle).font(.caption).foregroundStyle(
-                  .secondary)
-              }
-              Spacer()
-              Button("恢复") { Task { await sessions.apply(item, row: row, model: model) } }
-                .buttonStyle(.bordered)
-            }.padding(.vertical, 5)
-          }
-          if !sessions.cursor.isEmpty {
-            Button("加载更多") { Task { await sessions.load(item.engine, generation: item.generation) } }
-          }
-        }.overlay {
-          if sessions.archived.isEmpty && !sessions.working && sessions.failure == nil
-            && sessions.cursor.isEmpty
-          {
-            ContentUnavailableView("暂无已归档会话", systemImage: "archivebox")
-          }
-        }.frame(height: 300).task { await sessions.load(item.engine, generation: item.generation) }
+        archivedList
       } else if let row = item.row {
         if item.operation == .rename {
           TextField("会话标题", text: $name).focused($editing).textFieldStyle(.roundedBorder)
@@ -353,12 +409,75 @@ struct SessionSheet: View {
                 && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
       }
-    }.padding(24).frame(width: item.operation == .library ? 550 : 400)
+    }.padding(24).frame(width: item.operation == .library ? 590 : 400)
       .disabled(sessions.working).interactiveDismissDisabled(sessions.working)
   }
 }
 
 #endif
+
+// One library per presentation. Keep the unfiltered rows and cursor
+// together, so changing a filter never rewinds or reloads history.
+struct ArchiveLibrary {
+  private(set) var rows: [Session]
+  private var pagination = ArchivePagination()
+  var cursor: String { pagination.cursor }
+  init(_ local: [Session] = []) { rows = local }
+
+  // Show the entire first line of the row without changing the bytes
+  // used to open a project that contains a literal newline.
+  static func displayLine(_ text: String) -> String {
+    guard text.contains(where: { $0.isNewline }) else { return text }
+    return text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).joined(separator: " ")
+  }
+
+  func matching(_ query: String) -> [Session] {
+    let term = HistorySearch.Term(Self.displayLine(query))
+    guard !term.text.isEmpty else { return rows }
+    return rows.filter {
+      term.matches(Self.displayLine($0.title), Self.displayLine($0.cwd))
+        || $0.id.localizedCaseInsensitiveContains(term.text)
+    }
+  }
+
+  mutating func append(_ reply: JSON) throws {
+    let page = try Bridge.parse(.codex, reply: reply)
+    // Bridge.parse is intentionally lenient for snapshots. A missing ID
+    // or an oversized batch must not silently advance a paginated list.
+    guard page.count == reply.rows("data").count else { throw Issue("归档列表数据不完整，请重试。") }
+    do {
+      let next = try HistorySearch.Page.nextCursor(in: reply)
+      let indices = try pagination.accept(ids: page.map(\.id), next: next)
+      rows.append(contentsOf: indices.map { page[$0] })
+    } catch HistorySearch.Page.Invalid.cursor {
+      throw Issue("归档列表未前进，请重试。")
+    } catch {
+      throw Issue("归档列表数据不完整，请重试。")
+    }
+  }
+
+  // The title or project may have changed since this list was opened.
+  // Only accept metadata returned for the exact restored thread.
+  static func restoredSession(_ reply: JSON, previous: Session) throws -> Session {
+    let thread = reply.obj("thread")
+    guard !previous.id.isEmpty, SourceText.identical(thread.str("id"), previous.id),
+      let fresh = try Bridge.parse(.codex, reply: ["data": [thread]]).first
+    else { throw Issue("无法确认恢复的会话，请重新打开归档箱核对。") }
+    var row = previous
+    if ["name", "title"].contains(where: { !thread.str($0).isEmpty })
+      || ((row.title.isEmpty || row.title == "未命名会话") && !thread.str("preview").isEmpty) {
+      row.title = fresh.title
+    }
+    if fresh.cwd.hasPrefix("/"), !fresh.cwd.utf8.contains(0) { row.cwd = fresh.cwd }
+    if let date = fresh.updated { row.updated = date }
+    return row
+  }
+
+  mutating func restored(_ id: String) {
+    pagination.restored(id)
+    rows.removeAll { $0.id == id }
+  }
+}
 
 // Index entries contain metadata only. Never serialize chat bodies or previews.
 struct RecentEntry: Codable, Equatable, Identifiable, Sendable {

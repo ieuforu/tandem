@@ -817,7 +817,10 @@ private struct Recents: View {
         guard current(afterRestore: true) else { return }
         if let error = sessions.failure { searchError = error; return }
       }
-      let entry = RecentEntry(row)
+      // thread/unarchive can return a newer title and directory than
+      // the search hit. Use the row published by that confirmed restore.
+      var entry = RecentEntry(row)
+      if hit.archived, let restored = store.rows.first(where: { $0.id == hit.id }) { entry = restored }
       guard RecentRow.canOpen(entry, in: model) else { searchError = RecentRow.invalidDirectory; return }
       if let local = hit.loaded {
         guard let chat = model.tabs.first(where: { $0.id == local.tab }),

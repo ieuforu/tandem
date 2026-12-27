@@ -591,9 +591,11 @@ import SwiftUI
     draft.running = false
     print("PASS cursor retry, bounded index reconnect after wake, retained pages and live chat")
 
-    let manager = Sessions()
-    manager.recent = index
     let old = index.rows[0].session
+    let manager = Sessions(listArchives: { _, _ in
+      ["data": [["id": old.id, "name": old.title, "cwd": old.cwd]], "nextCursor": "old-page"]
+    })
+    manager.recent = index
     // A peer can begin work after the initial archive checks but before
     // initialize returns. Both kinds of pending request must survive that race.
     let previousStatus = index.rows[0].status
@@ -619,8 +621,8 @@ import SwiftUI
     manager.operationNotice = nil
     manager.present(.library, .codex)
     guard let sheet = manager.selection else { throw Issue("Missing archive selection") }
-    manager.archived = [old]
-    manager.cursor = "old-page"
+    await manager.load(.codex, generation: sheet.generation)
+    precondition(manager.archived.map(\.id) == [old.id] && manager.cursor == "old-page")
     model.setWorkspaceSuspended(true)
     index.restart()
     index.toggle(old.id, generation: menuGeneration)
