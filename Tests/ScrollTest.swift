@@ -590,12 +590,9 @@ import SwiftUI
 
       // One tall piece creates a separate text view per paragraph. An
       // earlier literal must not mask the excerpt, even across an LF.
-      @MainActor func runContaining(_ view: NSView, _ needle: String) -> SelectionView? {
-        if let text = view as? SelectionView, text.string.contains(needle) { return text }
-        for child in view.subviews where !child.isHidden {
-          if let hit = runContaining(child, needle) { return hit }
-        }
-        return nil
+      @MainActor func runs(_ view: NSView) -> [SelectionView] {
+        if let text = view as? SelectionView { return [text] }
+        return view.subviews.filter { !$0.isHidden }.flatMap { runs($0) }
       }
       for (name, target) in [("line", "目标 sameRun 标记"), ("across", "目标\nsameRun 标记")] {
         let body = "较早 sameRun 示例\n" + String(repeating: "没有命中\n", count: 65)
@@ -606,10 +603,18 @@ import SwiftUI
         reopened.lines.insert(Line(id: item, kind: .agent, text: body), at: 0)
         Timeline.find("sameRun", in: reopened, snippet: "目标 sameRun 标记")
         try await Task.sleep(for: .milliseconds(300))
-        guard let host = second.visibleHost("a/" + item + "/0"),
-          let matching = runContaining(host, "sameRun 标记"), !matching.visibleRect.isEmpty,
-          let earlier = runContaining(host, "较早 sameRun"), earlier.visibleRect.isEmpty
+        guard let host = second.visibleHost("a/" + item + "/0") else { throw Issue("Missing paragraph") }
+        let views = runs(host)
+        guard let matching = views.first(where: { $0.string.contains("sameRun 标记") }), !matching.visibleRect.isEmpty,
+          let earlier = views.first(where: { $0.string.contains("较早 sameRun") }), earlier.visibleRect.isEmpty
         else { throw Issue("Earlier literal masked the matching paragraph") }
+        let copies = views.filter { $0.string == "后续内容" }
+        guard let i = copies.indices.dropFirst().first(where: { !copies[$0].visibleRect.isEmpty }) else {
+          throw Issue("Missing repeated plain paragraph")
+        }
+        copies[i].setSelectedRange(NSRange(location: 0, length: "后续内容".utf16.count))
+        let expected = (body as NSString).range(of: "后续内容").location + i * "后续内容\n".utf16.count
+        precondition(Timeline.findSelection(copies[i], in: reopened)?.offset == expected)
         precondition(second.returnToLatest() && second.reading == nil)
         reopened.lines.removeAll { $0.id == item }
       }
@@ -621,8 +626,14 @@ import SwiftUI
         "let line\(i) = " + (i == 3 || i == 119 ? "fenceHit" : "0")
       }.joined(separator: "\r\n")
       let rawFence = "  ````swift\r\n" + fenceLines + "\r\n  `````\r\n"
-      reopened.lines.insert(Line(id: "fence/reply", kind: .agent, text: rawFence), at: 0)
+      // Above the general 128 KiB lookup budget, the known opening and
+      // closing fence can still establish the exact source offset.
+      let pad = String(repeating: "// " + String(repeating: "字", count: 370) + "\r\n", count: 120)
+      let largeFence = "示例：\r\n" + rawFence.replacingOccurrences(of: fenceLines, with: pad + fenceLines)
+      precondition(largeFence.utf8.count > 131_072)
+      reopened.lines.insert(Line(id: "fence/reply", kind: .agent, text: largeFence), at: 0)
       Timeline.find("fenceHit", in: reopened, snippet: "let line119 = fenceHit `````")
+      await second.waitForSeek()
       try await Task.sleep(for: .milliseconds(300))
       guard let fenceHost = second.visibleHost("a/fence/reply/0"), let fenceText = code(fenceHost),
         let layout = fenceText.layoutManager, let box = fenceText.textContainer
@@ -633,8 +644,11 @@ import SwiftUI
       let lastRect = layout.boundingRect(forGlyphRange: glyphRange, in: box)
         .offsetBy(dx: fenceText.textContainerOrigin.x, dy: fenceText.textContainerOrigin.y)
       precondition(fenceText.visibleRect.intersects(lastRect), "Lost search context at the closing marker")
+      fenceText.setSelectedRange((fenceText.string as NSString).range(of: "fenceHit", options: .backwards))
+      let expected = (largeFence as NSString).range(of: "fenceHit", options: .backwards)
+      precondition(Timeline.findSelection(fenceText, in: reopened)?.offset == expected.location)
       precondition(second.returnToLatest() && second.reading == nil)
-      print("PASS fenced CRLF code with closing marker in excerpt")
+      print("PASS large fenced CRLF code, closing marker excerpt and exact selected occurrence")
 
       // The same excerpt in a middle piece needs two translations,
       // from full reply to slice and then from slice to code body.

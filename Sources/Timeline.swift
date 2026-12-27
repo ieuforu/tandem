@@ -769,11 +769,16 @@ private final class PageCanvas: NSView {
     let literal = (view.string as NSString).range(of: term, options: .literal, range: range)
     if literal.location != NSNotFound, sameRun(view.string, as: piece) {
       offset = literal.location
+    } else if literal.location != NSNotFound, view.isCode, let start = fencedStart(view.string, in: piece) {
+      offset = start + literal.location
     } else if literal.location != NSNotFound, piece.utf8.count <= 131_072 {
       let raw = piece as NSString
       let span = raw.range(of: view.string, options: .literal)
       if span.location != NSNotFound, span == raw.range(of: view.string, options: [.literal, .backwards]) {
         offset = span.location + literal.location
+      } else if span.location != NSNotFound,
+        let (_, run) = literalRun(in: entry.view, source: piece, matching: { text, _ in text === view }) {
+        offset = run.location + literal.location
       }
     }
     if let parts = slices[line.id]?.pieces, let i = entry.row.id.split(separator: "/").last.flatMap({ Int($0) }),
@@ -939,12 +944,19 @@ private final class PageCanvas: NSView {
       query: locator.query, source: verified.text, runs: rendered.map(\.string)) {
       return position(rendered[hit.row], hit.range)
     }
-    guard runs > 1, fallback != nil, let verified else { return fallback }
+    guard runs > 1, fallback != nil, let verified,
+      let (text, span) = literalRun(in: node, source: verified.text, matching: { _, run in
+        NSLocationInRange(verified.range.location, run) && NSMaxRange(verified.range) <= NSMaxRange(run)
+      }) else { return fallback }
+    let range = NSRange(location: verified.range.location - span.location, length: verified.range.length)
+    return position(text, range) ?? fallback
+  }
 
-    // An excerpt can straddle two plain lines. Only use the original
-    // range when the entire visible run sequence matches, with just CR
-    // and LF separators removed. Any transformation keeps the fallback.
-    let raw = verified.text as NSString
+  // Resolve a selected run or an excerpt only if the entire visible
+  // sequence matches the source literally, apart from CR/LF separators.
+  private func literalRun(in node: NSView, source: String, matching: (SelectionView, NSRange) -> Bool)
+    -> (SelectionView, NSRange)? {
+    let raw = source as NSString
     var offset = 0
     var target: (SelectionView, NSRange)?
     func skipBreaks() {
@@ -960,12 +972,10 @@ private final class PageCanvas: NSView {
         skipBreaks()
         let value = text.string
         let length = (value as NSString).length
+        let span = NSRange(location: offset, length: length)
         guard (start == 0 || start != offset), length <= raw.length - offset,
-          raw.compare(value, options: .literal, range: NSRange(location: offset, length: length))
-            == .orderedSame else { return false }
-        if verified.range.location >= offset, NSMaxRange(verified.range) <= offset + length {
-          target = (text, NSRange(location: verified.range.location - offset, length: verified.range.length))
-        }
+          raw.compare(value, options: .literal, range: span) == .orderedSame else { return false }
+        if matching(text, span) { target = (text, span) }
         offset += length
       }
       for child in view.subviews where !child.isHidden {
@@ -973,9 +983,9 @@ private final class PageCanvas: NSView {
       }
       return true
     }
-    guard align(node), let (text, range) = target else { return fallback }
+    guard align(node) else { return nil }
     skipBreaks()
-    return offset == raw.length ? position(text, range) ?? fallback : fallback
+    return offset == raw.length ? target : nil
   }
 
   // The scan covers the whole reply, but a tall host renders one piece.
@@ -1028,20 +1038,28 @@ private final class PageCanvas: NSView {
   // Inspect a bounded opening and closing wrapper, never parse the entire
   // Markdown document or search for another occurrence of the same code.
   private func fencedRange(_ value: String, from verified: (text: String, range: NSRange)) -> NSRange? {
+    guard let start = fencedStart(value, in: verified.text, containing: verified.range) else { return nil }
+    return NSRange(location: verified.range.location - start, length: verified.range.length)
+  }
+
+  private func fencedStart(_ value: String, in source: String, containing range: NSRange? = nil) -> Int? {
     #if LEGACY_FENCE_BOUNDARY
       return nil
     #else
-      let source = verified.text
       let length = value.utf16.count
       let extra = source.utf16.count - length
       guard length > 0, (4...1024).contains(extra) else { return nil }
       let prefix = String(decoding: source.utf16.prefix(extra), as: UTF16.self)
-      guard let first = prefix.firstIndex(where: \.isNewline) else { return nil }
       var fence = ReplyFence()
-      guard fence.consume(prefix[..<first]) != nil, fence.open else { return nil }
-      let header = prefix[...first]
+      var cursor = prefix.startIndex
+      while !fence.open {
+        guard let end = prefix[cursor...].firstIndex(where: \.isNewline) else { return nil }
+        _ = fence.consume(prefix[cursor..<end])
+        cursor = prefix.index(after: end)
+      }
+      let header = prefix[..<cursor]
       let start = header.utf16.count
-      guard verified.range.location >= start, NSMaxRange(verified.range) <= start + length else { return nil }
+      if let range, range.location < start || NSMaxRange(range) > start + length { return nil }
       let suffix = String(decoding: source.utf16.suffix(extra - start), as: UTF16.self)
       if !suffix.isEmpty {
         guard suffix.first?.isNewline == true else { return nil }
@@ -1066,7 +1084,7 @@ private final class PageCanvas: NSView {
       } else if !sameUnits(value, in: source, at: start) {
         return nil
       }
-      return NSRange(location: verified.range.location - start, length: verified.range.length)
+      return start
     #endif
   }
 
