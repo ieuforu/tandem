@@ -127,6 +127,9 @@ import SwiftUI
       guard let saved = restored.archived.first, saved.title == "研究笔记", saved.id == id else {
         exit(3)
       }
+      precondition(restored.matchingArchive(" 研究笔记\n").map(\.id) == [id])
+      precondition(restored.matchingArchive(" /TMP ").map(\.id) == [id])
+      precondition(restored.matchingArchive("未命中").isEmpty)
       let library = Sessions.Selection(engine: engine, operation: .library)
       let host = NSHostingView(
         rootView: SessionSheet(item: library, sessions: restored, model: model).background(
@@ -143,17 +146,12 @@ import SwiftUI
       host.cacheDisplay(in: host.bounds, to: rep)
       try rep.representation(using: .png, properties: [:])!.write(
         to: dir.appendingPathComponent(engine.command + ".png"))
-      for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        w.sendEvent(
-          NSEvent.mouseEvent(
-            with: t, location: NSPoint(x: 484, y: host.bounds.height - (engine == .agy ? 118 : 87)),
-            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-        )
+      try await pressRestore(in: host, id: saved.id)
+      for _ in 0..<160 where restored.working || !restored.archived.isEmpty {
+        try await Task.sleep(for: .milliseconds(50))
       }
-      try await Task.sleep(for: .milliseconds(900))
       print(engine, "restore", restored.failure ?? String(restored.archived.count))
-      guard restored.archived.isEmpty,
+      guard restored.failure == nil, !restored.working, restored.archived.isEmpty,
         model.snapshots[engine]?.sessions?.first?.title == saved.title
       else { exit(4) }
       await restored.load(engine)
@@ -263,12 +261,21 @@ import SwiftUI
     let many = dir.appendingPathComponent("many")
     let bulk = many.appendingPathComponent("sessions/2026/12/25")
     try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: true)
+    let archive = many.appendingPathComponent("archived_sessions")
+    try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+    var archiveIDs = Set<String>()
     for i in 0..<53 {
       let sid = UUID().uuidString.lowercased()
       let raw = String(decoding: data, as: UTF8.self).replacingOccurrences(of: id, with: sid)
         .replacingOccurrences(of: "original", with: "sample-\(i)")
       try Data(raw.utf8).write(
         to: bulk.appendingPathComponent("rollout-2026-12-25T10-00-00-" + sid + ".jsonl"))
+      let aid = UUID().uuidString.lowercased()
+      archiveIDs.insert(aid)
+      let saved = raw.replacingOccurrences(of: sid, with: aid)
+        .replacingOccurrences(of: "sample-\(i)", with: String(format: "归档 Note-%02d", i))
+      try Data(saved.utf8).write(
+        to: archive.appendingPathComponent("rollout-2026-12-25T10-00-00-" + aid + ".jsonl"))
     }
     precondition(setenv("CODEX_HOME", many.path, 1) == 0)
     let list = RecentStore()
@@ -283,5 +290,110 @@ import SwiftUI
     try await waitFor("older page retained after refresh") {
       list.rows.count == 53 && !list.loading && list.cursor.isEmpty
     }
+    try await testArchivePages(archiveIDs, defaults: defaults, model: model, index: list)
+  }
+
+  // Row coordinates depend on the search field, font and engine-specific
+  // notice. This sheet has a single archived row, also on older macOS.
+  @MainActor static func pressRestore(in host: NSView, id: String) async throws {
+    let target = "archive.restore." + id
+    for _ in 0..<80 {
+      host.layoutSubtreeIfNeeded()
+      var pending: [Any] = [host]
+      var seen = Set<ObjectIdentifier>()
+      while let node = pending.popLast() {
+        guard let element = node as? any NSAccessibilityProtocol,
+          seen.insert(ObjectIdentifier(element)).inserted else { continue }
+        if element.accessibilityRole() == .button {
+          let identifier = element.accessibilityIdentifier() ?? ""
+          let named = element.accessibilityTitle() == "恢复" || element.accessibilityLabel() == "恢复"
+          if (identifier == target || (identifier.isEmpty && named)), element.accessibilityPerformPress() { return }
+        }
+        pending += element.accessibilityChildren() ?? []
+        if let view = node as? NSView { pending += view.subviews }
+      }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    throw Issue("No accessible restore button for the archived row")
+  }
+
+  @MainActor static func testArchivePages(_ ids: Set<String>, defaults: UserDefaults,
+    model: Model, index: RecentStore) async throws {
+    var first = JSON(), next = "", calls = [String]()
+    var failFirst = true, repeatOnce = true, cycleOnce = true
+    let sessions = Sessions(defaults: defaults, listArchives: { rpc, params in
+      precondition(params["currentAccountOnly"] as? Bool == true && params["archived"] as? Bool == true)
+      let cursor = params.str("cursor")
+      calls.append(cursor)
+      if failFirst { failFirst = false; throw Issue("Archive offline") }
+      if cursor == "tail" {
+        // A late server page still includes the row we just restored.
+        defer { cycleOnce = false }
+        return ["data": [first], "nextCursor": cycleOnce ? next : ""]
+      }
+      var reply = try await rpc.call("thread/list", params)
+      let rows = reply.rows("data")
+      if cursor.isEmpty {
+        precondition(rows.count == 50)
+        first = rows[0]
+        next = reply.str("nextCursor")
+      } else {
+        precondition(cursor == next && rows.count == 3 && reply.str("nextCursor").isEmpty)
+        reply["data"] = rows + [rows[0], first]
+        reply["nextCursor"] = repeatOnce ? cursor : "tail"
+        repeatOnce = false
+      }
+      return reply
+    })
+    sessions.present(.library, .codex)
+    guard let sheet = sessions.selection else { throw Issue("Missing archive sheet") }
+    await sessions.load(.codex)
+    precondition(sessions.loadFailed && sessions.failure != nil && sessions.archived.isEmpty && sessions.cursor.isEmpty)
+    await sessions.load(.codex)
+    let initial = sessions.archived.map(\.id)
+    guard !sessions.loadFailed, sessions.failure == nil, initial.count == 50, !next.isEmpty,
+      sessions.cursor == next, let older = ids.subtracting(initial).first, let row = sessions.archived.first
+    else { throw Issue("Archive retry lost the first page") }
+    precondition(sessions.matchingArchive(" \t ").map(\.id) == initial)
+    precondition(sessions.matchingArchive(" 归档 nOTE- ").map(\.id) == initial)
+    precondition(sessions.matchingArchive(older).isEmpty && sessions.cursor == next)
+    await sessions.load(.codex)
+    precondition(sessions.loadFailed && sessions.cursor == next && sessions.archived.map(\.id) == initial)
+    await sessions.load(.codex)
+    let all = sessions.archived.map(\.id)
+    precondition(!sessions.loadFailed && sessions.failure == nil && sessions.cursor == "tail")
+    precondition(all.count == 53 && all.starts(with: initial) && Set(all) == ids)
+    precondition(sessions.matchingArchive(older.uppercased()).map(\.id) == [older])
+    precondition(sessions.matchingArchive(row.title).map(\.id) == [row.id])
+    await sessions.apply(sheet, row: row, model: model)
+    precondition(sessions.failure == nil && sessions.matchingArchive(row.id).isEmpty)
+    await sessions.load(.codex)
+    precondition(sessions.loadFailed && sessions.cursor == "tail" && sessions.archived.count == 52)
+    await sessions.load(.codex)
+    precondition(!sessions.loadFailed && sessions.failure == nil && sessions.cursor.isEmpty)
+    precondition(sessions.archived.map(\.id) == Array(all.dropFirst()))
+    precondition(calls == ["", "", next, next, "tail", "tail"])
+    print("PASS archived list reload, filter, duplicate pages, cursor cycles and restored row exclusion")
+
+    // Invalidate the account after the real second reply but before load
+    // can publish its rows. Keep sidebar refreshes suspended during the race.
+    model.setWorkspaceSuspended(true)
+    let stale = Sessions(defaults: defaults, listArchives: { rpc, params in
+      let reply = try await rpc.call("thread/list", params)
+      if !params.str("cursor").isEmpty {
+        index.restart()
+        index.accountDidChange.send()
+      }
+      return reply
+    })
+    stale.recent = index
+    stale.present(.library, .codex)
+    guard let generation = stale.selection?.generation else { throw Issue("Missing archive generation") }
+    await stale.load(.codex)
+    precondition(stale.archived.count == 50 && !stale.cursor.isEmpty)
+    await stale.load(.codex)
+    precondition(index.searchGeneration != generation && stale.selection == nil && !stale.loadFailed)
+    precondition(stale.failure?.contains("账号") == true && stale.archived.isEmpty && stale.cursor.isEmpty)
+    print("PASS account change discards in-flight archive results and retry state")
   }
 }
