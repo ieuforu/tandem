@@ -46,8 +46,56 @@ enum DraftPNG {
   static func fits(width: Int, height: Int) -> Bool {
     width > 0 && height > 0 && width <= (64 * 1024 * 1024) / height
   }
-  static func read(_ file: URL) -> Input? {
-    guard file.isFileURL, !file.path.utf8.contains(0) else { return nil }
+  // A screenshot exporter can overwrite a name while an earlier paste
+  // is decoding. Follow symbolic links but verify the selected target.
+  enum Version: Equatable, Sendable {
+    case unavailable
+    case file(dev_t, ino_t, off_t, time_t, Int, time_t, Int)
+
+    init(_ info: stat) {
+      #if canImport(Darwin)
+        let changed = info.st_ctimespec, modified = info.st_mtimespec
+      #else
+        let changed = info.st_ctim, modified = info.st_mtim
+      #endif
+      self = .file(info.st_dev, info.st_ino, info.st_size,
+        changed.tv_sec, changed.tv_nsec, modified.tv_sec, modified.tv_nsec)
+    }
+    init(_ url: URL) {
+      var info = stat()
+      guard url.isFileURL, !url.path.utf8.contains(0),
+        fstatat(AT_FDCWD, url.path, &info, 0) == 0,
+        info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { self = .unavailable; return }
+      self.init(info)
+    }
+  }
+  // Start the metadata read at selection, independently of the per-chat
+  // decoder. A discarded drag or cancelled queue drops the remaining work.
+  final class Selection: Sendable {
+    let urls: [URL]
+    #if LEGACY_IMAGE_IMPORT_QUEUE
+      init(_ urls: [URL]) { self.urls = urls }
+    #else
+      private let capture: Task<[Version], Never>
+      init(_ urls: [URL]) {
+        self.urls = urls
+        capture = Task.detached(priority: .userInitiated) {
+          var versions = [Version]()
+          for url in urls {
+            guard !Task.isCancelled else { return [] }
+            versions.append(Version(url))
+          }
+          return versions
+        }
+      }
+      deinit { capture.cancel() }
+      func versions() async -> [Version] {
+        await withTaskCancellationHandler { await capture.value } onCancel: { capture.cancel() }
+      }
+    #endif
+  }
+  static func read(_ file: URL, matching selected: Version? = nil) -> Input? {
+    guard file.isFileURL, !file.path.utf8.contains(0), selected != .unavailable else { return nil }
     let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { return nil }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -57,10 +105,13 @@ enum DraftPNG {
     // pread leaves the descriptor at the start for the bounded PNG read.
     var header = [UInt8](repeating: 0, count: signature.count)
     guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+      selected == nil || selected == Version(info),
       pread(fd, &header, signature.count, 0) == signature.count else { return nil }
     guard header == signature else { return .other }
+    let before = Version(info)
     guard info.st_size <= byteLimit,
-      let data = try? handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size
+      let data = try? handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size,
+      fstat(fd, &info) == 0, Version(info) == before
     else { return nil }
     return .png(data)
   }
@@ -78,7 +129,8 @@ import UniformTypeIdentifiers
 // a file batch only if *all* items are image files. Other drags keep the
 // standard NSTextView behavior, including moving text inside the editor.
 @MainActor enum ComposerImages {
-  case files([URL])
+  case selection(DraftPNG.Selection)
+  static func files(_ urls: [URL]) -> Self { .selection(DraftPNG.Selection(urls)) }
   case clipboard(NSPasteboard, change: Int)
 
   static let fileOptions: [NSPasteboard.ReadingOptionKey: Any] = [
@@ -136,7 +188,7 @@ import UniformTypeIdentifiers
   }
   private func inputs() -> [Input]? {
     switch self {
-    case .files(let urls): return urls.map(Input.file)
+    case .selection(let files): return files.urls.map(Input.file)
     case .clipboard(let board, let change):
       guard board.changeCount == change, let items = board.pasteboardItems, !items.isEmpty else { return nil }
       let types = [.png] + NSImage.readableTypes(for: board)
@@ -150,11 +202,11 @@ import UniformTypeIdentifiers
       return board.changeCount == change ? inputs : nil
     }
   }
-  nonisolated private static func prepare(_ input: Input) -> Prepared? {
+  nonisolated private static func prepare(_ input: Input, matching selected: DraftPNG.Version? = nil) -> Prepared? {
     autoreleasepool {
       switch input {
       case .file(let url):
-        switch DraftPNG.read(url) {
+        switch DraftPNG.read(url, matching: selected) {
         case .png(let data): return screenshot(data)
         case .other: return .otherFile(url)
         case nil: return nil
@@ -205,11 +257,15 @@ import UniformTypeIdentifiers
       }
     }
     if let png { return Attachment(data: png) }
+    failed(input, in: chat)
+    return nil
+  }
+
+  private static func failed(_ input: Input, in chat: Chat) {
     switch input {
-    case .file(let url): report("无法读取「\(url.lastPathComponent)」，本次未添加图片。", to: chat)
+    case .file(let url): report("无法读取「\(url.lastPathComponent)」，本次未添加图片。请重新选择。", to: chat)
     case .clipboard: report(clipboardIssue, to: chat)
     }
-    return nil
   }
 
   private static func publish(_ batch: [Attachment], to chat: Chat, via editor: MessageView?) {
@@ -240,17 +296,28 @@ import UniformTypeIdentifiers
       Self.report("", to: chat)
     #else
       if !chat.importingImages { Self.report("", to: chat) }
+      let files: DraftPNG.Selection? = if case .selection(let selection) = self { selection } else { nil }
       chat.enqueueImageImport { [weak chat, weak editor] in
+        let versions = await files?.versions()
+        guard versions == nil || versions?.count == inputs.count else { return }
         var batch = [Attachment]()
-        for input in inputs {
+        for (index, input) in inputs.enumerated() {
           guard !Task.isCancelled, chat?.ended == false else { return }
+          let selected = versions?[index]
           let prepared: Prepared? = await withCheckedContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async {
-              done.resume(returning: Self.prepare(input))
+              done.resume(returning: Self.prepare(input, matching: selected))
             }
           }
           guard !Task.isCancelled, let chat, !chat.ended,
             let photo = Self.attachment(prepared, from: input, in: chat) else { return }
+          // NSImage reopens non-PNG paths. Recheck after conversion before
+          // allowing those bytes into a draft, even in a hidden tab.
+          if case .otherFile(let url) = prepared, let selected {
+            let current = await Task.detached(priority: .userInitiated) { DraftPNG.Version(url) }.value
+            guard !Task.isCancelled, !chat.ended else { return }
+            guard current == selected else { Self.failed(input, in: chat); return }
+          }
           batch.append(photo)
         }
         guard !Task.isCancelled, let chat, !chat.ended else { return }

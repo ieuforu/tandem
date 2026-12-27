@@ -69,6 +69,29 @@ import UniformTypeIdentifiers
     precondition(chat.photos.count == 5)
     precondition(chat.photos.suffix(2).map { NSBitmapImageRep(data: $0.data)!.pixelsWide } == [128, 8])
     let ids = chat.photos.map(\.id)
+    // A second export to the selected path can finish while a previous
+    // paste is decoding. Never attach the replacement to a hidden draft.
+    for (name, initial, replacement) in [
+      ("export.png", source, other), ("export.tiff", tiff, NSImage(data: source)!.tiffRepresentation!),
+    ] {
+      let file = folder.appendingPathComponent(name)
+      try initial.write(to: file)
+      let batch = ComposerImages.files([url, file])
+      guard case .selection(let selection) = batch else { throw Issue("Missing file selection") }
+      var failure: Error?
+      chat.enqueueImageImport {
+        _ = await selection.versions()
+        do { try replacement.write(to: file, options: .atomic) } catch { failure = error }
+      }
+      input.chat = chat
+      precondition(batch.add(to: chat, via: input))
+      input.chat = next
+      try await waitForImages(chat)
+      if let failure { throw failure }
+      precondition(chat.photos.map(\.id) == ids && next.photos.isEmpty && chat.imageImportError.contains(name))
+    }
+    input.chat = chat
+    print("PASS replaced files reject the entire queued paste after switching conversations")
     let incomplete = source.dropLast(12)
     for name in ["incomplete.png", "incomplete.jpg"] {
       let cut = folder.appendingPathComponent(name)

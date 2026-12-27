@@ -1,7 +1,7 @@
 import Foundation
 
 @main struct DraftTest {
-  static func main() throws {
+  static func main() async throws {
     // Some input methods publish intermediate candidates before the
     // rejection arrives. Others publish only after the user confirms.
     for eager in [true, false] {
@@ -83,5 +83,40 @@ import Foundation
     try handle.close()
     precondition(DraftPNG.read(file) == nil && DraftPNG.read(file.deletingLastPathComponent()) == nil)
     print("PASS screenshot byte and pixel limits, empty files and folders")
+
+    #if !LEGACY_IMAGE_IMPORT_QUEUE
+      let fs = FileManager.default
+      let link = file.appendingPathExtension("link"), moved = file.appendingPathExtension("moved")
+      let other = file.appendingPathExtension("other")
+      defer { for url in [link, moved, other] { try? fs.removeItem(at: url) } }
+      try data.write(to: file)
+      try fs.createSymbolicLink(at: link, withDestinationURL: file)
+      let selected = DraftPNG.Selection([file, link, other])
+      let versions = await selected.versions()
+      precondition(versions.count == 3 && versions[0] == versions[1] && versions[2] == .unavailable)
+      precondition(DraftPNG.read(link, matching: versions[1]) == .png(data))
+      var changed = data
+      changed[changed.count - 1] = 0
+      try changed.write(to: other)
+      precondition(DraftPNG.read(other, matching: versions[2]) == nil)
+      try fs.removeItem(at: link)
+      try fs.createSymbolicLink(at: link, withDestinationURL: other)
+      precondition(DraftPNG.read(link, matching: versions[1]) == nil)
+      try fs.moveItem(at: file, to: moved)
+      precondition(DraftPNG.read(file, matching: versions[0]) == nil)
+      try changed.write(to: file)
+      precondition(DraftPNG.read(file, matching: versions[0]) == nil)
+      let date = Date(timeIntervalSince1970: 1_700_000_000)
+      try fs.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+      let before = DraftPNG.Version(file)
+      try await Task.sleep(for: .milliseconds(30))
+      let writer = try FileHandle(forWritingTo: file)
+      try writer.write(contentsOf: data)
+      try writer.close()
+      try fs.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+      precondition(DraftPNG.read(file, matching: before) == nil)
+      precondition(DraftPNG.read(file, matching: DraftPNG.Version(file)) == .png(data))
+      print("PASS queued selection, missing file, renamed export, retargeted link and same-size overwrite")
+    #endif
   }
 }
