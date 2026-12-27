@@ -368,6 +368,198 @@ import SwiftUI
     print("PASS exact cached project paths, titles, IDs, pins and fractional timestamps")
   }
 
+  @MainActor static func testPinPersistence(in dir: URL) async throws {
+    let a = Session(id: "A", title: "First", cwd: dir.path)
+    let b = Session(id: "B", title: "Second", cwd: dir.path)
+    let c = Session(id: "C", title: "Third", cwd: dir.path)
+    let rows = [RecentEntry(a), RecentEntry(b), RecentEntry(c)]
+    let file = dir.appendingPathComponent("pins.plist")
+    let other = dir.appendingPathComponent("other.plist")
+    let hold = dir.appendingPathComponent("hold.plist")
+    let fm = FileManager.default
+    func load(_ url: URL) -> RecentStore {
+      let index = RecentStore()
+      index.restore(url)
+      if index.rows.isEmpty { index.rows = rows }
+      return index
+    }
+    // Include both the file operation and the queued main-actor callback.
+    func waitForWrites() async {
+      await withCheckedContinuation { done in
+        RecentCache.Writer.queue.async { DispatchQueue.main.async { done.resume() } }
+      }
+    }
+    func refresh(_ index: RecentStore) async {
+      // Re-publish the same metadata without changing any pin.
+      index.didChange(.rename, row: a)
+      await waitForWrites()
+    }
+    func permissions(_ url: URL) throws -> Int? {
+      (try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+    }
+    let owner = load(file), idle = load(file)
+    owner.toggle(a.id)
+    await refresh(idle)
+    guard idle.pins == [a.id], load(file).pins == idle.pins, try permissions(file) == 0o600 else {
+      throw Issue("An idle refresh lost another instance's pin")
+    }
+
+    try fm.moveItem(at: file, to: hold)
+    try fm.createDirectory(at: file, withIntermediateDirectories: false)
+    let missed = load(file)
+    owner.toggle(b.id)
+    await waitForWrites()
+    try fm.removeItem(at: file)
+    try fm.moveItem(at: hold, to: file)
+    await refresh(owner)
+    await refresh(missed)
+    guard missed.pins == [b.id, a.id], load(file).pins == missed.pins else {
+      throw Issue("Identical refresh failed to recover from a transient cache read or write failure")
+    }
+
+    // Interleave explicit pin edits with a peer that only knows about A.
+    idle.toggle(c.id)
+    owner.toggle(a.id)
+    await waitForWrites()
+    precondition(load(file).pins == [c.id, b.id])
+    owner.didChange(.archive, row: b)
+    idle.toggle(c.id)
+    idle.didChange(.library, row: b)
+    await waitForWrites()
+    precondition(load(file).pins.isEmpty && idle.pins.isEmpty)
+
+    // A refresh queued while a pin is being written must not reapply it
+    // after another instance confirms an archive.
+    let first = load(file), second = load(file)
+    first.toggle(b.id)
+    second.didChange(.archive, row: b)
+    first.didChange(.rename, row: Session(id: a.id, title: "Updated", cwd: a.cwd))
+    await waitForWrites()
+    guard load(file).pins.isEmpty else { throw Issue("An older edit undid a later archive") }
+
+    // The peer pinned a session on a page the idle instance never loaded.
+    let paged = dir.appendingPathComponent("paged.plist")
+    let many = (0...53).map { RecentEntry(Session(id: "entry-\($0)", title: "Title \($0)", cwd: dir.path)) }
+    let full = load(paged), partial = load(paged)
+    full.rows = many
+    partial.rows = Array(many.prefix(50))
+    let older = many[51]
+    full.toggle(older.id)
+    await refresh(partial)
+    let offline = load(paged)
+    guard offline.pins == [older.id], offline.rows.count == 51, offline.rows.last == older else {
+      throw Issue("A peer's pin was left without the offline session metadata")
+    }
+    for turn in 1...3 {
+      partial.didChange(.rename, row: Session(id: many[0].id, title: "Refresh \(turn)", cwd: dir.path))
+      await waitForWrites()
+      let again = load(paged)
+      guard partial.rows.contains(older), again.pins == [older.id], again.rows.last == older else {
+        throw Issue("Repeated metadata saves dropped a peer's pin")
+      }
+    }
+    let firstPage = RecentStore()
+    firstPage.rows = Array(many.prefix(50))
+    firstPage.restore(paged)
+    precondition(firstPage.pins == [older.id])
+    for turn in 1...2 {
+      firstPage.rows = Array(many.prefix(50))
+      firstPage.didChange(.rename, row: Session(id: many[0].id, title: "Only first page \(turn)", cwd: dir.path))
+      await waitForWrites()
+      guard load(paged).rows.last == older else {
+        throw Issue("A pending second page lost a previously known pin")
+      }
+    }
+    full.toggle(older.id)
+    partial.didChange(.rename, row: Session(id: many[0].id, title: "New title", cwd: dir.path))
+    await waitForWrites()
+    guard load(paged).pins.isEmpty, load(paged).rows.count == 50 else {
+      throw Issue("An unpinned session was retained as a peer's offline pin")
+    }
+    full.toggle(older.id)
+    let archived = load(paged)
+    await refresh(archived)
+    guard load(paged).pins == [older.id] else { throw Issue("A peer could not pin an older page") }
+    full.didChange(.archive, row: older.session)
+    archived.didChange(.rename, row: Session(id: many[1].id, title: "Changed", cwd: dir.path))
+    await waitForWrites()
+    guard load(paged).pins.isEmpty, !load(paged).rows.contains(older) else {
+      throw Issue("A confirmed archive was restored from a stale peer")
+    }
+
+    let hidden = dir.appendingPathComponent("omitted.plist")
+    let snapshot = RecentCache(rows: [older], pins: [older.id])
+    try snapshot.encoded().write(to: hidden)
+    var page = snapshot
+    page.rows = Array(many.prefix(50))
+    try RecentCache.Writer.queue.sync {
+      _ = try RecentCache.Writer().save(page, to: hidden, editing: nil, excluding: [older.id])
+    }
+    guard !load(hidden).rows.contains(older) else { throw Issue("Revived a verified server omission") }
+
+    let peer = load(other)
+    peer.toggle(c.id)
+    await waitForWrites()
+    idle.toggle(a.id)
+    idle.rows = []
+    idle.restore(other)
+    idle.toggle(b.id)
+    idle.rows = []
+    idle.restore(file)
+    await refresh(idle)
+    guard idle.pins == [a.id], load(file).pins == [a.id], load(other).pins == [b.id, c.id] else {
+      throw Issue("Late cache writes crossed account boundaries")
+    }
+
+    let huge = dir.appendingPathComponent("oversized.plist")
+    let size = RecentCache.byteLimit + 1
+    try Data().write(to: huge)
+    let stream = try FileHandle(forWritingTo: huge)
+    try stream.truncate(atOffset: UInt64(size))
+    try stream.close()
+    let oversized = load(huge)
+    await refresh(oversized)
+    func length(_ url: URL) throws -> Int? {
+      (try fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue
+    }
+    guard try length(huge) == size else { throw Issue("An idle list replaced an oversized index") }
+    oversized.toggle(a.id)
+    await waitForWrites()
+    let largeCopies = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+      .filter { $0.lastPathComponent.hasPrefix("oversized.recovery-") }
+    guard largeCopies.count == 1, try length(largeCopies[0]) == size,
+      try permissions(largeCopies[0]) == 0o600, load(huge).pins == [a.id]
+    else { throw Issue("Oversized pin recovery did not retain the original file") }
+    var largeRow = rows[0]
+    largeRow.cwd = String(repeating: "x", count: size)
+    do {
+      _ = try RecentCache(rows: [largeRow], pins: []).encoded()
+      throw Issue("Wrote an index larger than the reader accepts")
+    } catch CocoaError.propertyListWriteInvalid {}
+
+    let corrupt = Data("damaged pin file".utf8)
+    try corrupt.write(to: file)
+    let repaired = load(file)
+    await refresh(repaired)
+    guard try Data(contentsOf: file) == corrupt else { throw Issue("An idle list overwrote unreadable pins") }
+    repaired.toggle(b.id)
+    await waitForWrites()
+    let copies = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+      .filter { $0.lastPathComponent.hasPrefix("pins.recovery-") }
+    guard copies.count == 1, try Data(contentsOf: copies[0]) == corrupt,
+      try permissions(copies[0]) == 0o600, try permissions(file) == 0o600, load(file).pins == [b.id]
+    else { throw Issue("An explicit pin could not safely recover a damaged cache") }
+    try fm.removeItem(at: file)
+    try fm.createSymbolicLink(at: file, withDestinationURL: other)
+    let redirected = load(file)
+    precondition(redirected.pins.isEmpty)
+    redirected.toggle(a.id)
+    await waitForWrites()
+    guard try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeSymbolicLink,
+      load(other).pins == [b.id, c.id] else { throw Issue("A cache followed another account's file") }
+    print("PASS pin recovery, peer refresh, archive, unpin, account changes and private backup")
+  }
+
   @MainActor static func run() async throws {
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
@@ -380,6 +572,7 @@ import SwiftUI
     else { throw Issue("Search test requires an empty isolated CODEX_HOME") }
     if !performance {
       try testRecentCache(in: dir)
+      try await testPinPersistence(in: dir)
       try await testHistorySearch(in: root)
       try await testSidebarLifecycle(in: dir)
     }

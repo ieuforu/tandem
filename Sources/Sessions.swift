@@ -1,5 +1,6 @@
 import Combine
 import CryptoKit
+import Darwin
 import SwiftUI
 @preconcurrency import UserNotifications
 
@@ -376,6 +377,7 @@ struct RecentEntry: Codable, Equatable, Identifiable, Sendable {
   }
 }
 struct RecentCache: Codable, Equatable {
+  static let byteLimit = 4 << 20
   var rows: [RecentEntry]
   var pins: [String]
 
@@ -388,6 +390,7 @@ struct RecentCache: Codable, Equatable {
   // before publishing a project path the user may open from the sidebar.
   func encoded() throws -> Data {
     let data = try PropertyListEncoder().encode(self)
+    guard data.count <= Self.byteLimit else { throw CocoaError(.propertyListWriteInvalid) }
     let decoder = PropertyListDecoder()
     if try decoder.decode(Self.self, from: data) == self { return data }
 
@@ -400,10 +403,115 @@ struct RecentCache: Codable, Equatable {
     }
     let exact = try PropertyListSerialization.data(fromPropertyList: ["rows": entries, "pins": pins],
       format: .binary, options: 0)
-    guard try decoder.decode(Self.self, from: exact) == self else {
+    guard exact.count <= Self.byteLimit, try decoder.decode(Self.self, from: exact) == self else {
       throw CocoaError(.propertyListWriteInvalid)
     }
     return exact
+  }
+
+  // Fifty rows plus pinned metadata normally take only a few KB. Check
+  // the opened file before allocating, and never follow a growing tail.
+  static func read(_ file: URL, damaged: (FileHandle) throws -> Void = { _ in }) throws -> Self? {
+    let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else {
+      if errno == ENOENT { return nil }
+      throw CocoaError(.fileReadUnknown)
+    }
+    let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { withExtendedLifetime(input) {} }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+      info.st_nlink == 1, info.st_size >= 0 else { throw CocoaError(.fileReadUnknown) }
+    guard info.st_size <= byteLimit else { try damaged(input); return nil }
+    let size = Int(info.st_size)
+    let data = try input.read(upToCount: size + 1) ?? Data()
+    guard data.count == size, fstat(fd, &info) == 0, info.st_size == size else {
+      throw CocoaError(.fileReadUnknown)
+    }
+    guard var cache = try? PropertyListDecoder().decode(Self.self, from: data) else {
+      try damaged(input)
+      return nil
+    }
+    var seen = Set<String>()
+    cache.pins = cache.pins.filter { !$0.isEmpty && seen.insert($0).inserted }
+    seen.removeAll()
+    cache.rows = cache.rows.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+    return cache
+  }
+
+  // An idle refresh must not erase a pin set by another instance, or
+  // one we couldn't read at startup. Merge just the user's edits under
+  // the account's lock. A confirmed archive is an explicit unpin.
+  private func write(to file: URL, editing ids: Set<String>, excluding absent: Set<String>) throws -> Self {
+    let folder = file.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    let lockFile = folder.appendingPathComponent(".\(file.lastPathComponent).lock")
+    let lock = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    guard lock >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { close(lock) }
+    var info = stat()
+    guard fstat(lock, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+      info.st_nlink == 1, flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
+
+    var merged = self
+    var damaged: FileHandle?
+    let previous = try Self.read(file) { input in
+      guard !ids.isEmpty else { throw CocoaError(.propertyListReadCorrupt) }
+      damaged = input
+    }
+    if let previous {
+      merged.pins = pins.filter(ids.contains) + previous.pins.filter { !ids.contains($0) }
+      // Keep offline metadata beyond the first page. A partial list can
+      // omit a known pin without ever checking whether it is still visible.
+      let retained = Set(merged.pins)
+      merged.rows = Array(rows.prefix(50)) + rows.dropFirst(50).filter { retained.contains($0.id) }
+      var added = retained.subtracting(absent)
+      added.subtract(merged.rows.map(\.id))
+      for var row in previous.rows where added.contains(row.id) {
+        row.status = ""
+        merged.rows.append(row)
+      }
+    }
+    let bytes = try merged.encoded()
+    let staged = folder.appendingPathComponent(".recent-\(UUID().uuidString)")
+    let fd = open(staged.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { unlink(staged.path) }
+    let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    try output.write(contentsOf: bytes)
+    guard fchmod(fd, 0o600) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+    try output.close()
+    let backup = file.deletingPathExtension().appendingPathExtension("recovery-\(UUID().uuidString).plist")
+    if let damaged {
+      // Rotate even a sparse or oversized file without copying its contents.
+      var old = stat(), current = stat()
+      guard fstat(damaged.fileDescriptor, &old) == 0, old.st_nlink == 1,
+        lstat(file.path, &current) == 0, old.st_dev == current.st_dev, old.st_ino == current.st_ino,
+        fchmod(damaged.fileDescriptor, 0o600) == 0, rename(file.path, backup.path) == 0
+      else { throw CocoaError(.fileWriteUnknown) }
+    }
+    guard rename(staged.path, file.path) == 0 else {
+      if damaged != nil { rename(backup.path, file.path) }
+      throw CocoaError(.fileWriteUnknown)
+    }
+    return merged
+  }
+
+  // Writes for all open windows share one FIFO. Failed edits belong to
+  // this account only and must never be replayed once a write succeeds.
+  final class Writer: @unchecked Sendable {
+    static let queue = DispatchQueue(label: "tandem.recent.index", qos: .utility)
+    private var edits = Set<String>()
+
+    func save(_ cache: RecentCache, to file: URL, editing id: String?, excluding absent: Set<String>)
+      throws -> RecentCache {
+      dispatchPrecondition(condition: .onQueue(Self.queue))
+      if let id { edits.insert(id) }
+      let saved = try cache.write(to: file, editing: edits, excluding: absent)
+      edits.removeAll()
+      return saved
+    }
   }
 }
 
@@ -876,7 +984,17 @@ struct RecentCache: Codable, Equatable {
     return folder.appendingPathComponent("login-" + digest)
   }
   private var lastCache: RecentCache?
-  private var disk: URL? { didSet { if disk != oldValue { lastCache = nil } } }
+  private var absentPins = Set<String>()
+  private var writer = RecentCache.Writer()
+  private var cacheRevision = 0
+  private var disk: URL? {
+    didSet {
+      cacheRevision &+= 1
+      lastCache = nil
+      absentPins.removeAll()
+      writer = RecentCache.Writer()
+    }
+  }
   private var live = false
   private var workspaceSuspended = false
   private var paged = false
@@ -902,16 +1020,18 @@ struct RecentCache: Codable, Equatable {
   }
   func restore(_ file: URL) {
     disk = file
-    if let bytes = try? Data(contentsOf: file),
-      let cache = try? PropertyListDecoder().decode(RecentCache.self, from: bytes)
-    {
-      var seen = Set<String>()
-      pins = cache.pins.filter { seen.insert($0).inserted }
-      seen.removeAll()
-      if rows.isEmpty { rows = cache.rows.filter { !$0.id.isEmpty && seen.insert($0.id).inserted } }
-    }
+    guard let cache = try? RecentCache.read(file) else { return }
+    if rows.isEmpty { rows = cache.rows }
+    applyPins(cache)
   }
-  private func persist() {
+  private func applyPins(_ cache: RecentCache) {
+    if !pins.elementsEqual(cache.pins, by: SourceText.identical) { pins = cache.pins }
+    guard !pins.isEmpty else { return }
+    let missing = Set(pins).subtracting(rows.lazy.map(\.id))
+    let extra = cache.rows.filter { missing.contains($0.id) }
+    if !extra.isEmpty { rows += extra }
+  }
+  private func persist(editing id: String? = nil) {
     guard let disk else { return }
     let cache = RecentCache(
       rows: (rows.prefix(50) + rows.dropFirst(50).filter { pins.contains($0.id) }).map { x in
@@ -919,27 +1039,27 @@ struct RecentCache: Codable, Equatable {
         r.status = ""
         return r
       }, pins: pins)
-    guard lastCache != cache else { return }
+    guard lastCache != cache || id != nil else { return }
     lastCache = cache
-    Self.writer.async {
-      let fm = FileManager.default
-      do {
-        try fm.createDirectory(
-          at: disk.deletingLastPathComponent(), withIntermediateDirectories: true,
-          attributes: [.posixPermissions: 0o700])
-        try cache.encoded().write(to: disk, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: disk.path)
-      } catch { return }
+    cacheRevision &+= 1
+    let version = cacheRevision, writer = self.writer, absent = absentPins
+    RecentCache.Writer.queue.async { [weak self] in
+      let saved = try? writer.save(cache, to: disk, editing: id, excluding: absent)
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.cacheRevision == version else { return }
+        // A failed write must be retried even if the next list is unchanged.
+        self.lastCache = saved
+        if let saved { self.applyPins(saved) }
+      }
     }
   }
-  private static let writer = DispatchQueue(label: "tandem.recent.index", qos: .utility)
   func toggle(_ id: String, generation: Int? = nil) {
     guard !id.isEmpty, id != archivingID, generation == searchGeneration else { return }
     if let generation {
       guard searchIsCurrent(generation), rows.contains(where: { $0.id == id }) else { return }
     }
     if pins.contains(id) { pins.removeAll { $0 == id } } else { pins.insert(id, at: 0) }
-    persist()
+    persist(editing: id)
   }
   func start(_ model: Model, network: Bool) {
     guard self.model == nil else { return }
@@ -1298,6 +1418,7 @@ struct RecentCache: Codable, Equatable {
         let next = try HistorySearch.Page.nextCursor(in: reply)
         guard next.isEmpty || next != after else { throw HistorySearch.Page.Invalid.cursor }
         var page = try Self.parse(reply)
+        let checkedPins = Set(pins)
         // Retain older pages and pins only if the server still considers them visible.
         if !more {
           var seen = Set(page.map(\.id))
@@ -1315,6 +1436,12 @@ struct RecentCache: Codable, Equatable {
         }
         merge(page, more: more)
         validated = Set(rows.map(\.id))
+        if !more {
+          // Only a complete list checked the older IDs. Don't restore a
+          // confirmed omission from disk on a later unrelated metadata save.
+          let absent = checkedPins.subtracting(validated)
+          if absent != absentPins { absentPins = absent; lastCache = nil }
+        }
         persist()
         if more { paged = true }
         if (more || !paged) && cursor != next { cursor = next }
@@ -1398,7 +1525,7 @@ struct RecentCache: Codable, Equatable {
       archiveChanged.send((row.id, false))
     }
     preview = nil
-    persist()
+    persist(editing: op == .archive ? row.id : nil)
     schedule()
   }
   func observe(_ tabs: [Chat]) {
