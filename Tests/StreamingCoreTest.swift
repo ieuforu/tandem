@@ -2,6 +2,25 @@ import Foundation
 
 // No AppKit, account or server. Exercise the same slices used for live rows and history.
 @main struct StreamingCoreTest {
+  static func checkHistoryContext() {
+    for gap in ["  ", "\t", "\n", "\r\n", "\n  "] {
+      let term = "alpha\(gap)beta"
+      let excerpt = "目标 alpha beta 内容"
+      let locator = TranscriptLocator(term, snippet: "…\(excerpt)…")
+      precondition(TranscriptLocator.excerptTerm(term) == "alpha beta")
+      precondition(locator.match(excerpt) == nil)
+      precondition(locator.match("其他 \(term)")?.preferred == false)
+      let text = "\(excerpt)\n其他 \(term)\n目标 \(term) 内容"
+      let found = locator.match(text)
+      precondition(found?.preferred == true && found?.range == (text as NSString).range(of: term, options: .backwards))
+    }
+    for (term, excerpt) in [(".git", ".git 目录"), ("config.", "目标 config."), ("Café", "项目 cafe\u{301}")] {
+      let locator = TranscriptLocator(term, snippet: excerpt)
+      precondition(locator.match(excerpt)?.preferred == true && locator.match("其他 \(term)")?.preferred == false)
+    }
+    print("PASS literal history jumps across collapsed whitespace, punctuation and combining marks")
+  }
+
   static func checkFind() throws {
     var messages = ["👩🏽‍💻 研究\nA+B A+B", "tool A+B", "第二处 a+b", "caf\u{65}\u{301}"]
     func matches(_ query: String) throws -> TranscriptMatches {
@@ -89,6 +108,7 @@ import Foundation
   }
 
   static func main() throws {
+    checkHistoryContext()
     try checkFind()
     let head = String(repeating: "a", count: 481) + "\n\nb\n\nc\n\n"
     var slices = ReplySlices()

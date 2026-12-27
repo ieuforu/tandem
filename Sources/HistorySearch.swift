@@ -136,13 +136,23 @@ enum HistorySearch {
     }
   }
 
+  // Keep the field editor's raw value. Only trim the term used for
+  // matching, sharing the same boundaries across titles, paths and RPC.
+  struct Term {
+    let text: String
+    init(_ input: String) { text = input.trimmingCharacters(in: .whitespacesAndNewlines) }
+    func matches(_ title: String, _ cwd: String) -> Bool {
+      text.isEmpty || title.localizedCaseInsensitiveContains(text) || cwd.localizedCaseInsensitiveContains(text)
+    }
+  }
+
   struct Query: Equatable, Sendable {
     let text: String
     let includeArchived: Bool
     let generation: Int
 
     init(_ input: String, includeArchived: Bool, generation: Int) {
-      text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+      text = Term(input).text
       self.includeArchived = includeArchived
       self.generation = generation
     }

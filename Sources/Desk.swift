@@ -89,6 +89,25 @@ private struct RowHitArea: NSViewRepresentable {
   }
   return Text(label)
 }
+@MainActor private struct SessionFilter {
+  let term: HistorySearch.Term
+  let mode: String
+  let selected: UUID?
+  let alerts: [UUID: String]
+  let store: RecentStore
+
+  func matches(_ entry: RecentEntry?, _ tab: Chat?) -> Bool {
+    guard let id = entry?.id ?? tab?.sessionID else { return false }
+    if entry != nil || tab?.codex == true, id == store.archivingID { return false }
+    if entry == nil, let tab, tab.codex, !id.isEmpty, !tab.running, tab.id != selected, !tab.hasDraft,
+      !store.isUnread(id, tab: tab, alerts: alerts) { return false }
+    if mode == "运行中", tab?.running != true, entry?.status != "active", entry?.status != "waitingOnApproval" {
+      return false
+    }
+    if mode == "未读", !store.isUnread(id, tab: tab, alerts: alerts) { return false }
+    return term.matches(entry?.title ?? tab?.title ?? "", tab?.cwd ?? entry?.cwd ?? "")
+  }
+}
 struct RecentRow: View, Equatable {
   let item: RecentEntry
   let query: String
@@ -101,9 +120,10 @@ struct RecentRow: View, Equatable {
   let store: RecentStore
   let sessions: Sessions
   let model: Model
+  var filter = "全部"
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.query == rhs.query && lhs.generation == rhs.generation && lhs.item == rhs.item
+    lhs.query == rhs.query && lhs.filter == rhs.filter && lhs.generation == rhs.generation && lhs.item == rhs.item
       && lhs.chat === rhs.chat && lhs.selected == rhs.selected
       && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.isSearchResult == rhs.isSearchResult
   }
@@ -127,7 +147,7 @@ struct RecentRow: View, Equatable {
   }
   // Resolve only at action time. A menu can outlive a refresh, a closed
   // tab or even the login that supplied its original directory.
-  private var current: RecentEntry? {
+  private func current(matching results: SessionFilter? = nil) -> RecentEntry? {
     guard generation == store.searchGeneration else { return nil }
     if engine == .codex {
       guard item.id != store.archivingID else { return nil }
@@ -136,14 +156,16 @@ struct RecentRow: View, Equatable {
     let fresh = engine == .codex && canManage ? store.rows.first { $0.id == item.id } : nil
     if let chat {
       guard !chat.ended, chat.sessionID == item.id, model.tabs.contains(where: { $0 === chat }) else { return nil }
+      guard results?.matches(fresh, chat) != false else { return nil }
       return Self.displayed(fresh ?? item, in: chat)
     }
     guard let fresh else { return nil }
     let opened = model.tabs.first { $0.codex && !$0.ended && $0.sessionID == item.id }
+    guard results?.matches(fresh, opened) != false else { return nil }
     return Self.displayed(fresh, in: opened)
   }
   private var menuItem: RecentEntry? {
-    guard let current, SourceText.identical(current.cwd, item.cwd) else { return nil }
+    guard let current = current(), SourceText.identical(current.cwd, item.cwd) else { return nil }
     return current
   }
   var menuDirectory: String? {
@@ -159,9 +181,9 @@ struct RecentRow: View, Equatable {
     store.toggle(item.id, generation: generation)
   }
   func select() {
-    guard query == store.query, let row = current,
-      query.isEmpty || row.title.localizedCaseInsensitiveContains(query) || row.cwd.localizedCaseInsensitiveContains(query)
-    else { return }
+    let results = SessionFilter(term: .init(query), mode: filter, selected: model.chat?.id,
+      alerts: model.alerts, store: store)
+    guard query == store.query, let row = current(matching: results) else { return }
     guard chat != nil || Self.canOpen(row, in: model) else {
       sessions.operationNotice = Self.invalidDirectory
       return
@@ -177,6 +199,7 @@ struct RecentRow: View, Equatable {
     }
   }
   var body: some View {
+    let query = HistorySearch.Term(self.query).text
     HStack(spacing: 2) {
       if query.isEmpty {
         Text(verbatim: item.id.isEmpty && !item.cwd.isEmpty && item.cwd != NSHomeDirectory()
@@ -793,11 +816,13 @@ private struct Recents: View {
       let number = history.number(archived)
       if !page.hits.isEmpty || number > 1 || !page.next.isEmpty {
         label(archived ? "已归档" : "全部历史")
+        let excerptTerm = TranscriptLocator.excerptTerm(query.text)
         ForEach(page.hits) { hit in
           Button { open(hit, for: query) } label: {
             VStack(alignment: .leading, spacing: 3) {
               highlighted(hit.title, query: query.text).font(.system(size: 14)).lineLimit(1)
-              highlighted(hit.snippet.isEmpty ? hit.cwd : hit.snippet, query: query.text)
+              highlighted(hit.snippet.isEmpty ? hit.cwd : hit.snippet,
+                query: hit.snippet.isEmpty ? query.text : excerptTerm)
                 .font(.caption).lineLimit(2).foregroundStyle(.secondary)
             }
             .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
@@ -834,15 +859,20 @@ private struct Recents: View {
     }
   }
   private func submit(_ target: HistorySearch.Row?) {
+    // A refresh can change a selected title, path or status before the
+    // next render. Revalidate that row without rescanning the whole list.
+    let results = SessionFilter(term: .init(store.query), mode: filter, selected: model.chat?.id,
+      alerts: model.alerts, store: store)
     switch target {
     case .local(let id):
-      guard let c = model.tabs.first(where: { $0.id == id }), !c.ended,
-        !c.codex || c.sessionID != store.archivingID else { return }
+      guard let c = model.tabs.first(where: { $0.id == id }), !c.ended else { return }
       let recent = c.codex ? store.rows.first(where: { $0.id == c.sessionID }) : nil
+      guard results.matches(recent, c) else { return }
       store.choose(recent ?? RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
       guard model.chat === c else { return }
     case .recent(let id):
-      guard let r = store.rows.first(where: { $0.id == id }), id != store.archivingID else { return }
+      guard let r = store.rows.first(where: { $0.id == id }),
+        results.matches(r, model.tabs.first { $0.codex && $0.sessionID == id }) else { return }
       guard RecentRow.canOpen(r, in: model) else { searchError = RecentRow.invalidDirectory; return }
       store.choose(r)
       guard model.chat?.codex == true, model.chat?.sessionID == id else { return }
@@ -876,10 +906,6 @@ private struct Recents: View {
     showSearch = false
     if restoreFocus { model.focusComposer { !showSearch } }
   }
-  func matches(_ title: String, _ cwd: String) -> Bool {
-    store.query.isEmpty || title.localizedCaseInsensitiveContains(store.query)
-      || cwd.localizedCaseInsensitiveContains(store.query)
-  }
   @ViewBuilder func label(_ name: String) -> some View {
     Text(name).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
       .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.top, 13)
@@ -900,7 +926,7 @@ private struct Recents: View {
       selected: highlight == nil && selected != nil && c?.id == selected,
       pinned: store.pins.contains(entry.id),
       unread: store.isUnread(entry.id, tab: c, alerts: alerts),
-      store: store, sessions: sessions, model: model
+      store: store, sessions: sessions, model: model, filter: filter
     ).equatable().searchRow(id, highlight: highlight)
   }
   private func matchingRows(_ tabs: [Chat], selected: UUID?, alerts: [UUID: String]) -> (
@@ -911,30 +937,18 @@ private struct Recents: View {
     let opened = Dictionary(
       tabs.filter { $0.codex && !$0.sessionID.isEmpty }.map { ($0.sessionID, $0) },
       uniquingKeysWith: { a, _ in a })
-    func included(_ entry: RecentEntry) -> Bool {
-      guard entry.id != store.archivingID else { return false }
-      let c = opened[entry.id]
-      switch filter {
-      case "运行中":
-        return c?.running == true || ["active", "waitingOnApproval"].contains(entry.status)
-      case "未读": return store.isUnread(entry.id, tab: c, alerts: alerts)
-      default: return true
-      }
-    }
+    let scope = SessionFilter(term: .init(store.query), mode: filter, selected: selected, alerts: alerts, store: store)
     func match(_ entry: RecentEntry) -> RecentEntry? {
-      guard included(entry) else { return nil }
-      let row = RecentRow.displayed(entry, in: opened[entry.id])
-      return matches(row.title, row.cwd) ? row : nil
+      let tab = opened[entry.id]
+      guard scope.matches(entry, tab) else { return nil }
+      return RecentRow.displayed(entry, in: tab)
     }
     let pinned = store.pins.compactMap { index[$0].flatMap(match) }
     let pinnedIDs = Set(store.pins)
     let recents = store.rows.compactMap { pinnedIDs.contains($0.id) ? nil : match($0) }
     let local = tabs.filter { c in
-      let unread = store.isUnread(c.sessionID, tab: c, alerts: alerts)
-      return (!c.codex || c.sessionID != store.archivingID) && (!c.codex || c.sessionID.isEmpty
-        || (index[c.sessionID] == nil && (c.running || c.id == selected || c.hasDraft || unread)))
-        && (filter == "全部" || (filter == "运行中" ? c.running : unread))
-        && matches(c.title, c.cwd)
+      (!c.codex || c.sessionID.isEmpty || index[c.sessionID] == nil)
+        && scope.matches(nil, c)
     }
     let results = showSearch ? HistorySearch.Navigation(
       local: local.map(\.id), recent: pinned.map(\.id) + recents.map(\.id),

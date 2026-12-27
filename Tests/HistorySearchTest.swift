@@ -97,6 +97,16 @@ import Foundation
   static func main() throws {
     checkConversationHistory()
     checkTabOrder()
+    for raw in ["  café", "café\r\n", "\tcafé  ", "　café　"] {
+      let term = HistorySearch.Term(raw)
+      precondition(term.text == HistorySearch.Query(raw, includeArchived: false, generation: 1).text)
+      precondition(term.matches("旧 Café", "") && term.matches("", "/tmp/cafe\u{301}/project"))
+      precondition(!term.matches("新标题", "/tmp/other"))
+    }
+    let spaced = HistorySearch.Term("\talpha  beta\r\n")
+    precondition(spaced.matches("Alpha  Beta", "") && !spaced.matches("Alpha Beta", ""))
+    precondition(HistorySearch.Term(" \t\n").matches("任意会话", ""))
+    print("PASS pasted title, path and body query boundaries, preserving internal spaces")
     let query = HistorySearch.Query("  子串🧑🏽‍💻abc\n", includeArchived: true, generation: 3)
     let params = query.parameters(archived: true, cursor: "page-2")
     precondition(params["currentAccountOnly"] as? Bool == true && params["archived"] as? Bool == true)

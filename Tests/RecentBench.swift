@@ -440,6 +440,20 @@ import SwiftUI
     delayed.select()
     guard model.chat?.cwd == latest.cwd else { throw Issue("A stale click opened the former directory") }
 
+    // A refreshed result may have left the current filter before the click.
+    let running = RecentEntry(Session(id: "run", title: "搜索测试", cwd: dir.path + "/alpha  beta"), status: "active")
+    index.rows = [running]
+    index.query = "搜索测试"
+    var pending = row(running)
+    pending.filter = "运行中"
+    index.rows[0].status = ""
+    pending.select()
+    guard model.chat?.sessionID == latest.id else { throw Issue("Opened a stale running result") }
+    index.query = "  /alpha  beta\r\n"
+    row(running).select()
+    guard model.chat?.sessionID == running.id else { throw Issue("Pasted path failed to open") }
+    index.query = ""
+
     var variant = RecentEntry(Session(id: "two", title: "Same name", cwd: dir.path + "/é"))
     index.rows = [variant]
     let menu = row(variant)

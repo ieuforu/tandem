@@ -260,12 +260,20 @@ struct TranscriptMatches: Sendable {
 struct TranscriptLocator: Sendable {
   let query: String
   private let context: NSRegularExpression?
+  static func excerptTerm(_ query: String) -> String {
+    query.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+  }
   init(_ query: String, snippet: String = "") {
     self.query = query
-    let body = String(snippet.prefix(224)).trimmingCharacters(in: CharacterSet(charactersIn: "…. ")
+    guard !snippet.isEmpty else { context = nil; return }
+    // Only the excerpt collapses whitespace. Keep literal punctuation at
+    // either end of a query such as ".git" or "config.".
+    let term = Self.excerptTerm(query)
+    let marks = term.hasPrefix(".") || term.hasSuffix(".") ? "…" : "…."
+    let body = String(snippet.prefix(224)).trimmingCharacters(in: CharacterSet(charactersIn: marks)
       .union(.whitespacesAndNewlines))
-    // The sidebar collapses whitespace. Escape all user and message text.
-    if body.utf8.count > query.utf8.count && body.localizedCaseInsensitiveContains(query) {
+    if let match = body.range(of: term, options: .caseInsensitive, locale: .current),
+      match != body.startIndex..<body.endIndex {
       let parts = body.split(whereSeparator: { $0.isWhitespace })
       let pattern = parts.map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "\\s+")
       context = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
@@ -278,10 +286,14 @@ struct TranscriptLocator: Sendable {
     let first = source.range(of: query, options: .caseInsensitive, range: all, locale: .current)
     guard first.location != NSNotFound else { return nil }
     guard let context else { return (first, true) }
-    if let excerpt = context.firstMatch(in: text, range: all) {
-      let specific = source.range(of: query, options: .caseInsensitive, range: excerpt.range, locale: .current)
-      if specific.location != NSNotFound { return (specific, true) }
+    // An earlier copy of the excerpt may differ in the query's own
+    // indentation. Keep looking for one containing the literal term.
+    var specific: NSRange?
+    context.enumerateMatches(in: text, range: all) { excerpt, _, stop in
+      guard let excerpt else { return }
+      let hit = source.range(of: query, options: .caseInsensitive, range: excerpt.range, locale: .current)
+      if hit.location != NSNotFound { specific = hit; stop.pointee = true }
     }
-    return (first, false)
+    return (specific ?? first, specific != nil)
   }
 }
