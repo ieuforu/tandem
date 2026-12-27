@@ -721,7 +721,7 @@ struct OutgoingBubble: View {
   @Environment(\.accessibilityReduceMotion) private var reduce
 
   static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat, window: NSWindow? = nil) {
-    guard !chat.ended else { return }
+    guard chat.acceptsComposerInput else { return }
     func editor(in node: NSView?) -> MessageView? {
       guard let node, !node.isHidden else { return nil }
       if let view = node as? MessageView, view.chat === chat { return view }
@@ -748,7 +748,7 @@ struct OutgoingBubble: View {
       if !photos.isEmpty { chat.photos.append(contentsOf: photos) }
     }
     DispatchQueue.main.async { [weak input, weak chat] in
-      guard let input, let chat, !chat.ended, input.chat === chat, !input.isHiddenOrHasHiddenAncestor,
+      guard let input, let chat, chat.acceptsComposerInput, input.chat === chat, !input.isHiddenOrHasHiddenAncestor,
         let window = input.window, window.isKeyWindow, MessageView.automaticFocusAllowed(in: window),
         window.makeFirstResponder(input) else { return }
       let end = NSRange(location: input.string.utf16.count, length: 0)
@@ -872,6 +872,14 @@ extension Chat {
 }
 #endif
 
+// A cached page or a replaced card can still deliver one final action
+// before the next layout pass. Only the visible request can take input.
+extension Chat {
+  func presentsRequest(_ request: Consent) -> Bool {
+    acceptsComposerInput && running && !stopping && requests.first?.id == request.id
+  }
+}
+
 #if !LEGACY_QUESTIONS
 private struct QuestionCard: View {
   let chat: Chat
@@ -882,7 +890,12 @@ private struct QuestionCard: View {
     Binding {
       if case .text(let value) = form.answers[id] { return value }
       return ""
-    } set: { form.answers[id] = .text($0) }
+    } set: { value in
+      guard chat.presentsRequest(request) else { return }
+      // A field editor can echo the programmatic clear after an option tap.
+      if value.isEmpty, case .option = form.answers[id] { return }
+      form.answers[id] = .text(value)
+    }
   }
 
   @ViewBuilder private func editor(_ question: QuestionForm.Question) -> some View {
@@ -893,6 +906,7 @@ private struct QuestionCard: View {
     ForEach(question.options) { option in
       let selected = form.answers[question.id] == .option(option.id)
       Button {
+        guard chat.presentsRequest(request) else { return }
         form.answers[question.id] = .option(option.id)
       } label: {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -909,8 +923,9 @@ private struct QuestionCard: View {
     }
     if question.acceptsText {
       if question.secret {
-        SecureField("回答会发送给 Codex", text: text(for: question.id))
+        SecureField("输入回答", text: text(for: question.id))
           .accessibilityLabel(question.text)
+          .accessibilityHint("提交后，Codex 可能将回答保存在本机会话记录中。")
       } else {
         TextField(question.options.isEmpty ? "输入回答" : "其他回答",
           text: text(for: question.id), axis: .vertical)
@@ -920,24 +935,56 @@ private struct QuestionCard: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Label(form.blocking ? "等待你回答" : "Codex 提问，请回答或跳过", systemImage: "questionmark.bubble")
-        .font(.headline)
-      ScrollView {
-        VStack(alignment: .leading, spacing: 8) {
-          ForEach(form.questions) { question in
-            if question.id != form.questions.first?.id { Divider() }
-            editor(question)
-          }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-      }.hoverScroll().frame(maxHeight: 170)
-      HStack {
-        Spacer()
-        Button("跳过") { chat.respond(request, allow: false) }
-        Button("提交回答") { chat.answer(request) }
-          .buttonStyle(.borderedProminent).disabled(form.result == nil)
-      }
-    }.padding(12).background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+    #if LEGACY_QUESTION_PROGRESS
+      let incomplete = form.result == nil
+    #else
+      let remaining = form.unanswered
+      let incomplete = !form.active || !remaining.isEmpty
+    #endif
+    ScrollViewReader { proxy in
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Label(form.blocking ? "等待你回答" : "Codex 提问，请回答或跳过", systemImage: "questionmark.bubble")
+            .font(.headline)
+          #if !LEGACY_QUESTION_PROGRESS
+            if form.questions.count > 1 {
+              Spacer()
+              Text("已答 \(form.questions.count - remaining.count)/\(form.questions.count)")
+                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+            }
+          #endif
+        }
+        ScrollView {
+          VStack(alignment: .leading, spacing: 8) {
+            ForEach(form.questions) { question in
+              if question.id != form.questions.first?.id { Divider() }
+              VStack(alignment: .leading, spacing: 8) {
+                editor(question)
+              }.id(question.id)
+            }
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        }.hoverScroll().frame(maxHeight: 170)
+        if form.questions.contains(where: { $0.secret && $0.acceptsText }) {
+          Label("提交后，Codex 会收到回答，并可能将它保存在本机会话记录中。", systemImage: "lock")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        HStack {
+          #if !LEGACY_QUESTION_PROGRESS
+            if form.questions.count > 1, let question = remaining.first {
+              Button("定位未答题") { proxy.scrollTo(question.id, anchor: .top) }
+                .buttonStyle(.link).help("跳到第一个未回答的问题")
+            }
+          #endif
+          Spacer()
+          Button("跳过") {
+            if chat.presentsRequest(request) { chat.respond(request, allow: false) }
+          }.help(form.questions.count > 1 ? "跳过这组问题，不提交任何回答" : "跳过这个问题")
+          Button("提交回答") {
+            if chat.presentsRequest(request) { chat.answer(request) }
+          }.buttonStyle(.borderedProminent).disabled(incomplete)
+        }
+      }.padding(12).background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+    }
   }
 }
 #endif
@@ -958,11 +1005,12 @@ struct Conversation: View {
   var finding = false
   @AppStorage("Tandem.commandReturn") private var commandReturn = false
   private func addImage() {
+    guard chat.acceptsComposerInput else { return }
     let panel = NSOpenPanel()
     panel.allowedContentTypes = [.image]
     panel.allowsMultipleSelection = true
     defer { sender.resumeTyping(in: chat) }
-    guard panel.runModal() == .OK else { return }
+    guard panel.runModal() == .OK, chat.acceptsComposerInput else { return }
     ComposerImages.files(panel.urls).add(to: chat, via: sender.boundEditor(for: chat))
   }
   @State var follow = true
@@ -972,6 +1020,7 @@ struct Conversation: View {
   @State private var outgoing: Outgoing?
   @State private var arrivingIndex: Int?
   private func sendMessage() {
+    guard chat.acceptsComposerInput else { return }
     if chat.running {
       if chat.canSupplement { chat.supplement() }
       else if chat.codex && !chat.photos.isEmpty { chat.error = "本轮只支持补充文字，请先移除图片。" }
@@ -1096,8 +1145,14 @@ struct Conversation: View {
       }.hoverScroll().frame(maxHeight: 96)
       HStack {
         Spacer()
-        Button("拒绝") { chat.respond(ask, allow: false) }
-        if ask.yes != nil { Button("允许本次") { chat.respond(ask, allow: true) } }
+        Button("拒绝") {
+          if chat.presentsRequest(ask) { chat.respond(ask, allow: false) }
+        }
+        if ask.yes != nil {
+          Button("允许本次") {
+            if chat.presentsRequest(ask) { chat.respond(ask, allow: true) }
+          }
+        }
       }
     }.padding(12).background(
       Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
@@ -1110,7 +1165,7 @@ struct Conversation: View {
             ProgressView().controlSize(.small)
             Text("正在添加图片…")
             Spacer()
-            Button("取消") { chat.cancelImageImports() }.accessibilityLabel("取消添加图片")
+            Button("取消") { if chat.acceptsComposerInput { chat.cancelImageImports() } }.accessibilityLabel("取消添加图片")
           }.font(.callout)
         }
       #endif
@@ -1174,7 +1229,7 @@ struct Conversation: View {
       VStack(spacing: 8) {
         if !chat.photos.isEmpty {
           PhotoStrip(items: chat.photos, remove: { id in
-            sender.removePhoto(id, in: chat)
+            if chat.acceptsComposerInput { sender.removePhoto(id, in: chat) }
           }, onDismiss: { sender.resumeTyping(in: chat) })
         }
         let layout =
@@ -1211,7 +1266,7 @@ struct Conversation: View {
                   .help("补充到当前任务，不中断生成").accessibilityLabel("补充到当前任务")
               }
               Button {
-                chat.stop()
+                if chat.acceptsComposerInput { chat.stop() }
               } label: {
                 Image(systemName: "stop.circle.fill").font(.system(size: 27))
               }.buttonStyle(.plain).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")

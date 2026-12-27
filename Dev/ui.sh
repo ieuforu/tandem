@@ -41,6 +41,7 @@ if [[ ! -f "$1/turn-diff" ]]; then flags+=(-DLEGACY_TURN_DIFF); fi
 if [[ ! -f "$1/turn-plan" ]]; then flags+=(-DLEGACY_TURN_PLAN); fi
 if [[ ! -f "$1/history-restore" ]]; then flags+=(-DLEGACY_HISTORY_RESTORE); fi
 if [[ ! -f "$1/suggestions" ]]; then flags+=(-DLEGACY_SUGGESTIONS); fi
+if [[ ! -f "$1/question-progress" ]]; then flags+=(-DLEGACY_QUESTION_PROGRESS); fi
 if [[ ! -f "$1/questions" ]]; then flags+=(-DLEGACY_QUESTIONS); fi
 if [[ -f "$1/activity" && ! -f "$1/collaboration" ]]; then flags+=(-DLEGACY_COLLABORATION); fi
 if [[ ! -f "$1/runtime" ]]; then flags+=(-DLEGACY_RUNTIME); fi

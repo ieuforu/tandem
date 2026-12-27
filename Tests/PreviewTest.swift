@@ -100,12 +100,29 @@ import SwiftUI
         ["label": "全部场景", "description": "同时验证恢复、搜索和图片预览"],
       ],
     ]
+    let note: JSON = [
+      "header": "演示环境", "id": "note", "question": "本次复测使用哪个演示账号？",
+      "isSecret": true, "options": NSNull(),
+    ]
     chat.event("item/tool/requestUserInput", ["threadId": chat.sessionID, "turnId": "t",
-      "itemId": "scope", "isBlocking": true, "questions": [question]], "ask")
+      "itemId": "scope", "isBlocking": true, "questions": [question, note]], "ask")
     precondition(ReplyState.current(chat) == .question && chat.requests.count == 1)
-    chat.requests.first?.form?.answers["scope"] = .option("长对话")
+    let pending = chat.requests[0]
+    let form = pending.form!
+    precondition(chat.presentsRequest(pending))
+    form.answers["scope"] = .option("长对话")
+    precondition(form.unanswered.map(\.id) == ["note"] && form.result == nil)
     try await capture("questions")
+    // The cached page can still be visible until the next AppKit layout.
+    model.chat = nil
+    precondition(!chat.presentsRequest(pending) && form.active)
+    let originalDraft = chat.draft
+    MessageTools.insertInDraft(Line(kind: .agent, text: "迟到的引用"), quoted: true, chat: chat)
+    precondition(chat.draft == originalDraft)
+    model.chat = chat
+    precondition(chat.presentsRequest(pending) && form.unanswered.count == 1)
     chat.event("serverRequest/resolved", ["threadId": chat.sessionID, "requestId": "ask"], nil)
+    precondition(!chat.presentsRequest(pending) && !form.active && form.answers.isEmpty)
     precondition(chat.requests.isEmpty && ReplyState.current(chat) == .working)
     window.setContentSize(NSSize(width: 1024, height: 670))
     window.appearance = NSAppearance(named: .aqua)
