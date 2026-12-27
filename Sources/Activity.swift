@@ -23,7 +23,7 @@ import Foundation
 // One record per server item. The display groups these records but never
 // creates extra transcript items or replaces the original command/output.
 struct ToolActivity: Sendable, Equatable {
-  enum Kind: Sendable { case shell, image, edit, web, plan, other }
+  enum Kind: Sendable { case shell, image, edit, web, plan, collaboration, other }
   enum Action: Sendable, Equatable {
     case read(String)
     case search(String)
@@ -51,6 +51,80 @@ struct ToolActivity: Sendable, Equatable {
   var title = ""
   var exitCode: Int?
   var durationMs: Int?
+
+  // The call's status describes the RPC, not the agents it observed.
+  // A successful wait can report an error from one child while others run.
+  static func collaboration(_ item: JSON, started: Bool) -> (Self, String) {
+    let model = [item.str("model"), item.str("reasoningEffort")].filter { !$0.isEmpty }
+      .joined(separator: " · ")
+    if item.str("type") == "subAgentActivity" {
+      let path = item.str("agentPath"), id = item.str("agentThreadId")
+      let name = path.split(separator: "/").last.map(String.init) ?? id
+      let kind = item.str("kind")
+      let event = switch kind {
+      case "started": "已启动"
+      case "interacted": "有新互动"
+      case "interrupted": "已中断"
+      case "completed": "已完成"
+      default: kind.isEmpty ? "状态未知" : kind
+      }
+      let title = ["子代理", String(name.prefix(48)), event].filter { !$0.isEmpty }.joined(separator: " ")
+      let body = [title, path, id, model].filter { !$0.isEmpty }.joined(separator: "\n")
+      // Lifecycle notices are snapshots, not outstanding calls or successful tasks.
+      return (Self(kind: .collaboration, state: .unspecified, title: title), body)
+    }
+
+    let states = item.obj("agentsStates")
+    var seen = Set<String>()
+    var targets = (item["receiverThreadIds"] as? [String] ?? []).filter {
+      !$0.isEmpty && seen.insert($0).inserted
+    }
+    // listAgents may supply just the map. Use a stable order for history replays.
+    targets += states.keys.filter { !$0.isEmpty && !seen.contains($0) }.sorted()
+    let agents = targets.count > 1 ? "\(targets.count) 个子代理" : "子代理"
+    let tool = item.str("tool")
+    var title = switch tool {
+    case "spawnAgent": "启动" + agents
+    case "sendInput": "向" + agents + "补充输入"
+    case "sendMessage": "向" + agents + "发送消息"
+    case "followupTask": "向" + agents + "追加任务"
+    case "resumeAgent": "恢复" + agents
+    case "interruptAgent": "中断" + agents
+    case "closeAgent": "关闭" + agents
+    case "wait": "等待" + agents
+    case "listAgents": "查看子代理列表"
+    default: tool.isEmpty ? "子代理协作" : "子代理协作 · " + tool
+    }
+    var details = [model, item.str("prompt")]
+    var errors = 0
+    for id in targets {
+      let agent = states.obj(id)
+      let raw = agent.str("status")
+      let status = switch raw {
+      case "pendingInit": "启动中"
+      case "running": "运行中"
+      case "completed": "已完成"
+      case "interrupted": "已中断"
+      case "errored": "失败"
+      case "shutdown": "已关闭"
+      case "notFound": "未找到"
+      default: raw
+      }
+      if raw == "errored" || raw == "notFound" { errors += 1 }
+      details.append(status.isEmpty ? id : id + " · " + status)
+      details.append(agent.str("message"))
+    }
+    if errors > 0 { title += " · \(errors) 个异常" }
+    let raw = item.str("status")
+    var state = State(raw)
+    if raw.isEmpty && started { state = .active }
+    if raw == "interrupted" { title += " · 已中断" }
+    if item["success"] as? Bool == false || item["error"] is JSON { state = .failed }
+    details.insert([tool, raw].filter { !$0.isEmpty }.joined(separator: " · "), at: 0)
+    details += [item.str("output"), item.obj("error").str("message")]
+    return (Self(kind: .collaboration, state: state, title: title),
+      details.filter { !$0.isEmpty }.joined(separator: "\n"))
+  }
 
   static func codex(_ item: JSON, started: Bool) -> Self {
     var status = State(item.str("status"))
@@ -91,7 +165,7 @@ struct ToolActivity: Sendable, Equatable {
       record.kind = .web
       record.title = item.str("query")
     case "plan": record.kind = .plan
-    case "mcpToolCall", "dynamicToolCall", "collabAgentToolCall":
+    case "mcpToolCall", "dynamicToolCall":
       record.title = [item.str("server"), item.str("tool")].filter { !$0.isEmpty }.joined(
         separator: " · ")
       if item["success"] as? Bool == false || item["error"] is JSON { record.state = .failed }

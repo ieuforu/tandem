@@ -1,7 +1,63 @@
 import Foundation
 
 enum ActivityFilterChecks {
+  @MainActor private static func checkAgents() throws {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.running = true
+    chat.sessionID = "parent"
+    func emit(_ item: JSON, started: Bool = false) {
+      chat.event(started ? "item/started" : "item/completed",
+        ["threadId": "parent", "turnId": "t", "item": item], nil)
+    }
+    let started: JSON = [
+      "type": "subAgentActivity", "id": "one", "agentPath": "/root/reader",
+      "agentThreadId": "B", "kind": "started", "model": "test-model", "reasoningEffort": "high",
+    ]
+    emit(started)
+    let row = chat.lines[0]
+    precondition(row.activityTitle.contains("reader") && row.activityTitle.contains("已启动"))
+    precondition(row.text.contains("test-model") && row.text.contains("high"))
+    var wait: JSON = [
+      "type": "collabAgentToolCall", "id": "two", "tool": "wait", "status": "inProgress",
+      "senderThreadId": "parent", "receiverThreadIds": ["B", "A", "B"], "agentsStates": JSON(),
+    ]
+    emit(wait, started: true)
+    precondition(chat.lines[1].activity?.state == .active && chat.lines[1].activityTitle == "等待 2 个子代理")
+    let live = ActivityDigest(chat.lines, running: true)
+    precondition(live.icon == "person.2" && live.live == "正在等待 2 个子代理…" && live.title == row.activityTitle)
+    wait["status"] = "completed"
+    wait["agentsStates"] = [
+      "A": ["status": "errored", "message": "编译失败"],
+      "B": ["status": "completed", "message": "修正了 e\u{301}\n"],
+      "C": ["status": "running"],
+    ]
+    emit(wait)
+    precondition(chat.lines.count == 2)
+    let result = chat.lines[1]
+    // A completed wait can return an error from a child, or a still-running peer.
+    precondition(result.activity?.state == .done && result.activityTitle.contains("1 个异常"))
+    precondition(result.text.contains("B · 已完成\n修正了 e\u{301}\n"))
+    precondition(result.text.contains("A · 失败\n编译失败") && result.text.contains("C · 运行中"))
+    precondition(result.text.range(of: "B ·")!.lowerBound < result.text.range(of: "A ·")!.lowerBound)
+    let digest = ActivityDigest(chat.lines, running: false)
+    precondition(digest.live == nil && digest.title.contains("2 条子代理动态") && digest.title.contains("1 个异常"))
+    let page = HistoryPage([["id": "t", "status": "completed", "items": [started, wait]]])
+    precondition(page.lines.elementsEqual(chat.lines) { $0.sameContent(as: $1) })
+    for (term, id) in [("reader", "t/one"), ("编译失败", "t/two"), ("等待", "t/two")] {
+      let search = ActivityFilter.Request(query: term, records: page.lines)
+      let hits = try search.scan(after: nil)
+      precondition(search.visible(hits).map(\.id) == [id])
+    }
+    let spawn = Chat.line(["type": "collabAgentToolCall", "tool": "spawnAgent",
+      "prompt": "仔细检查\n  保留缩进", "status": "failed", "error": ["message": "失败详情"]], turn: "t")!
+    precondition(spawn.activity?.state == .failed && spawn.text.contains("仔细检查\n  保留缩进"))
+    precondition(spawn.text.contains("失败详情") && !spawn.activityTitle.contains("仔细检查"))
+    print("PASS subagent activity, mixed wait outcomes, stable replay and searchable details")
+  }
+
   @MainActor static func run() async throws {
+    try checkAgents()
     typealias Request = ActivityFilter.Request
     let text = String(repeating: "compile\n", count: 225_000) + "café 🧪\r\n"
     let run = ToolActivity(kind: .shell, state: .active, actions: [.command])

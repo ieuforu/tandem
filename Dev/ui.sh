@@ -36,6 +36,7 @@ if [[ ! -f "$1/prompt-receipt" ]]; then flags+=(-DLEGACY_PROMPT); fi
 if [[ ! -f "$1/source-text" ]]; then flags+=(Sources/Streaming.swift); fi
 if [[ -f "$1/stream" && ! -f "$1/fence-boundary" ]]; then flags+=(-DLEGACY_FENCE_BOUNDARY); fi
 if [[ ! -f "$1/activity" ]]; then flags+=(-DLEGACY_ACTIVITY Sources/Activity.swift); fi
+if [[ -f "$1/activity" && ! -f "$1/collaboration" ]]; then flags+=(-DLEGACY_COLLABORATION); fi
 if [[ ! -f "$1/runtime" ]]; then flags+=(-DLEGACY_RUNTIME); fi
 if [[ ! -f "$1/usage" ]]; then flags+=(-DLEGACY_USAGE); fi
 if [[ ! -f "$1/paged" ]]; then flags+=(-DLEGACY_CORE); fi

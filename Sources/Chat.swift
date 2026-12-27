@@ -1263,6 +1263,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
       let message = prepared ?? WireUserMessage(item.rows("content"))
       return Line(id: id, kind: .user, text: message.text,
         photos: message.images.map { Attachment(data: $0) })
+    case "collabAgentToolCall", "subAgentActivity":
+      let (activity, text) = ToolActivity.collaboration(item, started: started)
+      return Line(id: id, kind: .tool, text: text, label: "子代理", activity: activity)
     case "reasoning", "hookPrompt": return nil
     default: break
     }

@@ -52,6 +52,9 @@ extension Line {
       case .list: return "folder"
       default: return "terminal"
       }
+    #if !LEGACY_COLLABORATION
+    case .collaboration: return "person.2"
+    #endif
     case .other: return "wrench.and.screwdriver"
     }
   }
@@ -94,6 +97,9 @@ extension Line {
     case .edit:
       if a.paths.count == 1 { return "修改" + name(a.paths[0]) }
       return a.paths.isEmpty ? "修改文件" : "修改 \(a.paths.count) 个文件"
+    #if !LEGACY_COLLABORATION
+    case .collaboration: return a.title
+    #endif
     case .other: return a.title.isEmpty ? "调用工具" : a.title
     }
   }
@@ -166,7 +172,6 @@ struct ActivityFilter {
   }
 }
 
-#if !HISTORY_OFFLINE
 // Only completed actions contribute to success totals. A compound shell
 // command can report several reads, searches and an opaque remainder.
 struct ActivityDigest {
@@ -250,6 +255,17 @@ struct ActivityDigest {
     case .plan:
       if done > 0 { parts.append("已更新计划") }
       icon = "checklist"
+    #if !LEGACY_COLLABORATION
+    case .collaboration:
+      // One agent can emit several events. Count records, never infer the
+      // number of agents or mark a whole group done from a single wait.
+      icon = "person.2"
+      let settled = records.count - active.count
+      if settled > 0, let last = records.last(where: { !running || $0.activity?.state != .active }) {
+        parts.append(settled == 1 ? last.activityTitle : "\(settled) 条子代理动态 · \(last.activityTitle)")
+      }
+      unknown = 0
+    #endif
     case .other:
       if done > 0 {
         parts.append(
@@ -272,7 +288,10 @@ struct ActivityDigest {
 struct ViewedImageSource: Hashable, Sendable {
   let itemID: String
   let path: String
+}
 
+#if !HISTORY_OFFLINE
+extension ViewedImageSource {
   static func generated(_ line: Line, thread: String) -> Self? {
     guard line.label == "imageGeneration", line.activity?.state == .done,
       let slash = line.id.firstIndex(of: "/") else { return nil }
