@@ -992,6 +992,8 @@ struct RecentCache: Codable, Equatable {
   }
   private var revision = 0
   private var pending = false
+  private var pendingPages = false
+  private var loadingSubset = false
   private var indexedLogRevision: UInt64?
   private var pendingLogCheck = false
   private var logRevision: UInt64? {
@@ -1049,7 +1051,7 @@ struct RecentCache: Codable, Equatable {
   }
   private var live = false
   private var workspaceSuspended = false
-  private var paged = false
+  private var loadedPages = 1
   private var sessionIndexStamp = ""
   private var root: URL {
     ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
@@ -1159,12 +1161,12 @@ struct RecentCache: Codable, Equatable {
       .sink { [weak self] _ in
         guard let self else { return }
         self.completionAlerts.refresh()
-        self.check(active: !self.loading)
+        self.activated()
       }.store(in: &lifecycle)
     NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
       .receive(on: DispatchQueue.main).sink { [weak self] _ in
         guard let self else { return }
-        self.check(active: !self.loading)
+        self.activated()
       }.store(in: &lifecycle)
     model.meter.$localUpdated.dropFirst().sink { [weak self] _ in
       guard let self, !self.workspaceSuspended else { return }
@@ -1187,6 +1189,8 @@ struct RecentCache: Codable, Equatable {
     scheduled?.cancel()
     scheduled = nil
     pending = false
+    pendingPages = false
+    loadingSubset = false
     pendingLogCheck = false
     indexedLogRevision = nil
   }
@@ -1241,6 +1245,10 @@ struct RecentCache: Codable, Equatable {
     lifecycle.removeAll()
     model = nil
   }
+  func activated() {
+    // A metadata-only pass or a manual next page cannot cover a wake.
+    check(active: !loading || loadingSubset)
+  }
   func check(active: Bool, now: ContinuousClock.Instant = .now) {
     guard live else { return }
     retireIdle()
@@ -1271,7 +1279,7 @@ struct RecentCache: Codable, Equatable {
     stamp = current
     if (previous ?? "") != current {
       resetRetry()
-      paged = false
+      loadedPages = 1
       #if !LEGACY_SUSPENSION
         // The first observation only establishes the baseline. An external
         // login change can happen even with no live chat to signal Meter.
@@ -1345,7 +1353,7 @@ struct RecentCache: Codable, Equatable {
         "thread/started", "thread/name/updated", "thread/archived", "thread/unarchived",
         "turn/completed",
       ].contains(method) {
-        self.schedule()
+        self.schedule(pages: method == "thread/archived" || method == "thread/unarchived")
       }
     }
     let folder = model.storage.deletingLastPathComponent().appendingPathComponent("Recent")
@@ -1371,7 +1379,7 @@ struct RecentCache: Codable, Equatable {
         let localVersion = requestVersion
         if self.rows.isEmpty && self.revision == requestVersion { self.merge(entries, more: false) }
         if self.revision == requestVersion { self.validated = Set(entries.map(\.id)) }
-        if !self.paged { self.cursor = next }
+        if self.loadedPages == 1 { self.cursor = next }
         let response = try await source.call("account/read", ["refreshToken": false], timeout: 8)
         guard self.continueStartup(source) else { return }
         let account = Self.identity(response)
@@ -1380,7 +1388,7 @@ struct RecentCache: Codable, Equatable {
         if self.scope != account {
           let switched = !self.scope.isEmpty
           self.scope = account
-          self.paged = false
+          self.loadedPages = 1
           self.rows = []
           self.cursor = ""
           self.pins = []
@@ -1415,13 +1423,15 @@ struct RecentCache: Codable, Equatable {
       }
     }
   }
-  func schedule() {
-    guard live, !workspaceSuspended, scheduled == nil else { return }
+  func schedule(pages: Bool = false) {
+    guard live, !workspaceSuspended else { return }
+    if pages { pendingPages = true }
+    guard scheduled == nil else { return }
     scheduled = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
       guard !Task.isCancelled else { return }
       self?.scheduled = nil
-      self?.refresh()
+      self?.startRefresh()
     }
   }
   static var listParameters: JSON {
@@ -1431,6 +1441,10 @@ struct RecentCache: Codable, Equatable {
     ]
   }
   func refresh(more: Bool = false) {
+    if !more { pendingPages = true }
+    startRefresh(more: more)
+  }
+  private func startRefresh(more: Bool = false) {
     guard live, !workspaceSuspended, archivingID == nil else { return }
     guard stamp == signature("auth.json") else { restart(); return }
     if loading {
@@ -1446,10 +1460,22 @@ struct RecentCache: Codable, Equatable {
     let requestedLogs = logRevision
     let after = more ? cursor : ""
     if more && after.isEmpty { return }
+    // Frequent status and token events can check known IDs cheaply. A
+    // foreground refresh queued during this pass still needs every page.
+    let revisit = !more && (pendingPages || loadedPages == 1
+      || (NSApp.isActive && Date().timeIntervalSince(lastSync) >= 45))
+    if !more {
+      pendingPages = false
+      scheduled?.cancel()
+      scheduled = nil
+    }
+    loadingSubset = !revisit
     loading = true
     Task {
       defer {
         if epoch == ticket, rpc === source {
+          if revisit && revision != version { pendingPages = true }
+          loadingSubset = false
           loading = false
           if pendingLogCheck {
             pendingLogCheck = false
@@ -1462,14 +1488,25 @@ struct RecentCache: Codable, Equatable {
         }
       }
       do {
-        guard !workspaceSuspended, epoch == ticket else { return }
+        guard !workspaceSuspended, epoch == ticket, rpc === source, revision == version else { return }
         var params = Self.listParameters
-        if more { params["cursor"] = after }
-        let reply = try await listThreads(source, params, 12)
-        guard !workspaceSuspended, rpc === source, revision == version else { return }
-        let next = try HistorySearch.Page.nextCursor(in: reply)
-        guard next.isEmpty || next != after else { throw HistorySearch.Page.Invalid.cursor }
-        var page = try Self.parse(reply)
+        // Refresh through the user's loaded pages. Rechecking only known
+        // IDs loses an older thread restored elsewhere once paging ended.
+        let depth = revisit ? loadedPages : 1
+        var pages = 0, next = after
+        var cursors = Set<String>()
+        var page = [RecentEntry]()
+        repeat {
+          if !next.isEmpty { params["cursor"] = next }
+          let reply = try await listThreads(source, params, 12)
+          guard !workspaceSuspended, rpc === source, revision == version else { return }
+          next = try HistorySearch.Page.nextCursor(in: reply)
+          guard next.isEmpty || (next != after && cursors.insert(next).inserted)
+          else { throw HistorySearch.Page.Invalid.cursor }
+          page += try Self.parse(reply)
+          pages += 1
+        } while pages < depth && !next.isEmpty
+        params["cursor"] = nil
         let checkedPins = Set(pins)
         // Retain older pages and pins only if the server still considers them visible.
         if !more {
@@ -1495,13 +1532,16 @@ struct RecentCache: Codable, Equatable {
           if absent != absentPins { absentPins = absent; lastCache = nil }
         }
         persist()
-        if more { paged = true }
-        if (more || !paged) && cursor != next { cursor = next }
+        if more { loadedPages += 1 }
+        if revisit {
+          loadedPages = pages
+          lastSync = Date()
+        }
+        if (more || revisit) && cursor != next { cursor = next }
         if !more {
           indexedLogRevision = requestedLogs
           resetRetry()
         }
-        lastSync = Date()
         failure = nil
       } catch {
         guard epoch == ticket, rpc === source else { return }

@@ -150,7 +150,9 @@ import SwiftUI
     let model = Model()
     model.storage = dir.appendingPathComponent("lifecycle.plist")
     var stalls = 0, malformed = false
+    var holdOne = false, repeatCursor = false, heldBack = "", pageRequests = 0
     var timedOut = [RPC]()
+    var activateDuringEvent: (@MainActor () -> Void)?
     let index = RecentStore { source, params, timeout in
       // Fault injection leaves the real CLI process running. This is the
       // difference between a stalled pipe on wake and an ordinary EOF.
@@ -164,7 +166,27 @@ import SwiftUI
         malformed = false
         return ["data": [JSON](), "nextCursor": 17]
       }
-      return try await source.call("thread/list", params, timeout: timeout)
+      if params["includedThreadIds"] != nil, let activate = activateDuringEvent {
+        activateDuringEvent = nil
+        for _ in 0..<3 { activate() }
+      }
+      var result = try await source.call("thread/list", params, timeout: timeout)
+      if let cursor = params["cursor"] as? String {
+        pageRequests += 1
+        if holdOne {
+          // The next listing exposes this older thread, as when another
+          // client restores it without changing the first fifty entries.
+          holdOne = false
+          var rows = result.rows("data")
+          heldBack = rows.popLast()?.str("id") ?? ""
+          result["data"] = rows
+        }
+        if repeatCursor {
+          repeatCursor = false
+          result["nextCursor"] = cursor
+        }
+      }
+      return result
     }
     var accountChanges = 0
     let changes = index.accountDidChange.sink { accountChanges += 1 }
@@ -276,10 +298,33 @@ import SwiftUI
     index.refresh(more: true)
     try await settle()
     precondition(index.cursor == after && index.failure != nil)
+    holdOne = true
     index.refresh(more: true)
     try await settle()
+    let partial = index.rows, pages = pageRequests
+    precondition(partial.count == 51 && !heldBack.isEmpty && index.cursor.isEmpty && index.failure == nil)
+    repeatCursor = true
+    index.refresh()
+    try await settle()
+    precondition(!repeatCursor && index.rows == partial && index.cursor.isEmpty && index.failure != nil)
+    index.refresh()
+    try await settle()
+    guard pageRequests == pages + 2, index.rows.contains(where: { $0.id == heldBack }) else {
+      throw Issue("An exhausted page hid a restored session or fetched beyond the loaded depth")
+    }
+    print("PASS revisiting the loaded pages finds older restored sessions and rejects a repeated cursor")
     let displayed = Set(index.rows.map(\.id)), chatSource = draft.rpc
     precondition(displayed.count == 52 && index.cursor.isEmpty && index.failure == nil)
+    let beforeWake = pageRequests
+    activateDuringEvent = { [weak index] in index?.activated() }
+    index.schedule()
+    for _ in 0..<200 where pageRequests == beforeWake { try await Task.sleep(for: .milliseconds(50)) }
+    try await settle()
+    guard activateDuringEvent == nil, pageRequests == beforeWake + 1,
+      Set(index.rows.map(\.id)) == displayed, index.cursor.isEmpty, index.failure == nil else {
+      throw Issue("A fast status update swallowed the pending foreground page refresh")
+    }
+    print("PASS a foreground refresh during targeted updates revisits the loaded pages")
     draft.running = true
     stalls = 2
     index.refresh()
