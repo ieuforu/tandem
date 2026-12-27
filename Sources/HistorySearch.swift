@@ -94,6 +94,18 @@ struct ConversationHistory: Equatable {
 // Keep search results ephemeral. Never put message bodies, snippets, or
 // queries into RecentCache. The CLI owns account isolation and pagination.
 enum HistorySearch {
+  // A failed search must not trigger a scan of every conversation just
+  // because a cursor, account or database error contains "unknown".
+  static func allowsListFallback(_ message: String) -> Bool {
+    let reason = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if reason.hasPrefix("invalid request: unknown variant `thread/search`, expected ") { return true }
+    if reason == "thread/search requires experimentalapi capability"
+      || reason == "thread/search is not supported yet" { return true }
+    return ["method not found", "unknown method", "unsupported method"].contains {
+      reason == $0 || reason == $0 + ": thread/search"
+    }
+  }
+
   // One conversation can appear both as a title match and a message match.
   // Only the latter should jump to the matching text. Keep the row identity
   // stable when a thread moves, gets pinned, or late search results arrive.
@@ -173,6 +185,12 @@ enum HistorySearch {
     }
   }
 
+  // A local excerpt belongs to one open tab and one version of its transcript.
+  struct Loaded: Sendable, Equatable {
+    let tab: UUID
+    let revision: Int
+  }
+
   struct Hit: Identifiable, Sendable {
     let id: String
     let title: String
@@ -181,9 +199,10 @@ enum HistorySearch {
     let archived: Bool
     let bodyMatch: Bool
     let snippet: String
+    let loaded: Loaded?
 
     init?(thread: [String: Any], body: String, query: String, archived: Bool,
-      fromFullTextSearch: Bool = false) {
+      fromFullTextSearch: Bool = false, loaded: Loaded? = nil) {
       guard let key = thread["id"] as? String, !key.isEmpty else { return nil }
       id = key
       let name = ["name", "title", "preview"].compactMap { thread[$0] as? String }
@@ -192,6 +211,7 @@ enum HistorySearch {
       cwd = thread["cwd"] as? String ?? ""
       updated = (thread["updatedAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
       self.archived = archived
+      self.loaded = loaded
       // thread/search is body-only. The older list-and-scan fallback
       // passes an empty body for metadata hits. A displayed excerpt can
       // truncate a long query or collapse its whitespace.
@@ -254,6 +274,21 @@ enum HistorySearch {
     var next = ""
     enum Invalid: Error { case response, cursor }
     init() {}
+
+    // Local matches supplement the server page without consuming its next cursor.
+    func addingLoaded(_ extra: [Hit], excluding: Set<String>) -> Self {
+      guard !extra.isEmpty else { return self }
+      var result = self
+      var seen = excluding
+      seen.formUnion(hits.lazy.map(\.id))
+      for hit in extra {
+        guard !hit.archived, hit.loaded != nil, hit.bodyMatch, !hit.snippet.isEmpty,
+          seen.insert(hit.id).inserted else { continue }
+        result.hits.append(hit)
+      }
+      return result
+    }
+
     static func nextCursor(in result: [String: Any]) throws -> String {
       guard let value = result["nextCursor"], !(value is NSNull) else { return "" }
       guard let cursor = value as? String else { throw Invalid.cursor }

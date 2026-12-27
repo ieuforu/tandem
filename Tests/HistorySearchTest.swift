@@ -1,6 +1,26 @@
 import Foundation
 
 @main struct HistorySearchTest {
+  static func checkListFallback() {
+    for message in [
+      "Invalid request: unknown variant `thread/search`, expected one of `initialize`, `thread/list`",
+      "thread/search requires experimentalApi capability", "thread/search is not supported yet",
+      "Method not found", "Unknown method: thread/search", "Unsupported method: thread/search",
+    ] {
+      precondition(HistorySearch.allowsListFallback(message))
+    }
+    for message in [
+      "invalid cursor: unknown", "invalid cursor: method not found", "thread/search: account not found",
+      "unsupported sortKey", "thread/search requires a non-empty searchTerm", "unknown field `currentAccountOnly`",
+      "Invalid request: unknown variant `bad`, expected one of `thread/search`, `thread/list`",
+      "thread/search/stream requires experimentalApi capability", "Method not found: thread/list",
+      "experimental database unavailable", "",
+    ] {
+      precondition(!HistorySearch.allowsListFallback(message))
+    }
+    print("PASS only unavailable search methods permit a scoped history scan")
+  }
+
   static func checkConversationHistory() {
     let a = UUID(), b = UUID(), c = UUID(), d = UUID()
     var history = ConversationHistory()
@@ -119,6 +139,38 @@ import Foundation
     check(indented, in: indented, showing: "开始 结束")
     print("PASS complete long keywords, collapsed CLI snippets and literal whitespace priority")
   }
+  static func checkLoadedHits() throws {
+    let query = "是否要复测"
+    let source = HistorySearch.Loaded(tab: UUID(), revision: 7)
+    let updated = HistorySearch.Loaded(tab: source.tab, revision: 8)
+    let other = HistorySearch.Loaded(tab: UUID(), revision: 7)
+    precondition(source != updated && source != other)
+    let server = ["a", "b"].map { ["thread": ["id": $0], "snippet": query + " · 服务器"] as [String: Any] }
+    let page = try HistorySearch.Page(["data": server, "nextCursor": "next"],
+      query: query, archived: false, cursor: "")
+    func hit(_ id: String, _ loaded: HistorySearch.Loaded?, body: String = "是否要复测？", archived: Bool = false)
+      -> HistorySearch.Hit {
+      HistorySearch.Hit(thread: ["id": id], body: body, query: query, archived: archived, loaded: loaded)!
+    }
+    // An async question can be visible in the transcript but missing from thread/search.
+    let body = String(repeating: "旧", count: 200) + "是否要复测？\n- 是\n- 否" + String(repeating: "新", count: 200)
+    let extra = [
+      hit("a", source), hit("excluded", source), hit("archived", source, archived: true),
+      hit("title", source, body: ""), hit("noTab", nil), hit("q", nil),
+      hit("q", source, body: body), hit("c", other), hit("q", updated),
+    ]
+    let merged = page.addingLoaded(extra, excluding: ["excluded", "b"])
+    precondition(page.hits.map(\.id) == ["a", "b"] && merged.next == "next")
+    precondition(merged.hits.map(\.id) == ["a", "b", "q", "c"])
+    precondition(merged.hits.prefix(2).allSatisfy { $0.loaded == nil && $0.snippet.contains("服务器") })
+    let local = merged.hits[2]
+    precondition(local.loaded == source && local.bodyMatch && merged.hits[3].loaded == other)
+    precondition(local.snippet.count <= 114 && local.snippet.contains("是否要复测？ - 是 - 否"))
+    let many = (0..<64).map { hit("local-\($0)", .init(tab: UUID(), revision: 1)) }
+    let loaded = HistorySearch.Page().addingLoaded(many + many, excluding: [])
+    precondition(loaded.next.isEmpty && loaded.hits.map(\.id) == many.map(\.id))
+    print("PASS local transcript hits, stable server ordering and cursor, tab revisions and bounded snippets")
+  }
   static func checkSearchSpelling() throws {
     // thread/search distinguishes these spellings even though Swift's
     // default equality and the local title filter consider them equal.
@@ -146,10 +198,12 @@ import Foundation
     print("PASS spelling changes restart full-text search and retain the CLI occurrence in context")
   }
   static func main() throws {
+    checkListFallback()
     checkConversationHistory()
     checkTabOrder()
     checkExcerpts()
     try checkSearchSpelling()
+    try checkLoadedHits()
     for raw in ["  café", "café\r\n", "\tcafé  ", "　café　"] {
       let term = HistorySearch.Term(raw)
       precondition(term.text == HistorySearch.Query(raw, includeArchived: false, generation: 1).text)

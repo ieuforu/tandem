@@ -813,7 +813,11 @@ private struct Recents: View {
       }
       let entry = RecentEntry(row)
       guard RecentRow.canOpen(entry, in: model) else { searchError = RecentRow.invalidDirectory; return }
-      store.choose(entry)
+      if let local = hit.loaded {
+        guard let chat = model.tabs.first(where: { $0.id == local.tab }),
+          chat.revision == local.revision, chat.sessionID == hit.id, !chat.ended else { return }
+        store.choose(entry, tab: chat)
+      } else { store.choose(entry) }
       guard let chat = model.chat, chat.codex, chat.sessionID == hit.id else { return }
       closeSearch()
       if hit.bodyMatch {
@@ -825,7 +829,7 @@ private struct Recents: View {
   }
   @ViewBuilder private func searchPage(_ archived: Bool, _ query: HistorySearch.Query,
     highlight: HistorySearch.Row?) -> some View {
-    if let page = history.pages[archived] {
+    if let page = history.displayedPages[archived] {
       let number = history.number(archived)
       if !page.hits.isEmpty || number > 1 || !page.next.isEmpty {
         label(archived ? "已归档" : "全部历史")
@@ -833,7 +837,12 @@ private struct Recents: View {
         ForEach(page.hits) { hit in
           Button { open(hit, for: query) } label: {
             VStack(alignment: .leading, spacing: 3) {
-              highlighted(hit.title, query: query.text).font(.system(size: 14)).lineLimit(1)
+              HStack {
+                highlighted(hit.title, query: query.text).font(.system(size: 14)).lineLimit(1)
+                if hit.loaded != nil {
+                  Text("已加载").font(.caption2).foregroundStyle(.secondary).fixedSize()
+                }
+              }
               highlighted(hit.snippet.isEmpty ? hit.cwd : hit.snippet,
                 query: hit.snippet.isEmpty ? query.text : excerptTerm)
                 .font(.caption).lineLimit(2).foregroundStyle(.secondary)
@@ -863,7 +872,9 @@ private struct Recents: View {
         ProgressView("正在搜索历史会话…").controlSize(.small).padding()
       } else if history.failure {
         Button(history.failureMessage) { history.retry(query) }.buttonStyle(.link).padding(.vertical, 12)
-      } else if noLocal && history.pages.values.allSatisfy({ $0.hits.isEmpty }) {
+      } else if noLocal && history.displayedPages.allSatisfy({
+        $0.value.hits.isEmpty && $0.value.next.isEmpty && history.number($0.key) == 1
+      }) {
         VStack(spacing: 8) {
           Text(store.cursor.isEmpty ? "没有匹配的会话" : "正文和已加载的标题、路径中没有匹配项").foregroundStyle(.secondary)
           Button("清空搜索") { store.query = ""; searching = true }.buttonStyle(.link)
@@ -890,7 +901,7 @@ private struct Recents: View {
       store.choose(r)
       guard model.chat?.codex == true, model.chat?.sessionID == id else { return }
     case .history(let id, let archived):
-      guard let request, id != store.archivingID, let hit = history.pages[archived]?.hits.first(where: { $0.id == id })
+      guard let request, id != store.archivingID, let hit = history.displayedPages[archived]?.hits.first(where: { $0.id == id })
       else { return }
       open(hit, for: request)
       return
@@ -965,7 +976,7 @@ private struct Recents: View {
     }
     let results = showSearch ? HistorySearch.Navigation(
       local: local.map(\.id), recent: pinned.map(\.id) + recents.map(\.id),
-      pages: request != nil && history.query == request ? history.pages : [:],
+      pages: request != nil && history.query == request ? history.displayedPages : [:],
       archiving: store.archivingID, opened: opened.mapValues(\.id)) : nil
     return (local, pinned, recents, opened, results)
   }
@@ -991,7 +1002,7 @@ private struct Recents: View {
     // excluding any body results that belong to the previous query.
     func target(step: Int) -> HistorySearch.Row? {
       guard showSearch, generation == store.searchGeneration else { return nil }
-      let options = store.query == resultQuery ? results :
+      let options = SourceText.identical(store.query, resultQuery) ? results :
         matchingRows(model.tabs, selected: model.chat?.id, alerts: model.alerts).results
       return options?.target(preferred, step: step)
     }
@@ -1160,7 +1171,7 @@ private struct Recents: View {
       }
       .onChange(of: request, initial: true) { _, next in
         archivedHit = nil
-        history.start(next)
+        history.start(next, in: store)
       }
       .onDisappear { history.stop() }
       .alert("恢复此会话？", isPresented: Binding(

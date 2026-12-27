@@ -585,6 +585,35 @@ struct RecentCache: Codable, Equatable {
   }
 }
 
+// A local scan owns one immutable transcript snapshot at a time. Keep
+// only the bounded excerpt once the search has finished.
+struct LoadedMessages: Sendable {
+  let tab: UUID
+  let thread: String
+  let title: String
+  let cwd: String
+  let revision: Int
+  let lines: [Line]
+
+  #if compiler(>=6.2)
+    @concurrent
+  #endif
+  func hit(_ query: String) async throws -> HistorySearch.Hit? {
+    try Task.checkCancellation()
+    let term = HistorySearch.Term(query).text
+    guard !term.isEmpty && !thread.isEmpty else { return nil }
+    var completion = Line.BrowserCompletion()
+    for line in lines.reversed() {
+      try Task.checkCancellation()
+      guard line.kind == .user || line.kind == .agent, completion.title(of: line) == nil,
+        line.text.localizedCaseInsensitiveContains(term) else { continue }
+      return HistorySearch.Hit(thread: ["id": thread, "name": title, "cwd": cwd],
+        body: line.text, query: term, archived: false, loaded: .init(tab: tab, revision: revision))
+    }
+    return nil
+  }
+}
+
 #if !HISTORY_OFFLINE
 // Attach only to the installed app, never command-line tests or isolated previews.
 @MainActor final class CompletionAlerts: NSObject, UNUserNotificationCenterDelegate {
@@ -696,12 +725,40 @@ struct RecentCache: Codable, Equatable {
   }
 }
 
+#endif
+
+@MainActor protocol HistoryTabSource: AnyObject {
+  var archivingID: String? { get }
+  func searchIsCurrent(_ generation: Int) -> Bool
+  func searchableTabs(for request: HistorySearch.Query) -> [Chat]
+}
+
 // A dedicated read-only connection lets cancellation interrupt a large search
 // without touching a conversation's RPC, position, or streaming turn.
 @MainActor final class HistoryLookup: ObservableObject {
   typealias Query = HistorySearch.Query
   typealias Page = HistorySearch.Page
   @Published private(set) var pages = [Bool: Page]()
+  @Published private var loaded = [HistorySearch.Hit]()
+  private weak var store: (any HistoryTabSource)?
+
+  // Leave server pages and cursors untouched. Mouse, keyboard, and
+  // revalidation at navigation time all read this same first-page view.
+  var displayedPages: [Bool: Page] {
+    guard !loaded.isEmpty, number(false) == 1, let regular = pages[false],
+      let store, let query else { return pages }
+    let tabs = Dictionary(store.searchableTabs(for: query).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let valid = loaded.filter { hit in
+      guard let local = hit.loaded, let tab = tabs[local.tab] else { return false }
+      return tab.sessionID == hit.id && tab.revision == local.revision
+    }
+    var excluded = Set(pages[true]?.hits.map(\.id) ?? [])
+    excluded.formUnion(archiveChanges.keys)
+    if let pending = store.archivingID { excluded.insert(pending) }
+    var result = pages
+    result[false] = regular.addingLoaded(valid, excluding: excluded)
+    return result
+  }
   @Published private(set) var busy = false
   @Published private(set) var failure = false
   private(set) var failureMessage = "历史搜索失败，重试"
@@ -733,6 +790,8 @@ struct RecentCache: Codable, Equatable {
     source?.close()
     source = nil
     query = nil
+    store = nil
+    if !loaded.isEmpty { loaded = [] }
     archivePageRevision &+= 1
     archiveChanges = [:]
     if !pages.isEmpty { pages = [:] }
@@ -743,9 +802,10 @@ struct RecentCache: Codable, Equatable {
     failureMessage = "历史搜索失败，重试"
   }
 
-  func start(_ next: Query?) {
+  func start(_ next: Query?, in store: (any HistoryTabSource)? = nil) {
     stop()
     guard let next, !next.text.isEmpty else { return }
+    self.store = store
     query = next
     guard next.text.utf8.count <= 65_536 else { failure = true; return }
     #if LEGACY_SEARCH
@@ -758,7 +818,9 @@ struct RecentCache: Codable, Equatable {
 
   func number(_ archive: Bool) -> Int { 1 + (cursors[archive]?.count ?? 0) }
   func contains(_ hit: HistorySearch.Hit, for request: Query) -> Bool {
-    query == request && pages[hit.archived]?.hits.contains(where: { $0.id == hit.id }) == true
+    query == request && displayedPages[hit.archived]?.hits.contains(where: {
+      $0.id == hit.id && $0.loaded == hit.loaded
+    }) == true
   }
 
   // Apply only confirmed moves, including to pages still in flight.
@@ -793,7 +855,7 @@ struct RecentCache: Codable, Equatable {
       // the missing archive without clearing those hits or their cursors.
       run(request)
     } else {
-      start(request)
+      start(request, in: store)
     }
   }
 
@@ -821,6 +883,7 @@ struct RecentCache: Codable, Equatable {
           self.busy = false
         }
       }
+      var regular: Page?
       do {
         try await rpc.connect(.codex, cwd: NSHomeDirectory())
         guard !Task.isCancelled, self.source === rpc else { return }
@@ -855,6 +918,7 @@ struct RecentCache: Codable, Equatable {
           page.hits.removeAll { self.archiveChanges[$0.id] == !archived }
           if archived { self.archivePageRevision &+= 1 }
           self.pages[archived] = page
+          if !archived && cursor.isEmpty { regular = page }
         }
         // Turning a page in one section cannot resolve a failed initial
         // search in another. Keep its retry action available.
@@ -865,7 +929,43 @@ struct RecentCache: Codable, Equatable {
           self.failure = true
         }
       }
+      // Publish both server sections before any optional tab validation.
+      if let regular, !Task.isCancelled, self.source === rpc {
+        await self.supplement(regular, for: request, rpc: rpc)
+      }
     }
+  }
+
+  // Some paginated rollouts keep async questions only in completed
+  // items, which thread/search can omit. Confirm tab ownership against
+  // this search connection before reading any locally loaded messages.
+  private func supplement(_ page: Page, for request: Query, rpc: RPC) async {
+    if !loaded.isEmpty { loaded = [] }
+    guard let store, store.searchIsCurrent(request.generation) else { return }
+    var known = Set(page.hits.map(\.id))
+    known.formUnion(archiveChanges.keys)
+    known.formUnion(pages[true]?.hits.map(\.id) ?? [])
+    let tabs = store.searchableTabs(for: request).filter { !known.contains($0.sessionID) }
+    var extra = [HistorySearch.Hit]()
+    for start in stride(from: 0, to: tabs.count, by: 50) {
+      guard !Task.isCancelled, source === rpc else { return }
+      let batch = tabs.dropFirst(start).prefix(50)
+      var params = request.parameters(archived: false, cursor: "", legacy: true)
+      params["includedThreadIds"] = batch.map(\.sessionID)
+      guard let reply = try? await rpc.call("thread/list", params, timeout: 5),
+        !Task.isCancelled, source === rpc, store.searchIsCurrent(request.generation)
+      else { return }
+      let confirmed = Set(reply.rows("data").map { $0.str("id") })
+      for tab in batch where confirmed.contains(tab.sessionID) && !tab.ended {
+        let snapshot = LoadedMessages(tab: tab.id, thread: tab.sessionID, title: tab.title,
+          cwd: tab.cwd, revision: tab.revision, lines: tab.lines)
+        let hit = try? await snapshot.hit(request.text)
+        guard !Task.isCancelled, source === rpc else { return }
+        if let hit { extra.append(hit) }
+      }
+    }
+    guard !extra.isEmpty, store.searchIsCurrent(request.generation) else { return }
+    loaded = extra
   }
 
   private func fetch(_ rpc: RPC, _ query: Query, archived: Bool, cursor: String) async throws -> Page {
@@ -877,9 +977,7 @@ struct RecentCache: Codable, Equatable {
       } catch let error as Issue {
         // Older CLIs do not expose search. Never fall back to an unrestricted
         // scan of CODEX_HOME, which can contain other accounts and hidden text.
-        let reason = error.localizedDescription.lowercased()
-        guard reason.contains("unknown") || reason.contains("unsupported")
-          || reason.contains("not found") || reason.contains("experimental") else { throw error }
+        guard HistorySearch.allowsListFallback(error.localizedDescription) else { throw error }
       }
     #endif
     return try await Self.scan(rpc, query, archived: archived, cursor: cursor)
@@ -941,7 +1039,8 @@ struct RecentCache: Codable, Equatable {
   }
 }
 
-@MainActor final class RecentStore: ObservableObject {
+#if !HISTORY_OFFLINE
+@MainActor final class RecentStore: ObservableObject, HistoryTabSource {
   // Hide pending archives only in the sidebar. The confirmed index and pins
   // stay intact until the RPC succeeds, including across cache writes.
   @Published fileprivate(set) var archivingID: String? {
@@ -1066,6 +1165,18 @@ struct RecentCache: Codable, Equatable {
   private var marker: URL?
   private var lastAuth = Date.distantPast
   private var stale = Set<String>()
+  func searchableTabs(for request: HistorySearch.Query) -> [Chat] {
+    #if LEGACY_SEARCH || LEGACY_PROJECT_TABS || LEGACY_CORE
+      return []
+    #else
+      guard !workspaceSuspended, request.generation == searchGeneration, let model else { return [] }
+      return model.tabs.filter {
+        $0.codex && !$0.ended && $0.historyReady && !$0.lines.isEmpty
+          && !model.previousLoginTabs.contains($0.id) && $0.sessionID != archivingID
+          && RecentEntry.canRequest($0.sessionID)
+      }
+    #endif
+  }
   func canManage(_ id: String) -> Bool { !live || validated.contains(id) }
   func session(for hit: HistorySearch.Hit) -> Session {
     var row = Session(id: hit.id, title: hit.title, cwd: hit.cwd, updated: hit.updated)
