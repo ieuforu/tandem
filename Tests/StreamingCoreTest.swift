@@ -2,7 +2,89 @@ import Foundation
 
 // No AppKit, account or server. Exercise the same slices used for live rows and history.
 @main struct StreamingCoreTest {
-  static func main() {
+  static func checkFind() throws {
+    var messages = ["👩🏽‍💻 研究\nA+B A+B", "tool A+B", "第二处 a+b", "caf\u{65}\u{301}"]
+    func matches(_ query: String) throws -> TranscriptMatches {
+      try TranscriptMatches.scan(query, count: messages.count) { i in
+        messages[i].hasPrefix("tool") ? nil : (messages[i], messages[i])
+      }
+    }
+    var results = try matches("a+b")
+    precondition(results.hits.map(\.row) == [0, 0, 2])
+    let first = results.selected!
+    precondition(first.byteOffset(in: messages[0], query: "a+b") == "👩🏽‍💻 研究\n".utf8.count)
+    let excerpt = first.excerpt(in: messages[0], query: "a+b")
+    precondition(excerpt?.match == "A+B" && excerpt?.before == "👩🏽‍💻 研究 " && excerpt?.after == " A+B")
+    let long = String(repeating: "🎈", count: 16) + "👉🏾" + String(repeating: "中", count: 29)
+    let finger = try TranscriptMatches.scan("👉🏾", count: 1) { _ in ("user", long) }
+    let clipped = finger.selected?.excerpt(in: long, query: "👉🏾")
+    precondition(clipped?.before == "…" + String(repeating: "🎈", count: 12))
+    precondition(clipped?.match == "👉🏾" && clipped?.after == String(repeating: "中", count: 24) + "…")
+    let mid = TranscriptMatches.Hit(id: "text", row: 0, range: NSRange(location: 1, length: 1))
+    precondition(mid.byteOffset(in: "🙂", query: "b") == nil)
+    precondition(first.byteOffset(in: "短", query: "a+b") == nil)
+    precondition(first.byteOffset(in: messages[0].replacingOccurrences(of: "A+B", with: "A-B"), query: "a+b") == nil)
+    results.move(-1)
+    precondition(results.index == 2)
+    results.move(2)
+    precondition(results.selected?.byteOffset(in: messages[0], query: "a+b") == "👩🏽‍💻 研究\nA+B ".utf8.count)
+    let second = results.selected
+    messages.insert("earlier a+b", at: 0)
+    results = try matches("a+b")
+    results.restore(second)
+    precondition(results.index == 2 && results.selected?.row == 1)
+    let accent = try matches("É")
+    precondition(accent.selected?.range == NSRange(location: 3, length: 2))
+    let empty = try matches("")
+    precondition(empty.selected == nil)
+    var live = try matches("a+b")
+    live.move(2)
+    let selected = live.selected
+    messages[messages.count - 1] += " A+"
+    for delta in ["b", "A", "+B👨🏽‍💻", "\r\n", "A+B"] {
+      messages[messages.count - 1] += delta
+      let tail = messages.last!
+      live = try live.rescanningLast("a+b", row: messages.count - 1, id: tail, text: tail)
+      live.restore(selected)
+      let full = try matches("a+b")
+      precondition(live.index == 2 && live.clipped == full.clipped)
+      precondition(live.hits.map(\.row) == full.hits.map(\.row))
+      precondition(live.hits.map(\.range) == full.hits.map(\.range))
+    }
+    let dense = String(repeating: "中", count: TranscriptMatches.limit + 1)
+    let bounded = try TranscriptMatches.scan("中", count: 1) { _ in ("a", dense) }
+    precondition(bounded.clipped && bounded.hits.count == TranscriptMatches.limit)
+    let fullPrefix = String(repeating: "e", count: TranscriptMatches.limit)
+    let partial = try TranscriptMatches.scan("e", count: 2) { ($0.description, $0 == 0 ? fullPrefix : "e") }
+    let combined = try partial.rescanningLast("e", row: 1, id: "1", text: "e\u{301}")
+    precondition(partial.clipped && !combined.clipped && combined.hits.count == TranscriptMatches.limit)
+    let source = "## 命中\r\n\r\n🙂 **命中**，再次命中"
+    let last = (source as NSString).range(of: "命中", options: .backwards)
+    let shown = TranscriptMatches.renderedHit(last, query: "命中", source: source, runs: ["命中", "🙂 命中，再次命中"])
+    precondition(shown?.row == 1 && shown?.range == NSRange(location: 8, length: 2))
+    let list = "- [x] 取值 x\n- 取值 x"
+    let checks = try TranscriptMatches.scan("x", count: 1) { _ in ("list", list) }
+    let rows = checks.hits.map {
+      TranscriptMatches.renderedHit($0.range, query: "x", source: list, runs: ["取值 x", "取值 x"])?.row
+    }
+    precondition(rows == [nil, 0, 1])
+    let link = "[repo](https://example.org/topic)\n查找 topic\n再搜 topic"
+    let links = try TranscriptMatches.scan("topic", count: 1) { _ in ("link", link) }
+    let mapped = links.hits.map {
+      TranscriptMatches.renderedHit($0.range, query: "topic", source: link, runs: ["repo", "查找 topic", "再搜 topic"])?.row
+    }
+    precondition(mapped == [nil, 1, 2])
+    let ambiguous = "- x\n- [x] 完成\n取值 `x`"
+    let early = (ambiguous as NSString).range(of: "x")
+    precondition(TranscriptMatches.renderedHit(early, query: "x", source: ambiguous,
+      runs: ["x", "完成", "取值 x"])?.row != 2)
+    precondition(TranscriptMatches.renderedHit(NSRange(location: 0, length: 1), query: "中",
+      source: dense, runs: [dense]) == nil)
+    print("PASS find in loaded messages, repeated Unicode hits, live edits, wrap, paging and bounded results")
+  }
+
+  static func main() throws {
+    try checkFind()
     let head = String(repeating: "a", count: 481) + "\n\nb\n\nc\n\n"
     var slices = ReplySlices()
     _ = slices.render(head + "x")

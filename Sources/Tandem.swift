@@ -23,6 +23,8 @@ import SwiftUI
     switch command {
     case .goBack: return model.canGoBack
     case .goForward: return model.canGoForward
+    case .findInChat, .findNext, .findPrevious:
+      return model.chat?.ended == false && (NSApp.keyWindow == nil || NSApp.keyWindow === window)
     default: return true
     }
   }
@@ -134,6 +136,9 @@ import SwiftUI
     add(.chooseFolder, "选择文件夹新建对话…", "n", shift: true)
     conversations.addItem(.separator())
     add(.search, "搜索会话…", "k")
+    add(.findInChat, "在当前对话中查找…", "f")
+    add(.findNext, "查找下一个", "g")
+    add(.findPrevious, "查找上一个", "g", shift: true)
     add(.focusComposer, "聚焦消息输入框", "l")
     conversations.addItem(.separator())
     add(.goBack, "后退", "[")

@@ -106,6 +106,142 @@ extension StreamViewport {
   }
 }
 
+// The in-conversation finder searches loaded messages only. Retain ranges
+// and row identities, never snapshots of the transcript between scans.
+struct TranscriptMatches: Sendable {
+  struct Excerpt {
+    let before: String, match: String, after: String
+  }
+  struct Hit: Sendable {
+    let id: String
+    let row: Int
+    let range: NSRange
+
+    // A live edit can change UTF-16 positions without changing the row ID.
+    // Translate to the Markdown splitter's UTF-8 offset only at reveal.
+    func byteOffset(in text: String, query: String) -> Int? {
+      guard let found = verified(in: text, query: query) else { return nil }
+      return text.utf8.distance(from: text.startIndex, to: found.lowerBound)
+    }
+    private func verified(in text: String, query: String) -> Range<String.Index>? {
+      let raw = text as NSString
+      guard range.location >= 0, NSMaxRange(range) <= raw.length,
+        raw.range(of: query, options: .caseInsensitive, range: range, locale: .current) == range
+      else { return nil }
+      let start = String.Index(utf16Offset: range.location, in: text)
+      return start..<String.Index(utf16Offset: NSMaxRange(range), in: text)
+    }
+    func excerpt(in text: String, query: String) -> Excerpt? {
+      guard let found = verified(in: text, query: query) else { return nil }
+      func flatten(_ part: Substring) -> String {
+        String(part.map { $0.isWhitespace ? " " : $0 })
+      }
+      let before = text[..<found.lowerBound], after = text[found.upperBound...]
+      let prefix = before.suffix(12), suffix = after.prefix(24)
+      return Excerpt(before: (prefix.startIndex == text.startIndex ? "" : "…") + flatten(prefix),
+        match: flatten(text[found].prefix(48)),
+        after: flatten(suffix) + (suffix.endIndex == text.endIndex ? "" : "…"))
+    }
+  }
+  static let limit = 10_000
+  private(set) var hits = [Hit]()
+  private var firstOmittedRow: Int?
+  var clipped: Bool { firstOmittedRow != nil }
+  private(set) var index = 0
+  var selected: Hit? { hits.isEmpty ? nil : hits[index] }
+
+  static func scan(_ query: String, count: Int, limit: Int = Self.limit,
+    message: (Int) -> (id: String, text: String)?) throws -> Self {
+    var result = Self()
+    guard !query.isEmpty else { return result }
+    let locale = Locale.current
+    for row in 0..<count {
+      try Task.checkCancellation()
+      guard let (id, text) = message(row), !text.isEmpty else { continue }
+      let raw = text as NSString
+      var start = 0
+      while start < raw.length {
+        try Task.checkCancellation()
+        let rest = NSRange(location: start, length: raw.length - start)
+        let range = raw.range(of: query, options: .caseInsensitive, range: rest, locale: locale)
+        guard range.location != NSNotFound, range.length > 0 else { break }
+        guard result.hits.count < limit else { result.firstOmittedRow = row; return result }
+        result.hits.append(Hit(id: id, row: row, range: range))
+        start = NSMaxRange(range)
+      }
+    }
+    return result
+  }
+
+  // The caller has a contiguous run of text appends to this final row.
+  // Recheck the whole row because an append can complete a grapheme or
+  // match. All hits in earlier messages keep their exact ranges.
+  func rescanningLast(_ query: String, row: Int, id: String, text: String) throws -> Self {
+    if let firstOmittedRow, firstOmittedRow < row { return self }
+    var result = self
+    result.index = 0
+    while result.hits.last?.row == row { result.hits.removeLast() }
+    let latest = try Self.scan(query, count: 1, limit: Self.limit - result.hits.count) { _ in (id, text) }
+    result.hits.append(contentsOf: latest.hits.map { Hit(id: id, row: row, range: $0.range) })
+    result.firstOmittedRow = latest.clipped ? row : nil
+    return result
+  }
+
+  // Paging can insert hundreds of rows before the current result.
+  mutating func restore(_ previous: Hit?) {
+    guard let previous else { return }
+    if let found = hits.firstIndex(where: {
+      $0.range == previous.range && $0.id.utf8.elementsEqual(previous.id.utf8)
+    }) { index = found }
+  }
+
+  mutating func move(_ delta: Int) {
+    guard !hits.isEmpty else { return }
+    index = (index + delta % hits.count + hits.count) % hits.count
+  }
+
+  // Use the same occurrence in rendered text only if it is unambiguous.
+  // Task checkboxes, link destinations and table rules can contain the
+  // query without producing a corresponding TextKit range. A short piece
+  // of adjacent literal text can distinguish the remaining visible hits.
+  static func renderedHit(_ target: NSRange, query: String, source: String, runs: [String]) -> Hit? {
+    // The exact-text and fenced code paths handle long runs directly.
+    // Keep this extra work on the UI thread bounded to one Markdown piece.
+    guard !runs.isEmpty, source.utf8.count <= 131_072,
+      runs.reduce(0, { $0 + $1.utf8.count }) <= 131_072,
+      let raw = try? scan(query, count: 1, limit: 512, message: { _ in ("", source) }), !raw.clipped,
+      let index = raw.hits.firstIndex(where: { $0.range == target }),
+      let shown = try? scan(query, count: runs.count, limit: 512, message: { ("", runs[$0]) }),
+      !shown.clipped, !shown.hits.isEmpty else { return nil }
+    if raw.hits.count == shown.hits.count { return shown.hits[index] }
+    guard raw.hits.count > shown.hits.count else { return nil }
+    let body = source as NSString
+    let rendered = runs.map { $0 as NSString }
+    for (left, right) in [(1, 0), (0, 1), (1, 1), (4, 0), (0, 4), (4, 4)] {
+      guard target.location >= left, NSMaxRange(target) + right <= body.length else { continue }
+      let sample = body.substring(with: NSRange(location: target.location - left,
+        length: left + target.length + right))
+      func matches(_ range: NSRange, in text: NSString) -> Bool {
+        guard range.location >= left, range.length == target.length,
+          NSMaxRange(range) + right <= text.length else { return false }
+        let local = NSRange(location: range.location - left, length: left + range.length + right)
+        return text.compare(sample, options: .literal, range: local) == .orderedSame
+      }
+      let candidates = raw.hits.filter { matches($0.range, in: body) }
+      let visible = shown.hits.indices.filter {
+        let hit = shown.hits[$0]
+        return matches(hit.range, in: rendered[hit.row])
+      }
+      if candidates.count == visible.count, let i = candidates.firstIndex(where: { $0.range == target }) {
+        // Hidden markup can remove intervening hits, never reorder them.
+        let j = visible[i]
+        if j <= index && shown.hits.count - j <= raw.hits.count - index { return shown.hits[j] }
+      }
+    }
+    return nil
+  }
+}
+
 // thread/search returns an excerpt, not an item ID. Match the literal query
 // first. Context disambiguates repeated hits but can never exclude one.
 struct TranscriptLocator: Sendable {

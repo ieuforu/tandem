@@ -536,6 +536,52 @@ import SwiftUI
       let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
         .offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
       precondition(text.visibleRect.intersects(rect), "Matched line outside visible code")
+      var hits = try TranscriptMatches.scan("repeatedHit", count: reopened.lines.count) { i in
+        let line = reopened.lines[i]
+        return (line.id, line.text)
+      }
+      precondition(hits.hits.count == 3)
+      let responder = window.firstResponder
+      let selection = text.selectedRange()
+      for (i, expected) in [3, 96, 3].enumerated() {
+        if i > 0 { hits.move(i == 1 ? 1 : -1) }
+        guard let hit = hits.selected, Timeline.reveal(hit, query: "repeatedHit", in: reopened)
+        else { throw Issue("Find lost a repeated code result") }
+        try await Task.sleep(for: .milliseconds(120))
+        guard let host = second.visibleHost("a/code/reply/0"), let current = code(host),
+          let layout = current.layoutManager, let container = current.textContainer,
+          current.selectedRange() == selection, window.firstResponder === responder
+        else { throw Issue("Local find changed the selection or first responder") }
+        let line = (current.string as NSString).range(of: "sample\(expected) = repeatedHit")
+        precondition(line.location != NSNotFound)
+        let span = layout.glyphRange(forCharacterRange: line, actualCharacterRange: nil)
+        let box = layout.boundingRect(forGlyphRange: span, in: container)
+          .offsetBy(dx: current.textContainerOrigin.x, dy: current.textContainerOrigin.y)
+        precondition(current.visibleRect.intersects(box), "Find failed to reach line \(expected)")
+      }
+      let at = second.y
+      precondition(!Timeline.reveal(hits.selected!, query: "another-needle", in: reopened))
+      precondition(second.y == at, "Stale find hit moved the scroll view")
+      print("PASS forward and backward find in one tall code block, focus and stale hit")
+      do {
+        let finder = ChatFinder(reopened, model: restarted)
+        defer { finder.stop() }
+        restarted.chat = reopened
+        finder.query = "repeatedHit"
+        finder.move(1)
+        for _ in 0..<200 where finder.searching { try await Task.sleep(for: .milliseconds(10)) }
+        guard finder.status == "1/3" else { throw Issue("Local search lost the first hit") }
+        // Insert immediately before pressing Previous, without yielding
+        // the main actor to the coalesced rescan.
+        reopened.lines.insert(Line(id: "earlier/reply", kind: .agent, text: "repeatedHit"), at: 0)
+        finder.changed()
+        finder.move(-1)
+        for _ in 0..<200 where finder.searching { try await Task.sleep(for: .milliseconds(10)) }
+        guard finder.status == "1/4", finder.matches.selected?.id == "earlier/reply",
+          second.visibleIDs.contains("a/earlier/reply/0") else { throw Issue("Previous skipped prepended page") }
+        reopened.lines.removeFirst()
+        print("PASS local find steps from original row during a prepend")
+      }
     #endif
     precondition(second.returnToLatest() && second.reading == nil)
     guard restarted.save(), ReadingStore(model.storage).position(key) == nil else {
@@ -1101,31 +1147,65 @@ import SwiftUI
     // Reach the last column beyond the normal 8,000 pt prose container.
     let header = "|" + String(repeating: "列|", count: 90)
     let rule = "|" + String(repeating: "---|", count: 90)
-    let data = "|" + String(repeating: "值|", count: 89) + "末列END|"
-    host.rootView = RichReply(text: [header, rule, data].joined(separator: "\n"), columnWidth: 840)
+    let data = "|首列START|" + String(repeating: "值|", count: 88) + "末列END|"
+    let wideTable = [header, rule, data].joined(separator: "\n")
+    host.rootView = RichReply(text: wideTable, columnWidth: 840)
       .frame(width: 840)
     try await Task.sleep(for: .milliseconds(150))
     host.layoutSubtreeIfNeeded()
-    @MainActor func tableView(_ node: NSView) -> SelectionView? {
-      if let v = node as? SelectionView, v.string.contains("END") { return v }
+    @MainActor func glyph(_ query: String, in node: NSView) -> (rect: NSRect, visible: NSRect)? {
+      guard !node.isHidden else { return nil }
+      if let view = node as? SelectionView, view.string.contains(query),
+        let manager = view.layoutManager, let container = view.textContainer {
+        let range = (view.string as NSString).range(of: query)
+        let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
+          .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
+        return (rect, view.visibleRect)
+      }
       for child in node.subviews {
-        if let found = tableView(child) { return found }
+        if let found = glyph(query, in: child) { return found }
       }
       return nil
     }
-    guard let rail = list(host).first, let doc = rail.documentView, let view = tableView(doc),
-      let manager = view.layoutManager, let container = view.textContainer else { exit(32) }
+    guard let rail = list(host).first, let doc = rail.documentView else { exit(32) }
     let x = doc.bounds.width - rail.contentView.bounds.width
     rail.contentView.scroll(to: NSPoint(x: x, y: 0))
     rail.reflectScrolledClipView(rail.contentView)
     try await Task.sleep(for: .milliseconds(60))
     host.displayIfNeeded()
-    let end = (view.string as NSString).range(of: "END")
-    let glyphs = manager.glyphRange(forCharacterRange: end, actualCharacterRange: nil)
-    let last = manager.boundingRect(forGlyphRange: glyphs, in: container)
-      .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
-    print("90 columns, last glyphs", last, "visible", view.visibleRect)
-    guard last.minX > 8_000, last.width > 0, view.visibleRect.contains(last) else { exit(33) }
+    guard let (last, visible) = glyph("END", in: doc) else { exit(32) }
+    print("90 columns, last glyphs", last, "visible", visible)
+    guard last.minX > 8_000, last.width > 0, visible.contains(last) else { exit(33) }
+
+    // Find must reveal both ends of each nested scroll view, even when
+    // the whole reply already fits vertically.
+    let chat = Chat(.codex, nil, CommandLine.arguments[1])
+    chat.ready = true
+    chat.historyReady = true
+    let code = "let codeHead = \"" + String(repeating: "abcdef", count: 55) + "codeTail\""
+    chat.lines = [Line(id: "wide/table", kind: .agent, text: wideTable),
+      Line(id: "wide/code", kind: .agent, text: "```swift\n" + code + "\n```")]
+    let timeline = NSHostingView(rootView: Timeline(chat: chat, pending: nil, arriving: nil,
+      phase: .idle, jump: 0, footer: 0, follow: .constant(true)).frame(width: 840, height: 445))
+    w.contentView = timeline
+    try await Task.sleep(for: .milliseconds(250))
+    timeline.layoutSubtreeIfNeeded()
+    for query in ["END", "START", "codeTail", "codeHead"] {
+      let hits = try TranscriptMatches.scan(query, count: chat.lines.count) { i in
+        (chat.lines[i].id, chat.lines[i].text)
+      }
+      guard let hit = hits.selected, Timeline.reveal(hit, query: query, in: chat) else {
+        throw Issue("Missing overflow match: \(query)")
+      }
+      try await Task.sleep(for: .milliseconds(60))
+      timeline.layoutSubtreeIfNeeded()
+      guard let (rect, area) = glyph(query, in: timeline), area.intersects(rect),
+        area.minX <= rect.minX, rect.maxX <= area.maxX else {
+        throw Issue("Find left \(query) outside the horizontal viewport")
+      }
+    }
+    print("PASS find at both ends of a wide table and a long code line")
     w.orderOut(nil)
   }
 }

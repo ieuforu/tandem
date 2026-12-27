@@ -268,26 +268,45 @@ private struct SessionSearchField: NSViewRepresentable {
   let move: (Int) -> Void
   let submit: () -> Void
   let cancel: () -> Void
+  var inChat = false
+  var selectRequest = 0
+  var composing: Binding<Bool>?
 
   @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
     var parent: SessionSearchField
+    var lastSelection = 0
     init(_ parent: SessionSearchField) { self.parent = parent }
     func controlTextDidBeginEditing(_ notification: Notification) {
       if !parent.focused { parent.focused = true }
     }
     func controlTextDidEndEditing(_ notification: Notification) {
+      if parent.composing?.wrappedValue == true { parent.composing?.wrappedValue = false }
+      if parent.inChat, let field = notification.object as? NSTextField,
+        !SourceText.identical(parent.text, field.stringValue) {
+        parent.text = field.stringValue
+      }
       if parent.focused { parent.focused = false }
     }
     func controlTextDidChange(_ notification: Notification) {
       guard let field = notification.object as? NSTextField else { return }
+      if parent.inChat {
+        let marked = (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
+        if parent.composing?.wrappedValue != marked { parent.composing?.wrappedValue = marked }
+        if marked { return }
+      }
       parent.text = field.stringValue
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
       guard !textView.hasMarkedText() else { return false }
+      if parent.composing?.wrappedValue == true { parent.composing?.wrappedValue = false }
+      if parent.inChat, !SourceText.identical(parent.text, textView.string) { parent.text = textView.string }
       switch command {
       case #selector(NSResponder.moveUp(_:)): parent.move(-1)
       case #selector(NSResponder.moveDown(_:)): parent.move(1)
-      case #selector(NSResponder.insertNewline(_:)): parent.submit()
+      case #selector(NSResponder.insertNewline(_:)):
+        if parent.inChat, NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+          parent.move(-1)
+        } else { parent.submit() }
       case #selector(NSResponder.cancelOperation(_:)): parent.cancel()
       default: return false
       }
@@ -307,7 +326,7 @@ private struct SessionSearchField: NSViewRepresentable {
     field.font = .systemFont(ofSize: 14)
     field.setContentHuggingPriority(.defaultLow, for: .horizontal)
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    field.setAccessibilityLabel("搜索会话")
+    field.setAccessibilityLabel(inChat ? "在当前对话中查找" : "搜索会话")
     return field
   }
   func updateNSView(_ field: NSTextField, context: Context) {
@@ -316,14 +335,248 @@ private struct SessionSearchField: NSViewRepresentable {
     if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
       field.stringValue = text
     }
-    if focused, field.currentEditor() == nil {
+    let select = selectRequest != context.coordinator.lastSelection
+    context.coordinator.lastSelection = selectRequest
+    if focused, field.currentEditor() == nil || select {
       DispatchQueue.main.async { [weak field] in
-        guard let field, focused, !field.isHiddenOrHasHiddenAncestor, field.currentEditor() == nil else { return }
-        field.window?.makeFirstResponder(field)
+        guard let field, focused, !field.isHiddenOrHasHiddenAncestor, let window = field.window,
+          window.attachedSheet == nil else { return }
+        if field.currentEditor() == nil {
+          guard (window.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+          window.makeFirstResponder(field)
+        }
+        if select, let editor = field.currentEditor() as? NSTextView, !editor.hasMarkedText() {
+          editor.selectAll(nil)
+        }
       }
     }
   }
 }
+
+#if !LEGACY_CHAT_FIND
+@MainActor final class ChatFinder: ObservableObject {
+  let chat: Chat
+  private weak var model: Model?
+  @Published var focused = true
+  @Published var composing = false
+  @Published private(set) var selectRequest = 0
+  @Published private(set) var matches = TranscriptMatches()
+  @Published private(set) var searching = false
+  @Published var query = "" {
+    didSet {
+      guard !SourceText.identical(query, oldValue) else { return }
+      cancelScan()
+      matches = TranscriptMatches()
+      revision = -1
+      direction = 0
+      revealNext = true
+      schedule(after: 110)
+    }
+  }
+  private var work: Task<Void, Never>?
+  private var revealNext = false
+  private var direction = 0
+  private var revision = -1
+  private var active: Bool {
+    !chat.ended && model?.chat === chat && model?.workspaceSuspended == false
+  }
+  private var term: String {
+    query.utf8.count > 4096 ? "" : query.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  var status: String {
+    if query.utf8.count > 4096 { return "请缩短关键词" }
+    if term.isEmpty { return "" }
+    if searching { return "查找中…" }
+    if matches.hits.isEmpty { return "无结果" }
+    return "\(matches.index + 1)/\(matches.hits.count)" + (matches.clipped ? "+" : "")
+  }
+  init(_ chat: Chat, model: Model) {
+    self.chat = chat
+    self.model = model
+  }
+  func refocus() {
+    focused = true
+    selectRequest &+= 1
+  }
+  private func cancelScan() {
+    work?.cancel()
+    work = nil
+    searching = false
+  }
+  func stop() {
+    model = nil
+    focused = false
+    cancelScan()
+  }
+  func suspend(_ suspended: Bool) {
+    if suspended {
+      cancelScan()
+      revision = -1
+      direction = 0
+      revealNext = false
+    } else if revision != chat.toolBarrier { schedule(after: 0) }
+  }
+  func loadEarlier() {
+    guard active, !chat.loadingOlder else { return }
+    let request = query
+    Task { [weak self, chat] in
+      guard self?.active == true, await chat.older(), let self, self.active,
+        SourceText.identical(request, self.query) else { return }
+      self.cancelScan()
+      self.revealNext = self.matches.selected == nil || self.direction != 0
+      self.schedule(after: 0)
+    }
+  }
+  func changed() {
+    // Command output and tool-only tails contain no searchable messages.
+    // The barrier has already advanced when the transcript publisher fires.
+    if revision != chat.toolBarrier { schedule(after: 400) }
+  }
+  func move(_ step: Int) {
+    guard active, !composing, !term.isEmpty else { return }
+    if matches.hits.isEmpty || revision != chat.toolBarrier {
+      // A page can arrive between two key presses. Restore the original
+      // hit in the new order before stepping, including at either end.
+      // Return immediately after paste opens the first result.
+      if matches.hits.isEmpty { direction = step < 0 ? -1 : 0 }
+      else { direction &+= step }
+      revealNext = true
+      cancelScan()
+      schedule(after: 0)
+      return
+    }
+    matches.move(step)
+    if !show() {
+      revealNext = true
+      schedule(after: 0)
+    }
+  }
+  private func show() -> Bool {
+    guard active, let hit = matches.selected else { return false }
+    return Timeline.reveal(hit, query: term, in: chat)
+  }
+  private func schedule(after delay: Int) {
+    guard active, work == nil, !query.isEmpty else { return }
+    let needle = term
+    guard !needle.isEmpty else { return }
+    if revealNext { searching = true }
+    work = Task { [weak self] in
+      if delay > 0 {
+        do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+      }
+      guard let self, !Task.isCancelled else { return }
+      guard self.active else { self.cancelScan(); return }
+      let version = self.chat.toolBarrier
+      let scan: Task<TranscriptMatches, Error>
+      if self.revision >= 0, let last = self.chat.lines.last, last.kind == .agent,
+        self.chat.textAppends.accepts(last.id, since: self.revision) {
+        let row = self.chat.lines.count - 1
+        scan = Task.detached(priority: .userInitiated) { [previous = self.matches] in
+          try previous.rescanningLast(needle, row: row, id: last.id, text: last.text)
+        }
+      } else {
+        scan = Task.detached(priority: .userInitiated) { [lines = self.chat.lines] in
+          try TranscriptMatches.scan(needle, count: lines.count) { i in
+            let line = lines[i]
+            return line.kind == .tool ? nil : (line.id, line.text)
+          }
+        }
+      }
+      var next: TranscriptMatches
+      do {
+        next = try await withTaskCancellationHandler {
+          try await scan.value
+        } onCancel: { scan.cancel() }
+      } catch {
+        if !Task.isCancelled { self.cancelScan() }
+        return
+      }
+      guard !Task.isCancelled else { return }
+      guard self.active else { self.cancelScan(); return }
+      next.restore(self.matches.selected)
+      next.move(self.direction)
+      self.direction = 0
+      self.matches = next
+      self.revision = version
+      // A prepend may have moved the target during this scan. Retry a
+      // stale reveal once the current page has been scanned. A passive
+      // refresh (including the first hit in a live reply) never scrolls.
+      let changed = self.chat.toolBarrier != version
+      if self.revealNext { self.revealNext = next.selected != nil && !self.show() && changed }
+      self.searching = false
+      self.work = nil
+      if changed { self.schedule(after: self.revealNext ? 0 : 400) }
+    }
+  }
+
+  var excerpt: TranscriptMatches.Excerpt? {
+    guard let hit = matches.selected, chat.lines.indices.contains(hit.row) else { return nil }
+    let line = chat.lines[hit.row]
+    guard line.kind != .tool, SourceText.identical(line.id, hit.id) else { return nil }
+    return hit.excerpt(in: line.text, query: term)
+  }
+}
+
+private struct ChatFindBar: View {
+  @ObservedObject var finder: ChatFinder
+  @ObservedObject var chat: Chat
+  let close: () -> Void
+
+  var body: some View {
+    VStack(alignment: .trailing, spacing: 4) {
+      HStack(spacing: 5) {
+        Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+        SessionSearchField(prompt: "查找已加载的消息", text: $finder.query, focused: $finder.focused,
+          move: finder.move, submit: { finder.move(1) }, cancel: close, inChat: true,
+          selectRequest: finder.selectRequest, composing: $finder.composing)
+          .frame(minWidth: 100, maxWidth: 205, minHeight: 24)
+        if !finder.query.isEmpty {
+          Button {
+            finder.query = ""
+            finder.refocus()
+          } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+            .disabled(finder.composing).accessibilityLabel("清空查找")
+          Text(verbatim: finder.status).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .fixedSize().help(finder.matches.clipped ? "仅显示前一万处，请缩短查找范围" : "在已加载的消息中查找")
+        }
+        Divider().frame(height: 16)
+        Group {
+          Button { finder.move(-1) } label: {
+            Image(systemName: "chevron.up").frame(width: 23, height: 24).contentShape(Rectangle())
+          }.accessibilityLabel("上一个匹配项").help("上一个  ⇧⌘G")
+          Button { finder.move(1) } label: {
+            Image(systemName: "chevron.down").frame(width: 23, height: 24).contentShape(Rectangle())
+          }.accessibilityLabel("下一个匹配项").help("下一个  ⌘G")
+        }.disabled(finder.composing || finder.matches.selected == nil)
+        Button("完成", action: close).font(.callout.weight(.medium)).help("关闭查找  Esc")
+      }.buttonStyle(.plain)
+      if let excerpt = finder.excerpt {
+        HStack(spacing: 0) {
+          Text(verbatim: excerpt.before).truncationMode(.head).foregroundStyle(.secondary)
+          Text(verbatim: excerpt.match).fontWeight(.semibold).background(Color.yellow.opacity(0.45))
+            .layoutPriority(1)
+          Text(verbatim: excerpt.after).foregroundStyle(.secondary)
+          Spacer(minLength: 0)
+        }.font(.caption).lineLimit(1).accessibilityElement(children: .combine)
+      }
+      if !chat.earlier.isEmpty && !finder.query.isEmpty {
+        HStack(spacing: 6) {
+          if chat.loadingOlder { ProgressView().controlSize(.mini) }
+          Button(chat.loadingOlder ? "正在载入…" : chat.olderError.isEmpty ? "载入更早消息" : "重试载入更早消息") {
+            finder.loadEarlier()
+          }.buttonStyle(.link).disabled(!chat.ready || chat.loadingOlder || !chat.historyReady)
+        }.font(.caption)
+      }
+    }
+    .frame(maxWidth: 380)
+    .padding(.horizontal, 12).padding(.vertical, 7)
+    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.1)) }
+    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+    .onReceive(chat.transcript.$value) { _ in finder.changed() }
+  }
+}
+#endif
 
 private struct WorkspaceStatus: View {
   @ObservedObject var model: Model
@@ -362,6 +615,7 @@ private struct Recents: View {
   @Binding var focus: Int
   let newChat: () -> Void
   let chooseFolder: () -> Void
+  let willSearch: () -> Void
   let collapse: () -> Void
   let compact: Bool
   @State private var searching = false
@@ -480,6 +734,7 @@ private struct Recents: View {
     closeSearch()
   }
   func beginSearch() {
+    willSearch()
     model.finishComposition()
     focus = 0
     choice = nil
@@ -862,6 +1117,37 @@ struct Desk: View {
   @State private var base: Double?
   @State private var search = 0
   @State private var navigation = DeskNavigation()
+  #if !LEGACY_CHAT_FIND
+    @State private var finder: ChatFinder?
+    private func findInChat(_ direction: Int = 0) {
+      guard let chat = model.chat, !chat.ended, !chat.codex || chat.sessionID != store.archivingID else { return }
+      if direction != 0, (model.workspaceWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+        return
+      }
+      model.finishComposition()
+      store.endSearch()
+      if let finder, finder.chat === chat {
+        if direction == 0 { finder.refocus() }
+        else { finder.move(direction) }
+      } else {
+        finder?.stop()
+        finder = ChatFinder(chat, model: model)
+      }
+    }
+  #endif
+  private func dismissFind() {
+    #if !LEGACY_CHAT_FIND
+      finder?.stop()
+      finder = nil
+    #endif
+  }
+  private var showingFind: Bool {
+    #if LEGACY_CHAT_FIND
+      false
+    #else
+      finder != nil && finder?.chat === model.chat
+    #endif
+  }
   // Older hot-reload hosts and the standalone sidebar harness have no
   // native navigation menu. Avoid registering each shortcut twice.
   private var useNavigationShortcuts: Bool {
@@ -892,6 +1178,7 @@ struct Desk: View {
     }
   }
   func searchConversations() {
+    dismissFind()
     visibility = 1
     search += 1
   }
@@ -982,7 +1269,7 @@ struct Desk: View {
           Recents(
             model: model, sessions: sessions, store: store, selected: model.chat?.id,
             tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat, chooseFolder: chooseFolder,
-            collapse: { visibility = -1 }, compact: side < 254
+            willSearch: dismissFind, collapse: { visibility = -1 }, compact: side < 254
           )
           .frame(width: side - 20)
           .foregroundStyle(Color(nsColor: .labelColor).opacity(0.88))
@@ -1013,7 +1300,18 @@ struct Desk: View {
         }
         VStack(spacing: 0) {
           if let chat = model.chat {
-            ConversationShelf(model: model, selected: chat, collapsed: hidden)
+            ConversationShelf(model: model, selected: chat, collapsed: hidden, finding: showingFind)
+              .overlay(alignment: .topTrailing) {
+                #if !LEGACY_CHAT_FIND
+                  if let finder, finder.chat === chat {
+                    ChatFindBar(finder: finder, chat: chat) {
+                      dismissFind()
+                      model.focusComposer { self.finder == nil }
+                    }
+                    .id(chat.id).padding(.top, 52).padding(.trailing, 16)
+                  }
+                #endif
+              }
               .disabled(chat.codex && store.archivingID == chat.sessionID)
               .overlay(alignment: .top) {
                 if chat.codex && store.archivingID == chat.sessionID {
@@ -1055,7 +1353,7 @@ struct Desk: View {
                   .surface(15)
                   .shadow(color: .black.opacity(0.055), radius: 5, y: 2)
               }
-              .padding(.top, 54).id(note.id)
+              .padding(.top, 54 + (showingFind ? Conversation.findSpace : 0)).id(note.id)
               .task(id: note.id) { await expireNotice(note.id) }
           }
         }
@@ -1109,20 +1407,34 @@ struct Desk: View {
             && !CommandLine.arguments.contains("--check"))
       }
       .onDisappear {
+        dismissFind()
         navigation.stop()
         store.stop()
       }
+      #if !LEGACY_CHAT_FIND
+        .onChange(of: model.chat?.id) { _, id in
+          if let finder, id != finder.chat.id { dismissFind() }
+        }
+        .onChange(of: model.workspaceSuspended) { _, suspended in finder?.suspend(suspended) }
+        .onReceive(store.accountDidChange) { _ in dismissFind() }
+      #endif
       #if !LEGACY_WORKSPACE
         .onReceive(model.commands) { command in
           switch command {
           case .newChat: newChat()
           case .chooseFolder: chooseFolder()
           case .search: searchConversations()
+          #if !LEGACY_CHAT_FIND
+            case .findInChat: findInChat()
+            case .findNext: findInChat(1)
+            case .findPrevious: findInChat(-1)
+          #endif
           #if !LEGACY_NAVIGATION
             case .goBack: navigate(false)
             case .goForward: navigate(true)
           #endif
           case .focusComposer:
+            dismissFind()
             store.endSearch()
             model.focusComposer()
           }

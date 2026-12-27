@@ -224,6 +224,53 @@ import SwiftUI
       store.query.isEmpty && model.chat === chat && (window.firstResponder as? MessageView)?.chat === chat
     }
     print("PASS native search for 整理 and Esc without switching conversations")
+    do {
+      chat.lines = history
+      try await wait("long history for local find") { feed.stamp == chat.revision && feed.maximum > 1500 }
+      delegate.installMenu()
+      guard let menu = NSApp.mainMenu?.items.compactMap({ $0.submenu }).first(where: { $0.title == "会话" }),
+        let composer = window.firstResponder as? MessageView, composer.chat === chat
+      else { throw Issue("missing menu or composer before Find") }
+      func invoke(_ key: String, _ flags: NSEvent.ModifierFlags = .command) throws {
+        guard let item = menu.items.first(where: {
+          $0.keyEquivalent == key && $0.keyEquivalentModifierMask == flags
+        }), delegate.validateMenuItem(item), let action = item.action,
+          NSApp.sendAction(action, to: item.target, from: item)
+        else { throw Issue("missing or disabled Find command " + key) }
+      }
+      let draft = chat.draft
+      composer.setMarkedText("保留我的草稿", selectedRange: NSRange(location: 6, length: 0),
+        replacementRange: NSRange(location: draft.utf16.count, length: 0))
+      try invoke("f")
+      try await wait("Find field") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+      guard let editor = window.firstResponder as? NSTextView, !composer.hasMarkedText(),
+        chat.draft == draft + "保留我的草稿" else { throw Issue("Find lost the active composition") }
+      editor.insertText("第 2", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+      searchKey("\r", 36)
+      try await wait("Return after paste finds first result") { feed.visibleIDs.contains("a/p2/a/0") }
+      try invoke("g")
+      try await wait("Find Next") { feed.visibleIDs.contains("a/p20/a/0") }
+      try await capture("find")
+      try invoke("g", [.command, .shift])
+      try await wait("Find Previous") { feed.visibleIDs.contains("a/p2/a/0") }
+      try invoke("f")
+      try await wait("Find selects the current query") {
+        window.firstResponder === editor && editor.selectedRange() == NSRange(location: 0, length: 3)
+      }
+      editor.setMarkedText("输入", selectedRange: NSRange(location: 2, length: 0),
+        replacementRange: editor.selectedRange())
+      let position = feed.y
+      try invoke("g")
+      try await Task.sleep(for: .milliseconds(200))
+      guard editor.hasMarkedText(), abs(feed.y - position) < 2 else { throw Issue("Find interrupted IME") }
+      editor.unmarkText()
+      searchKey("\u{1b}", 53)
+      try await wait("Esc returns from Find") { window.firstResponder === composer }
+      guard chat.draft == draft + "保留我的草稿", model.chat === chat, store.query.isEmpty, !chat.running
+      else { throw Issue("Find changed the conversation, sent a message or lost a draft") }
+      chat.draft = draft
+      print("PASS local Find menu, immediate Return, next, previous, IME, draft and focus")
+    }
     chat.lines = [
       Line(id: "q/math", kind: .user, text: "用公式说明一元二次方程的解，再给一个例子。"),
       Line(id: "a/math", kind: .agent, text: #"""

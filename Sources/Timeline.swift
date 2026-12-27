@@ -728,8 +728,19 @@ private final class PageCanvas: NSView {
     cancelSeek()
     failed?()
   }
+  fileprivate func reveal(_ hit: TranscriptMatches.Hit, query: String) -> Bool {
+    guard !presentationHidden, window != nil, latestState != nil, !chat.ended, !query.isEmpty,
+      chat.lines.indices.contains(hit.row) else { return false }
+    let line = chat.lines[hit.row]
+    guard line.kind != .tool, SourceText.identical(line.id, hit.id),
+      let byte = hit.byteOffset(in: line.text, query: query) else { return false }
+    cancelSeek()
+    return reveal(hit.id, using: TranscriptLocator(query), byte: byte, hint: hit.row,
+      verified: (line.text, hit.range), localFind: true)
+  }
+
   private func reveal(_ match: String, using locator: TranscriptLocator, byte: Int, hint: Int,
-    verified: (text: String, range: NSRange)? = nil) -> Bool {
+    verified: (text: String, range: NSRange)? = nil, localFind: Bool = false) -> Bool {
     // A search can target a Markdown piece added while the reader was
     // above the stream. Catch up only for a hit in that last message.
     #if !LEGACY_CORE
@@ -777,13 +788,14 @@ private final class PageCanvas: NSView {
     #endif
     locateRequest = nil
     scannedPages.removeAll()
+    if localFind { returnMomentum.jump(at: CACurrentMediaTime()) }
     pinned = false
     saved = Anchor(id: id, offset: -84, indexHint: index)
     (superview as? FeedContainer)?.accessory.dismiss()
     submit(.viewport)
     // A single Markdown piece can be thousands of lines tall. Refine the
     // vertical offset from TextKit without changing selection or first responder.
-    if let host = mounted[id]?.view, host.frame.height > viewport.height - footer - 84 {
+    if let host = mounted[id]?.view, localFind || host.frame.height > viewport.height - footer - 84 {
       host.layoutSubtreeIfNeeded()
       let local: (text: String, range: NSRange)?
       if let verified, let parts, parts.count > 1 {
@@ -792,10 +804,16 @@ private final class PageCanvas: NSView {
         #endif
         local = projected ? pieceMatch(parts[piece], byte: remaining, length: verified.range.length) : nil
       } else { local = verified }
-      if let hit = glyphY(in: host, using: locator, verified: local),
-        hit > y + viewport.height - footer - 32 || hit < y + 62 {
-        saved = Anchor(id: id, offset: hit - host.frame.minY - 100)
-        submit(.viewport)
+      if let hit = glyph(in: host, using: locator, verified: local, localFind: localFind) {
+        if hit.top > y + viewport.height - footer - 32 || hit.top < y + 62 {
+          saved = Anchor(id: id, offset: hit.top - host.frame.minY - 100)
+          submit(.viewport)
+        }
+        if localFind, hit.view.window === window, !hit.view.isHiddenOrHasHiddenAncestor,
+          NSMaxRange(hit.range) <= (hit.view.string as NSString).length {
+          revealHorizontally(hit)
+          hit.view.showFindIndicator(for: hit.range)
+        }
       }
     }
     notify()
@@ -803,30 +821,51 @@ private final class PageCanvas: NSView {
     return true
   }
 
-  private func glyphY(in node: NSView, using locator: TranscriptLocator,
-    verified: (text: String, range: NSRange)?) -> CGFloat? {
-    func position(_ text: SelectionView, _ range: NSRange) -> CGFloat? {
+  private typealias FindGlyph = (view: NSTextView, range: NSRange, rect: NSRect, top: CGFloat)
+
+  // A wide table or code block owns a second scroll view. The find
+  // indicator draws only visible glyphs. Keep the feed's vertical anchor.
+  private func revealHorizontally(_ hit: FindGlyph) {
+    guard let scroll = hit.view.enclosingScrollView, scroll !== self else { return }
+    let clip = scroll.contentView
+    let visible = clip.bounds, document = clip.documentRect
+    guard visible.width > 0, document.width > visible.width else { return }
+    let target = clip.convert(hit.rect, from: hit.view)
+    guard target.minX < visible.minX || target.maxX > visible.maxX else { return }
+    let left = target.minX - max(0, (visible.width - target.width) / 2)
+    let x = min(document.maxX - visible.width, max(document.minX, left))
+    clip.scroll(to: NSPoint(x: x, y: visible.minY))
+    scroll.reflectScrolledClipView(clip)
+  }
+
+  private func glyph(in node: NSView, using locator: TranscriptLocator,
+    verified: (text: String, range: NSRange)?, localFind: Bool) -> FindGlyph? {
+    func position(_ text: NSTextView, _ range: NSRange) -> FindGlyph? {
       guard let manager = text.layoutManager, let container = text.textContainer else { return nil }
       let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
       let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
         .offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
-      return rect.isEmpty ? nil : text.convert(rect, to: canvas).minY
+      return rect.isEmpty ? nil : (text, range, rect, text.convert(rect, to: canvas).minY)
     }
 
     // One piece can contain many independent paragraphs, lists and fences.
     // Keep the first usable literal only until an excerpt actually matches.
-    var fallback: CGFloat?
+    var fallback: FindGlyph?
     var runs = 0
-    func visit(_ view: NSView) -> CGFloat? {
-      if let text = view as? SelectionView {
+    var rendered = [NSTextView]()
+    func visit(_ view: NSView) -> FindGlyph? {
+      if let text = view as? NSTextView, text is SelectionView || (localFind && !text.isEditable) {
         runs += 1
         let value = text.string
         if let verified, sameRun(value, as: verified.text) {
           // The detached scan used this exact encoding. Never transfer
           // offsets to stripped Markdown, slices or another spelling.
           if let y = position(text, verified.range) { return y }
-        } else if text.isCode, let verified, let local = fencedRange(value, from: verified) {
+        } else if (text as? SelectionView)?.isCode == true, let verified,
+          let local = fencedRange(value, from: verified) {
           if let y = position(text, local) { return y }
+        } else if localFind {
+          rendered.append(text)
         } else if let hit = locator.match(value) {
           if hit.preferred {
             if let y = position(text, hit.range) { return y }
@@ -841,6 +880,10 @@ private final class PageCanvas: NSView {
       return nil
     }
     if let y = visit(node) { return y }
+    if localFind, let verified, let hit = TranscriptMatches.renderedHit(verified.range,
+      query: locator.query, source: verified.text, runs: rendered.map(\.string)) {
+      return position(rendered[hit.row], hit.range)
+    }
     guard runs > 1, fallback != nil, let verified else { return fallback }
 
     // An excerpt can straddle two plain lines. Only use the original
@@ -3531,6 +3574,10 @@ struct Timeline: NSViewRepresentable {
   }
   private static var pendingFind = [UUID: FindRequest]()
   private static let feeds = NSMapTable<NSUUID, FeedScroll>(keyOptions: .strongMemory, valueOptions: .weakMemory)
+  static func reveal(_ hit: TranscriptMatches.Hit, query: String, in chat: Chat) -> Bool {
+    guard let feed = feeds.object(forKey: chat.id as NSUUID), feed.chat === chat else { return false }
+    return feed.reveal(hit, query: query)
+  }
   static func find(_ query: String, in chat: Chat, snippet: String = "",
     failed: @escaping @MainActor () -> Void = {}) {
     guard !query.isEmpty, !chat.ended else { return }
@@ -3589,6 +3636,7 @@ struct ConversationShelf: NSViewRepresentable {
   let model: Model
   let selected: Chat
   let collapsed: Bool
+  var finding = false
   final class Shelf: NSView {
     private final class Page: NSHostingView<Conversation> {
       weak var transcript: FeedScroll?
@@ -3655,11 +3703,13 @@ struct ConversationShelf: NSViewRepresentable {
       let page: Page
       let make = {
         Conversation(
-          chat: chat, collapsed: state.collapsed, meter: state.model.meter)
+          chat: chat, collapsed: state.collapsed, meter: state.model.meter, finding: state.finding)
       }
       if let i = pages.firstIndex(where: { $0.rootView.chat === chat }) {
         page = pages.remove(at: i)
-        if page.rootView.collapsed != state.collapsed { page.rootView = make() }
+        if page.rootView.collapsed != state.collapsed || page.rootView.finding != state.finding {
+          page.rootView = make()
+        }
       } else {
         page = Page(rootView: make())
         page.sizingOptions = []
