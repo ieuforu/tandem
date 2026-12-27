@@ -178,22 +178,28 @@ struct PreferencesPane: View {
           Text("版本 " + TandemUpdater.version + " · Apple Silicon").foregroundStyle(.secondary)
         }
       }
-      Toggle("每天自动检查并下载更新", isOn: $automatic).disabled(!updates.available)
+      let configurable = updates.available && !updates.installing && !updates.relaunchRequired
+      Toggle("每天自动检查并下载更新", isOn: $automatic).disabled(!configurable)
         .onChange(of: automatic) { _, enabled in if enabled { updates.check() } else { onQuit = false } }
-      Toggle("正常退出且没有任务时自动安装", isOn: $onQuit).disabled(!automatic || !updates.available)
-      Text(updates.available ? updates.message : "开发构建请通过源码更新。")
-        .textSelection(.enabled).foregroundStyle(.secondary)
-      HStack {
-        if updates.pending != nil {
-          Button("退出并安装更新") { updates.apply(running: model.tabs.contains(where: { $0.running })) }
-          Button("重新检查") { updates.check() }
-        } else {
-          Button("检查更新") { updates.check() }.disabled(!updates.available || updates.busy)
-          if updates.busy { ProgressView().controlSize(.small) }
-        }
-        if let previous = updates.previous {
-          Button("显示上一版本") { NSWorkspace.shared.activateFileViewerSelecting([previous]) }
-        }
+      Toggle("正常退出且没有任务时自动安装", isOn: $onQuit).disabled(!automatic || !configurable)
+      HStack(alignment: .top) {
+        if updates.busy { ProgressView().controlSize(.small) }
+        Text(updates.statusMessage).textSelection(.enabled).foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if updates.available && !updates.relaunchRequired {
+        HStack {
+          if updates.pending != nil {
+            Button("退出并安装更新") { updates.apply(running: model.tabs.contains(where: { $0.running })) }
+            Button("重新检查") { updates.check() }
+          } else {
+            Button("检查更新") { updates.check() }
+          }
+        }.disabled(!updates.canCheck)
+      }
+      if let previous = updates.previous {
+        Button("显示上一版本") { NSWorkspace.shared.activateFileViewerSelecting([previous]) }
+          .disabled(updates.installing)
       }
     }
     Section("更新来源") {

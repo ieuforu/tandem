@@ -278,6 +278,7 @@ enum UpdateFeed {
   @Published private(set) var pending: UpdateFeed.Prepared?
   private var work: Task<Void, Never>?
   private(set) var installRequested = false
+  @Published private(set) var relaunchRequired = false
   private let defaults = UserDefaults.standard
   private let root = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Tandem/Updates", isDirectory: true)
@@ -297,6 +298,19 @@ enum UpdateFeed {
       return Bundle.main.bundleIdentifier == UpdateFeed.identifier && build > 0
     #endif
   }
+  var installing: Bool { busy && pending != nil }
+  var canCheck: Bool { available && !busy && !relaunchRequired }
+  var menuTitle: String {
+    if relaunchRequired { return "查看已安装的更新…" }
+    if installing { return "正在安装更新…" }
+    if busy { return "查看更新进度…" }
+    return "检查更新…"
+  }
+  var statusMessage: String {
+    if relaunchRequired { return "更新已安装。请退出并重新打开 Tandem 以使用新版本。" }
+    if installing { return "正在安装更新，请稍候…" }
+    return available ? message : "开发构建请通过源码更新。"
+  }
   func automatic() {
     guard pending == nil, defaults.bool(forKey: "Tandem.autoUpdate"),
       Date().timeIntervalSince1970 - defaults.double(forKey: "Tandem.updateCheckTime") >= 86_400
@@ -304,7 +318,7 @@ enum UpdateFeed {
     check()
   }
   func check() {
-    guard available, !busy else { return }
+    guard canCheck else { return }
     if pending != nil { discard() }
     busy = true
     defaults.set(Date().timeIntervalSince1970, forKey: "Tandem.updateCheckTime")
@@ -327,7 +341,7 @@ enum UpdateFeed {
     }
   }
   func apply(running: Bool) {
-    guard pending != nil else { return }
+    guard pending != nil, !busy, !relaunchRequired else { return }
     guard !running else {
       message = "请先等待运行中的任务完成，再退出安装。"
       return
@@ -346,14 +360,20 @@ enum UpdateFeed {
       UUID(uuidString: dir.lastPathComponent) != nil else { return }
     try? FileManager.default.removeItem(at: dir)
   }
-  var shouldInstall: Bool {
-    pending != nil && (installRequested ||
-      (defaults.bool(forKey: "Tandem.autoUpdate") && defaults.bool(forKey: "Tandem.installOnQuit")))
+  // Reserve the staged app before yielding to the installer. A second
+  // check would otherwise discard the directory used for rollback.
+  func beginInstallation() -> Bool {
+    guard !busy, !relaunchRequired, pending != nil, installRequested ||
+      (defaults.bool(forKey: "Tandem.autoUpdate") && defaults.bool(forKey: "Tandem.installOnQuit"))
+    else { return false }
+    busy = true
+    return true
   }
 
   // Invoked only while AppKit is waiting for the deferred termination reply.
   // Keep disk access, process waits and signature validation off the UI thread.
   func finish() async throws {
+    defer { busy = false }
     guard let item = pending else { return }
     do {
       guard NSRunningApplication.runningApplications(withBundleIdentifier: UpdateFeed.identifier)
@@ -364,6 +384,9 @@ enum UpdateFeed {
       try await Task.detached(priority: .userInitiated) {
         try UpdateFeed.swap(item, into: dest, current: current)
       }.value
+      // A final draft save or a newly started task can cancel termination
+      // after the exchange. The running process still reports the old build.
+      relaunchRequired = true
       defaults.set(item.app.path, forKey: "Tandem.previousBuild")
       pending = nil
     } catch {

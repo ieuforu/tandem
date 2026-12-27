@@ -1,9 +1,53 @@
+import Darwin
 import SwiftUI
 
 // Run inside the offline preview app. The test never calls model.start(),
 // never opens a transport and uses only pre-registered synthetic chats.
 @MainActor enum WindowTest {
+  private static func checkDeferredClose(_ root: URL) throws {
+    // Exercise the synchronous checks without starting an update, showing
+    // a modal alert or asking the test process to terminate.
+    let delegate = Delegate()
+    let model = delegate.model
+    model.storage = root.appendingPathComponent("deferred-quit.plist")
+    let chat = Chat(.codex, nil, root.path)
+    model.register(chat)
+    model.chat = chat
+    defer { model.pendingSave?.cancel(); chat.close() }
+    func saved() throws -> SavedChat {
+      let rows = try PropertyListDecoder().decode([SavedChat].self, from: Data(contentsOf: model.storage))
+      guard let row = rows.first(where: { $0.active }) else { throw Issue("Missing final draft") }
+      return row
+    }
+
+    chat.draft = "安装前"
+    guard model.save() else { throw Issue("Missing initial save") }
+    chat.draft = "安装期间输入"
+    let image = Data([7, 8])
+    chat.photos = [Attachment(data: image)]
+    chat.running = true
+    guard delegate.saveForClose(allowRunning: false) == .taskStarted,
+      !chat.ended, chat.running, model.pendingSave == nil,
+      try saved().restoredDraft == chat.draft, try saved().images == [image]
+    else { throw Issue("Deferred quit lost an edit or interrupted a new task") }
+
+    chat.running = false
+    chat.draft += "，最后一次修改"
+    let lock = root.appendingPathComponent(".\(model.storage.lastPathComponent).lock")
+    let fd = open(lock.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+    guard fd >= 0 else { throw Issue("Missing workspace lock") }
+    defer { close(fd) }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0,
+      delegate.saveForClose(allowRunning: false) == .saveFailed, model.saveError, !chat.ended,
+      try saved().restoredDraft == "安装期间输入", flock(fd, LOCK_UN) == 0,
+      delegate.saveForClose(allowRunning: false) == nil, !model.saveError,
+      try saved().restoredDraft == chat.draft, try saved().images == [image]
+    else { throw Issue("Deferred quit ignored a failed save or lost the retry") }
+    print("PASS final quit save, late task, image, competing writer and retry")
+  }
+
   static func run(_ delegate: Delegate, chat: Chat, feed: FeedScroll, root: URL) async throws {
+    try checkDeferredClose(root)
     let model = delegate.model
     guard let window = delegate.window, let editor = window.firstResponder as? MessageView,
       editor.chat === chat else { throw Issue("no active composer for close test") }

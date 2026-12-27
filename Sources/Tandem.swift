@@ -17,6 +17,10 @@ import SwiftUI
     readVisibleChat()
   }
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    if menuItem.action == #selector(updateAction(_:)) {
+      menuItem.title = updates.menuTitle
+      return !closing && !installing && !updates.installing
+    }
     guard let command = menuItem.representedObject as? Model.Command else { return true }
     guard !closing, !installing, let window, window.attachedSheet == nil, NSApp.modalWindow == nil
     else { return false }
@@ -35,8 +39,9 @@ import SwiftUI
   }
   @objc private func preferencesAction(_ sender: Any?) { show(.general) }
   @objc private func updateAction(_ sender: Any?) {
+    guard !closing, !installing, !updates.installing else { return }
     show(.updates)
-    updates.check()
+    if updates.canCheck { updates.check() }
   }
   @objc private func checkIfDue() { updates.automatic() }
   private func show(_ page: PreferencesPane.Page) {
@@ -118,7 +123,7 @@ import SwiftUI
     sub.addItem(withTitle: "关于 Tandem", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
     sub.addItem(.separator())
     sub.addItem(withTitle: "设置…", action: #selector(preferencesAction(_:)), keyEquivalent: ",").target = self
-    sub.addItem(withTitle: "检查更新…", action: #selector(updateAction(_:)), keyEquivalent: "").target = self
+    sub.addItem(withTitle: updates.menuTitle, action: #selector(updateAction(_:)), keyEquivalent: "").target = self
     sub.addItem(.separator())
     sub.addItem(withTitle: "隐藏 Tandem", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     sub.addItem(
@@ -169,24 +174,39 @@ import SwiftUI
     NSApp.mainMenu = menu
     NSApp.windowsMenu = windows
   }
-  private func saveWorkspace(quitting: Bool) -> Bool {
+  enum CloseBlocker { case saveFailed, taskStarted }
+  func saveForClose(allowRunning: Bool) -> CloseBlocker? {
     // MessageView lives in a separate library in a hot-reload build.
     if let editor = window?.firstResponder as? NSTextView, !editor.isFieldEditor, editor.hasMarkedText() {
       editor.unmarkText()
       editor.didChangeText()
     }
-    guard model.save() else {
-      let a = NSAlert()
+    guard model.save() else { return .saveFailed }
+    if !allowRunning && model.tabs.contains(where: { $0.running }) { return .taskStarted }
+    return nil
+  }
+  private func saveWorkspace(quitting: Bool, allowRunning: Bool = true) -> Bool {
+    guard let blocker = saveForClose(allowRunning: allowRunning) else { return true }
+    let a = NSAlert()
+    let status = updates.relaunchRequired
+      ? "更新已安装，当前版本仍在运行。重新打开 Tandem 后将使用新版本。"
+      : "Tandem 仍在运行。"
+    switch blocker {
+    case .saveFailed:
       a.messageText = quitting ? "草稿保存失败，已取消退出" : "草稿保存失败，已取消关闭窗口"
-      a.informativeText = "草稿仍在 Tandem 中。请检查磁盘空间和工作区目录的写入权限，确认没有其他实例正在保存，然后重试。"
+      a.informativeText = status + "草稿仍在窗口中。请检查磁盘空间和工作区目录的写入权限，确认没有其他实例正在保存，然后重试。"
       a.addButton(withTitle: "返回")
       a.addButton(withTitle: "在访达中显示")
       if a.runModal() == .alertSecondButtonReturn {
         NSWorkspace.shared.activateFileViewerSelecting([model.storage.deletingLastPathComponent()])
       }
-      return false
+    case .taskStarted:
+      a.messageText = "有新任务正在执行，已取消退出"
+      a.informativeText = status + "请等待任务完成后再退出。"
+      a.addButton(withTitle: "返回")
+      a.runModal()
     }
-    return true
+    return false
   }
   private func closeWorkspace() {
     closing = true
@@ -252,22 +272,27 @@ import SwiftUI
       guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
     }
     guard saveWorkspace(quitting: true) else { return .terminateCancel }
-    guard !running, updates.shouldInstall else {
+    guard !running, updates.beginInstallation() else {
       closeWorkspace()
       return .terminateNow
     }
     let manual = updates.installRequested
     installing = true
     Task { @MainActor in
-      defer { installing = false }
+      var proceed = true
       do { try await updates.finish() } catch {
         let alert = NSAlert(error: error)
-        alert.informativeText = manual ? "当前版本将保持打开。" : "本次将跳过更新并正常退出。"
+        alert.informativeText = manual ? "当前版本将保持打开。" : "本次将跳过更新，保存草稿后再尝试退出。"
         alert.runModal()
-        if manual { sender.reply(toApplicationShouldTerminate: false); return }
+        proceed = !manual
       }
-      closeWorkspace()
-      sender.reply(toApplicationShouldTerminate: true)
+      // The editor, attachments and running turns can change while the
+      // installer is working. Do not yield between the final save and close.
+      let quit = proceed && saveWorkspace(quitting: true, allowRunning: false)
+      installing = false
+      if quit { closeWorkspace() }
+      sender.reply(toApplicationShouldTerminate: quit)
+      if proceed && !quit { showWorkspace(nil) }
     }
     return .terminateLater
   }
