@@ -721,7 +721,6 @@ struct OutgoingBubble: View {
   let row: Line
   let questionID: String?
   let chat: Chat
-  var finalBlock = true
   var sideCopy = false
   @State private var hover = false
   @Environment(\.accessibilityReduceMotion) private var reduce
@@ -765,16 +764,32 @@ struct OutgoingBubble: View {
   private func insert(_ source: Line, quoted: Bool) {
     Self.insertInDraft(source, quoted: quoted, chat: chat, window: NSApp.keyWindow)
   }
-  private var current: Line {
-    finalBlock ? row : chat.lines.last(where: { $0.id == row.id }) ?? row
+  // A menu can outlive an append, including one that freezes its slice.
+  // Resolve on click, taking the first ID just as the timeline does.
+  // Pending user messages can still be outside the transcript.
+  private var current: Line? {
+    guard row.kind == .agent else { return row }
+    // Scan just IDs without copying each command, attachment and reply.
+    let lines = chat.lines, id = row.id
+    for i in lines.indices where lines[i].id == id {
+      let line = lines[i]
+      guard line.kind == .agent, SourceText.identical(line.id, id) else { return nil }
+      return line
+    }
+    return nil
+  }
+  func copy(to board: NSPasteboard) -> Bool {
+    guard let current else { return false }
+    return MessageClipboard.copy(current, to: board)
   }
   private var copyButton: some View {
-    ClipboardButton(title: "复制消息") { MessageClipboard.copy(current, to: .general) }
+    ClipboardButton(title: "复制消息") { copy(to: .general) }
       .id(row.id)
   }
   @ViewBuilder private var buttons: some View {
     copyButton
     Button {
+      guard let current else { NSSound.beep(); return }
       insert(current, quoted: true)
     } label: {
       Label("引用到草稿", systemImage: "quote.opening")

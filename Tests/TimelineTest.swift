@@ -1,6 +1,44 @@
 import SwiftUI
 
 @main struct TimelineTest {
+  #if !BASELINE
+    @MainActor static func checkMessageCopy() {
+      let chat = Chat(.codex, Session(id: "copy", title: "复制", cwd: "/tmp"), "/tmp")
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally(); chat.close() }
+      let pending = Line(kind: .user, text: "待发的问题")
+      precondition(MessageTools(row: pending, questionID: nil, chat: chat).copy(to: board))
+      precondition(board.string(forType: .string) == pending.text)
+
+      let code = String(repeating: "let 数据_A = 1 // 👨‍💻\r\n", count: 5000)
+      var answer = Line(id: "t/é", kind: .agent, text: "说明\n\n```swift\r\n" + code + "```\r\n结尾一")
+      chat.lines = [pending, answer]
+      var scanner = ReplySlices()
+      let pieces = scanner.render(answer.text)
+      precondition(pieces.count == 3)
+      // Open a menu on each piece, then let the stream advance.
+      let menus = pieces.indices.map { i in
+        var row = answer
+        if i < pieces.count - 1 { row.text = pieces[i] }
+        return MessageTools(row: row, questionID: pending.id, chat: chat)
+      }
+      answer.text += "🙂\r\n最后一行"
+      chat.lines = [pending, answer, Line(id: answer.id, kind: .user, text: "隐藏的重复 ID")]
+      for menu in menus {
+        precondition(menu.copy(to: board))
+        precondition(board.string(forType: .string)?.utf8.elementsEqual(answer.text.utf8) == true)
+      }
+      for lines in [[], [Line(id: answer.id, kind: .tool, text: "工具输出")],
+        [Line(id: "t/e\u{301}", kind: .agent, text: "不同原始 ID")]]
+      {
+        chat.lines = lines
+        for menu in menus { precondition(!menu.copy(to: board)) }
+        precondition(board.string(forType: .string)?.utf8.elementsEqual(answer.text.utf8) == true)
+      }
+      print("PASS whole-message copy across frozen and live slices, pending question and stale menus")
+    }
+  #endif
+
   @MainActor static func main() async throws {
     _ = NSApplication.shared
     let functional = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"] == "functional"
@@ -80,6 +118,7 @@ import SwiftUI
       try capture("last")
     }
     #if !BASELINE
+      checkMessageCopy()
       @MainActor func active(_ view: NSView) -> FeedScroll? {
         if view.isHidden { return nil }
         if let feed = view as? FeedScroll { return feed }

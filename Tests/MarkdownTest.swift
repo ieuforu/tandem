@@ -11,6 +11,7 @@ import SwiftUI
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     try replyLinks(in: dir)
     copyLinks()
+    checkCodeSelection()
     let source = """
       ## 标题
       你好，**世界** [链接](https://example.org)
@@ -146,6 +147,35 @@ import SwiftUI
     view.textStorage!.setAttributedString(table.text)
     copy(NSRange(location: 0, length: table.text.length), "名称\t公式\n文件\t$x$")
     print("PASS link decoration stays out of text and table selections, retaining TeX and literal spacing")
+  }
+
+  @MainActor static func checkCodeSelection() {
+    let view = SelectableRun.makeTextView()
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let prefix = "print(\"👨‍💻\", obj."
+    for (name, offset) in [("value_1", 2), ("数据_A", 3), ("变量val2_名", 3), ("Δx_2", 1),
+      ("caféIdent", 1), ("cafe\u{301}Ident", 4), ("𐐀x", 2)]
+    {
+      view.isCode = true
+      view.textStorage!.setAttributedString(NSAttributedString(string: prefix + name + ".field)"))
+      let word = view.selectionRange(
+        forProposedRange: NSRange(location: prefix.utf16.count + offset, length: 0),
+        granularity: .selectByWord)
+      precondition(word == NSRange(location: prefix.utf16.count, length: name.utf16.count))
+      view.setSelectedRange(word)
+      precondition(view.writeSelection(to: board, types: [.string]))
+      precondition(board.string(forType: .string)?.utf8.elementsEqual(name.utf8) == true)
+    }
+    for token in ["👨‍💻", "\"", ".", ")"] {
+      let at = (view.string as NSString).range(of: token)
+      let proposal = NSRange(location: at.location, length: 0)
+      view.isCode = false
+      let standard = view.selectionRange(forProposedRange: proposal, granularity: .selectByWord)
+      view.isCode = true
+      precondition(view.selectionRange(forProposedRange: proposal, granularity: .selectByWord) == standard)
+    }
+    print("PASS double-click and copy Unicode identifiers, preserving native emoji and punctuation selection")
   }
 
   @MainActor static func formulas() {

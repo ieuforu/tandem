@@ -257,22 +257,22 @@ private extension NSAttributedString.Key {
     granularity: NSSelectionGranularity
   ) -> NSRange {
     let standard = super.selectionRange(forProposedRange: proposed, granularity: granularity)
-    guard isCode, granularity == .selectByWord, proposed.length <= 1,
-      proposed.location < (string as NSString).length
+    guard isCode, granularity == .selectByWord, proposed.length <= 1 else { return standard }
+    let text = string, scalars = text.unicodeScalars
+    guard (0..<text.utf16.count).contains(proposed.location),
+      let hit = String.Index(utf16Offset: proposed.location, in: text).samePosition(in: scalars),
+      scalars[hit].properties.isXIDContinue
     else { return standard }
-    let source = string as NSString
-    func identifier(_ index: Int) -> Bool {
-      switch source.character(at: index) {
-      case 48...57, 65...90, 95, 97...122: return true
-      default: return false
-      }
+    var start = hit
+    while start > scalars.startIndex {
+      let prior = scalars.index(before: start)
+      guard scalars[prior].properties.isXIDContinue else { break }
+      start = prior
     }
-    var start = proposed.location
-    guard identifier(start) else { return standard }
-    var end = start + 1
-    while start > 0 && identifier(start - 1) { start -= 1 }
-    while end < source.length && identifier(end) { end += 1 }
-    return NSRange(location: start, length: end - start)
+    let end = scalars[hit...].firstIndex { !$0.properties.isXIDContinue } ?? scalars.endIndex
+    // A scalar such as a variation selector may belong to an emoji.
+    guard start.samePosition(in: text) != nil, end.samePosition(in: text) != nil else { return standard }
+    return NSRange(start..<end, in: text)
   }
 
   override func mouseDown(with event: NSEvent) {

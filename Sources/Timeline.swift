@@ -210,14 +210,11 @@ private struct RowContent: View {
         WorkSummary(
           group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id))
       }
-    case .reply(let line, let question, let text, let final, let streaming):
+    case .reply(let line, let question, let text, _, let streaming):
       RichReply(text: text, project: chat.cwd, streaming: streaming, columnWidth: width,
         paragraphBuffer: paragraphBuffer)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(
-          MessageTools(
-            row: line, questionID: question, chat: chat, finalBlock: final,
-            sideCopy: row.copyMargin > 0))
+        .modifier(MessageTools(row: line, questionID: question, chat: chat, sideCopy: row.copyMargin > 0))
     case .generated(let source, let embedded):
       let project = (source.path as NSString).deletingLastPathComponent
       ViewedImage(source: source, project: project, outputWidth: min(width, 480), embedded: embedded)
