@@ -6,11 +6,59 @@ import UniformTypeIdentifiers
     for _ in 0..<500 where chat.importingImages { try await Task.sleep(for: .milliseconds(10)) }
     guard !chat.importingImages else { throw Issue("Image import did not finish") }
   }
+  @MainActor static func checkComposerSelection(_ folder: URL, png: Data) async throws {
+    let model = Model()
+    model.storage = folder.appendingPathComponent("input.plist")
+    let a = Chat(.codex, nil, folder.path), b = Chat(.codex, nil, folder.path)
+    a.workspace = model
+    b.workspace = model
+    model.chat = a
+    a.draft = "之前的草稿"
+    b.draft = "另一个草稿"
+    let board = NSPasteboard.withUniqueName()
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 80),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    defer { window.orderOut(nil); board.releaseGlobally(); a.close(); b.close() }
+    board.setData(png, forType: .png)
+    let input = MessageView(frame: window.contentView!.bounds)
+    input.chat = a
+    input.syncDraft(a.draft)
+    var sends = 0
+    input.send = { sends += 1 }
+    window.contentView = input
+    window.alphaValue = 0
+    window.orderFront(nil)
+    precondition(window.makeFirstResponder(input))
+    func key(_ flags: NSEvent.ModifierFlags) -> NSEvent {
+      NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+    }
+    precondition(input.performKeyEquivalent(with: key(.command)) && sends == 1)
+    // Selection changes synchronously, before AppKit hides the previous page.
+    model.chat = b
+    precondition(window.firstResponder === input && !input.isHiddenOrHasHiddenAncestor)
+    precondition(!input.performKeyEquivalent(with: key(.command)))
+    input.keyDown(with: key([]))
+    input.keyDown(with: key(.command))
+    precondition(sends == 1 && a.draft == "之前的草稿" && b.draft == "另一个草稿")
+    precondition(!input.attach(board) && !a.importingImages)
+    model.chat = a
+    model.setWorkspaceSuspended(true)
+    precondition(!input.performKeyEquivalent(with: key(.command)) && !input.attach(board))
+    model.setWorkspaceSuspended(false)
+    precondition(input.attach(board) && a.importingImages)
+    model.chat = b
+    try await waitForImages(a)
+    precondition(a.photos.count == 1 && b.photos.isEmpty)
+    print("PASS switching conversations rejects stale editor input and preserves queued images")
+  }
   @MainActor static func checkScreenshots(_ folder: URL, other: Data) async throws {
     // 8 × 4, 144 DPI, four colors, one translucent row and a private PNG comment.
     let source = Data(base64Encoded:
       "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAYAAACzzX7wAAAAG3RFWHRDb21tZW50AFBSSVZBVEUudGFuZGVtLnRlc3Q0UdZx"
       + "AAAACXBIWXMAABYlAAAWJQFJUiTwAAAAJ0lEQVR4nH3MIRIAIBDDwC3Dx3l5sWAuLiJJqYf8auMYSDsf1lTDBZNXB4W5QtnMAAAAAElFTkSuQmCC")!
+    try await checkComposerSelection(folder, png: source)
     let marker = Data("PRIVATE.tandem.test".utf8)
     let original = NSBitmapImageRep(data: source)!
     let board = NSPasteboard.withUniqueName()

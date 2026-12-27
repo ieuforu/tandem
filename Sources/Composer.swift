@@ -125,6 +125,19 @@ import UniformTypeIdentifiers
 #if LIVE
   @testable import TandemCore
 #endif
+
+extension Chat {
+  // The old editor can remain visible and focused until the next layout.
+  // Check selection on new input, never when publishing a queued import.
+  var acceptsComposerInput: Bool {
+    guard !ended else { return false }
+    #if !LEGACY_WORKSPACE && !LEGACY_SUSPENSION
+      if let workspace { return workspace.chat === self && !workspace.workspaceSuspended }
+    #endif
+    return true
+  }
+}
+
 // Finder can include a generic document icon alongside a file URL. Accept
 // a file batch only if *all* items are image files. Other drags keep the
 // standard NSTextView behavior, including moving text inside the editor.
@@ -354,7 +367,7 @@ import UniformTypeIdentifiers
   // focus. Return to that draft only after the preview sheet has closed.
   func resumeTyping(in chat: Chat) {
     DispatchQueue.main.async { [weak editor, weak chat] in
-      guard let editor, let chat, !chat.ended, editor.chat === chat, !editor.isHiddenOrHasHiddenAncestor,
+      guard let editor, let chat, chat.acceptsComposerInput, editor.chat === chat, !editor.isHiddenOrHasHiddenAncestor,
         let window = editor.window, window.isKeyWindow, window.attachedSheet == nil,
         !(window.firstResponder is NSTextView) else { return }
       window.makeFirstResponder(editor)
@@ -365,6 +378,9 @@ import UniformTypeIdentifiers
 final class MessageView: NSTextView {
   weak var chat: Chat?
   var send: (() -> Void)?
+  private var acceptsInput: Bool {
+    chat?.acceptsComposerInput == true && !isHiddenOrHasHiddenAncestor && window?.attachedSheet == nil
+  }
   // Cached conversation pages share one NSWindow. Keep typing undo local
   // to the editor so it can't change a hidden conversation's draft.
   private lazy var edits: UndoManager = {
@@ -485,7 +501,7 @@ final class MessageView: NSTextView {
   // Newly pasted photos have fresh IDs and needn't wait for a render.
   fileprivate var submittedPhoto: UUID?
   fileprivate func submitVisibleDraft() {
-    guard let chat, !chat.ended else { return }
+    guard let chat, acceptsInput else { return }
     #if !LEGACY_IMAGE_IMPORT_QUEUE
       guard !chat.importingImages else { return }
     #endif
@@ -526,14 +542,14 @@ final class MessageView: NSTextView {
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     if event.type == .keyDown, [36, 76].contains(event.keyCode),
       event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command {
-      guard window?.firstResponder === self, !isHiddenOrHasHiddenAncestor,
-        window?.attachedSheet == nil, !hasMarkedText() else { return false }
+      guard window?.firstResponder === self, acceptsInput, !hasMarkedText() else { return false }
       keyDown(with: event)
       return true
     }
     return super.performKeyEquivalent(with: event)
   }
   override func keyDown(with event: NSEvent) {
+    guard acceptsInput else { return }
     if [36, 76].contains(event.keyCode), !hasMarkedText() {
       let requireCommand = UserDefaults.standard.bool(forKey: "Tandem.commandReturn")
       if !event.modifierFlags.isDisjoint(with: [.shift, .option, .control])
@@ -548,6 +564,7 @@ final class MessageView: NSTextView {
   }
   override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
     if item.action == #selector(paste(_:)) {
+      guard acceptsInput else { return false }
       let board = NSPasteboard.general
       let image = board.types?.contains(.fileURL) == true
         ? board.canReadObject(forClasses: [NSURL.self], options: ComposerImages.fileOptions)
@@ -557,10 +574,11 @@ final class MessageView: NSTextView {
     return super.validateUserInterfaceItem(item)
   }
   override func paste(_ sender: Any?) {
+    guard acceptsInput else { return }
     if !attach(.general) { super.paste(sender) }
   }
   func attach(_ board: NSPasteboard) -> Bool {
-    guard let chat, let images = ComposerImages(from: board) else { return false }
+    guard let chat, acceptsInput, let images = ComposerImages(from: board) else { return false }
     images.add(to: chat, via: self)
     // Consume failed image pastes too. Never insert the fallback filename.
     return true
@@ -577,19 +595,20 @@ final class MessageView: NSTextView {
   }
   private var imageDrag: (chatID: UUID, batch: ComposerImages)?
   private func imageOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard let chat, imageDrag?.chatID == chat.id, !chat.ended, !isHiddenOrHasHiddenAncestor
-    else { return [] }
+    guard let chat, imageDrag?.chatID == chat.id else { return [] }
     return sender.draggingSourceOperationMask.intersection(.copy)
   }
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard let chat, let images = ComposerImages(from: sender.draggingPasteboard) else {
-      imageDrag = nil
+    imageDrag = nil
+    guard let chat, acceptsInput else { return [] }
+    guard let images = ComposerImages(from: sender.draggingPasteboard) else {
       return super.draggingEntered(sender)
     }
     imageDrag = (chat.id, images)
     return imageOperation(sender)
   }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard acceptsInput else { return [] }
     guard imageDrag != nil else { return super.draggingUpdated(sender) }
     return imageOperation(sender)
   }
@@ -598,12 +617,14 @@ final class MessageView: NSTextView {
     else { super.draggingExited(sender) }
   }
   override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard acceptsInput else { return false }
     guard imageDrag != nil else { return super.prepareForDragOperation(sender) }
     return imageOperation(sender) == .copy
   }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    guard let images = imageDrag?.batch else { return super.performDragOperation(sender) }
     defer { imageDrag = nil }
+    guard acceptsInput else { return false }
+    guard let images = imageDrag?.batch else { return super.performDragOperation(sender) }
     guard imageOperation(sender) == .copy, let chat, images.add(to: chat, via: self) else { return false }
     if let window, Self.automaticFocusAllowed(in: window) { window.makeFirstResponder(self) }
     return true
@@ -626,8 +647,8 @@ final class MessageView: NSTextView {
         return event
       }
       DispatchQueue.main.async { [weak self, weak window] in
-        guard let self, let window, self.window === window, self.chat?.ended == false,
-          !self.isHiddenOrHasHiddenAncestor, Self.automaticFocusAllowed(in: window)
+        guard let self, let window, self.window === window, self.acceptsInput,
+          Self.automaticFocusAllowed(in: window)
         else { return }
         window.makeFirstResponder(self)
       }
