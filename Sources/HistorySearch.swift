@@ -156,6 +156,12 @@ enum HistorySearch {
       self.includeArchived = includeArchived
       self.generation = generation
     }
+    // thread/search can return different pages for canonically equivalent
+    // spellings. Compare the exact term sent to the CLI after trimming.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+      lhs.generation == rhs.generation && lhs.includeArchived == rhs.includeArchived
+        && lhs.text.utf8.elementsEqual(rhs.text.utf8)
+    }
     func parameters(archived: Bool, cursor: String, legacy: Bool = false) -> [String: Any] {
       var params: [String: Any] = [
         "currentAccountOnly": true, "archived": archived, "limit": 50,
@@ -190,23 +196,29 @@ enum HistorySearch {
       // passes an empty body for metadata hits. A displayed excerpt can
       // truncate a long query or collapse its whitespace.
       bodyMatch = fromFullTextSearch || !body.isEmpty
-      snippet = HistorySearch.excerpt(body, matching: query)
+      snippet = HistorySearch.excerpt(body, matching: query, fromFullTextSearch: fromFullTextSearch)
     }
   }
 
   // Slice before normalizing whitespace, so a match deep in a long paragraph
   // survives truncation. Swift indices keep emoji and combining marks intact.
-  static func excerpt(_ source: String, matching query: String) -> String {
+  static func excerpt(_ source: String, matching query: String, fromFullTextSearch: Bool = false) -> String {
     guard !query.isEmpty, !source.isEmpty else { return "" }
     func collapsed(_ text: Substring) -> String {
       text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
-    var match = source.range(of: query, options: .caseInsensitive, locale: .current)
+    func locate(_ term: String) -> Range<String.Index>? {
+      if fromFullTextSearch,
+        let hit = source.range(of: term, options: [.literal, .caseInsensitive], locale: .current) { return hit }
+      return source.range(of: term, options: .caseInsensitive, locale: .current)
+    }
+    var term = query
+    var match = locate(term)
     if match == nil {
       // The CLI can return an already flattened snippet. Prefer a literal
       // match when the same words also appear with different indentation.
-      let term = collapsed(query[...])
-      if term != query { match = source.range(of: term, options: .caseInsensitive, locale: .current) }
+      term = collapsed(query[...])
+      if term != query { match = locate(term) }
     }
     let width = 112
     let start = match?.lowerBound ?? source.startIndex
@@ -225,6 +237,13 @@ enum HistorySearch {
       lo = left.startIndex
       hi = source.index(whole.upperBound, offsetBy: spare - left.count, limitedBy: source.endIndex)
         ?? source.endIndex
+    }
+    // The local jump uses the first equivalent match in this context.
+    // Keep a second spelling out of the short prefix before the CLI hit.
+    if fromFullTextSearch, let match, lo < match.lowerBound,
+      let prior = source.range(of: term, options: [.caseInsensitive, .backwards],
+        range: lo..<match.lowerBound, locale: .current) {
+      lo = prior.upperBound
     }
     let body = collapsed(source[lo..<hi])
     return (lo == source.startIndex ? "" : "…") + body + (hi == source.endIndex ? "" : "…")

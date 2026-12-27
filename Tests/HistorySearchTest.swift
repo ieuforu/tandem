@@ -98,9 +98,11 @@ import Foundation
     let before = String(repeating: "旧消息", count: 80)
     let after = String(repeating: "新", count: 150)
     func check(_ query: String, in body: String, showing expected: String) {
-      let snippet = HistorySearch.excerpt(before + body + after, matching: query)
-      precondition(snippet.contains(expected) && snippet.count <= 114)
-      precondition(snippet.hasPrefix("…") && snippet.hasSuffix("…"))
+      for cli in [false, true] {
+        let snippet = HistorySearch.excerpt(before + body + after, matching: query, fromFullTextSearch: cli)
+        precondition(snippet.contains(expected) && snippet.count <= 114)
+        precondition(snippet.hasPrefix("…") && snippet.hasSuffix("…"))
+      }
     }
     // A pasted term that fits takes priority over the 14 characters of context.
     for size in [98, 99, 111, 112] {
@@ -117,10 +119,37 @@ import Foundation
     check(indented, in: indented, showing: "开始 结束")
     print("PASS complete long keywords, collapsed CLI snippets and literal whitespace priority")
   }
+  static func checkSearchSpelling() throws {
+    // thread/search distinguishes these spellings even though Swift's
+    // default equality and the local title filter consider them equal.
+    func query(_ text: String) -> HistorySearch.Query {
+      .init(text, includeArchived: true, generation: 1)
+    }
+    precondition(query("标题") != .init("标题", includeArchived: false, generation: 1))
+    precondition(query("标题") != .init("标题", includeArchived: true, generation: 2))
+    for (term, other) in [("café", "cafe\u{301}"), ("cafe\u{301}", "café"),
+      ("가", "가"), ("a\u{340}", "a\u{300}")] {
+      precondition(term == other && query(term) != query(other))
+      precondition(query(term) == query("  " + term + "\n"))
+      precondition(HistorySearch.Term(term).matches(other, ""))
+      for gap in ["，", String(repeating: "原", count: 32)] {
+        // The excerpt includes text preceding the actual hit. A nearby
+        // equivalent spelling must not become the target when reopened.
+        let snippet = "... 旧记录 " + other + gap + "正确标题 " + term + String(repeating: "新", count: 100) + " ..."
+        let row: [String: Any] = ["thread": ["id": "test"], "snippet": snippet]
+        let page = try HistorySearch.Page(["data": [row]], query: term, archived: false, cursor: "")
+        let shown = page.hits[0].snippet
+        let match = shown.range(of: term, options: .caseInsensitive, locale: .current)!
+        precondition(shown[match].utf8.elementsEqual(term.utf8) && shown.contains("正确标题"))
+      }
+    }
+    print("PASS spelling changes restart full-text search and retain the CLI occurrence in context")
+  }
   static func main() throws {
     checkConversationHistory()
     checkTabOrder()
     checkExcerpts()
+    try checkSearchSpelling()
     for raw in ["  café", "café\r\n", "\tcafé  ", "　café　"] {
       let term = HistorySearch.Term(raw)
       precondition(term.text == HistorySearch.Query(raw, includeArchived: false, generation: 1).text)
