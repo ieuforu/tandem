@@ -18,6 +18,7 @@ import Glibc
     let fs = FileManager.default
     let tmp = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
     try await checkListing(tmp.appendingPathComponent("listing"))
+    try await PictureReadChecks.run(tmp)
     let root = tmp.appendingPathComponent("repo")
     let child = root.appendingPathComponent("小 目录")
     try fs.createDirectory(at: child, withIntermediateDirectories: true)
@@ -119,6 +120,83 @@ import Glibc
     } catch is CancellationError {}
     try await cancelBlockedGit(root, fifo)
     print("PASS partial status retains complete paths and total, directory and blocked Git cancellation")
+    try checkRenames(tmp.appendingPathComponent("renames"))
+  }
+
+  static func checkRenames(_ root: URL) throws {
+    let fs = FileManager.default
+    let sub = root.appendingPathComponent("内 层")
+    try fs.createDirectory(at: sub, withIntermediateDirectories: true)
+    func git(_ args: String...) throws { _ = try ProjectReader.git(root, args) }
+    func write(_ name: String, _ text: String) throws {
+      try Data(text.utf8).write(to: root.appendingPathComponent(name))
+    }
+    try git("init", "--quiet")
+    try git("config", "status.renames", "copies")
+    try git("config", "diff.renames", "copies")
+    let old = "old * file", new = "01 [name]\n.txt"
+    let content = String(repeating: "before\n", count: 100)
+    try write("00", "first")
+    try write(old, String(repeating: "large\n", count: 350_000))
+    try write("内 层/旧", content)
+    try write("内 层/out", "leaving")
+    try write("incoming", "entering")
+    try write("original", "copy source\n")
+    #if os(Linux)
+      let invalid = Array((root.path + "/bad").utf8CString.dropLast()) + [-1, 0]
+      let fd = open(invalid, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+      precondition(fd >= 0)
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      try handle.write(contentsOf: Data("unreadable name".utf8))
+      try handle.close()
+    #endif
+    try git("add", "-A")
+    try git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+      "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture")
+    try write("00", "modified")
+    for (a, b) in [(old, new), ("内 层/旧", "内 层/新"), ("内 层/out", "outside"), ("incoming", "内 层/in")] {
+      try git("mv", "--", a, b)
+    }
+    #if os(Linux)
+      precondition(rename(invalid, root.appendingPathComponent("moved").path) == 0)
+    #endif
+    try write("内 层/新", content + "staged\n")
+    try write("copy", "copy source\n")
+    try write("original", "copy source\nalso changed\n")
+    try git("add", "-A")
+    try write("内 层/新", content + "staged\nunstaged\n")
+    try write(old, "recreated")
+    let (rows, total) = try ProjectReader.changes(root)
+    let large = rows[1]
+    precondition(rows[0].path == "00" && large.originalPath == old && large.path == new)
+    let compact = try ProjectReader.patch(root, large)
+    precondition(compact.contains("100%") && compact.utf8.count < 1000)
+    let replacement = try ProjectReader.patch(root, rows.first { $0.path == old }!)
+    precondition(replacement == "+recreated")
+    precondition(rows.contains { $0.path == "copy" && $0.status == "A " && $0.originalPath == nil })
+    #if os(Linux)
+      let moved = rows.first { $0.path == "moved" }!
+      precondition(!moved.readable)
+      rejects { try ProjectReader.patch(root, moved) }
+    #endif
+    let first = rows[0].id.count + 2
+    let pair = first + large.id.count + 2
+    for cutoff in [first + new.utf8.count + 4, pair - 1, pair] {
+      let clipped = try ProjectReader.changes(root, limit: cutoff)
+      precondition(clipped.total == total && clipped.items.count == (cutoff == pair ? 2 : 1))
+    }
+    let nested = try ProjectReader.changes(sub).items
+    precondition(nested.contains { $0.path == "in" && $0.status == "A " && $0.originalPath == nil })
+    precondition(nested.contains { $0.path == "out" && $0.status == "D " && $0.originalPath == nil })
+    let edited = nested.first { $0.originalPath == "旧" }!
+    let patch = try ProjectReader.patch(sub, edited)
+    precondition(edited.path == "新" && edited.status == "RM")
+    precondition(patch.contains("+staged") && patch.contains("+unstaged"))
+    rejects { try ProjectReader.patch(sub, Change(path: "新", status: "R ", originalPath: "../outside")) }
+    try git("add", "--", old)
+    let stale = try ProjectReader.patch(root, large)
+    precondition(stale.contains("刷新") && !stale.contains("recreated"))
+    print("PASS staged renames, large moves, scoped edits, copies, pair limits and stale changes")
   }
 
   static func checkListing(_ dir: URL) async throws {

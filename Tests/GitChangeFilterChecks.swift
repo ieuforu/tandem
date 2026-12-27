@@ -33,6 +33,20 @@ enum GitChangeFilterChecks {
     precondition(GitChangeFilter(scope: .untracked).refresh(before, in: [added]) == nil)
     print("PASS refresh follows a status change without crossing paths or filter scopes")
 
+    let renamed = Change(path: "Sources/new.swift", status: "R ", originalPath: "原来/Old.swift")
+    let edited = Change(path: renamed.path, status: "RM", originalPath: renamed.originalPath)
+    let different = Change(path: renamed.path, status: "RM", originalPath: "Other.swift")
+    precondition(renamed.displayPath == "原来/Old.swift → Sources/new.swift")
+    precondition(all.refresh(renamed, in: [different]) == nil)
+    precondition(all.refresh(renamed, in: [edited])?.id == edited.id)
+    for key in ["原来/oLD", "sources/new"] {
+      let result = try GitChangeFilter(scope: .unstaged, query: key).matches([renamed, edited])
+      precondition(result.map(\.id) == [edited.id])
+    }
+    let newline = Change(path: "old\nfile", status: "??")
+    precondition(!newline.displayPath.contains("\n") && newline.path.contains("\n"))
+    print("PASS rename filtering, old paths, source changes and visible line breaks")
+
     let start = AsyncStream.makeStream(of: Void.self)
     let gate = DispatchSemaphore(value: 0)
     let work = Task {

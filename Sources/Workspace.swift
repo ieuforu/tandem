@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(Darwin)
 import Darwin
 #else
@@ -190,7 +193,8 @@ struct GitChangeFilter: Equatable, Sendable {
     return try changes.filter { change in
       try Task.checkCancellation()
       return scope.includes(change.status)
-        && (query.isEmpty || change.path.localizedCaseInsensitiveContains(query))
+        && (query.isEmpty || change.path.localizedCaseInsensitiveContains(query)
+          || change.originalPath?.localizedCaseInsensitiveContains(query) == true)
     }
   }
 
@@ -201,8 +205,7 @@ struct GitChangeFilter: Equatable, Sendable {
     var ambiguous = false
     for change in changes {
       if change.id == selected.id { return change }
-      guard change.readable, selected.readable,
-        change.path.utf8.elementsEqual(selected.path.utf8) else { continue }
+      guard change.readable, selected.readable, change.samePaths(as: selected) else { continue }
       if candidate != nil { ambiguous = true }
       candidate = change
     }
@@ -225,18 +228,44 @@ struct ProjectEntry: Identifiable, Sendable {
 }
 struct Change: Identifiable, Sendable {
   let path: String, status: String
+  let originalPath: String?
   let id: Data
   let readable: Bool
 
-  init(path: String, status: String) { self.init(bytes: Data(path.utf8), status: status) }
-  fileprivate init(bytes: Data, status: String) {
-    let name = String(validating: bytes, as: UTF8.self)
-    self.path = name ?? String(decoding: bytes, as: UTF8.self) + "（文件名不是 UTF-8）"
+  func samePaths(as other: Self) -> Bool {
+    // Strip only the two status bytes. Compare both names byte for byte.
+    id.dropFirst(2) == other.id.dropFirst(2)
+  }
+  var displayPath: String {
+    func label(_ name: String) -> String {
+      name.rangeOfCharacter(from: .controlCharacters) == nil ? name : String(reflecting: name)
+    }
+    guard let originalPath else { return label(path) }
+    return label(originalPath) + " → " + label(path)
+  }
+
+  init(path: String, status: String, originalPath: String? = nil) {
+    self.init(bytes: Data(path.utf8), status: status, original: originalPath.map { Data($0.utf8) })
+  }
+  fileprivate init(bytes: Data, status: String, original: Data?) {
+    var valid = true
+    func name(_ raw: Data) -> String {
+      if let text = String(validating: raw, as: UTF8.self) { return text }
+      valid = false
+      return String(decoding: raw, as: UTF8.self) + "（文件名不是 UTF-8）"
+    }
+    path = name(bytes)
+    originalPath = original.map(name)
     self.status = status
-    readable = name != nil
+    readable = valid
     // Git can list a staged deletion and an untracked file at the same
     // path. It also distinguishes canonically equivalent spellings.
-    id = Data(status.utf8) + bytes
+    var identity = Data(status.utf8) + bytes
+    if let original {
+      identity.append(0)
+      identity.append(original)
+    }
+    id = identity
   }
 }
 enum ProjectReader {
@@ -302,7 +331,9 @@ enum ProjectReader {
   }
   // The project root was resolved when selected. Open each component
   // relative to the last checked directory, even if a listing is stale.
-  private static func preview(_ path: String, addition: Bool) throws -> String {
+  private static func withFile<Value>(_ path: String, link: ((String) -> Value)? = nil,
+    _ read: (FileHandle, stat) throws -> Value) throws -> Value
+  {
     let slash = UInt8(ascii: "/")
     let parts = path.utf8.split(separator: slash).map { String(decoding: $0, as: UTF8.self) }
     guard path.utf8.first == slash, let name = parts.last, !parts.contains(".."), !path.utf8.contains(0)
@@ -318,14 +349,14 @@ enum ProjectReader {
       dir = next
     }
     let fd = openat(dir, name, flags)
-    if fd < 0 && errno == ELOOP && addition {
+    if fd < 0, errno == ELOOP, let link {
       // Git records the link text, never the destination's contents.
-      var link = [CChar](repeating: 0, count: Int(PATH_MAX))
-      let n = readlinkat(dir, name, &link, Int(PATH_MAX))
-      guard n > 0, n < link.count,
-        let target = String(validating: link.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+      var bytes = [CChar](repeating: 0, count: Int(PATH_MAX))
+      let n = readlinkat(dir, name, &bytes, Int(PATH_MAX))
+      guard n > 0, n < bytes.count,
+        let target = String(validating: bytes.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
       else { throw Issue("无法预览此符号链接") }
-      return "符号链接 → " + String(reflecting: target)
+      return link(target)
     }
     guard fd >= 0 else { throw Issue("无法打开文件，请刷新") }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -333,6 +364,43 @@ enum ProjectReader {
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
     else { throw Issue("无法预览这个文件") }
+    return try read(handle, info)
+  }
+
+  static let pictureLimit = 32_000_000
+  static func picture(_ file: URL) throws -> (data: Data, key: String) {
+    guard file.isFileURL else { throw Issue("无法读取图片") }
+    try Task.checkCancellation()
+    return try withFile(file.path) { handle, info in
+      guard info.st_size > 0 else { throw Issue("图片文件为空") }
+      guard info.st_size < pictureLimit else { throw Issue("图片过大") }
+      let size = Int(info.st_size)
+      var current = stat()
+      guard let data = try handle.read(upToCount: size + 1), data.count == size,
+        fstat(handle.fileDescriptor, &current) == 0, current.st_size == info.st_size
+      else { throw Issue("图片已变化，请重试") }
+      #if canImport(Darwin)
+        let before = info.st_ctimespec, after = current.st_ctimespec
+      #else
+        let before = info.st_ctim, after = current.st_ctim
+      #endif
+      guard before.tv_sec == after.tv_sec, before.tv_nsec == after.tv_nsec
+      else { throw Issue("图片已变化，请重试") }
+      try Task.checkCancellation()
+      // Editors can preserve both size and modification time. Data.hashValue
+      // can sample only a prefix, so include every byte in the thumbnail key.
+      var hash = Hasher()
+      data.withUnsafeBytes { hash.combine(bytes: $0) }
+      return (data, "picture\0" + file.path + "\0" + String(hash.finalize()))
+    }
+  }
+
+  private static func preview(_ path: String, addition: Bool) throws -> String {
+    try withFile(path, link: addition ? { "符号链接 → " + String(reflecting: $0) } : nil) { handle, _ in
+      try preview(handle, addition: addition)
+    }
+  }
+  private static func preview(_ handle: FileHandle, addition: Bool) throws -> String {
     let limit = 256 * 1024
     let data = try handle.read(upToCount: limit + 1) ?? Data()
     let little = data.starts(with: [0xff, 0xfe])
@@ -357,13 +425,15 @@ enum ProjectReader {
     return text + (data.count > limit ? "\n… 已截取前 256 KB" : "")
   }
   static func git(_ root: URL, _ args: [String]) throws -> String {
-    guard let result = String(validating: try gitData(root, args).data, as: UTF8.self) else {
+    var data = Data()
+    try readGit(root, args) { data.append($0) }
+    guard let result = String(validating: data, as: UTF8.self) else {
       throw Issue("Git 输出不是 UTF-8，请在 Git 客户端中查看")
     }
     return result
   }
-  private static func gitData(_ root: URL, _ args: [String], statusLimit: Int? = nil) throws
-    -> (data: Data, omitted: Int)
+  private static func readGit(_ root: URL, _ args: [String], statusLimit: Int? = nil,
+    receive: (Data) throws -> Void) throws
   {
     try Task.checkCancellation()
     let process = Process()
@@ -389,8 +459,7 @@ enum ProjectReader {
       if process.isRunning { process.terminate() }
     }
     let limit = statusLimit ?? 2_000_000
-    var data = Data()
-    var omitted = 0
+    var bytes = 0
     var deadline: ContinuousClock.Instant?
     var event = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
     while true {
@@ -400,52 +469,147 @@ enum ProjectReader {
       if ready == 0 || (ready < 0 && errno == EINTR) { continue }
       guard ready > 0 else { throw Issue("无法读取 Git 输出") }
       guard let chunk = try reader.read(upToCount: 65536), !chunk.isEmpty else { break }
-      let keep = min(limit - data.count, chunk.count)
-      data.append(chunk.prefix(keep))
-      if keep < chunk.count {
+      bytes += chunk.count
+      if bytes > limit {
         guard statusLimit != nil else { throw Issue("差异过大，请在 Git 客户端中查看") }
-        // Count remaining NUL-terminated status records without retaining
-        // their paths. A split record belongs to the omitted tail.
         if deadline == nil { deadline = .now + .seconds(2) }
-        for byte in chunk.dropFirst(keep) where byte == 0 { omitted += 1 }
       }
+      try receive(chunk)
     }
     while process.isRunning {
       try Task.checkCancellation()
       Thread.sleep(forTimeInterval: 0.005)
     }
     guard process.terminationStatus == 0 else { throw Issue("没有可读取的 Git 工作区，或 Git 命令执行失败。") }
-    if omitted > 0 { data = data.prefix((data.lastIndex(of: 0) ?? -1) + 1) }
-    return (data, omitted)
   }
   static func changes(_ root: URL, limit: Int = 2_000_000) throws -> (items: [Change], total: Int) {
-    let prefix = try gitData(root, ["rev-parse", "--show-prefix"]).data.dropLast()
-    let (raw, omitted) = try gitData(root,
-      ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "."],
-      statusLimit: max(0, limit))
-    // Porcelain offsets are bytes. A leading combining mark in a filename
-    // can join the preceding space or slash into a single Swift Character.
-    let items = try raw.split(separator: 0).map {
-      try Task.checkCancellation()
-      let file = $0.dropFirst(3)
-      guard file.starts(with: prefix) else { throw Issue("项目目录已变化，请刷新") }
-      return Change(bytes: file.dropFirst(prefix.count), status: String(decoding: $0.prefix(2), as: UTF8.self))
+    let prefix = try git(root, ["rev-parse", "--show-prefix"]).utf8.dropLast()
+    let args = ["-c", "status.renames=true", "-c", "diff.renames=true", "status",
+      "--porcelain=v1", "-z", "--find-renames", "--untracked-files=all", "--", "."]
+    var items = [Change]()
+    var pending = Data()
+    var total = 0, consumed = 0
+    try readGit(root, args, statusLimit: limit) { chunk in
+      // Porcelain -z emits destination first, then source. A pipe read
+      // or display limit can split either name. Count only whole entries.
+      pending.append(chunk)
+      var start = 0
+      while let end = pending[start...].firstIndex(of: 0) {
+        try Task.checkCancellation()
+        let field = pending[start..<end]
+        let status = String(decoding: field.prefix(2), as: UTF8.self)
+        let file = field.dropFirst(3)
+        var next = end + 1
+        var source: Data?
+        if status.contains("R") || status.contains("C") {
+          guard let last = pending[next...].firstIndex(of: 0) else { break }
+          source = pending[next..<last]
+          next = last + 1
+        }
+        guard file.count > prefix.count, file.starts(with: prefix),
+          source.map({ $0.count > prefix.count && $0.starts(with: prefix) }) != false
+        else { throw Issue("项目目录已变化，请刷新") }
+        if consumed + next <= limit {
+          items.append(Change(bytes: file.dropFirst(prefix.count), status: status,
+            original: source?.dropFirst(prefix.count)))
+        }
+        total += 1
+        start = next
+      }
+      consumed += start
+      pending = Data(pending[start...])
     }
-    guard omitted == 0 || !items.isEmpty else { throw Issue("工作区有 \(omitted) 项改动，请在 Git 客户端中查看") }
-    return (items, items.count + omitted)
+    guard pending.isEmpty else { throw Issue("Git 状态不完整，请刷新") }
+    guard total == 0 || !items.isEmpty else { throw Issue("工作区有 \(total) 项改动，请在 Git 客户端中查看") }
+    return (items, total)
   }
   static func patch(_ root: URL, _ change: Change) throws -> String {
     guard change.readable else { throw Issue("文件名不是 UTF-8，请在 Git 客户端中查看") }
+    for path in [change.path, change.originalPath].compactMap({ $0 }) {
+      let parts = path.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
+      guard !path.utf8.contains(0), parts.allSatisfy({
+        !$0.isEmpty && !$0.elementsEqual(".".utf8) && !$0.elementsEqual("..".utf8)
+      }) else { throw Issue("文件不在当前目录内") }
+    }
     if change.status == "??" {
       return try preview(root.path + "/" + change.path, addition: true)
     }
-    let flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+    let flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
     var output = [String]()
     for cached in [true, false] {
-      let delta = try git(root, flags + (cached ? ["--cached"] : []) + ["--", change.path])
+      let delta: String
+      if cached, change.status.first == "R", let source = change.originalPath {
+        // Check the exact pair from the same diff. The old path may have
+        // been recreated or the rename undone since the last refresh.
+        let raw = try git(root, flags + ["--cached", "--relative", "--find-renames",
+          "--diff-filter=R", "--raw", "-z", "-p", "--", source, change.path])
+        let parts = raw.utf8.split(separator: 0, maxSplits: 4, omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[1].elementsEqual(source.utf8),
+          parts[2].elementsEqual(change.path.utf8), parts[3].isEmpty
+        else { return "文件状态已改变，请刷新。" }
+        delta = String(decoding: parts[4], as: UTF8.self)
+      } else {
+        delta = try git(root, flags + ["--no-renames"] + (cached ? ["--cached"] : []) + ["--", change.path])
+      }
       if !delta.isEmpty { output.append((cached ? "已暂存" : "未暂存") + "\n" + delta) }
     }
     return output.isEmpty ? "文件状态已改变，请刷新。" : output.joined(separator: "\n")
+  }
+}
+
+// One task per ephemeral session. Only its serial delegate queue accesses
+// the body. Stop accepting bytes before appending a chunk over the limit.
+final class PictureDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+  private let output: AsyncThrowingStream<Data, Error>.Continuation
+  private var body: Data?
+  private init(_ output: AsyncThrowingStream<Data, Error>.Continuation) { self.output = output }
+
+  static func read(_ url: URL, configuration: URLSessionConfiguration = .ephemeral) async throws -> Data {
+    try Task.checkCancellation()
+    let (result, output) = AsyncThrowingStream<Data, Error>.makeStream()
+    let session = URLSession(configuration: configuration, delegate: PictureDownload(output), delegateQueue: nil)
+    defer { session.invalidateAndCancel() }
+    session.dataTask(with: url).resume()
+    for try await data in result {
+      try Task.checkCancellation()
+      return data
+    }
+    throw CancellationError()
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void)
+  {
+    guard response.mimeType?.hasPrefix("image/") == true else {
+      output.finish(throwing: Issue("无效图片"))
+      completionHandler(.cancel)
+      return
+    }
+    guard response.expectedContentLength < ProjectReader.pictureLimit else {
+      output.finish(throwing: Issue("图片过大"))
+      completionHandler(.cancel)
+      return
+    }
+    body = Data()
+    completionHandler(.allow)
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+    guard let size = body?.count else { return }
+    guard chunk.count < ProjectReader.pictureLimit - size else {
+      body = nil
+      output.finish(throwing: Issue("图片过大"))
+      dataTask.cancel()
+      return
+    }
+    body?.append(chunk)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    if let error { output.finish(throwing: error) }
+    else if let body, !body.isEmpty { output.yield(body); output.finish() }
+    else { output.finish(throwing: Issue("无效图片")) }
+    body = nil
   }
 }
 
@@ -557,13 +721,20 @@ struct Picture: View {
   let alt: String
   @State private var image: NSImage?
   @State private var enlarged = false
-  @State private var loadRemote = false
-  @State private var failure = false
+  @State private var attempt = 0
+  @State private var failure: String?
+  private var name: String { alt.isEmpty ? url.lastPathComponent : alt }
+  private func reload() {
+    image = nil
+    failure = nil
+    attempt += 1
+  }
   nonisolated static let extensions: Set<String> = [
     "jpg", "jpeg", "webp", "png", "gif", "bmp", "tif", "tiff", "heic", "avif",
   ]
   var body: some View {
-    Group {
+    let request = attempt
+    VStack(alignment: .leading, spacing: 0) {
       if let image {
         Button {
           enlarged = true
@@ -572,53 +743,52 @@ struct Picture: View {
             .frame(maxWidth: min(660, max(1, image.size.width)), maxHeight: 360)
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }.buttonStyle(.plain).help("放大 · " + alt).accessibilityLabel(alt.isEmpty ? "查看图片" : alt)
-          .sheet(isPresented: $enlarged) {
-            ImagePreview(image: image, title: alt.isEmpty ? url.lastPathComponent : alt)
+          .contextMenu {
+            if url.isFileURL { Button("刷新图片", systemImage: "arrow.clockwise", action: reload) }
           }
-      } else if failure {
-        Label("无法显示图片 · " + (alt.isEmpty ? url.lastPathComponent : alt), systemImage: "photo")
-          .foregroundStyle(.secondary)
-      } else if !url.isFileURL && !loadRemote {
-        Button {
-          loadRemote = true
-        } label: {
+          .sheet(isPresented: $enlarged) { ImagePreview(image: image, title: name) }
+      } else if let failure {
+        Button(action: reload) {
+          Label(failure + " · " + name, systemImage: "arrow.clockwise")
+        }.buttonStyle(.plain).foregroundStyle(.secondary)
+          .help("点按重试").accessibilityLabel("重试加载图片 " + name)
+      } else if !url.isFileURL && attempt == 0 {
+        Button(action: reload) {
           Label("加载图片 · " + (url.host ?? alt), systemImage: "photo")
         }.help(url.absoluteString)
       } else {
-        ProgressView().controlSize(.small)
+        HStack {
+          ProgressView().controlSize(.small)
+          if !url.isFileURL {
+            Button("取消加载") { attempt = 0 }.accessibilityLabel("取消加载图片")
+          }
+        }
       }
-    }.task(id: loadRemote) {
-      guard url.isFileURL || loadRemote else { return }
+    }.onDisappear {
+      if !url.isFileURL && image == nil { attempt = 0 }
+    }.task(id: request) {
+      guard !Task.isCancelled, request == attempt,
+        url.isFileURL || (request > 0 && image == nil && failure == nil) else { return }
       do {
         let data: Data
         var cacheKey: String?
         if url.isFileURL {
-          let file = try await Task.detached(priority: .utility) {
-            let attrs = try url.resourceValues(forKeys: [
-              .fileSizeKey, .isRegularFileKey, .contentModificationDateKey,
-            ])
-            guard attrs.isRegularFile == true, (attrs.fileSize ?? 0) < 32_000_000 else {
-              throw Issue("图片过大")
-            }
-            let key = attrs.contentModificationDate.map {
-              url.path + "/\($0.timeIntervalSince1970)/\(attrs.fileSize ?? 0)"
-            }
-            return (try Data(contentsOf: url, options: .mappedIfSafe), key)
-          }.value
-          (data, cacheKey) = file
+          let file = try await readProject { [url] in try ProjectReader.picture(url) }
+          data = file.data
+          cacheKey = file.key
         } else {
-          let (bytes, response) = try await URLSession(configuration: .ephemeral).data(from: url)
-          guard response.mimeType?.hasPrefix("image/") == true, bytes.count < 32_000_000 else {
-            throw Issue("无效图片")
-          }
-          data = bytes
+          data = try await PictureDownload.read(url)
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, request == attempt else { return }
         let decoded = await ThumbnailStore.decode(data, key: cacheKey, pixels: 1800)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, request == attempt else { return }
         image = decoded
-        failure = decoded == nil
-      } catch { if !Task.isCancelled { failure = true } }
+        failure = decoded == nil ? "图片无法解码" : nil
+      } catch {
+        guard !Task.isCancelled, request == attempt else { return }
+        image = nil
+        failure = (error as? Issue)?.message ?? "无法显示图片"
+      }
     }
   }
 }
@@ -906,8 +1076,8 @@ private struct GitPatch: View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
         Button(action: back) {
-          Label(change.path, systemImage: "chevron.left").lineLimit(2).truncationMode(.middle)
-        }.buttonStyle(.plain).help("返回变更列表")
+          Label(change.displayPath, systemImage: "chevron.left").lineLimit(2).truncationMode(.middle)
+        }.buttonStyle(.plain).help("返回变更列表\n" + change.displayPath)
         Spacer()
         if let text, !text.isEmpty {
           ClipboardButton(title: "复制所示差异") { MessageClipboard.copy(text, to: .general) }
@@ -941,6 +1111,11 @@ private struct GitChangeList: View {
     Button("复制相对路径", systemImage: "doc.on.doc") {
       _ = MessageClipboard.copy(change.path, to: .general)
     }.disabled(!change.readable)
+    if let source = change.originalPath {
+      Button("复制原路径", systemImage: "doc.on.doc") {
+        _ = MessageClipboard.copy(source, to: .general)
+      }.disabled(!change.readable)
+    }
   }
   var body: some View {
     let request = filter
@@ -976,11 +1151,11 @@ private struct GitChangeList: View {
                     HStack {
                       Text(verbatim: change.status).font(.system(.caption, design: .monospaced).bold())
                         .foregroundStyle(change.status.contains("D") ? Color.red : Color.accentColor)
-                      Text(verbatim: change.path).lineLimit(2).truncationMode(.middle)
+                      Text(verbatim: change.displayPath).lineLimit(2).truncationMode(.middle)
                       Spacer()
                       Image(systemName: "chevron.right").font(.caption)
                     }.padding(.vertical, 5).contentShape(Rectangle())
-                  }.buttonStyle(.plain).help(change.path)
+                  }.buttonStyle(.plain).help(change.displayPath)
                     .contextMenu { actions(change) }.accessibilityActions { actions(change) }
                 }
               }
@@ -1065,14 +1240,16 @@ struct GitReview: View {
     }.onChange(of: filter) { _, _ in returningTo = nil }
     .task(id: request) {
       do {
-        let files = try await readProject { try ProjectReader.changes(request.directory) }
-        guard !Task.isCancelled, request.directory == directory else { return }
         // A refresh may stage or remove a previously untracked file. Never
         // request the new diff with the previous two-letter status.
-        if let selected {
-          self.selected = listing?.source.directory == request.directory
-            ? filter.refresh(selected, in: files.items) : nil
+        let previous = selected
+        let retained = listing?.source.directory == request.directory ? previous : nil
+        let (files, match) = try await readProject { [filter] in
+          let result = try ProjectReader.changes(request.directory)
+          return (result, retained.flatMap { filter.refresh($0, in: result.items) })
         }
+        guard !Task.isCancelled, request.directory == directory else { return }
+        if selected?.id == previous?.id { selected = match }
         listing = (request, files.items, files.total, nil)
       } catch {
         if !Task.isCancelled && request.directory == directory {
