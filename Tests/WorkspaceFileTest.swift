@@ -25,6 +25,67 @@ import Glibc
     print("PASS Finder folder order, repeated URLs, literal percent, missing paths and nonlocal items")
   }
 
+  static func checkSpellings(in folder: URL) throws {
+    let url = folder.appendingPathComponent("spellings.plist")
+    var file = WorkspaceFile(url)
+    func verify(_ rows: [SavedChat]) throws -> [SavedChat] {
+      try file.write(rows)
+      let saved = file.read()
+      precondition(!file.needsBackup && rows.elementsEqual(saved, by: { $0.matches($1) }))
+      let unchanged = try file.plan(saved)
+      precondition(unchanged == nil)
+      return saved
+    }
+    let variants = [("é", "e\u{301}"), ("K", "K"), ("각", "각"),
+      ("a\u{340}", "a\u{300}"), ("\u{feff}中é\r\n", "\u{feff}中e\u{301}\r\n")]
+    for (a, b) in variants {
+      for (one, two) in [(a, b), (b, a)] {
+        // An empty draft still needs the original path when reopened.
+        let rows = [one, two].map {
+          SavedChat(engine: "Codex", id: "id-\($0)", title: $0, path: "/Dir-\($0)",
+            draft: "", images: [], active: false)
+        }
+        _ = try verify(rows)
+        // A draft can be the only other occurrence of the project path.
+        var mixed = rows[0]
+        mixed.draft = rows[1].path
+        mixed.images = [Data([0, 1, 255])]
+        _ = try verify([mixed])
+      }
+    }
+    #if os(Linux)
+      // A normalization-sensitive volume can store both directories.
+      let urls = ["Dir-é", "Dir-e\u{301}"].map { folder.appendingPathComponent($0, isDirectory: true) }
+      for (i, dir) in urls.enumerated() {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        try Data([UInt8(i)]).write(to: dir.appendingPathComponent("marker"))
+      }
+      let rows = ProjectFolders(urls).paths.map {
+        SavedChat(engine: "Codex", id: "", title: "", path: $0, draft: "", images: [], active: false)
+      }
+      let markers = try verify(rows).map {
+        try Data(contentsOf: URL(fileURLWithPath: $0.path).appendingPathComponent("marker"))
+      }
+      precondition(markers == [Data([0]), Data([1])])
+    #endif
+    // Old workspaces may have only draftUTF8. A stale or malformed byte
+    // field must never substitute an unrelated path, session or title.
+    var legacy = SavedChat(engine: "Codex", id: "a", title: "标题", path: "/project",
+      draft: "é", images: [], active: true, draftUTF8: Data("e\u{301}".utf8))
+    for stale in [false, true] {
+      if stale {
+        legacy.pathUTF8 = Data("/other".utf8)
+        legacy.idUTF8 = Data("b".utf8)
+        legacy.titleUTF8 = Data([255])
+      }
+      try PropertyListEncoder().encode([legacy]).write(to: url)
+      let restored = file.read()
+      precondition(restored.count == 1 && restored[0].matches(legacy))
+      precondition(restored[0].restoredDraft.utf8.elementsEqual("e\u{301}".utf8))
+    }
+    print("PASS exact workspace paths, IDs, titles, cross-field draft collisions and legacy byte fields")
+  }
+
   static func checkChanges(in folder: URL) throws {
     let fs = FileManager.default
     let url = folder.appendingPathComponent("drafts.plist")
@@ -311,6 +372,7 @@ import Glibc
     } catch { precondition(invalid.needsBackup) }
     print("PASS draft bytes and images, failed restore, protected original, single private backup and failed save")
     try checkFolders(in: folder.appendingPathComponent("Finder", isDirectory: true))
+    try checkSpellings(in: folder)
     try checkChanges(in: folder)
     try checkRetry(in: folder, rows: rows)
     try checkExternalEdits(in: folder, rows: rows)

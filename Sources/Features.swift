@@ -43,6 +43,7 @@ struct SavedChat: Codable {
   var engine: String, id: String, title: String, path: String, draft: String, images: [Data],
     active: Bool
   var draftUTF8: Data?
+  var idUTF8: Data?, titleUTF8: Data?, pathUTF8: Data?
 
   var restoredDraft: String {
     // Keep a leading U+FEFF when validating the original source.
@@ -60,35 +61,57 @@ struct SavedChat: Codable {
       && images == other.images
   }
 
-  // Binary encoders can intern canonically equal strings across tabs.
-  // Only ambiguous drafts need extra bytes. Keep the old string for
-  // existing readers and leave all unambiguous rows unchanged.
+  // The binary encoder interns canonically equal strings, including
+  // between different fields and in workspaces with no drafts. Preserve
+  // the original bytes only for the affected strings. Images stay binary.
   static func encoded(_ rows: [Self]) throws -> Data {
-    struct Written: Decodable { let draft: String }
-    let encoder = PropertyListEncoder()
-    let data = try encoder.encode(rows)
-    guard rows.contains(where: { !$0.draft.isEmpty }) else { return data }
-    // A canonical match must share the same suffix of whole characters.
-    // Only read back the draft fields if a match is possible.
-    var seen = Set<Substring>(), shared = Set<Substring>()
+    // Compare a few whole characters at each end before hashing an
+    // entire multi-megabyte draft. Equality here is still canonical.
+    struct Ends: Hashable { let start, end: Substring }
+    var groups = [Ends: [String]]()
     for row in rows {
-      for text in [row.id, row.title, row.engine, row.path, row.draft] where !text.isEmpty {
-        let key = text.suffix(8)
-        if !seen.insert(key).inserted { shared.insert(key) }
+      for text in [row.engine, row.id, row.title, row.path, row.restoredDraft] where !text.isEmpty {
+        groups[Ends(start: text.prefix(4), end: text.suffix(4)), default: []].append(text)
       }
     }
-    guard rows.contains(where: { shared.contains($0.draft.suffix(8)) }) else { return data }
-    let written = try PropertyListDecoder().decode([Written].self, from: data)
     var ambiguous = Set<String>()
-    for (row, saved) in zip(rows, written) where !SourceText.identical(row.draft, saved.draft) {
-      ambiguous.insert(row.draft)
+    for texts in groups.values where texts.count > 1 {
+      if texts.dropFirst().allSatisfy({ SourceText.identical(texts[0], $0) }) { continue }
+      var seen = Set<String>()
+      for text in texts {
+        let (inserted, first) = seen.insert(text)
+        if !inserted && !SourceText.identical(first, text) { ambiguous.insert(text) }
+      }
     }
-    guard !ambiguous.isEmpty else { return data }
+    let encoder = PropertyListEncoder()
+    guard !ambiguous.isEmpty else { return try encoder.encode(rows) }
     var output = rows
-    for i in rows.indices where ambiguous.contains(rows[i].draft) {
-      output[i].draftUTF8 = Data(rows[i].draft.utf8)
+    for (i, row) in rows.enumerated() {
+      if ambiguous.contains(row.id) { output[i].idUTF8 = Data(row.id.utf8) }
+      if ambiguous.contains(row.title) { output[i].titleUTF8 = Data(row.title.utf8) }
+      if ambiguous.contains(row.path) { output[i].pathUTF8 = Data(row.path.utf8) }
+      if ambiguous.contains(row.restoredDraft) { output[i].draftUTF8 = Data(row.restoredDraft.utf8) }
     }
     return try encoder.encode(output)
+  }
+}
+
+extension SavedChat {
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    // The extra bytes can distinguish spellings but must never redirect
+    // a conversation to a different path or replace an unrelated ID.
+    func original(_ key: CodingKeys, _ bytes: CodingKeys) throws -> String {
+      let text = try fields.decode(String.self, forKey: key)
+      guard let data = try fields.decodeIfPresent(Data.self, forKey: bytes),
+        let raw = String(validating: data, as: UTF8.self), raw == text else { return text }
+      return raw
+    }
+    self.init(engine: try fields.decode(String.self, forKey: .engine),
+      id: try original(.id, .idUTF8), title: try original(.title, .titleUTF8),
+      path: try original(.path, .pathUTF8), draft: try original(.draft, .draftUTF8),
+      images: try fields.decode([Data].self, forKey: .images),
+      active: try fields.decode(Bool.self, forKey: .active))
   }
 }
 
