@@ -171,7 +171,23 @@ import Foundation
       let open = intro + ticks + source
       precondition(ReplyFence.sections(open) == [intro, source])
     }
-    for sample in ["内联 ```abc```", "    ```swift", "\u{0600}```", "\\```", "```bad`info"] {
+    // An outer Markdown example can itself contain an entire example.
+    // Only a run of the same marker, at least as wide, may close it.
+    for (outer, inner) in [("~~~~", "```"), ("````", "~~~")] {
+      let body = "md\r\n\(inner)swift\r\nprint(1)\r\n\(inner)\r\n"
+        + "\(outer.dropLast())\r\n\r\n\r\n\r\n  \(outer) literal\r\n"
+      let block = "  \(outer)" + body + "   \(outer)\(outer)\t\r\n"
+      check([intro + block, end])
+      precondition(ReplyFence.sections(intro + block + end) == [intro, body, "\r\n" + end])
+    }
+    let tildeCode = "sh `example`\n\n\n\n\n\n$HOME\n"
+    let tildes = "~~~" + tildeCode + "~~~\n"
+    check([intro, tildes, end])
+    precondition(!StreamViewport.isSinglePlainPiece("~~~txt\nx\n~~~"))
+    precondition(ReplyFence.sections(tildes) == ["", tildeCode, "\n"])
+    check(["~~~txt\n" + String(repeating: "一🙂\n\n", count: 70) + "~~~\n", end])
+    for sample in ["内联 ```abc```", "    ```swift", "\u{0600}```", "\\```", "```bad`info",
+      "~~删除~~", "看 ~~~ 示例", "    ~~~", "\\~~~", "~~`~``"] {
       precondition(ReplyFence.sections(sample) == [sample])
     }
     precondition(ReplyFence.sections("  ```swift\nx\n ````  \t\n") == ["", "swift\nx\n", "\n"])
@@ -184,7 +200,7 @@ import Foundation
       precondition(ReplyFence.sections(open) == [prose, body])
       precondition(ReplyFence.sections(open + "```\nOK") == [prose, body, "\nOK"])
     }
-    print("PASS literal backticks, indented fences, longer closing runs and nested examples")
+    print("PASS literal backticks, mixed tilde and backtick fences, indentation, widths and nested examples")
     print("PASS short tail, correction, split Unicode, CRLF, tables and fences")
 
     var range = TextAppendRange()

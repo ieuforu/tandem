@@ -45,34 +45,39 @@ struct TextAppendRange: Sendable {
 }
 
 // Both the streaming splitter and Markdown renderer need to agree on which
-// complete lines open or close code. A shorter run within a longer fence, or
-// literal backticks in a string, must not turn the rest of the code into prose.
+// complete lines open or close code. A Markdown example may use either
+// marker to quote an entire block delimited by the other one.
 struct ReplyFence {
   private var width = 0
+  private var marker: UInt8 = 0
   var open: Bool { width != 0 }
+
+  static func isMarker(_ byte: UInt8) -> Bool {
+    byte == UInt8(ascii: "`") || byte == UInt8(ascii: "~")
+  }
 
   mutating func consume(_ line: Substring) -> Range<String.Index>? {
     let bytes = line.utf8
-    let tick = UInt8(ascii: "`")
-    guard let marker = bytes.prefix(4).firstIndex(where: { $0 != 32 }), bytes[marker] == tick else {
-      return nil
-    }
-    let suffix = bytes[marker...].drop(while: { $0 == tick })
-    let count = bytes.distance(from: marker, to: suffix.startIndex)
+    guard let start = bytes.prefix(4).firstIndex(where: { $0 != 32 }) else { return nil }
+    let byte = bytes[start]
+    guard open ? byte == marker : Self.isMarker(byte) else { return nil }
+    let suffix = bytes[start...].drop(while: { $0 == byte })
+    let count = bytes.distance(from: start, to: suffix.startIndex)
     guard count >= max(width, 3) else { return nil }
     if open {
       guard suffix.allSatisfy({ $0 == 32 || $0 == 9 }) else { return nil }
       width = 0
       return line.startIndex..<line.endIndex
     }
-    guard !suffix.contains(tick) else { return nil }
+    // Only a backtick opener forbids backticks in the info string.
+    guard byte != UInt8(ascii: "`") || !suffix.contains(byte) else { return nil }
+    marker = byte
     width = count
     return line.startIndex..<suffix.startIndex
   }
 
   static func sections(_ text: String) -> [String] {
     let bytes = text.utf8
-    let tick = UInt8(ascii: "`")
     var start = bytes.startIndex
     var cursor = start
     var parts = [String]()
@@ -80,21 +85,26 @@ struct ReplyFence {
     // Scan for candidate markers in UTF-8. Avoid splitting a large live
     // document into a new array of lines on every update.
     func candidate(from index: String.Index) -> String.Index? {
-      // Most ticks in JavaScript templates and Markdown examples are single.
-      // A non-tick at the end of a three-byte window rules out all three starts.
+      // A non-marker at the end of a window rules out all three starts.
+      // Mixed runs such as two backticks and a tilde cannot open a block.
       if let offset = bytes.withContiguousStorageIfAvailable({ buffer -> Int in
         var i = bytes.distance(from: bytes.startIndex, to: index)
         while i + 2 < buffer.count {
-          if buffer[i + 2] != tick { i += 3 }
-          else if buffer[i + 1] != tick { i += 2 }
-          else if buffer[i] != tick { i += 1 }
+          let byte = buffer[i + 2]
+          if !Self.isMarker(byte) { i += 3 }
+          else if buffer[i + 1] != byte { i += 2 }
+          else if buffer[i] != byte { i += 1 }
           else { return i }
         }
         return buffer.count
       }) {
         return offset == bytes.count ? nil : bytes.index(bytes.startIndex, offsetBy: offset)
       }
-      return bytes[index...].firstRange(of: "```".utf8)?.lowerBound
+      return bytes[index...].indices.first { i in
+        guard Self.isMarker(bytes[i]) else { return false }
+        let run = bytes[i...].prefix(3)
+        return run.count == 3 && run.allSatisfy { $0 == bytes[i] }
+      }
     }
     while let next = candidate(from: cursor) {
       cursor = bytes.index(next, offsetBy: 3)
@@ -174,6 +184,7 @@ struct ReplySlices: Sendable {
     // Otherwise streaming and loading the same history can split differently.
     if searched > 0 || bytes.count > 480 || bytes.contains(UInt8(ascii: "|"))
       || (bytes.contains(UInt8(ascii: "`")) && bytes.firstRange(of: "```".utf8) != nil)
+      || (bytes.contains(UInt8(ascii: "~")) && bytes.firstRange(of: "~~~".utf8) != nil)
     {
       var begin = bytes.index(bytes.startIndex, offsetBy: consumed)
       var cursor = bytes.index(bytes.startIndex, offsetBy: searched)
@@ -212,8 +223,8 @@ struct ReplySlices: Sendable {
           switch bytes[start] {
           case UInt8(ascii: " "):
             // A closing fence may be indented by up to three spaces.
-            if fence.open && !bytes[start..<newline].prefix(4).contains(UInt8(ascii: "`")) { continue }
-          case UInt8(ascii: "$"), UInt8(ascii: "\\"), UInt8(ascii: "`"): break
+            if fence.open && !bytes[start..<newline].prefix(4).contains(where: ReplyFence.isMarker) { continue }
+          case UInt8(ascii: "$"), UInt8(ascii: "\\"), UInt8(ascii: "`"), UInt8(ascii: "~"): break
           default: continue
           }
         }
@@ -246,7 +257,7 @@ struct ReplySlices: Sendable {
         // Give a table and a following code sample separate layout turns.
         // A later combining mark can change a Character, but not its first byte.
         let nextBlock = line.isEmpty && lines >= 2
-          && (bytes[end] == UInt8(ascii: "|") || bytes[end] == UInt8(ascii: "`"))
+          && (bytes[end] == UInt8(ascii: "|") || ReplyFence.isMarker(bytes[end]))
         let paragraph = (before || line.isEmpty) && lines >= 6
         if !fence.open && displayEnd == nil && (nextBlock || paragraph || (before && lineStart - consumed > 480)) {
           let part = String(text[begin..<end])

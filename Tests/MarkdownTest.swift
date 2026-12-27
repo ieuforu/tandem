@@ -473,12 +473,14 @@ import SwiftUI
     view.isCode = true
     let document = CodeDocument.Coordinator()
     defer { board.releaseGlobally(); document.highlight?.cancel() }
-    func check(_ tail: String, streaming: Bool, expected: String) {
-      let parts = ReplyMarkdown.sections(opening + tail)
+    func check(_ tail: String, streaming: Bool, expected: String, header: String = opening) {
+      let source = header + tail
+      let parts = ReplyMarkdown.sections(source)
       let first = RichReply.codeParts(parts[1])
       precondition(first == ("sh", "  echo OK  "))
       let end = RichReply.CodeEnd(last: parts.count == 4, streaming: streaming)
-      let block = RichReply.codeParts(parts[3], end: end)
+      let marker: Character = end == .streaming ? RichReply.openMarker(in: source, tail: parts[3]) : "`"
+      let block = RichReply.codeParts(parts[3], end: end, marker: marker)
       precondition(block.name == "swift" && block.body.utf8.elementsEqual(expected.utf8))
       document.update(block.body, closed: end != .streaming, view: view)
       precondition(view.string.utf8.elementsEqual(expected.utf8))
@@ -496,6 +498,11 @@ import SwiftUI
     check(tail, streaming: false, expected: code + "\r\n")
     check(tail + "  ``", streaming: true, expected: code)
     check(tail + "  " + ticks + "\r\n后记", streaming: false, expected: code)
+    let tilde = opening.replacingOccurrences(of: "```swift", with: "~~~swift")
+    check(tail + "  ~~", streaming: true, expected: code, header: tilde)
+    check(tail + ticks, streaming: true, expected: code + "\r\n" + ticks, header: tilde)
+    check(tail + "~~~", streaming: false, expected: code, header: tilde)
+    check(tail + "~~~", streaming: true, expected: code + "\r\n~~~")
     print("PASS interrupted code retains its final CRLF and excludes the header before and after resume")
   }
 

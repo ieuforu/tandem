@@ -275,19 +275,25 @@ struct RichReply: View {
       else { self = streaming ? .streaming : .unterminated }
     }
   }
-  nonisolated static func codeParts(_ s: String, end: CodeEnd = .closed) -> (name: String, body: String) {
+  // A live code section is the exact suffix following the opening run.
+  // Recover its marker without searching the code or scanning earlier blocks.
+  nonisolated static func openMarker(in text: String, tail: String) -> Character {
+    text.utf8.dropLast(tail.utf8.count).last == UInt8(ascii: "~") ? "~" : "`"
+  }
+  nonisolated static func codeParts(_ s: String, end: CodeEnd = .closed, marker: Character = "`")
+    -> (name: String, body: String) {
     guard let newline = s.firstIndex(where: \.isNewline) else {
       // Stopping during the opening line must not turn its label into code.
       return end != .closed && !s.isEmpty ? (s, "") : ("代码", s)
     }
     let name = newline == s.startIndex ? "代码" : String(s[..<newline])
     var raw = s[s.index(after: newline)...]
-    // A closing run of any width may arrive one tick at a time, optionally
+    // A closing run of any width may arrive one character at a time, optionally
     // indented. Inspect only the pending suffix. A literal run is restored
     // once its line continues, ends, or the message settles.
-    if end == .streaming, raw.last == "`" || raw.last == " " {
+    if end == .streaming, raw.last == marker || raw.last == " " {
       var prefix = raw
-      while prefix.last == "`" { prefix.removeLast() }
+      while prefix.last == marker { prefix.removeLast() }
       for _ in 0..<3 where prefix.last == " " { prefix.removeLast() }
       if prefix.isEmpty || prefix.last?.isNewline == true { raw = prefix }
     }
@@ -299,11 +305,12 @@ struct RichReply: View {
   private struct CodeBlock: View {
     let source: String
     let end: CodeEnd
+    let marker: Character
     let listIndent: CGFloat
     @AppStorage("Tandem.showCodeNumbers") private var showNumbers = false
 
     var body: some View {
-      let (name, body) = RichReply.codeParts(source, end: end)
+      let (name, body) = RichReply.codeParts(source, end: end, marker: marker)
       let language =
         [
           "cpp": "C++", "c++": "C++", "swift": "Swift", "typescript": "TypeScript",
@@ -396,7 +403,9 @@ struct RichReply: View {
         if i % 2 == 1 {
           let preceding = parts[i - 1].split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
           let inset = ListItem(preceding).map { $0.inset + 23 } ?? 0
-          CodeBlock(source: s, end: .init(last: i == parts.count - 1, streaming: streaming), listIndent: inset)
+          let end = CodeEnd(last: i == parts.count - 1, streaming: streaming)
+          let marker: Character = end == .streaming ? Self.openMarker(in: text, tail: s) : "`"
+          CodeBlock(source: s, end: end, marker: marker, listIndent: inset)
         } else {
           let lines = Self.parse(s)
           VStack(alignment: .leading, spacing: 8) {

@@ -153,7 +153,7 @@ private struct TimelineRow {
     // state. Reuse only compact, settled Markdown within this conversation.
     guard case .reply(_, _, let text, _, false) = content, text.utf8.count <= 16_384,
       !text.contains("![") else { return nil }
-    if text.contains("```") { return .code }
+    if text.contains("```") || text.contains("~~~") { return .code }
     return text.contains("|") ? .table : .prose
   }
   // Equality is checked only on mounted rows. A stable row keeps its hosting

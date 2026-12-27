@@ -102,7 +102,7 @@ extension StreamViewport {
   static func isSinglePlainPiece(_ text: String) -> Bool {
     let bytes = text.utf8
     return bytes.count <= 480 && !bytes.contains(UInt8(ascii: "|"))
-      && !bytes.contains(UInt8(ascii: "`"))
+      && !bytes.contains(UInt8(ascii: "`")) && !bytes.contains(UInt8(ascii: "~"))
   }
 }
 
