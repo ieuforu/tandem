@@ -7,6 +7,7 @@ import Foundation
 // In-memory double. Sending is impossible outside this process, even on a failed assertion.
 @MainActor final class RPC {
   var experimentalSearch = false
+  let supportsIncludedThreadIDs = true
   var images = false
   var connected = true
   var onEvent: ((String, JSON, Any?) -> Void)?
@@ -82,6 +83,18 @@ import Foundation
   @MainActor static func main() {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
+    // Synthetic text edits don't deliver a real AppKit event. Let the
+    // private undo managers see event boundaries even on an idle Mac.
+    let timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+      MainActor.assumeIsolated {
+        if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero,
+          modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+          subtype: 0, data1: 0, data2: 0) {
+          NSApp.postEvent(event, atStart: false)
+        }
+      }
+    }
+    defer { timer.invalidate() }
     Task { @MainActor in
       do { try await run(); exit(0) } catch { print("FAIL", error.localizedDescription); exit(1) }
     }
