@@ -300,7 +300,7 @@ enum WireJSON {
       let original = text.withUTF8({ bytes -> String? in
         guard bytes.count >= 4, bytes[0] == 0x20, bytes[1] == 0xef, bytes[2] == 0xbb,
           bytes[3] == 0xbf else { return nil }
-        return String(validating: UnsafeBufferPointer(rebasing: bytes[1...]), as: UTF8.self)
+        return SourceText.validUTF8(UnsafeBufferPointer(rebasing: bytes[1...]))
       })
     else { return false }
     fields[key] = original

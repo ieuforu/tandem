@@ -3,6 +3,16 @@ import Foundation
 // An authoritative edit may preserve every grapheme while changing source
 // bytes or UTF-16 offsets. Compare only valid UTF-8 from the two strings.
 enum SourceText {
+  // Preserve leading BOMs and embedded NULs. On macOS 14, reject repaired UTF-8
+  // by comparing the decoded bytes to the input.
+  static func validUTF8<Bytes: Collection>(_ bytes: Bytes) -> String? where Bytes.Element == UInt8 {
+    if #available(macOS 15, iOS 18, *) {
+      return String(validating: bytes, as: UTF8.self)
+    }
+    let text = String(decoding: bytes, as: UTF8.self)
+    return text.utf8.elementsEqual(bytes) ? text : nil
+  }
+
   static func identical(_ lhs: String, _ rhs: String) -> Bool {
     lhs.utf8.count == rhs.utf8.count && starts(lhs, with: rhs)
   }

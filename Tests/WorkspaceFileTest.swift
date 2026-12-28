@@ -174,7 +174,8 @@ import Glibc
     stale[0].active = false
     let ordinary = try second.write(stale)
     let preserved = try copies()
-    precondition(preserved.count == 1 && recovery == preserved[0] && ordinary == nil)
+    precondition(preserved.count == 1 && ordinary == nil)
+    precondition(recovery?.resolvingSymlinksInPath() == preserved[0].resolvingSymlinksInPath())
     let backup = try Data(contentsOf: preserved[0])
     let attrs = try fs.attributesOfItem(atPath: preserved[0].path)
     precondition(backup == newer && (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)

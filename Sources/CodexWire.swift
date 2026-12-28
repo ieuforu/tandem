@@ -64,10 +64,10 @@
         let text = item + Int(row.item_length)
         let next = text + Int(row.text_length)
         guard next <= data.count, next - cursor <= Int(row.line_length),
-          let threadID = String(validating: storage[cursor..<turn], as: UTF8.self),
-          let turnID = String(validating: storage[turn..<item], as: UTF8.self),
-          let itemID = String(validating: storage[item..<text], as: UTF8.self),
-          let delta = String(validating: storage[text..<next], as: UTF8.self)
+          let threadID = SourceText.validUTF8(storage[cursor..<turn]),
+          let turnID = SourceText.validUTF8(storage[turn..<item]),
+          let itemID = SourceText.validUTF8(storage[item..<text]),
+          let delta = SourceText.validUTF8(storage[text..<next])
         else { return nil }
         deltas.append(Delta(method: method, threadID: threadID, turnID: turnID,
           itemID: itemID, text: delta))

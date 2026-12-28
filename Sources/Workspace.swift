@@ -270,7 +270,7 @@ struct Change: Identifiable, Sendable {
   fileprivate init(bytes: Data, status: String, original: Data?) {
     var valid = true
     func name(_ raw: Data) -> String {
-      if let text = String(validating: raw, as: UTF8.self) { return text }
+      if let text = SourceText.validUTF8(raw) { return text }
       valid = false
       return String(decoding: raw, as: UTF8.self) + "（文件名不是 UTF-8）"
     }
@@ -361,11 +361,23 @@ enum ProjectReader {
     let parts = path.utf8.split(separator: slash).map { String(decoding: $0, as: UTF8.self) }
     guard path.utf8.first == slash, let name = parts.last, !parts.contains(".."), !path.utf8.contains(0)
     else { throw Issue("文件不在当前目录内") }
+    #if os(macOS)
+      // Foundation shortens /private/var and /private/tmp even after resolving
+      // symlinks. Expand only the system aliases, never links inside a project.
+      var directories = Array(parts.dropLast())
+      if let first = directories.first, ["var", "tmp", "etc"].contains(first),
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: "/" + first)) == "private/" + first
+      {
+        directories.insert("private", at: 0)
+      }
+    #else
+      let directories = parts.dropLast()
+    #endif
     let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
     var dir = open("/", flags | O_DIRECTORY)
     guard dir >= 0 else { throw Issue("无法打开目录") }
     defer { close(dir) }
-    for part in parts.dropLast() {
+    for part in directories {
       let next = openat(dir, part, flags | O_DIRECTORY)
       guard next >= 0 else { throw Issue("目录不可用或已变为符号链接，请刷新") }
       close(dir)
@@ -377,7 +389,7 @@ enum ProjectReader {
       var bytes = [CChar](repeating: 0, count: Int(PATH_MAX))
       let n = readlinkat(dir, name, &bytes, Int(PATH_MAX))
       guard n > 0, n < bytes.count,
-        let target = String(validating: bytes.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let target = SourceText.validUTF8(bytes.prefix(n).map { UInt8(bitPattern: $0) })
       else { throw Issue("无法预览此符号链接") }
       return link(target)
     }
@@ -462,7 +474,7 @@ enum ProjectReader {
   static func git(_ root: URL, _ args: [String]) throws -> String {
     var data = Data()
     try readGit(root, args) { data.append($0) }
-    guard let result = String(validating: data, as: UTF8.self) else {
+    guard let result = SourceText.validUTF8(data) else {
       throw Issue("Git 输出不是 UTF-8，请在 Git 客户端中查看")
     }
     return result

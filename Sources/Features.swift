@@ -47,7 +47,7 @@ struct SavedChat: Codable {
 
   var restoredDraft: String {
     // Keep a leading U+FEFF when validating the original source.
-    guard let draftUTF8, let raw = String(validating: draftUTF8, as: UTF8.self),
+    guard let draftUTF8, let raw = SourceText.validUTF8(draftUTF8),
       raw == draft else { return draft }
     return raw
   }
@@ -104,7 +104,7 @@ extension SavedChat {
     func original(_ key: CodingKeys, _ bytes: CodingKeys) throws -> String {
       let text = try fields.decode(String.self, forKey: key)
       guard let data = try fields.decodeIfPresent(Data.self, forKey: bytes),
-        let raw = String(validating: data, as: UTF8.self), raw == text else { return text }
+        let raw = SourceText.validUTF8(data), raw == text else { return text }
       return raw
     }
     self.init(engine: try fields.decode(String.self, forKey: .engine),
