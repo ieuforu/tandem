@@ -2,6 +2,57 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @main struct ActivityTest {
+  @MainActor static func checkSessionActivity() {
+    let chat = Chat(.codex, Session(id: "sidebar", title: "侧栏", cwd: "/tmp"), "/tmp")
+    defer { chat.close() }
+    func item(_ id: String, _ type: String, _ fields: JSON = [:], done: Bool = false) {
+      var row = fields
+      row["type"] = type
+      row["id"] = id
+      chat.event(done ? "item/completed" : "item/started",
+        ["threadId": "sidebar", "turnId": "one", "item": row], nil)
+    }
+    func check(_ icon: String) {
+      precondition(SessionActivity.current(chat)?.icon == icon, "Expected " + icon)
+      precondition(NSImage(systemSymbolName: icon, accessibilityDescription: nil) != nil)
+    }
+    chat.running = true
+    check("ellipsis")
+    chat.activeTurn = "one"
+    item("comment", "agentMessage", ["text": "先检查"])
+    check("text.bubble")
+    item("marker", "agentMessage", ["text": #"::browser-complete{title="Checked the window"}"#], done: true)
+    check("ellipsis")
+    item("run", "commandExecution", ["command": "bash private-argument"])
+    check("terminal")
+    precondition(SessionActivity.current(chat)?.label == "正在运行 bash")
+    item("read", "commandExecution", ["commandActions": [["type": "read", "path": "File.swift"]]])
+    check("doc.text")
+    item("read", "commandExecution", done: true)
+    check("terminal")
+    item("run", "commandExecution", done: true)
+    check("ellipsis")
+    item("search", "commandExecution", ["commandActions": [["type": "search", "query": "main"]]])
+    check("magnifyingglass")
+    item("web", "webSearch")
+    check("globe")
+    item("edit", "fileChange")
+    check("square.and.pencil")
+    item("photo", "imageGeneration")
+    check("photo.badge.plus")
+    item("compact", "contextCompaction")
+    check("arrow.down.right.and.arrow.up.left")
+    item("ui", "dynamicToolCall", ["namespace": "cua_repl", "tool": "js"])
+    check("cursorarrow")
+    chat.stopping = true
+    check("stop.circle")
+    chat.stopping = false
+    chat.activeTurn = "two"
+    check("ellipsis")
+    chat.running = false
+    precondition(SessionActivity.current(chat) == nil)
+    print("PASS sidebar activity, parallel completion, reply, stop and turn isolation")
+  }
   @MainActor static func waitForImages(_ chat: Chat) async throws {
     for _ in 0..<500 where chat.importingImages { try await Task.sleep(for: .milliseconds(10)) }
     guard !chat.importingImages else { throw Issue("Image import did not finish") }
@@ -172,6 +223,7 @@ import UniformTypeIdentifiers
     try await ActivityFilterChecks.run()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
+    checkSessionActivity()
     let dark = CommandLine.arguments.contains("--dark")
     app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -602,6 +654,7 @@ import UniformTypeIdentifiers
     ]
     c.event("item/commandExecution/outputDelta", delta, nil)
     c.flushText()
+    precondition(SessionActivity.current(c)?.icon == "terminal")
     let groups = RunGroup.group(c.lines).filter { $0.rows[0].kind == .tool }
     precondition(groups.count == 5)
     let digests = groups.map { ActivityDigest($0.rows, running: true) }
@@ -657,6 +710,7 @@ import UniformTypeIdentifiers
       ["threadId": "demo", "turn": ["id": "t", "status": "completed", "durationMs": 45678]], nil)
     try await Task.sleep(for: .milliseconds(350))
     precondition(!feed.visibleIDs.contains("phase") && ReplyState.current(c) == .done)
+    precondition(SessionActivity.current(c) == nil)
     try snap("finished")
     precondition(index.notices.first?.chatID == c.id)
     let background = Chat(.codex, nil, root.path)

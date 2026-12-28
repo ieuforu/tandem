@@ -14,9 +14,15 @@ extension View {
     }
   }
 }
+private struct SessionStatusHelp: PreferenceKey {
+  static let defaultValue: String? = nil
+  static func reduce(value: inout String?, nextValue: () -> String?) {
+    value = nextValue() ?? value
+  }
+}
 private extension View {
   func sessionStatus(_ value: String) -> some View {
-    help(value).accessibilityLabel(value)
+    accessibilityLabel(value).preference(key: SessionStatusHelp.self, value: value)
   }
   func searchRow(_ id: HistorySearch.Row, highlight: HistorySearch.Row?) -> some View {
     background {
@@ -28,6 +34,67 @@ private extension View {
     }.accessibilityAddTraits(highlight == id ? .isSelected : []).id(id)
   }
 }
+// Chat publishes item boundaries, not every text fragment. Read just the live
+// tail here so a background session never needs a second transcript observer.
+struct SessionActivity: Equatable {
+  let icon: String
+  let label: String
+
+  static let working = Self(icon: "ellipsis", label: "运行中")
+  static let replying = Self(icon: "text.bubble", label: "正在回复")
+
+  @MainActor static func current(_ chat: Chat) -> Self? {
+    guard chat.running else { return nil }
+    if chat.stopping { return Self(icon: "stop.circle", label: "正在停止") }
+    if chat.codex && chat.activeTurn.isEmpty { return .working }
+    // A parallel call can finish before an earlier one. Never resurrect
+    // previous turns or a commentary message preceding a finished tool.
+    var sawTool = false
+    for line in chat.lines.suffix(32).reversed() {
+      if chat.codex {
+        let turn = line.activityTurn
+        if line.kind == .user && turn == nil { continue }
+        guard turn == chat.activeTurn[...] else { break }
+      } else if line.kind == .user { break }
+      if line.kind == .agent {
+        if !sawTool && line.browserCompletionTitle == nil { return .replying }
+        sawTool = true
+        continue
+      }
+      guard line.kind == .tool else { continue }
+      sawTool = true
+      guard let tool = line.activity else {
+        if line.commandOutput == .fragment { return Self(icon: "terminal", label: "正在执行命令") }
+        continue
+      }
+      guard tool.state == .active else { continue }
+      if tool.kind == .other {
+        switch tool.title {
+        case "生成图片": return Self(icon: "photo.badge.plus", label: "正在生成图片")
+        case "压缩上下文": return Self(icon: "arrow.down.right.and.arrow.up.left", label: "正在压缩上下文")
+        case "cua_repl · js": return Self(icon: "cursorarrow", label: "正在操作界面")
+        default: return Self(icon: line.activityIcon, label: "正在调用工具")
+        }
+      }
+      return Self(icon: line.activityIcon, label: "正在" + line.activityTitle)
+    }
+    return .working
+  }
+}
+
+private struct RunningSymbol: View {
+  let activity: SessionActivity
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var scheme
+  var body: some View {
+    Image(systemName: activity.icon)
+      .font(.system(size: 12, weight: .medium))
+      .foregroundStyle(scheme == .dark ? Color.primary.opacity(0.88) : Color.accentColor)
+      .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+      .sessionStatus(activity.label)
+  }
+}
+
 private struct SessionIndicator: View {
   @ObservedObject var chat: Chat
   let unread: Bool
@@ -49,8 +116,8 @@ private struct SessionIndicator: View {
         Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
       } else if !chat.running && status == "waitingOnUserInput" {
         Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
-      } else if chat.running {
-        ProgressView().controlSize(.mini).sessionStatus(chat.stopping ? "正在停止" : "运行中")
+      } else if let activity = SessionActivity.current(chat) {
+        RunningSymbol(activity: activity)
       } else if let label = chat.link.label {
         Image(systemName: chat.link == .offline ? "bolt.slash" : "arrow.triangle.2.circlepath")
           .sessionStatus(label)
@@ -250,7 +317,7 @@ struct RecentRow: View, Equatable {
         } else if item.status == "waitingOnUserInput" {
           Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
         } else if item.status == "active" {
-          ProgressView().controlSize(.mini).sessionStatus("运行中")
+          RunningSymbol(activity: .working)
         } else if item.status == "systemError" {
           Image(systemName: "exclamationmark.circle").foregroundStyle(.red).sessionStatus("连接错误")
         } else if unread {
@@ -263,13 +330,14 @@ struct RecentRow: View, Equatable {
         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
       )
       .contentShape(Rectangle())
-      .overlay {
+      // Put the tooltip on the actual click target, above the status symbol.
+      .overlayPreferenceValue(SessionStatusHelp.self) { status in
         RowHitArea(tab: chat?.id, buttons: hover && canManage ? (engine == .codex ? 2 : 1) : 0) { n in
           // Closing a search can put another row beneath the second click.
           if n == 2 {
             if canManage, model.chat?.engine == engine, model.chat?.sessionID == item.id { action(.rename) }
           } else { select() }
-        }
+        }.help([status, item.title, item.cwd].compactMap { $0 }.joined(separator: "\n"))
       }
       .accessibilityElement(children: .combine)
       .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
@@ -287,7 +355,6 @@ struct RecentRow: View, Equatable {
         hover = inside
         if engine == .codex && canManage { store.hover(inside ? item : nil) }
       }
-      .help(item.title + "\n" + item.cwd)
       .contextMenu {
         if engine == .codex && canManage {
           Button(pinned ? "取消置顶" : "置顶", systemImage: "pin", action: togglePin)
