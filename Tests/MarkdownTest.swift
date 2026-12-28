@@ -81,7 +81,82 @@ import SwiftUI
     try await liveParagraph(in: window)
     try await preparedParagraph(in: window)
     try await tables(in: window, output: dir)
+    try await checkDrag(output: dir)
     print("PASS background prefetch, cancellation, cache reuse and Markdown layout")
+  }
+
+  @MainActor static func checkDrag(output: URL) async throws {
+    let chat = Chat(.codex, Session(id: "demo", title: "测试", cwd: output.path), output.path)
+    chat.ready = true
+    chat.opened = true
+    chat.historyReady = true
+    let middle = String(repeating: "长回复也能连续选择。", count: 16)
+    let answer = "第一段文字\n\n第二段 **加粗** 😢\n\n\(middle)\n\n## 小标题\n> 第四段文字\n- 列表\n第五段文字\n\n~~~\nlet i = 1\n~~~\n\n下一节"
+    chat.lines = [Line(id: "old/a", kind: .agent, text: "上一条回复"),
+      Line(id: "t/a", kind: .agent, text: answer)]
+    let host = NSHostingView(rootView: Conversation(chat: chat, collapsed: false, meter: Meter())
+      .background(Color(nsColor: .textBackgroundColor)))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 740),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    window.contentView = host
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.orderFront(nil)
+    defer { chat.close(); window.orderOut(nil) }
+    try await Task.sleep(for: .milliseconds(350))
+    host.layoutSubtreeIfNeeded()
+    func find(_ node: NSView) -> [SelectionView] {
+      if let view = node as? SelectionView { return [view] }
+      return node.subviews.flatMap { find($0) }
+    }
+    let views = find(host)
+    let first = views.first { $0.string == "第一段文字" }!
+    let last = views.first { $0.string == "第五段文字" }!
+    let feed = first.enclosingScrollView as! FeedScroll
+    let runs = feed.selectionNeighbors(of: first)
+    precondition(runs.count == 7 && runs.first === first && runs.last === last)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    func point(_ view: SelectionView, _ offset: Int) -> NSPoint {
+      let rect = view.layoutManager!.boundingRect(forGlyphRange: NSRange(location: offset, length: 1),
+        in: view.textContainer!)
+      return view.convert(NSPoint(x: rect.minX + view.textContainerOrigin.x + 1,
+        y: rect.midY + view.textContainerOrigin.y), to: nil)
+    }
+    func send(_ type: NSEvent.EventType, _ point: NSPoint) {
+      window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!)
+    }
+    let a = point(first, 1), b = point(last, 3)
+    let expected = "一段文字\n\n第二段 加粗 😢\n\n\(middle)\n\n小标题\n第四段文字\n• 列表\n第五段"
+    for (source, from, to) in [(first, a, b), (last, b, a)] {
+      send(.leftMouseDown, from)
+      send(.leftMouseDragged, to)
+      precondition(runs[1].layoutManager!.temporaryAttribute(.backgroundColor,
+        atCharacterIndex: 0, effectiveRange: nil) != nil)
+      send(.leftMouseDragged, from)
+      precondition(runs[1].layoutManager!.temporaryAttribute(.backgroundColor,
+        atCharacterIndex: 0, effectiveRange: nil) == nil)
+      send(.leftMouseDragged, to)
+      send(.leftMouseUp, to)
+      precondition(window.firstResponder === source)
+      precondition(source.writeSelection(to: board, types: [.string]))
+      precondition(board.string(forType: .string) == expected)
+      if source === first {
+        let image = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+        host.cacheDisplay(in: host.bounds, to: image)
+        try image.representation(using: .png, properties: [:])!.write(
+          to: output.appendingPathComponent("drag.png"))
+        window.makeFirstResponder(nil)
+        precondition(runs[1].layoutManager!.temporaryAttribute(.backgroundColor,
+          atCharacterIndex: 0, effectiveRange: nil) == nil)
+      } else {
+        source.quoteSelection()
+        precondition(chat.draft == "> " + expected.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n")
+      }
+    }
+    print("PASS forward/reverse multi-paragraph selection, copy and quote across reply slices")
   }
 
   static func replyLinks(in directory: URL) throws {

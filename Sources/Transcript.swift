@@ -342,15 +342,9 @@ struct RichReply: View {
       .padding(.leading, listIndent)
     }
   }
-  @ViewBuilder private func styledLine(_ line: String, heading: CGFloat? = nil) -> some View {
-    if !Formula.spans(line).isEmpty {
-      let body = ReplyTypography.styledFormula(line, heading: heading)
-      SelectableRun(value: body, project: project).fixedSize(horizontal: false, vertical: true)
-    } else if let heading {
-      inline(line).font(.system(size: heading, weight: .semibold))
-    } else {
-      inline(line).foregroundStyle(.secondary)
-    }
+  private func styledLine(_ line: String, heading: CGFloat? = nil, position: ReplyPosition) -> some View {
+    SelectableRun(value: ReplyTypography.styledProse(line, heading: heading), project: project,
+      position: position).fixedSize(horizontal: false, vertical: true)
   }
 
   private func equation(_ source: String) -> some View {
@@ -395,6 +389,13 @@ struct RichReply: View {
       }
     }.frame(maxWidth: grid.width, alignment: .leading).padding(.vertical, 5)
   }
+  private func position(_ lines: [Part], _ j: Int, section: Int, final: Bool,
+    marker: String = "") -> ReplyPosition {
+    var breaks = j == 0 ? 2 : 1
+    while j >= breaks, case .line("") = lines[j - breaks] { breaks += 1 }
+    return ReplyPosition(section: section, line: j, breaks: breaks,
+      last: final && j == lines.count - 1, marker: marker)
+  }
   var body: some View {
     let parts = streaming ? ReplyMarkdown.sections(text)
       : Self.sectionsMemo.value(text) { ReplyMarkdown.sections(text) }
@@ -425,7 +426,9 @@ struct RichReply: View {
                     }
                   }
                   .frame(minWidth: 15, alignment: .trailing).padding(.top, 1)
-                  SelectableRun(value: ReplyTypography.prose(item.text), project: project)
+                  SelectableRun(value: ReplyTypography.prose(item.text), project: project,
+                    position: position(lines, j, section: i, final: i == parts.count - 1,
+                      marker: item.task.map { $0 ? "- [x] " : "- [ ] " } ?? item.marker + " "))
                     .fixedSize(horizontal: false, vertical: true)
                 }.padding(.leading, item.inset).padding(.vertical, 2)
               case .line(let line):
@@ -442,10 +445,12 @@ struct RichReply: View {
                   HStack(spacing: 10) {
                     RoundedRectangle(cornerRadius: 2).fill(Color.accentColor.opacity(0.6)).frame(
                       width: 3)
-                    styledLine(String(line.dropFirst(2)))
+                    styledLine(String(line.dropFirst(2)),
+                      position: position(lines, j, section: i, final: i == parts.count - 1))
                   }.fixedSize(horizontal: false, vertical: true)
                 } else if let prefix = ReplyMarkdown.heading(line) {
-                  styledLine(String(line.dropFirst(prefix.count)), heading: prefix.count == 2 ? 20 : 16)
+                  styledLine(String(line.dropFirst(prefix.count)), heading: prefix.count == 2 ? 20 : 16,
+                    position: position(lines, j, section: i, final: i == parts.count - 1))
                     .padding(.top, 5)
                 } else if line.isEmpty {
                   Color.clear.frame(height: 1)
@@ -458,7 +463,8 @@ struct RichReply: View {
                   } else {
                     SelectableRun(value: ReplyTypography.prose(line, live: live),
                       project: project, appending: live,
-                      buffer: i == parts.count - 1 && j == lines.count - 1 ? paragraphBuffer : nil)
+                      buffer: i == parts.count - 1 && j == lines.count - 1 ? paragraphBuffer : nil,
+                      position: position(lines, j, section: i, final: i == parts.count - 1))
                   }
                 }
               }

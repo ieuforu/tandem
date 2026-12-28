@@ -341,6 +341,39 @@ private final class PageCanvas: NSView {
       precondition(total == expected + footer)
     }
   #endif
+  // Resolve neighbors on pointer down, never during layout or streaming.
+  func selectionNeighbors(of source: SelectionView) -> [SelectionView] {
+    guard let origin = mounted.values.first(where: { source.isDescendant(of: $0.view) }),
+      case .reply(let line, _, _, _, _) = origin.row.content else { return [] }
+    var runs = [(view: SelectionView, row: Int, pos: ReplyPosition)]()
+    func collect(_ node: NSView, row: Int) {
+      if node.isHidden { return }
+      if let text = node as? SelectionView {
+        if let pos = text.position { runs.append((text, row, pos)) }
+        return
+      }
+      for child in node.subviews { collect(child, row: row) }
+    }
+    for entry in mounted.values {
+      guard case .reply(let other, _, _, _, _) = entry.row.content,
+        SourceText.identical(line.id, other.id) else { continue }
+      collect(entry.view, row: entry.index)
+    }
+    runs.sort { ($0.row, $0.pos.section, $0.pos.line) < ($1.row, $1.pos.section, $1.pos.line) }
+    guard let start = runs.firstIndex(where: { $0.view === source }) else { return [] }
+    func joins(_ i: Int) -> Bool {
+      let a = runs[i], b = runs[i + 1]
+      if a.row == b.row {
+        return a.pos.section == b.pos.section && b.pos.line - a.pos.line == b.pos.breaks
+      }
+      return b.row == a.row + 1 && a.pos.last && b.pos.section == 0 && b.pos.line == 0
+    }
+    var left = start, right = start
+    while left > 0 && joins(left - 1) { left -= 1 }
+    while right + 1 < runs.count && joins(right) { right += 1 }
+    return runs[left...right].map(\.view)
+  }
+
   private let canvas = PageCanvas()
   private var rows = [TimelineRow]()
   private var revealingTail = false
@@ -761,7 +794,7 @@ private final class PageCanvas: NSView {
   }
   fileprivate func findSelection(_ view: SelectionView) -> TranscriptMatches.Selection? {
     let range = view.selectedRange()
-    guard !presentationHidden, !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty,
+    guard !view.hasExtendedSelection, !presentationHidden, !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty,
       view.selectedRanges.count == 1, (1...4096).contains(range.length), range.location != NSNotFound,
       NSMaxRange(range) <= view.string.utf16.count,
       let entry = mounted.values.first(where: { view.isDescendant(of: $0.view) }),
@@ -1183,6 +1216,7 @@ private final class PageCanvas: NSView {
     let host = entry.view
     func ownsInteraction(_ node: NSView) -> Bool {
       if node is NSScrollView { return true }
+      if let text = node as? SelectionView, text.participatesInDrag { return true }
       if let view = node as? NSTextView, view.selectedRange().length > 0 { return true }
       return node.subviews.contains(where: ownsInteraction)
     }

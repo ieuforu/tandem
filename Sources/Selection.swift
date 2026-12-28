@@ -65,7 +65,7 @@ private struct CommentPill: View {
   }
 }
 
-// SwiftUI draws short live lines, headings and quotes. TextKit draws the
+// SwiftUI draws short live lines. TextKit draws the
 // rest. Both should reveal a project file in Finder without launching it.
 enum ReplyLink: Equatable {
   case external(URL)
@@ -121,6 +121,128 @@ enum ReplyLink: Equatable {
 
 private extension NSAttributedString.Key {
   static let linkDecoration = NSAttributedString.Key("Tandem.linkDecoration")
+}
+
+// Markdown blocks keep their own TextKit storage. Only adjacent text runs
+// belong to a drag, including when a long answer spans several mounted rows.
+struct ReplyPosition {
+  let section: Int
+  let line: Int
+  let breaks: Int
+  let last: Bool
+  let marker: String
+}
+
+@MainActor private final class ReplyDrag {
+  private struct Part {
+    weak var view: SelectionView?
+    var range = NSRange(location: 0, length: 0)
+  }
+  private var parts: [Part]
+  private let start: Int
+  private let anchor: Int
+  private var end: Int
+  var extended: Bool { start != end }
+
+  init?(_ source: SelectionView, event: NSEvent) {
+    guard source.position != nil, event.clickCount == 1,
+      event.modifierFlags.intersection([.shift, .option, .control, .command]).isEmpty,
+      let feed = source.enclosingScrollView as? FeedScroll,
+      let window = source.window else { return nil }
+    let offset = source.insertion(at: event.locationInWindow)
+    // Keep native link clicks, drag-and-drop and word selection.
+    guard !NSLocationInRange(offset, source.selectedRange()) else { return nil }
+    if let storage = source.textStorage, offset < storage.length,
+      storage.attribute(.link, at: offset, effectiveRange: nil) != nil { return nil }
+    let views = feed.selectionNeighbors(of: source)
+    guard views.count > 1, let index = views.firstIndex(of: source),
+      window.makeFirstResponder(source) else { return nil }
+    parts = views.map { Part(view: $0) }
+    start = index
+    end = index
+    anchor = offset
+    for view in views { view.participant = self }
+  }
+
+  // Only the anchor is first responder. Draw the other fragments using
+  // temporary attributes, without editing text or changing layout.
+  private func highlight(_ i: Int, _ range: NSRange) {
+    let old = parts[i].range
+    guard old != range, let view = parts[i].view else { return }
+    parts[i].range = range
+    if i == start {
+      view.setSelectedRange(range)
+    } else if let layout = view.layoutManager {
+      if old.length > 0, NSMaxRange(old) <= view.string.utf16.count {
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: old)
+      }
+      if range.length > 0 {
+        let color = view.window?.isKeyWindow == true
+          ? NSColor.selectedTextBackgroundColor : NSColor.unemphasizedSelectedTextBackgroundColor
+        layout.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
+      }
+    }
+  }
+
+  func clear() {
+    for i in min(start, end)...max(start, end) where i != start {
+      highlight(i, NSRange(location: 0, length: 0))
+    }
+  }
+
+  func update(_ point: NSPoint) {
+    guard let source = parts[start].view, let window = source.window else { return }
+    let local = source.convert(point, from: nil)
+    let step = local.y < source.bounds.minY ? -1 : 1
+    var target = start
+    while parts.indices.contains(target + step), let view = parts[target + step].view,
+      view.participant === self, view.window === window, !view.isHiddenOrHasHiddenAncestor {
+      let y = view.convert(point, from: nil).y
+      if step > 0 ? y < view.bounds.minY : y >= view.bounds.maxY { break }
+      target += step
+    }
+    guard let destination = parts[target].view else { return }
+    let tip = destination.insertion(at: point)
+    let low = min(start, target), high = max(start, target)
+    let lower = start == target ? min(anchor, tip) : (start < target ? anchor : tip)
+    let upper = start == target ? max(anchor, tip) : (start < target ? tip : anchor)
+    for i in min(low, end)...max(high, end) {
+      guard let view = parts[i].view else { continue }
+      if i < low || i > high {
+        highlight(i, NSRange(location: 0, length: 0))
+        continue
+      }
+      let limit = view.string.utf16.count
+      let from = i == low ? min(lower, limit) : 0
+      let to = i == high ? min(upper, limit) : limit
+      highlight(i, NSRange(location: from, length: to - from))
+    }
+    end = target
+  }
+
+  func text() -> String? {
+    guard extended else { return nil }
+    var result = ""
+    for i in min(start, end)...max(start, end) {
+      let range = parts[i].range
+      guard let view = parts[i].view, view.participant === self, view.window != nil, !view.isHiddenOrHasHiddenAncestor,
+        let position = view.position, NSMaxRange(range) <= view.string.utf16.count else { return nil }
+      guard range.length > 0 else { continue }
+      if !result.isEmpty { result += String(repeating: "\n", count: position.breaks) }
+      if range.location == 0 { result += position.marker }
+      result += view.quotedText(in: range)
+    }
+    return result.isEmpty ? nil : result
+  }
+
+  func bounds(in container: FeedContainer) -> NSRect {
+    var bounds = NSRect.null
+    for i in min(start, end)...max(start, end) {
+      guard let view = parts[i].view, view.window === container.window else { continue }
+      bounds = bounds.union(view.selectionBounds(parts[i].range, in: container))
+    }
+    return bounds
+  }
 }
 
 @MainActor final class SelectionView: NSTextView {
@@ -275,12 +397,55 @@ private extension NSAttributedString.Key {
     return NSRange(start..<end, in: text)
   }
 
+  var position: ReplyPosition?
+  private var drag: ReplyDrag?
+  fileprivate weak var participant: ReplyDrag?
+  var hasExtendedSelection: Bool { drag?.extended == true }
+  var participatesInDrag: Bool { participant != nil }
+  fileprivate func insertion(at point: NSPoint) -> Int {
+    let local = convert(point, from: nil)
+    if local.y < bounds.minY { return 0 }
+    if local.y >= bounds.maxY { return string.utf16.count }
+    return min(characterIndexForInsertion(at: local), string.utf16.count)
+  }
+
+  private func clearDrag() {
+    drag?.clear()
+    drag = nil
+  }
+
   override func mouseDown(with event: NSEvent) {
+    clearDrag()
     selecting = true
     activeContainer?.accessory.dismiss(from: self)
+    if let group = ReplyDrag(self, event: event) {
+      drag = group
+      setSelectedRange(NSRange(location: insertion(at: event.locationInWindow), length: 0))
+      return
+    }
     super.mouseDown(with: event)
     selecting = false
     presentSelection()
+  }
+  override func mouseDragged(with event: NSEvent) {
+    guard selecting, let drag else { super.mouseDragged(with: event); return }
+    autoscroll(with: event)
+    drag.update(event.locationInWindow)
+  }
+  override func mouseUp(with event: NSEvent) {
+    guard selecting, let drag else { super.mouseUp(with: event); return }
+    drag.update(event.locationInWindow)
+    selecting = false
+    if !drag.extended { clearDrag() }
+    presentSelection()
+  }
+  override func copy(_ sender: Any?) {
+    guard let text = drag?.text() else { super.copy(sender); return }
+    _ = MessageClipboard.copy(text, to: .general)
+  }
+  override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+    if item.action == #selector(copy(_:)), drag?.extended == true { return true }
+    return super.validateUserInterfaceItem(item)
   }
   override func keyDown(with event: NSEvent) {
     if event.keyCode == 53 {
@@ -294,6 +459,7 @@ private extension NSAttributedString.Key {
   override func setSelectedRanges(
     _ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting flag: Bool
   ) {
+    if !selecting { clearDrag() }
     super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: flag)
     if !flag && !selecting && window?.firstResponder === self {
       presentSelection()
@@ -301,42 +467,54 @@ private extension NSAttributedString.Key {
   }
   override func resignFirstResponder() -> Bool {
     let done = super.resignFirstResponder()
-    if done { activeContainer?.accessory.dismiss(from: self) }
+    if done {
+      if hasExtendedSelection { setSelectedRange(NSRange(location: 0, length: 0)) }
+      clearDrag()
+      selecting = false
+      activeContainer?.accessory.dismiss(from: self)
+    }
     return done
   }
   override func viewWillMove(toWindow newWindow: NSWindow?) {
-    if newWindow == nil { activeContainer?.accessory.dismiss(from: self) }
+    if newWindow == nil {
+      participant = nil
+      clearDrag()
+      selecting = false
+      activeContainer?.accessory.dismiss(from: self)
+    }
     super.viewWillMove(toWindow: newWindow)
   }
   override func clicked(onLink link: Any, at charIndex: Int) {
     guard let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:)) else { return }
     _ = ReplyLink.open(url, project: project)
   }
-  func presentSelection() {
-    activeContainer?.accessory.dismiss(from: self)
-    let range = selectedRange()
-    guard range.length > 0, range.location != NSNotFound, NSMaxRange(range) <= (string as NSString).length,
-      !isHiddenOrHasHiddenAncestor,
-      let layoutManager, let textContainer
-    else { return }
-    var node = superview
-    while let view = node, !(view is FeedContainer) { node = view.superview }
-    guard let container = node as? FeedContainer else { return }
+  fileprivate func selectionBounds(_ range: NSRange, in container: FeedContainer) -> NSRect {
+    guard range.length > 0, range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count,
+      !isHiddenOrHasHiddenAncestor, let layoutManager, let textContainer else { return .null }
     let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
     let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
       .offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y).intersection(visibleRect)
+    return rect.isEmpty ? .null : convert(rect, to: container)
+  }
+  func presentSelection() {
+    activeContainer?.accessory.dismiss(from: self)
+    guard selectedRange().length > 0 || drag?.extended == true else { return }
+    var node = superview
+    while let view = node, !(view is FeedContainer) { node = view.superview }
+    guard let container = node as? FeedContainer else { return }
+    let rect = drag?.bounds(in: container) ?? selectionBounds(selectedRange(), in: container)
     guard !rect.isEmpty else { return }
     activeContainer = container
-    container.accessory.show(self, in: container, bounds: convert(rect, to: container))
+    container.accessory.show(self, in: container, bounds: rect)
   }
-
   private static let inlineObjects = CharacterSet(charactersIn: "\u{FFFC}\u{2009}")
   override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
     let range = selectedRange()
+    if type == .string, let text = drag?.text() { return pasteboard.setString(text, forType: type) }
+    // Write plain text directly even for a bare code identifier. AppKit can
+    // decline the default write for a selection without rich attributes.
     if type == .string, selectedRanges.count == 1, range.length > 0,
-      range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count,
-      isTable || (string as NSString).rangeOfCharacter(from: Self.inlineObjects, options: [],
-        range: range).location != NSNotFound
+      range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count
     {
       return pasteboard.setString(quotedText(in: range), forType: type)
     }
@@ -390,11 +568,11 @@ private extension NSAttributedString.Key {
 
   @objc func quoteSelection() {
     let range = selectedRange()
-    guard !isHiddenOrHasHiddenAncestor, range.length > 0, range.location != NSNotFound,
+    guard !isHiddenOrHasHiddenAncestor, range.length > 0 || drag?.extended == true, range.location != NSNotFound,
       NSMaxRange(range) <= (string as NSString).length, let chat = activeContainer?.scroll?.chat,
       !chat.ended
     else { return }
-    let text = quotedText(in: range)
+    let text = drag?.text() ?? quotedText(in: range)
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
     activeContainer?.accessory.dismiss(from: self)
     MessageTools.insertInDraft(Line(kind: .agent, text: text), quoted: true, chat: chat, window: window)
@@ -712,6 +890,7 @@ struct SelectableRun: NSViewRepresentable {
   var project: String?
   var appending = false
   var buffer: ParagraphBuffer?
+  var position: ReplyPosition?
   var tableWidth: CGFloat?
   var tabularRows = 0
   // TextKit replaces the requested system font with fallback faces during
@@ -747,6 +926,7 @@ struct SelectableRun: NSViewRepresentable {
   func updateNSView(_ host: NSView, context: Context) {
     let view = textView(host)
     view.project = project
+    view.position = position
     view.isTable = tableWidth != nil
     if view.tabularRows != tabularRows {
       view.tabularRows = tabularRows
@@ -957,7 +1137,7 @@ struct CodeDocument: NSViewRepresentable {
     return cache.value(input) { formatted(input) }
   }
 
-  static func styledFormula(_ input: String, heading: CGFloat?) -> NSAttributedString {
+  static func styledProse(_ input: String, heading: CGFloat?) -> NSAttributedString {
     let text = NSMutableAttributedString(attributedString: prose(input))
     let all = NSRange(location: 0, length: text.length)
     if let heading {
