@@ -771,6 +771,7 @@ private struct Recents: View {
   @State private var showSearch = false
   @State private var filter = SessionScope.all
   @StateObject private var history = HistoryLookup()
+  @AppStorage("Tandem.automaticTitles") private var automaticTitles = true
   @AppStorage("Tandem.search.fullText") private var fullText = true
   @AppStorage("Tandem.search.archived") private var searchArchived = true
   private struct RestoreConfirmation {
@@ -1072,6 +1073,10 @@ private struct Recents: View {
             Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
           }.padding(.leading, 9).frame(height: 32).contentShape(Rectangle())
         }.help("在主目录新建对话  ⌘N")
+          .contextMenu {
+            Toggle("用 Codex 自动命名新对话", isOn: $automaticTitles)
+            Text("首轮完成后会额外使用一次模型额度")
+          }
         Button(action: chooseFolder) {
           Image(systemName: "folder.badge.plus").foregroundStyle(.secondary)
             .frame(width: 32, height: 32).contentShape(Rectangle())

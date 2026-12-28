@@ -15,10 +15,12 @@ import Foundation
   var onLoss: ((String) -> Void)?
   typealias Reader = @MainActor (String, JSON) async throws -> JSON
   static var nextReader: Reader?
+  static weak var lastConnected: RPC?
   var read: Reader?
   func connect(_ engine: Engine, cwd: String) async throws {
     guard let reader = Self.nextReader else { throw Issue("unexpected connect") }
     Self.nextReader = nil
+    Self.lastConnected = self
     read = reader
     connected = true
   }
@@ -1407,11 +1409,110 @@ import Foundation
     print("PASS rejected photo send, repeated paste and grouped quote redo around editor sync")
   }
   #endif
+  #if canImport(AppKit)
+  @MainActor static func checkAutomaticTitles(_ root: String) async throws {
+    let image = Line(kind: .user, text: "", photos: [Attachment(data: Data([1]))])
+    let reply = Line(kind: .agent, text: "从截图看，这是预览工具栏")
+    let tool = Line(kind: .tool, text: "private tool output")
+    precondition(TitleExcerpt([image, tool]) == nil)
+    precondition(TitleExcerpt([image, reply, tool])?.answer == reply.text)
+    let long = Line(kind: .user, text: String(repeating: "a", count: 5000))
+    precondition(TitleExcerpt([long])?.question.utf8.count == 1024)
+    for bad in ["", "多行\n标题", "查看/Users/example/tmp", String(repeating: "a", count: 49)] {
+      precondition(TitleExcerpt.clean(bad) == nil)
+    }
+    print("PASS image-only titles, excerpt bounds, tool exclusion and malformed titles")
+
+    for scenario in ["normal", "manual", "external", "failed", "unsafe", "legacy", "existing", "disabled"] {
+      let model = Model(), recent = RecentStore()
+      model.storage = URL(fileURLWithPath: root).appendingPathComponent("title-test.plist")
+      let existing = Session(id: "demo", title: "旧标题", cwd: root)
+      let tab = Chat(.codex, scenario == "existing" ? existing : nil, root)
+      model.tabs = [tab]
+      var row: JSON = ["id": "demo", "preview": "图片", "modelProvider": "fixture", "cwd": root]
+      RPC.nextReader = { method, _ in
+        if method == "account/read" { return [:] }
+        precondition(method == "thread/list")
+        return ["data": [row]]
+      }
+      let key = "Tandem.automaticTitles"
+      UserDefaults.standard.set(scenario != "disabled", forKey: key)
+      defer { UserDefaults.standard.removeObject(forKey: key); recent.stop(); RPC.nextReader = nil }
+      recent.start(model, network: true)
+      try await waitFor("initial index") { !recent.loading && recent.rows.count == 1 }
+      var writes = [String](), samples = 0
+      RPC.nextReader = { method, params in
+        switch method {
+        case "thread/list":
+          precondition(params["currentAccountOnly"] as? Bool == true)
+          return ["data": [row]]
+        case "thread/start":
+          precondition(params["ephemeral"] as? Bool == true && params["isolatedDynamicTools"] as? Bool == true)
+          return ["thread": ["id": "scratch", "ephemeral": true, "environments": [],
+            "cliVersion": scenario == "legacy" ? "0.171.0" : "0.180.0",
+            "modelProvider": scenario == "unsafe" ? "other" : "fixture"] as JSON]
+        case "turn/start":
+          samples += 1
+          precondition(params.str("threadId") == "scratch")
+          let input = params.rows("input")
+          precondition(input.count == 1 && input[0].str("text").hasSuffix(reply.text))
+          // Simulate the first list refresh racing a slower generation.
+          tab.title = "[Image]"
+          if scenario == "manual" {
+            let sessions = Sessions()
+            sessions.recent = recent
+            sessions.present(.rename, .codex, existing)
+            tab.title = "手动标题"
+          }
+          if scenario == "external" { row["name"] = "其他客户端" }
+          let source = RPC.lastConnected!
+          source.onEvent?("item/completed", ["threadId": "scratch", "turnId": "t",
+            "item": ["type": "agentMessage", "text": "「图片工具栏」"]], nil)
+          source.onEvent?("turn/completed", ["threadId": "scratch",
+            "turn": ["id": "t", "status": "completed"]], nil)
+          return ["turn": ["id": "t"]]
+        case "thread/name/set":
+          precondition(params.str("threadId") == "demo")
+          writes.append(params.str("name"))
+          return [:]
+        default: preconditionFailure(method)
+        }
+      }
+      tab.running = true
+      tab.sessionID = "demo"
+      tab.title = "图片"
+      tab.lines = [image, reply, tool]
+      tab.lastStatus = scenario == "failed" ? "failed" : "completed"
+      tab.running = false
+      if ["failed", "existing", "disabled"].contains(scenario) {
+        await Task.yield()
+        precondition(RPC.nextReader != nil)
+      } else {
+        try await waitFor("title connection closed") {
+          RPC.nextReader == nil && RPC.lastConnected?.connected != true
+        }
+      }
+      precondition(samples == (["normal", "manual", "external"].contains(scenario) ? 1 : 0))
+      precondition(writes == (scenario == "normal" ? ["图片工具栏"] : []))
+      if scenario == "normal" {
+        precondition(tab.title == "图片工具栏" && recent.rows.first?.title == tab.title)
+        tab.running = true
+        tab.running = false
+        await Task.yield()
+        precondition(samples == 1)
+      }
+      if scenario == "manual" { precondition(tab.title == "手动标题") }
+      print("PASS automatic title", scenario)
+    }
+  }
+  #endif
+
   @MainActor static func run() async throws {
     try await checkSupplements()
     try await checkSupplementDuringResume()
     #if canImport(AppKit)
       let root = CommandLine.arguments[1]
+      try await checkAutomaticTitles(root)
       try await checkSupplementSave(root)
       try await checkWriterSave(root)
     #endif
