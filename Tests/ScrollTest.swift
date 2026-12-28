@@ -594,6 +594,11 @@ import SwiftUI
         if let text = view as? SelectionView { return [text] }
         return view.subviews.filter { !$0.isHidden }.flatMap { runs($0) }
       }
+      // An unclipped AppKit view may report a nonempty visibleRect
+      // entirely outside its bounds. Check the actual paragraph.
+      @MainActor func visible(_ view: SelectionView) -> Bool {
+        view.bounds.intersects(view.visibleRect)
+      }
       for (name, target) in [("line", "目标 sameRun 标记"), ("across", "目标\nsameRun 标记")] {
         let body = "较早 sameRun 示例\n" + String(repeating: "没有命中\n", count: 65)
           + target + "\n" + String(repeating: "后续内容\n", count: 16)
@@ -605,11 +610,11 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(300))
         guard let host = second.visibleHost("a/" + item + "/0") else { throw Issue("Missing paragraph") }
         let views = runs(host)
-        guard let matching = views.first(where: { $0.string.contains("sameRun 标记") }), !matching.visibleRect.isEmpty,
-          let earlier = views.first(where: { $0.string.contains("较早 sameRun") }), earlier.visibleRect.isEmpty
+        guard let matching = views.first(where: { $0.string.contains("sameRun 标记") }), visible(matching),
+          let earlier = views.first(where: { $0.string.contains("较早 sameRun") }), !visible(earlier)
         else { throw Issue("Earlier literal masked the matching paragraph") }
         let copies = views.filter { $0.string == "后续内容" }
-        guard let i = copies.indices.dropFirst().first(where: { !copies[$0].visibleRect.isEmpty }) else {
+        guard let i = copies.indices.dropFirst().first(where: { visible(copies[$0]) }) else {
           throw Issue("Missing repeated plain paragraph")
         }
         copies[i].setSelectedRange(NSRange(location: 0, length: "后续内容".utf16.count))
@@ -1260,7 +1265,7 @@ import SwiftUI
     let table =
       "| Column1 | Column2 | Column3 | Column4 | Column5 |\n| --- | --- | --- | --- | --- |\n| A | B | C | D | E |"
     let text =
-      table + "\n\n```swift\nlet a = \"" + String(repeating: "abcdef", count: 12) + "\"\n```"
+      table + "\n\n- 示例\n```swift\nlet a = \"" + String(repeating: "abcdef", count: 12) + "\"\n```"
     let host = NSHostingView(rootView: RichReply(text: text, columnWidth: 380).frame(width: 380))
     let w = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 380, height: 445), styleMask: .borderless,
@@ -1275,6 +1280,11 @@ import SwiftUI
     try await Task.sleep(for: .milliseconds(450))
     host.layoutSubtreeIfNeeded()
     let wide = list(host).filter { $0.documentView!.frame.width > $0.contentView.bounds.width }
+    // A list item immediately before a fence must not move the code card.
+    // Only its 14 pt inner padding on each side reduces the scroll width.
+    guard wide.contains(where: { abs($0.frame.width - (host.bounds.width - 28)) < 1 }) else {
+      throw Issue("Fenced code no longer spans the reading column")
+    }
     print("overflow rails", wide.count)
     for item in wide {
       item.contentView.scroll(to: NSPoint(x: 40, y: 0))

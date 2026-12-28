@@ -145,7 +145,8 @@ private struct TimelineRow {
     return true
   }
   var copyMargin: CGFloat {
-    if case .group(let group, _, _) = content, group.userIndex != nil { return 23 }
+    if showsReplyCopy { return MessageTools.gutter }
+    if case .group(let group, _, _) = content, group.userIndex != nil { return MessageTools.gutter }
     return 0
   }
   enum Reuse { case prose, table, code }
@@ -218,15 +219,10 @@ private struct RowContent: View {
           group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id))
       }
     case .reply(let line, let question, let text, _, let streaming):
-      VStack(alignment: .leading, spacing: 6) {
-        RichReply(text: text, project: chat.cwd, streaming: streaming, columnWidth: width,
-          paragraphBuffer: paragraphBuffer)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .modifier(MessageTools(row: line, questionID: question, chat: chat))
-        if row.showsReplyCopy {
-          ReplyCopyButton(chat: chat, answerID: line.id)
-        }
-      }
+      RichReply(text: text, project: chat.cwd, streaming: streaming, columnWidth: width,
+        paragraphBuffer: paragraphBuffer)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(MessageTools(row: line, questionID: question, chat: chat, sideCopy: row.showsReplyCopy))
     case .generated(let source, let embedded):
       let project = (source.path as NSString).deletingLastPathComponent
       ViewedImage(source: source, project: project, outputWidth: min(width, 480), embedded: embedded)
@@ -441,6 +437,8 @@ private final class PageCanvas: NSView {
       else { return false }
       return group.live
     }
+  #endif
+  #if STREAM_TEST || SCROLL_TEST
     func renderedText(for id: String) -> String {
       rows.compactMap { row -> String? in
         guard case .reply(let line, _, let text, _, _) = row.content, line.id == id else { return nil }
@@ -3443,7 +3441,8 @@ private final class PageCanvas: NSView {
       entry.retainedPass = layoutPass
       kept += 1
       let f = NSRect(
-        x: floor((size.width - width) / 2), y: offsets[i], width: width + entry.row.copyMargin,
+        x: floor((size.width - width) / 2) - (entry.row.showsReplyCopy ? entry.row.copyMargin : 0),
+        y: offsets[i], width: width + entry.row.copyMargin,
         height: h)
       // An estimate above the viewport moved every row equally. A translation
       // doesn't need to invalidate each hosted SwiftUI view's layout.

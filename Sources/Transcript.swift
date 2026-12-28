@@ -133,7 +133,7 @@ extension Line {
 }
 
 // Keep feedback local to the control, without replacing the document
-// or changing its selection. Materialize table text only on demand.
+// or changing its selection.
 struct ClipboardButton: View {
   let title: String
   var symbol = "doc.on.doc"
@@ -158,40 +158,20 @@ struct ClipboardButton: View {
     .onDisappear { copied = nil }
   }
 }
-struct ReplyCopyButton: View {
-  let chat: Chat
-  let answerID: String
+
+private struct CopyIconStyle: ButtonStyle {
   @State private var hovered = false
 
-  var body: some View {
-    ClipboardButton(title: "复制整条回复", symbol: "square.on.square") {
-      MessageClipboard.copyReply(endingAt: answerID, in: chat, to: .general)
-    }
-    .id(answerID)
-    .labelStyle(.iconOnly)
-    .buttonStyle(Style(hovered: hovered))
-    .onHover { hovered = $0 }
-  }
-
-  private struct Style: ButtonStyle {
-    let hovered: Bool
-    func makeBody(configuration: Configuration) -> some View {
-      configuration.label
-        .font(.system(size: 13))
-        .foregroundStyle(hovered ? Color.primary : Color.secondary)
-        .frame(width: 24, height: 24)
-        .contentShape(Rectangle())
-        .opacity(configuration.isPressed ? 0.55 : 1)
-    }
-  }
-}
-
-private struct CopyTextButton: View {
-  let title: String
-  let value: () -> String
-  var body: some View {
-    ClipboardButton(title: title) { MessageClipboard.copy(value(), to: .general) }
-      .buttonStyle(.plain).foregroundStyle(.secondary)
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .labelStyle(.iconOnly)
+      .font(.system(size: 12, weight: .medium))
+      .foregroundStyle(hovered ? Color.primary : Color.secondary)
+      .frame(width: 20, height: 20)
+      .background(.primary.opacity(configuration.isPressed ? 0.15 : hovered ? 0.08 : 0),
+        in: RoundedRectangle(cornerRadius: 5))
+      .contentShape(Rectangle())
+      .onHover { hovered = $0 }
   }
 }
 
@@ -201,7 +181,6 @@ struct RichReply: View {
     let url: URL?
   }
   @State private var linkedImage: LinkedImage?
-  private typealias ListItem = ReplyMarkdown.ListItem
   private typealias Part = ReplyMarkdown.Part
   let text: String
   var project: String? = nil
@@ -371,7 +350,6 @@ struct RichReply: View {
     let source: String
     let end: CodeEnd
     let marker: Character
-    let listIndent: CGFloat
     @AppStorage("Tandem.showCodeNumbers") private var showNumbers = false
 
     var body: some View {
@@ -391,12 +369,12 @@ struct RichReply: View {
                 systemName: showNumbers ? "list.number" : "chevron.left.forwardslash.chevron.right"
               )
               .font(.system(size: 12))
-              Text(language)
+              Text(language).lineLimit(1).truncationMode(.tail)
             }.font(.system(size: 13)).foregroundStyle(.secondary)
           }.buttonStyle(.plain).help(showNumbers ? "隐藏行号" : "显示行号")
           Spacer()
-          CopyTextButton(title: "复制代码") { body }
-            .labelStyle(.iconOnly).frame(width: 22, height: 18)
+          ClipboardButton(title: "复制代码") { MessageClipboard.copy(body, to: .general) }
+            .buttonStyle(CopyIconStyle())
         }
         OverflowScroll {
           CodeDocument(text: body, closed: end != .streaming, showNumbers: showNumbers).fixedSize()
@@ -404,7 +382,6 @@ struct RichReply: View {
       }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14).background(
         .primary.opacity(0.046), in: RoundedRectangle(cornerRadius: 13)
       )
-      .padding(.leading, listIndent)
     }
   }
   private func heading(_ line: String, size: CGFloat, position: ReplyPosition) -> some View {
@@ -415,9 +392,7 @@ struct RichReply: View {
   private func equation(_ source: String) -> some View {
     let value = ReplyTypography.prose(source)
     let attachment = value.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment
-    return VStack(alignment: .trailing, spacing: 6) {
-      CopyTextButton(title: "复制公式") { source }
-        .font(.caption).labelStyle(.iconOnly).frame(width: 22, height: 18)
+    return VStack(alignment: .leading, spacing: 0) {
       if let attachment {
         OverflowScroll {
           SelectableRun(value: value, project: project)
@@ -433,10 +408,7 @@ struct RichReply: View {
   }
   private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column]) -> some View {
     let grid = ReplyTypography.table(rows, columns, streaming: streaming)
-    return VStack(alignment: .trailing, spacing: 4) {
-      CopyTextButton(title: "复制表格") {
-        ReplyMarkdown.tsv(rows, columnCount: columns.count)
-      }.font(.caption)
+    return VStack(alignment: .leading, spacing: 0) {
       let content = SelectableRun(value: grid.text, project: project,
         tableWidth: grid.width, tabularRows: grid.tabularRows)
         .frame(width: grid.width)
@@ -467,11 +439,9 @@ struct RichReply: View {
     VStack(alignment: .leading, spacing: 9) {
       ForEach(Array(parts.enumerated()), id: \.offset) { i, s in
         if i % 2 == 1 {
-          let preceding = parts[i - 1].split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-          let inset = ListItem(preceding).map { $0.inset + 23 } ?? 0
           let end = CodeEnd(last: i == parts.count - 1, streaming: streaming)
           let marker: Character = end == .streaming ? Self.openMarker(in: text, tail: s) : "`"
-          CodeBlock(source: s, end: end, marker: marker, listIndent: inset)
+          CodeBlock(source: s, end: end, marker: marker)
         } else {
           let lines = Self.parse(s)
           VStack(alignment: .leading, spacing: 8) {
@@ -801,9 +771,8 @@ struct OutgoingBubble: View {
   let row: Line
   let questionID: String?
   let chat: Chat
+  nonisolated static let gutter: CGFloat = 24
   var sideCopy = false
-  @State private var hover = false
-  @Environment(\.accessibilityReduceMotion) private var reduce
 
   static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat, window: NSWindow? = nil) {
     guard chat.acceptsComposerInput else { return }
@@ -902,25 +871,41 @@ struct OutgoingBubble: View {
   }
   func body(content: Content) -> some View {
     content
-      .padding(.trailing, sideCopy ? 23 : 0)
-      .overlay(alignment: .topTrailing) {
-        if sideCopy && hover {
-          copyButton.labelStyle(.iconOnly).buttonStyle(.plain)
-            .font(.system(size: 12)).foregroundStyle(.secondary)
-            .frame(width: 22, height: 20).contentShape(Rectangle())
-            .transition(.opacity)
+      .padding(row.kind == .user ? .trailing : .leading, sideCopy ? Self.gutter : 0)
+      .overlay {
+        if sideCopy {
+          SideCopy(id: row.id, user: row.kind == .user) {
+            if row.kind == .user { return copy(to: .general) }
+            return MessageClipboard.copyReply(endingAt: row.id, in: chat, to: .general)
+          }
         }
       }
       .contentShape(Rectangle())
-      .background {
-        // SwiftUI onHover invalidates every mounted message on clip changes.
-        // Track only rows with a copy button and leave hit testing to the text.
-        if sideCopy {
-          HoverRegion(inside: $hover.animation(reduce ? nil : .easeOut(duration: 0.12)), message: true)
-        }
-      }
-      .onChange(of: row.id) { _, _ in hover = false }
       .contextMenu { buttons }
+  }
+
+  // Track only actionable rows. Keep hover updates local so they don't
+  // re-render the Markdown or move the reading anchor.
+  private struct SideCopy: View {
+    let id: String
+    let user: Bool
+    let write: () -> Bool
+    @State private var hover = false
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+
+    var body: some View {
+      HoverRegion(inside: $hover.animation(reduce ? nil : .easeOut(duration: 0.12)), message: true)
+        .overlay(alignment: user ? .trailing : .bottomLeading) {
+          if hover || voiceOver {
+            ClipboardButton(title: user ? "复制消息" : "复制整条回复", write: write)
+              .id(id)
+              .buttonStyle(CopyIconStyle())
+              .transition(.opacity)
+          }
+        }
+        .onChange(of: id) { _, _ in hover = false }
+    }
   }
 }
 #if LEGACY_SUPPLEMENT
