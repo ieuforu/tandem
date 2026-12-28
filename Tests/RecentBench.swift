@@ -996,6 +996,73 @@ import SwiftUI
     print("PASS pin recovery, peer refresh, archive, unpin, account changes and private backup")
   }
 
+  // Exercise the buttons after LazyVStack moves the same session between
+  // sections. Calling store.toggle directly misses stale row actions.
+  @MainActor static func testPinClicks(in dir: URL) async throws {
+    let model = Model(), store = RecentStore()
+    model.storage = dir.appendingPathComponent("pin-window.plist")
+    let file = dir.appendingPathComponent("pin-clicks.plist")
+    let rows = ["Current", "Long session title for the pin button"].enumerated().map {
+      Session(id: "pin-\($0.offset)", title: $0.element, cwd: dir.path)
+    }
+    model.snapshots[.codex] = Snapshot(info: "fixture", canList: true, sessions: rows)
+    let chats = rows.map { row in
+      let chat = Chat(.codex, row, dir.path)
+      chat.opened = true
+      chat.ready = true
+      chat.historyReady = true
+      model.register(chat)
+      return chat
+    }
+    model.focus(chats[0])
+    store.restore(file)
+    let host = NSHostingView(rootView: Desk(model: model, index: store))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 990, height: 640),
+      styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+    window.contentView = host
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.acceptsMouseMovedEvents = true
+    window.orderFront(nil)
+    defer { window.orderOut(nil); store.stop(); chats.forEach { $0.close() } }
+
+    func visibleRow(_ node: NSView, _ id: UUID) -> NSView? {
+      if node.isHidden { return nil }
+      if node.identifier?.rawValue == "Tandem.Tab.\(id)", node.visibleRect.height > 20 { return node }
+      for child in node.subviews { if let row = visibleRow(child, id) { return row } }
+      return nil
+    }
+    func send(_ type: NSEvent.EventType, at point: NSPoint) {
+      window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 0, clickCount: type == .mouseMoved ? 0 : 1, pressure: 1)!)
+    }
+    try await Task.sleep(for: .milliseconds(400))
+    for target in [chats[1], chats[0]] {
+      for pinned in [true, false] {
+        host.layoutSubtreeIfNeeded()
+        guard let row = visibleRow(host, target.id) else { throw Issue("Missing pin target") }
+        let bounds = row.convert(row.bounds, to: nil)
+        let point = NSPoint(x: bounds.maxX - 37, y: bounds.midY)
+        send(.mouseMoved, at: point)
+        try await Task.sleep(for: .milliseconds(120))
+        send(.leftMouseDown, at: point)
+        send(.leftMouseUp, at: point)
+        try await Task.sleep(for: .milliseconds(180))
+        let expected = pinned ? [target.sessionID] : []
+        guard store.pins == expected, model.chat === chats[0], window.attachedSheet == nil
+        else { throw Issue("Pin click failed or triggered another sidebar action") }
+      }
+    }
+    await withCheckedContinuation { done in
+      RecentCache.Writer.queue.async { DispatchQueue.main.async { done.resume() } }
+    }
+    guard try RecentCache.read(file)?.pins.isEmpty == true else { throw Issue("Unpin was not saved") }
+    print("PASS pin and unpin selected and background rows without switching sessions")
+  }
+
   @MainActor static func runNative(in dir: URL, root: URL) async throws {
     let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
     let functional = suite == "functional"
@@ -1005,6 +1072,7 @@ import SwiftUI
       testScopeChanges()
       try testRowDirectories(in: dir)
       try await testPinPersistence(in: dir)
+      try await testPinClicks(in: dir)
       try await testHistorySearch(in: root)
       try await testSidebarLifecycle(in: dir)
     }

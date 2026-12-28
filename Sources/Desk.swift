@@ -20,18 +20,26 @@ private struct SessionStatusHelp: PreferenceKey {
     value = nextValue() ?? value
   }
 }
+// Keep keyboard navigation tied to the session, but give a row a new
+// SwiftUI identity when it moves between pinned and recent sections.
+// Otherwise LazyVStack can retain the previous section's button actions.
+private struct SidebarRowID: Hashable {
+  let row: HistorySearch.Row
+  let pinned: Bool
+}
+
 private extension View {
   func sessionStatus(_ value: String) -> some View {
     accessibilityLabel(value).preference(key: SessionStatusHelp.self, value: value)
   }
-  func searchRow(_ id: HistorySearch.Row, highlight: HistorySearch.Row?) -> some View {
+  func searchRow(_ id: HistorySearch.Row, highlight: HistorySearch.Row?, pinned: Bool = false) -> some View {
     background {
       if highlight == id {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         shape.fill(Color.accentColor.opacity(0.12))
           .overlay(shape.strokeBorder(Color.accentColor.opacity(0.5)))
       }
-    }.accessibilityAddTraits(highlight == id ? .isSelected : []).id(id)
+    }.accessibilityAddTraits(highlight == id ? .isSelected : []).id(SidebarRowID(row: id, pinned: pinned))
   }
 }
 // Chat publishes item boundaries, not every text fragment. Read just the live
@@ -278,6 +286,8 @@ struct RecentRow: View, Equatable {
   }
   var body: some View {
     let query = HistorySearch.Term(self.query).text
+    let showPin = canManage && engine == .codex && (hover || pinned)
+    let showArchive = canManage && hover
     HStack(spacing: 2) {
       if query.isEmpty {
         Text(verbatim: item.id.isEmpty && !item.cwd.isEmpty && item.cwd != NSHomeDirectory()
@@ -293,19 +303,22 @@ struct RecentRow: View, Equatable {
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
       }
-      if hover && canManage {
+      if showPin || showArchive {
         HStack(spacing: 0) {
-          if engine == .codex {
+          // Insert Archive on the leading side so the pin stays under the pointer.
+          if showArchive {
+            Button {
+              action(.archive)
+            } label: {
+              Image(systemName: "archivebox").frame(width: 22, height: 27).contentShape(Rectangle())
+            }.help("归档")
+          }
+          if showPin {
             Button(action: togglePin) {
-              Image(systemName: pinned ? "pin.slash" : "pin").frame(width: 22, height: 27)
-                .contentShape(Rectangle())
+              Image(systemName: pinned ? (hover ? "pin.slash" : "pin.fill") : "pin")
+                .frame(width: 22, height: 27).contentShape(Rectangle())
             }.help(pinned ? "取消置顶" : "置顶")
           }
-          Button {
-            action(.archive)
-          } label: {
-            Image(systemName: "archivebox").frame(width: 22, height: 27).contentShape(Rectangle())
-          }.help("归档")
         }.buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 12))
           .accessibilityHidden(true)
       }
@@ -332,7 +345,7 @@ struct RecentRow: View, Equatable {
       .contentShape(Rectangle())
       // Put the tooltip on the actual click target, above the status symbol.
       .overlayPreferenceValue(SessionStatusHelp.self) { status in
-        RowHitArea(tab: chat?.id, buttons: hover && canManage ? (engine == .codex ? 2 : 1) : 0) { n in
+        RowHitArea(tab: chat?.id, buttons: (showPin ? 1 : 0) + (showArchive ? 1 : 0)) { n in
           // Closing a search can put another row beneath the second click.
           if n == 2 {
             if canManage, model.chat?.engine == engine, model.chat?.sessionID == item.id { action(.rename) }
@@ -357,7 +370,7 @@ struct RecentRow: View, Equatable {
       }
       .contextMenu {
         if engine == .codex && canManage {
-          Button(pinned ? "取消置顶" : "置顶", systemImage: "pin", action: togglePin)
+          Button(pinned ? "取消置顶" : "置顶", systemImage: pinned ? "pin.slash" : "pin", action: togglePin)
         }
         if Self.validDirectory(item.cwd) {
           Button("在此目录新建对话", systemImage: "folder.badge.plus") {
@@ -1017,7 +1030,7 @@ private struct Recents: View {
       .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.top, 13)
       .padding(.bottom, 4).accessibilityAddTraits(.isHeader)
   }
-  private func sessionList<Content: View>(reveal: HistorySearch.Row?,
+  private func sessionList<Content: View>(reveal: SidebarRowID?,
     @ViewBuilder content: @escaping () -> Content) -> some View {
     ScrollViewReader { proxy in
       ScrollView { content() }.scrollIndicators(.hidden)
@@ -1026,14 +1039,15 @@ private struct Recents: View {
         .onChange(of: reveal, initial: true) { _, next in if let next { proxy.scrollTo(next) } }
     }
   }
-  func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?) -> some View {
+  func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?,
+    pinned: Bool = false) -> some View {
     RecentRow(
       item: entry, query: store.query, generation: store.searchGeneration, isSearchResult: showSearch, chat: c,
       selected: highlight == nil && selected != nil && c?.id == selected,
-      pinned: store.pins.contains(entry.id),
+      pinned: pinned,
       unread: store.isUnread(entry.id, tab: c, alerts: alerts),
       store: store, sessions: sessions, model: model, filter: filter
-    ).equatable().searchRow(id, highlight: highlight)
+    ).equatable().searchRow(id, highlight: highlight, pinned: pinned)
   }
   private func matchingRows(_ tabs: [Chat], selected: UUID?, alerts: [UUID: String]) -> (
     local: [Chat], pinned: [RecentEntry], recents: [RecentEntry], opened: [String: Chat],
@@ -1087,6 +1101,9 @@ private struct Recents: View {
       let options = SourceText.identical(store.query, resultQuery) ? results :
         matchingRows(model.tabs, selected: model.chat?.id, alerts: model.alerts).results
       return options?.target(preferred, step: step)
+    }
+    let anchor = reveal().map { target in
+      SidebarRowID(row: target, pinned: pinned.contains { titleID($0.id) == target })
     }
     return VStack(spacing: 5) {
       HStack(spacing: 4) {
@@ -1160,7 +1177,7 @@ private struct Recents: View {
           }.buttonStyle(.link)
         }.font(.callout).padding(.horizontal, 9).padding(.vertical, 3)
       }
-      sessionList(reveal: reveal()) {
+      sessionList(reveal: anchor) {
         LazyVStack(spacing: 1) {
           if !local.isEmpty {
             label("工作中")
@@ -1171,7 +1188,9 @@ private struct Recents: View {
           }
           if !pinned.isEmpty {
             label("置顶")
-            ForEach(pinned) { r in row(r, opened[r.id], id: titleID(r.id), highlight: highlight) }
+            ForEach(pinned) { r in
+              row(r, opened[r.id], id: titleID(r.id), highlight: highlight, pinned: true)
+            }
           }
           if store.query.isEmpty {
             if filter == .all || !recents.isEmpty { label("最近活跃") }
