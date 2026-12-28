@@ -28,10 +28,12 @@ private struct CommentPill: View {
         Text("引用选区").font(.system(size: 13, weight: .medium))
       }.frame(width: 102, height: 30).contentShape(Capsule())
     }.buttonStyle(.plain)
-      .background(.regularMaterial, in: Capsule())
-      .surface(15)
-      .overlay(Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false))
-      .shadow(color: .black.opacity(0.14), radius: 9, y: 3)
+      .background {
+        Capsule().fill(.regularMaterial).surface(15)
+          .overlay(Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false))
+          .shadow(color: .black.opacity(0.14), radius: 9, y: 3)
+          .glassBackground(15, interactive: true)
+      }
       .help("引用所选内容到输入框").accessibilityLabel("引用选中内容")
   }
 }
@@ -447,10 +449,18 @@ struct ReplyPosition {
     if item.action == #selector(copy(_:)), drag?.extended == true { return true }
     return super.validateUserInterfaceItem(item)
   }
+  func clearReplySelection() {
+    selecting = false
+    clearDrag()
+    activeContainer?.accessory.dismiss(from: self)
+    let range = selectedRange()
+    if range.length > 0 || selectedRanges.count > 1 {
+      setSelectedRange(NSRange(location: range.location, length: 0))
+    }
+  }
   override func keyDown(with event: NSEvent) {
     if event.keyCode == 53 {
-      activeContainer?.accessory.dismiss(from: self)
-      setSelectedRange(NSRange(location: selectedRange().location, length: 0))
+      clearReplySelection()
       return
     }
     super.keyDown(with: event)
@@ -467,12 +477,7 @@ struct ReplyPosition {
   }
   override func resignFirstResponder() -> Bool {
     let done = super.resignFirstResponder()
-    if done {
-      if hasExtendedSelection { setSelectedRange(NSRange(location: 0, length: 0)) }
-      clearDrag()
-      selecting = false
-      activeContainer?.accessory.dismiss(from: self)
-    }
+    if done { clearReplySelection() }
     return done
   }
   override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -570,11 +575,11 @@ struct ReplyPosition {
     let range = selectedRange()
     guard !isHiddenOrHasHiddenAncestor, range.length > 0 || drag?.extended == true, range.location != NSNotFound,
       NSMaxRange(range) <= (string as NSString).length, let chat = activeContainer?.scroll?.chat,
-      !chat.ended
+      chat.acceptsComposerInput
     else { return }
     let text = drag?.text() ?? quotedText(in: range)
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-    activeContainer?.accessory.dismiss(from: self)
+    clearReplySelection()
     MessageTools.insertInDraft(Line(kind: .agent, text: text), quoted: true, chat: chat, window: window)
   }
 }
@@ -1137,13 +1142,27 @@ struct CodeDocument: NSViewRepresentable {
     return cache.value(input) { formatted(input) }
   }
 
-  static func styledProse(_ input: String, heading: CGFloat?) -> NSAttributedString {
+  static func heading(_ input: String, size: CGFloat) -> NSAttributedString {
     let text = NSMutableAttributedString(attributedString: prose(input))
-    let all = NSRange(location: 0, length: text.length)
-    if let heading {
-      text.addAttribute(.font, value: NSFont.systemFont(ofSize: heading, weight: .semibold), range: all)
-    } else {
-      text.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: all)
+    text.addAttribute(.font, value: NSFont.systemFont(ofSize: size, weight: .semibold),
+      range: NSRange(location: 0, length: text.length))
+    return text
+  }
+
+  static func quote(_ input: String) -> NSAttributedString {
+    let value = prose(input)
+    guard value.string.contains("\n\n") else { return value }
+    // Keep real paragraph breaks for selection and copy. Only compress the
+    // empty line in TextKit, leaving wrapped lines and attachments untouched.
+    let text = NSMutableAttributedString(attributedString: value)
+    let gap = NSMutableParagraphStyle()
+    gap.maximumLineHeight = 6
+    var afterBreak = false
+    for (offset, unit) in value.string.utf16.enumerated() {
+      if unit == 10 && afterBreak {
+        text.addAttribute(.paragraphStyle, value: gap, range: NSRange(location: offset, length: 1))
+      }
+      afterBreak = unit == 10
     }
     return text
   }

@@ -245,6 +245,14 @@ private struct RowContent: View {
 
 private final class PageCanvas: NSView {
   override var isFlipped: Bool { true }
+
+  // Blank space doesn't take focus. Only clear a selection in this feed.
+  override func mouseDown(with event: NSEvent) {
+    if let source = window?.firstResponder as? SelectionView, source.isDescendant(of: self) {
+      source.clearReplySelection()
+    }
+    super.mouseDown(with: event)
+  }
 }
 
 // The content scroll view is retained for the three most recent tabs. It

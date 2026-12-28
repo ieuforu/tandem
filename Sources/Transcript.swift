@@ -342,8 +342,8 @@ struct RichReply: View {
       .padding(.leading, listIndent)
     }
   }
-  private func styledLine(_ line: String, heading: CGFloat? = nil, position: ReplyPosition) -> some View {
-    SelectableRun(value: ReplyTypography.styledProse(line, heading: heading), project: project,
+  private func heading(_ line: String, size: CGFloat, position: ReplyPosition) -> some View {
+    SelectableRun(value: ReplyTypography.heading(line, size: size), project: project,
       position: position).fixedSize(horizontal: false, vertical: true)
   }
 
@@ -431,6 +431,17 @@ struct RichReply: View {
                       marker: item.task.map { $0 ? "- [x] " : "- [ ] " } ?? item.marker + " "))
                     .fixedSize(horizontal: false, vertical: true)
                 }.padding(.leading, item.inset).padding(.vertical, 2)
+              case .quote(let text):
+                SelectableRun(value: ReplyTypography.quote(text), project: project,
+                  position: position(lines, j, section: i, final: i == parts.count - 1))
+                  .fixedSize(horizontal: false, vertical: true)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .padding(.leading, 23).padding(.trailing, 15).padding(.vertical, 12)
+                  .background(Color.accentColor.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+                  .overlay(alignment: .leading) {
+                    Capsule().fill(Color.accentColor.opacity(0.68)).frame(width: 3)
+                      .padding(.leading, 9).padding(.vertical, 10).allowsHitTesting(false)
+                  }
               case .line(let line):
                 if let project, let ref = ImageReference.parse(line) {
                   if let url = ref.url(URL(fileURLWithPath: project, isDirectory: true)) {
@@ -441,15 +452,8 @@ struct RichReply: View {
                   }
                 } else if ["---", "***", "___"].contains(line) {
                   Divider().padding(.vertical, 5)
-                } else if line.hasPrefix("> ") {
-                  HStack(spacing: 10) {
-                    RoundedRectangle(cornerRadius: 2).fill(Color.accentColor.opacity(0.6)).frame(
-                      width: 3)
-                    styledLine(String(line.dropFirst(2)),
-                      position: position(lines, j, section: i, final: i == parts.count - 1))
-                  }.fixedSize(horizontal: false, vertical: true)
                 } else if let prefix = ReplyMarkdown.heading(line) {
-                  styledLine(String(line.dropFirst(prefix.count)), heading: prefix.count == 2 ? 20 : 16,
+                  heading(String(line.dropFirst(prefix.count)), size: prefix.count == 2 ? 20 : 16,
                     position: position(lines, j, section: i, final: i == parts.count - 1))
                     .padding(.top, 5)
                 } else if line.isEmpty {

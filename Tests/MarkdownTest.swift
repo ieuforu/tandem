@@ -5,6 +5,7 @@ import SwiftUI
 
   @MainActor static func main() async throws {
     checkParagraphs()
+    checkQuotes()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     formulas()
@@ -91,7 +92,7 @@ import SwiftUI
     chat.opened = true
     chat.historyReady = true
     let middle = String(repeating: "长回复也能连续选择。", count: 16)
-    let answer = "第一段文字\n\n第二段 **加粗** 😢\n\n\(middle)\n\n## 小标题\n> 第四段文字\n- 列表\n第五段文字\n\n~~~\nlet i = 1\n~~~\n\n下一节"
+    let answer = "第一段文字\n\n第二段 **加粗** 😢\n\n\(middle)\n\n## 小标题\n> 第四段文字\n>\n> **引用** `code`\n- 列表\n第五段文字\n\n~~~\nlet i = 1\n~~~\n\n下一节"
     chat.lines = [Line(id: "old/a", kind: .agent, text: "上一条回复"),
       Line(id: "t/a", kind: .agent, text: answer)]
     let host = NSHostingView(rootView: Conversation(chat: chat, collapsed: false, meter: Meter())
@@ -129,7 +130,38 @@ import SwiftUI
         context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!)
     }
     let a = point(first, 1), b = point(last, 3)
-    let expected = "一段文字\n\n第二段 加粗 😢\n\n\(middle)\n\n小标题\n第四段文字\n• 列表\n第五段"
+    let wrapper = feed.superview as! FeedContainer
+    let margin = feed.convert(NSPoint(x: 16, y: feed.bounds.midY), to: nil)
+    let gap = first.convert(NSPoint(x: 25, y: first.bounds.maxY + 4), to: nil)
+    func checkDismissal(_ end: NSPoint, via action: () -> Void) {
+      send(.leftMouseDown, a)
+      send(.leftMouseDragged, end)
+      send(.leftMouseUp, end)
+      precondition(first.selectedRange().length > 0 && wrapper.accessory.bubble != nil)
+      action()
+      precondition(first.selectedRange().length == 0 && wrapper.accessory.bubble == nil)
+      precondition(!first.hasExtendedSelection && !runs[1].participatesInDrag)
+      precondition(runs[1].layoutManager!.temporaryAttribute(.backgroundColor,
+        atCharacterIndex: 0, effectiveRange: nil) == nil)
+    }
+    for end in [point(first, 4), b] {
+      for blank in [margin, gap] {
+        checkDismissal(end) {
+          send(.leftMouseDown, blank)
+          send(.leftMouseUp, blank)
+        }
+      }
+      checkDismissal(end) {
+        window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+          isARepeat: false, keyCode: 53)!)
+      }
+      checkDismissal(end) { precondition(MessageView.focus(chat, in: host)) }
+    }
+    precondition(chat.draft.isEmpty)
+    print("PASS single and multi-paragraph selection dismissal on blank space, Escape and composer focus")
+    let expected = "一段文字\n\n第二段 加粗 😢\n\n\(middle)\n\n小标题\n第四段文字\n\n引用 code\n• 列表\n第五段"
     for (source, from, to) in [(first, a, b), (last, b, a)] {
       send(.leftMouseDown, from)
       send(.leftMouseDragged, to)
@@ -153,6 +185,8 @@ import SwiftUI
           atCharacterIndex: 0, effectiveRange: nil) == nil)
       } else {
         source.quoteSelection()
+        precondition(source.selectedRange().length == 0 && !source.hasExtendedSelection
+          && wrapper.accessory.bubble == nil)
         precondition(chat.draft == "> " + expected.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n")
       }
     }
@@ -371,6 +405,27 @@ import SwiftUI
       if source == quadratic { precondition(attachment.bounds.height > 33) }
     }
     print("PASS native inline and display math, matrix, incomplete source, ink, selection and TeX copy")
+  }
+
+  static func checkQuotes() {
+    let source = "正文\r\n> **第一段**\r\n> 续行\r\n>\r\n  >\t第二段\r\n> \r\n结束"
+    let parts = ReplyMarkdown.parse(source)
+    guard parts.count == 3, case .line("正文") = parts[0],
+      case .quote("**第一段**\n续行\n\n第二段") = parts[1], case .line("结束") = parts[2]
+    else { preconditionFailure("quote boundaries") }
+    let separate = ReplyMarkdown.parse(">甲\n\n> 乙\na > b")
+    guard separate.count == 4, case .quote("甲") = separate[0], case .line("") = separate[1],
+      case .quote("乙") = separate[2], case .line("a > b") = separate[3]
+    else { preconditionFailure("separate quotes") }
+    precondition(ReplyMarkdown.parse(">\n> ").isEmpty)
+    var slices = ReplySlices()
+    let long = String(repeating: "流式输出", count: 48)
+    for suffix in [">", "> ", "> 继续"] {
+      let pieces = slices.render("> " + long + "\n>\n" + suffix)
+      let blocks = pieces.flatMap { ReplyMarkdown.parse($0) }
+      guard blocks.count == 1, case .quote(let text) = blocks[0],
+        text == long + (suffix == "> 继续" ? "\n\n继续" : "") else { preconditionFailure() }
+    }
   }
 
   static func checkParagraphs() {

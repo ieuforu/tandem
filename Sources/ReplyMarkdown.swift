@@ -50,6 +50,7 @@ enum ReplyMarkdown {
   enum Part: Sendable {
     case list(ListItem)
     case line(String)
+    case quote(String)
     case formula(String)
     case table([[String]], [Column])
   }
@@ -161,11 +162,34 @@ enum ReplyMarkdown {
       .trimmingCharacters(in: .newlines).components(separatedBy: "\n")
   }
 
+  // A marker on its own separates paragraphs inside the same quote.
+  private static func quoteLine(_ raw: String) -> Substring? {
+    guard raw.utf8.first == UInt8(ascii: ">") || raw.utf8.first == UInt8(ascii: " ") else { return nil }
+    let indent = raw.prefix(3).prefix { $0 == " " }
+    let line = raw[indent.endIndex...]
+    guard line.first == ">" else { return nil }
+    let body = line.dropFirst()
+    let text = body.first == " " || body.first == "\t" ? body.dropFirst() : body
+    return text.allSatisfy(\.isWhitespace) ? "" : text
+  }
+
   static func parse(_ text: String) -> [Part] {
     let lines = paragraphLines(text)
     var parts = [Part]()
     var i = 0
     while i < lines.count {
+      if let first = quoteLine(lines[i]) {
+        var body = String(first)
+        i += 1
+        while i < lines.count, let next = quoteLine(lines[i]) {
+          body.append("\n")
+          body.append(contentsOf: next)
+          i += 1
+        }
+        let content = body.trimmingCharacters(in: .newlines)
+        if !content.isEmpty { parts.append(.quote(content)) }
+        continue
+      }
       if let block = Formula.block(lines, at: i) {
         parts.append(.formula(block.raw))
         i = block.next
@@ -249,9 +273,9 @@ enum ReplyMarkdown {
             if result.inline.count == 96 || Task.isCancelled { break }
             warm(cell)
           }
+        case .quote(let text): warm(text)
         case .line(let line):
-          if line.hasPrefix("> ") { warm(String(line.dropFirst(2))) }
-          else if let prefix = heading(line) { warm(String(line.dropFirst(prefix.count))) }
+          if let prefix = heading(line) { warm(String(line.dropFirst(prefix.count))) }
           else { warm(line) }
         }
       }
