@@ -1074,6 +1074,49 @@ private struct QuestionCard: View {
 }
 #endif
 
+// Keep the same NSTextView (including IME and undo state) across line wraps.
+// Measure against the compact width first so moving the controls never causes
+// a draft to alternate between the two layouts.
+private struct ComposerLayout: Layout {
+  let hasLineBreak: Bool
+
+  private func frames(width: CGFloat, views: Subviews) -> (add: CGRect, editor: CGRect, actions: CGRect) {
+    let add = views[0].sizeThatFits(.unspecified)
+    var actions = views[2].sizeThatFits(.unspecified)
+    actions.width = min(actions.width, max(0, width - add.width - 8))
+    let row = max(add.height, actions.height)
+    let leading = add.width + 6
+    let inline = width - leading - 8 - actions.width
+    if !hasLineBreak, inline >= 240 {
+      let editor = views[1].sizeThatFits(.init(width: inline, height: nil))
+      if editor.height <= row {
+        return (CGRect(x: 0, y: (row - add.height) / 2, width: add.width, height: add.height),
+          CGRect(x: leading, y: (row - editor.height) / 2, width: inline, height: editor.height),
+          CGRect(x: width - actions.width, y: (row - actions.height) / 2, width: actions.width, height: actions.height))
+      }
+    }
+    let editor = views[1].sizeThatFits(.init(width: width, height: nil))
+    let y = editor.height + 10
+    return (CGRect(x: 0, y: y + (row - add.height) / 2, width: add.width, height: add.height),
+      CGRect(x: 0, y: 5, width: width, height: editor.height),
+      CGRect(x: width - actions.width, y: y + (row - actions.height) / 2, width: actions.width, height: actions.height))
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let width = min(proposal.width ?? 800, 800)
+    let items = frames(width: width, views: subviews)
+    return CGSize(width: width, height: max(items.add.maxY, items.actions.maxY))
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let items = frames(width: bounds.width, views: subviews)
+    for (view, frame) in zip(subviews, [items.add, items.editor, items.actions]) {
+      view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.midY),
+        anchor: .leading, proposal: ProposedViewSize(frame.size))
+    }
+  }
+}
+
 struct Conversation: View {
   static let findSpace: CGFloat = 88
   #if LEGACY_INSPECTOR
@@ -1129,7 +1172,6 @@ struct Conversation: View {
     outgoing = preview
     arrivingIndex = preview.index
   }
-  @State private var narrow = false
   @State private var jump = 0
   #if LEGACY_CORE
     @State private var legacyResult: ReplyState = .idle
@@ -1322,30 +1364,25 @@ struct Conversation: View {
             if chat.acceptsComposerInput { sender.removePhoto(id, in: chat) }
           }, onDismiss: { sender.resumeTyping(in: chat) })
         }
-        let layout =
-          narrow ? AnyLayout(VStackLayout(spacing: 5)) : AnyLayout(HStackLayout(spacing: 8))
-        layout {
-          HStack(spacing: 6) {
-            Button(action: addImage) {
-              Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(
-                width: 25, height: 30
-              ).contentShape(Rectangle())
-            }.buttonStyle(.plain).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
-              "添加图片，也可拖到输入框或按 ⌘V 粘贴").accessibilityLabel("添加图片")
-            Composer(chat: chat, draft: chat.draft, firstPhoto: chat.photos.first?.id,
-              commandReturn: commandReturn, sender: sender, send: sendMessage)
-              .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
-                if chat.draft.isEmpty {
-                  Text(placeholder).font(.system(size: 14)).lineLimit(1).foregroundStyle(
-                    Color(nsColor: .placeholderTextColor)
-                  )
-                  .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
-                }
+        ComposerLayout(hasLineBreak: chat.draft.utf8.contains(10)) {
+          Button(action: addImage) {
+            Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(
+              width: 25, height: 30
+            ).contentShape(Rectangle())
+          }.buttonStyle(.plain).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
+            "添加图片，也可拖到输入框或按 ⌘V 粘贴").accessibilityLabel("添加图片")
+          Composer(chat: chat, draft: chat.draft, firstPhoto: chat.photos.first?.id,
+            commandReturn: commandReturn, sender: sender, send: sendMessage)
+            .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
+              if chat.draft.isEmpty {
+                Text(placeholder).font(.system(size: 14)).lineLimit(1).foregroundStyle(
+                  Color(nsColor: .placeholderTextColor)
+                )
+                .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
               }
-          }
+            }
           HStack(spacing: 11) {
             ChatControls(chat: chat)
-            if narrow { Spacer(minLength: 0) }
             ModelControl(chat: chat)
             if chat.running {
               if chat.codex && !chat.draft.isEmpty {
@@ -1374,11 +1411,6 @@ struct Conversation: View {
         }
       }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7).composerGlass()
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: chat.running)
-        .onGeometryChange(for: Bool.self) {
-          $0.size.width < 585
-        } action: {
-          narrow = $0
-        }
       UsageStrip(chat: chat, meter: meter)
     }.frame(maxWidth: 800).padding(.horizontal, 24).padding(.bottom, 13)
   }
@@ -1548,7 +1580,7 @@ private struct ModelControl: View {
     } label: {
       Text(verbatim: caption).font(.system(size: 13, weight: .medium))
         .lineLimit(1).truncationMode(.middle)
-    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true)
       .disabled(!chat.ready || chat.running || chat.choices.isEmpty)
       .help(chat.codex ? "\(chat.selected) · \(chat.effortLabel)\n切换模型或推理强度" : name)
   }

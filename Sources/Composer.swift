@@ -662,6 +662,9 @@ struct Composer: NSViewRepresentable {
   let commandReturn: Bool
   let sender: ComposerSender
   let send: () -> Void
+  // Cap the viewport at whole text rows when scrolling to the caret.
+  private static let maxHeight = 6 * NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: 15))
+
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize?
   {
     guard let width = proposal.width, width > 12, width.isFinite else { return nil }
@@ -670,7 +673,7 @@ struct Composer: NSViewRepresentable {
       with: NSSize(width: width - 10, height: CGFloat.greatestFiniteMagnitude),
       options: [.usesLineFragmentOrigin, .usesFontLeading],
       attributes: [.font: NSFont.systemFont(ofSize: 15)])
-    return CGSize(width: width, height: min(118, max(22, ceil(bounds.height) + 3)))
+    return CGSize(width: width, height: min(Self.maxHeight, max(22, ceil(bounds.height) + 3)))
   }
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = HoverEditorScroll()
@@ -707,6 +710,23 @@ struct Composer: NSViewRepresentable {
 
 final class HoverEditorScroll: NSScrollView {
   private var tracking: NSTrackingArea?
+
+  override func setFrameSize(_ newSize: NSSize) {
+    let follow = frame.width != newSize.width && documentVisibleRect.maxY >= (documentView?.bounds.maxY ?? 0) - 1
+    super.setFrameSize(newSize)
+    // Rewrapping changes the document height after the clip view has resized.
+    // Follow the last insertion point only if the user was already there.
+    guard follow, let editor = documentView as? MessageView, window?.firstResponder === editor else { return }
+    DispatchQueue.main.async { [weak editor] in
+      guard let editor, editor.window?.firstResponder === editor, !editor.hasMarkedText(),
+        editor.selectedRange() == NSRange(location: editor.string.utf16.count, length: 0) else { return }
+      guard let scroll = editor.enclosingScrollView else { return }
+      let clip = scroll.contentView
+      clip.scroll(to: NSPoint(x: 0, y: max(0, editor.bounds.height - clip.bounds.height)))
+      scroll.reflectScrolledClipView(clip)
+    }
+  }
+
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     if let tracking { removeTrackingArea(tracking) }

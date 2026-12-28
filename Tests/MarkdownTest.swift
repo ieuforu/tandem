@@ -236,6 +236,29 @@ import SwiftUI
       }
     }
     print("PASS forward/reverse multi-paragraph selection, copy and quote across reply slices")
+    try await checkComposerLayout(chat, in: window)
+  }
+
+  @MainActor static func checkComposerLayout(_ chat: Chat, in window: NSWindow) async throws {
+    guard let content = window.contentView, MessageView.focus(chat, in: content),
+      let editor = window.firstResponder as? MessageView
+    else { throw Issue("Missing composer") }
+    func replace(_ text: String) async throws -> NSRect {
+      editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+      try await Task.sleep(for: .milliseconds(180))
+      precondition(window.firstResponder === editor && chat.draft == text)
+      precondition(editor.selectedRange() == NSRange(location: text.utf16.count, length: 0))
+      return editor.visibleRect
+    }
+    let compact = try await replace("短消息")
+    let wrapped = try await replace(String(repeating: "长消息自动折行", count: 16))
+    precondition(wrapped.width > compact.width + 100 && wrapped.height > compact.height)
+    let long = try await replace((1...12).map { "第\($0)行" }.joined(separator: "\n"))
+    precondition(long.width == wrapped.width && abs(long.height * 2 - editor.bounds.height) < 1)
+    precondition(abs(long.maxY - editor.bounds.maxY) < 1)
+    let restored = try await replace("短消息")
+    precondition(restored.size == compact.size)
+    print("PASS full-width wrapped drafts, six visible rows and focus across layout changes")
   }
 
   static func replyLinks(in directory: URL) throws {
