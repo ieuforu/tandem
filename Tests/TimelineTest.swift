@@ -1,5 +1,11 @@
 import SwiftUI
 
+// Exercise the foreground editor in an invisible fixture without activating
+// the test app or taking keyboard focus from the developer's window.
+private final class TimelineWindow: NSWindow {
+  override var isKeyWindow: Bool { true }
+}
+
 @main struct TimelineTest {
   #if !BASELINE
     @MainActor static func checkMessageCopy() {
@@ -35,6 +41,25 @@ import SwiftUI
         for menu in menus { precondition(!menu.copy(to: board)) }
         precondition(board.string(forType: .string)?.utf8.elementsEqual(answer.text.utf8) == true)
       }
+      let first = Line(id: "t/first", kind: .agent, text: "**准备**")
+      chat.lines = [
+        Line(id: "older/end", kind: .agent, text: "上一轮"),
+        Line(id: "t/user", kind: .user, text: "问题"), first,
+        Line(id: "t/tool", kind: .tool, text: "命令输出"),
+        Line(id: "t/ui", kind: .agent, text: #"::browser-complete{title="操作结束"}"#),
+        Line(id: "t/steer", kind: .user, text: "补充说明"), answer,
+        Line(id: "new/next", kind: .agent, text: "下一轮")
+      ]
+      precondition(MessageClipboard.copyReply(endingAt: answer.id, in: chat, to: board))
+      let expected = first.text + "\n\n" + answer.text
+      precondition(board.string(forType: .string)?.utf8.elementsEqual(expected.utf8) == true)
+      chat.lines = [Line(kind: .agent, text: "上一轮"), pending,
+        Line(kind: .agent, text: "第一段"), Line(kind: .tool, text: "日志"),
+        Line(id: "end", kind: .agent, text: "第二段")]
+      precondition(MessageClipboard.copyReply(endingAt: "end", in: chat, to: board))
+      precondition(!MessageClipboard.copyReply(endingAt: answer.id, in: chat, to: board))
+      precondition(board.string(forType: .string) == "第一段\n\n第二段")
+      print("PASS whole reply copy excludes tools, UI markers, prompts and neighboring turns")
       print("PASS whole-message copy across frozen and live slices, pending question and stale menus")
     }
   #endif
@@ -85,7 +110,7 @@ import SwiftUI
     let host = NSHostingView(
       rootView: Desk(model: m).frame(width: 1110, height: 720).background(Color.white).environment(
         \.colorScheme, .light))
-    let w = NSWindow(
+    let w = TimelineWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1110, height: 720), styleMask: .borderless,
       backing: .buffered, defer: false)
     w.contentView = host
@@ -157,6 +182,9 @@ import SwiftUI
         }
         return nil
       }
+      // Allow the prefetched rows above the viewport to finish measuring
+      // before comparing absolute scroll offsets across pointer events.
+      try await Task.sleep(for: .milliseconds(500))
       guard let region = messageRegion(feed) else { exit(22) }
       let position = region.convert(region.bounds, to: host)
       precondition(region.hitTest(NSPoint(x: region.frame.midX, y: region.frame.midY)) == nil)
@@ -172,7 +200,8 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(240))
         let image = try capture(entering ? "hover" : "exit")
         if entering { hovered = image } else { precondition(hovered != image) }
-        precondition(feed.y == before && region.convert(region.bounds, to: host) == position)
+        precondition(feed.y == before && region.convert(region.bounds, to: host) == position,
+          "hover switched offset \(before) to \(feed.y), frame \(position) to \(region.convert(region.bounds, to: host))")
       }
       print("PASS copy hover preserves layout and passes through text hits", position)
       // Select a real identifier in the last visible code block. Quoting must

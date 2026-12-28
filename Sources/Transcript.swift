@@ -78,7 +78,38 @@ private struct OverflowScroll<Content: View>: View {
   }
 }
 
+extension Line {
+  // Codex steers can add a user item inside one turn. Unscoped ACP
+  // messages instead belong to the interval between two user prompts.
+  func belongsToReply(endingAt answer: Line) -> Bool {
+    if kind == .tool { return true }
+    if let turn = answer.activityTurn {
+      return activityTurn?.utf8.elementsEqual(turn.utf8) == true
+    }
+    return kind != .user && activityTurn == nil
+  }
+}
+
 @MainActor enum MessageClipboard {
+  // Resolve the original messages on click, not the visible Markdown
+  // slices. Never retain a second copy of a long turn while it streams.
+  static func copyReply(endingAt id: String, in chat: Chat, to board: NSPasteboard) -> Bool {
+    let lines = chat.lines
+    guard let end = lines.firstIndex(where: { SourceText.identical($0.id, id) }),
+      lines[end].kind == .agent else { return false }
+    let answer = lines[end]
+    var start = end
+    while start > 0, lines[start - 1].belongsToReply(endingAt: answer) { start -= 1 }
+    var completion = Line.BrowserCompletion()
+    var seen = Set<String>()
+    let parts = lines[start...end].compactMap { line -> String? in
+      guard line.kind == .agent, !line.text.isEmpty, seen.insert(line.id).inserted,
+        !chat.codex || completion.title(of: line) == nil else { return nil }
+      return line.text
+    }
+    return copy(parts.joined(separator: "\n\n"), to: board)
+  }
+
   static func copy(_ text: String, to board: NSPasteboard) -> Bool {
     guard !text.isEmpty else { return false }
     board.clearContents()
@@ -105,6 +136,7 @@ private struct OverflowScroll<Content: View>: View {
 // or changing its selection. Materialize table text only on demand.
 struct ClipboardButton: View {
   let title: String
+  var symbol = "doc.on.doc"
   let write: () -> Bool
   @State private var copied: Bool?
   var body: some View {
@@ -119,13 +151,41 @@ struct ClipboardButton: View {
             do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
             self.copied = nil
           }
-        } else { Image(systemName: "doc.on.doc") }
+        } else { Image(systemName: symbol) }
       }
     }
     .help(name).accessibilityLabel(name)
     .onDisappear { copied = nil }
   }
 }
+struct ReplyCopyButton: View {
+  let chat: Chat
+  let answerID: String
+  @State private var hovered = false
+
+  var body: some View {
+    ClipboardButton(title: "复制整条回复", symbol: "square.on.square") {
+      MessageClipboard.copyReply(endingAt: answerID, in: chat, to: .general)
+    }
+    .id(answerID)
+    .labelStyle(.iconOnly)
+    .buttonStyle(Style(hovered: hovered))
+    .onHover { hovered = $0 }
+  }
+
+  private struct Style: ButtonStyle {
+    let hovered: Bool
+    func makeBody(configuration: Configuration) -> some View {
+      configuration.label
+        .font(.system(size: 13))
+        .foregroundStyle(hovered ? Color.primary : Color.secondary)
+        .frame(width: 24, height: 24)
+        .contentShape(Rectangle())
+        .opacity(configuration.isPressed ? 0.55 : 1)
+    }
+  }
+}
+
 private struct CopyTextButton: View {
   let title: String
   let value: () -> String
