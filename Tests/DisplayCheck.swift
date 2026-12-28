@@ -11,6 +11,7 @@ import QuartzCore
   var onUserMessage: ((String, JSON, WireUserMessage) -> Void)?
   var onLoss: ((String) -> Void)?
   func connect(_ engine: Engine, cwd: String) async throws { throw Issue("离线采样") }
+  static func waitForExit(of thread: String) async throws {}
   func close() {}
   func send(_ payload: JSON) {}
   func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,

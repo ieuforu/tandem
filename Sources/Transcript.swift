@@ -1284,6 +1284,17 @@ struct Conversation: View {
     }.padding(12).background(
       Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
   }
+  #if !LEGACY_CORE && !LEGACY_HISTORY_RESTORE
+    @ViewBuilder private var reconnectControl: some View {
+      if chat.needsHistoryRestore {
+        Button("恢复历史") { Task { await chat.restoreHistory() } }
+          .help("以只读模式重新载入本机会话，不发送消息")
+      } else {
+        Button("重新连接") { chat.retryReading() }.disabled(chat.loadingOlder)
+      }
+    }
+  #endif
+
   private var composer: some View {
     VStack(spacing: 8) {
       #if !LEGACY_TURN_DIFF
@@ -1331,12 +1342,19 @@ struct Conversation: View {
                   #if LEGACY_HISTORY_RESTORE
                     Button("重新连接") { chat.retryReading() }.disabled(chat.loadingOlder)
                   #else
-                    if chat.needsHistoryRestore {
-                      Button("恢复历史") { Task { await chat.restoreHistory() } }
-                        .help("以只读模式重新载入本机会话，不发送消息")
-                    } else {
-                      Button("重新连接") { chat.retryReading() }.disabled(chat.loadingOlder)
-                    }
+                    #if LEGACY_SESSION_WRITER
+                      reconnectControl
+                    #else
+                      if chat.requiresAccountConfirmation {
+                        if chat.isLocalFirstDraft {
+                          Button("用当前账号继续") { Task { await chat.continueFirstDraft() } }
+                            .disabled(chat.changingConnection)
+                            .help("保留草稿和附件，不会自动发送")
+                        }
+                      } else {
+                        reconnectControl
+                      }
+                    #endif
                   #endif
                 }
               #endif

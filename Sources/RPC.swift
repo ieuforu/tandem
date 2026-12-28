@@ -86,10 +86,7 @@ struct WireUserMessage: Sendable {
   private let requests = RPCRequests()
   var hasUnwrittenPrompt: Bool { requests.hasUnwrittenPrompt }
   private var reader: Task<Void, Never>?
-  deinit {
-    requests.close()
-    reader?.cancel()
-  }
+  isolated deinit { close() }
   private var pending = [Int: (Result<JSON, Error>) -> Void]()
   private var closed = false
   var connected: Bool { !closed && process.isRunning }
@@ -146,6 +143,11 @@ struct WireUserMessage: Sendable {
     child.standardInput = commands
     child.standardOutput = output
     child.standardError = FileHandle.nullDevice
+    // Install before launch so even an exit during shutdown is observed.
+    let key = ObjectIdentifier(child)
+    child.terminationHandler = { _ in
+      Task { @MainActor in RPC.retiring[key] = nil }
+    }
     try child.run()
     process = child
     input = commands.fileHandleForWriting
@@ -317,6 +319,9 @@ struct WireUserMessage: Sendable {
     guard !closed else { return }
     let value = packet.value
     if let method = value["method"] as? String {
+      if method == "thread/started" {
+        trackWriter(value.obj("params").obj("thread").str("id"))
+      }
       if let user = packet.user, let onUserMessage {
         onUserMessage(method, value.obj("params"), user)
       } else {
@@ -352,13 +357,21 @@ struct WireUserMessage: Sendable {
       do {
         try handle.write(contentsOf: data)
         if let didWrite, let request, requests.wrotePrompt(request) {
-          Task { @MainActor in didWrite() }
+          Task { @MainActor [weak self] in if self?.closed == false { didWrite() } }
         }
       } catch { Task { @MainActor in self?.lost() } }
     }
   }
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
+    // Last synchronous check: another tab can retire during CLI startup.
+    // Never delay or replay a write past the caller's final validation.
+    if method == "thread/resume" || method == "thread/archive" || method == "thread/unarchive" {
+      let thread = params.str("threadId")
+      guard !Self.isRetiring(thread) else { throw Issue("旧连接仍在退出，请稍后重试。") }
+      // Resume can acquire the writer even if its reply never arrives.
+      if method == "thread/resume" { trackWriter(thread) }
+    }
     sequence += 1
     let id = sequence
     let data = try Self.encode(["id": id, "method": method, "params": params])
@@ -400,14 +413,18 @@ struct WireUserMessage: Sendable {
           do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
           self?.pending.removeValue(forKey: id)?(.failure(RPCTimeout(method: method)))
         }
-        pending[id] = { [requests] result in
+        pending[id] = { [weak self, requests] result in
           let phase = requests.finish(id)
           timer.cancel()
           // A reply or timeout can reach this actor before the cancellation
           // callback, even though the task has already abandoned the read.
           if phase == .cancelled { continuation.resume(throwing: CancellationError()); return }
           switch result {
-          case .success(let json): continuation.resume(returning: Reply(json))
+          case .success(let json):
+            if method == "thread/start" || method == "thread/resume" {
+              self?.trackWriter(json.obj("thread").str("id"))
+            }
+            continuation.resume(returning: Reply(json))
           case .failure(var timeout as RPCTimeout):
             timeout.unsent = phase == .queued
             continuation.resume(throwing: timeout)
@@ -429,13 +446,48 @@ struct WireUserMessage: Sendable {
   }
   func lost() {
     guard !closed else { return }
-    onLoss?("CLI 连接已中断。")
+    let notify = onLoss
     close()
+    notify?("CLI 连接已中断。")
   }
+
+  // A transport may resume more than one thread. Read-only clients never
+  // enter this table. An exiting child outlives its tab and RPC object.
+  private var writers = Set<String>()
+  private static var retiring = [ObjectIdentifier: (threads: Set<String>, child: Process)]()
+
+  private func trackWriter(_ id: String) {
+    if !id.isEmpty { writers.insert(id) }
+  }
+
+  private static func isRetiring(_ thread: String) -> Bool {
+    retiring.values.contains { $0.threads.contains(thread) && $0.child.isRunning }
+  }
+
+  static func waitForExit(of thread: String) async throws {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while isRetiring(thread) {
+      guard ContinuousClock.now < deadline else { throw Issue("旧连接仍在退出，请稍后重试。") }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    try Task.checkCancellation()
+  }
+
   func close() {
     guard !closed else { return }
-    requests.close()
     closed = true
+    let child = process
+    if !writers.isEmpty && child.isRunning {
+      Self.retiring[ObjectIdentifier(child)] = (writers, child)
+    }
+    // Publish retirement before invoking any callbacks or resuming callers.
+    onLoss = nil
+    onEvent = nil
+    onUserMessage = nil
+    #if TANDEM_RUST
+      onDelta = nil
+    #endif
+    requests.close()
     reader?.cancel()
     reader = nil
     let callbacks = pending
@@ -445,7 +497,6 @@ struct WireUserMessage: Sendable {
       input = nil
       writes.async { try? file.close() }
     }
-    let child = process
     guard child.isRunning else { return }
     DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
       if child.isRunning { child.terminate() }

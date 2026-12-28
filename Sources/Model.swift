@@ -28,7 +28,13 @@ import SwiftUI
   var numberedTab: (@MainActor (Int) -> Chat?)?
   // Keep this across Desk reloads. Even an empty page can own a live
   // connection to the login that created it.
-  var previousLoginTabs = Set<UUID>()
+  var previousLoginTabs = Set<UUID>() {
+    didSet {
+      for tab in tabs where previousLoginTabs.contains(tab.id) && !oldValue.contains(tab.id) {
+        tab.invalidateLogin()
+      }
+    }
+  }
   let commands = PassthroughSubject<Command, Never>()
   // A Finder event can arrive before Desk exists, including during a
   // developer reload. Consume each batch only once the workspace is ready.
