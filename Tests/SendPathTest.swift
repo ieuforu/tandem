@@ -24,6 +24,7 @@ import Foundation
     read = reader
     connected = true
   }
+  static func waitForExit(of thread: String) async throws {}
   func close() { connected = false }
   var onSend: ((JSON) -> Void)?
   func send(_ payload: JSON) {

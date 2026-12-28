@@ -41,6 +41,7 @@ struct HistoryPage {
     #endif
     try await timeoutAndClose()
     try await peerLifecycle()
+    try await writerLifecycle()
   }
 
   static func checkListCapabilities() {
@@ -169,6 +170,20 @@ struct HistoryPage {
     if ordinary { precondition(hello?.obj("params").obj("capabilities").isEmpty == true) }
     try reply(["id": 1, "result": ["userAgent": ordinary ? gate : "tandem/0.180.0"]])
     precondition(packet()?.str("method") == "initialized")
+    if gate.hasPrefix("writer-") {
+      let call = packet()
+      if gate == "writer-resume" {
+        precondition(call?.str("method") == "thread/resume")
+        // No acknowledgement, although the server may already own the writer.
+      } else {
+        precondition(call?.str("method") == "thread/start")
+        try reply(["id": 2, "result": ["thread": ["id": gate]]])
+        if gate == "writer-drop" { precondition(readLine() == nil) }
+      }
+      _ = close(STDOUT_FILENO)
+      usleep(350_000)
+      return
+    }
     precondition(packet()?.str("method") == "fixture/pause")
     try reply(["id": 2, "result": JSON()])
     if ordinary { precondition(readLine() == nil); return }
@@ -201,6 +216,40 @@ struct HistoryPage {
         ]])
       default: answered = p["id"] as? Int == 3 && p.obj("result").str("answer") == "ok"
       }
+    }
+  }
+
+  static func writerLifecycle() async throws {
+    for mode in ["writer-resume", "writer-start", "writer-drop"] {
+      let child = Process()
+      child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+      child.arguments = ["--peer", mode]
+      child.environment = [:]
+      var client: RPC? = RPC()
+      weak var ref = client
+      var notified = 0
+      client?.onLoss = { _ in notified += 1 }
+      try await client!.launch(child, engine: .codex, useRust: false)
+      if mode == "writer-resume" {
+        do {
+          _ = try await client!.call("thread/resume", ["threadId": mode], timeout: 2)
+          preconditionFailure("Resume received a reply after EOF")
+        } catch is CancellationError {}
+      } else {
+        _ = try await client!.call("thread/start", [:], timeout: 2)
+      }
+      if mode != "writer-drop" {
+        for _ in 0..<100 where notified == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        client?.lost()
+        client?.close()
+        precondition(notified == 1)
+      }
+      client = nil
+      try await RPC.waitForExit(of: "unrelated")
+      precondition(child.isRunning && ref == nil)
+      try await RPC.waitForExit(of: mode)
+      precondition(!child.isRunning && child.terminationStatus == 0)
+      print("PASS delayed exit, unrelated thread and RPC deallocation", mode)
     }
   }
 

@@ -146,6 +146,9 @@ extension Model {
     let rpc = RPC()
     defer { rpc.close() }
     try await rpc.connect(.codex, cwd: NSHomeDirectory())
+    if method == "thread/archive" || method == "thread/unarchive" {
+      try await RPC.waitForExit(of: params.str("threadId"))
+    }
     // The login can change during CLI initialization, even while a sheet
     // is disabling all of its own controls.
     try verify(generation)
@@ -197,15 +200,29 @@ extension Model {
     let current = tab != nil && model.chat === tab
     let archive = e == .codex && item.operation == .archive
     var requested = false
-    defer { if archive { recent?.archivingID = nil } }
+    var reserved: Chat?
+    var ownsArchive = false
+    defer {
+      reserved?.archiving = false
+      if ownsArchive { recent?.archivingID = nil }
+    }
     let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
     var changed = row
     func checkArchive() throws {
+      if ownsArchive, model.tabs.first(where: { $0.engine == e && $0.sessionID == id }) !== reserved {
+        throw Issue("会话已切换，请重新确认归档。")
+      }
       if e == .codex && recent?.rows.contains(where: { $0.id == id && $0.isActive }) == true {
         throw Issue("请等待任务结束后再归档。")
       }
       for tab in model.tabs where tab.engine == e && tab.sessionID == id {
         guard !tab.running, tab.requests.isEmpty else { throw Issue("请等待任务结束后再归档。") }
+        guard !tab.codex || (!tab.changingConnection && (!tab.archiving || tab === reserved)) else {
+          throw Issue("会话正在连接或归档，请稍后重试。")
+        }
+        if tab.codex && (tab.requiresAccountConfirmation || model.previousLoginTabs.contains(tab.id)) {
+          throw Issue(Self.expired)
+        }
         guard !tab.hasDraft else { throw Issue("请先处理该会话的草稿和图片。") }
       }
     }
@@ -229,14 +246,28 @@ extension Model {
           params["name"] = title
         case .archive:
           method = "thread/archive"
+          guard recent?.archivingID == nil else { throw Issue("正在归档，请稍后重试。") }
+          ownsArchive = true
+          reserved = tab
+          tab?.archiving = true
           recent?.archivingID = id
           selection = nil
+          try await RPC.waitForExit(of: id)
+          try verify(expected)
+          try checkArchive()
         case .library: method = "thread/unarchive"
         }
-        let reply = try await request(method, params, generation: expected) {
-          // Another client can start a turn while our CLI is connecting.
-          if archive { try checkArchive() }
+        let reply: JSON
+        // The open chat's CLI can still own the writer after turn/completed.
+        // Never close a borrowed RPC or replay a dispatched archive.
+        if let owner = reserved, owner.rpc.connected {
           requested = true
+          reply = try await owner.rpc.call(method, params)
+        } else {
+          reply = try await request(method, params, generation: expected) {
+            if archive { try checkArchive() }
+            requested = true
+          }
         }
         if item.operation == .library {
           try verify(expected)
@@ -289,7 +320,12 @@ extension Model {
       }
       if item.operation != .library { selection = nil }
     } catch {
-      report(error, generation: expected, requested: requested)
+      if archive && error.localizedDescription.contains("already has an active writer") {
+        report(Issue("另一个连接仍在写入此会话。请先在占用它的窗口关闭该会话，再重试归档。"),
+          generation: expected, requested: requested)
+      } else {
+        report(error, generation: expected, requested: requested)
+      }
       if archive && selection == nil { operationNotice = failure }
     }
   }
@@ -2319,6 +2355,17 @@ struct TitleExcerpt {
       c = Chat(.codex, entry.session, entry.cwd.isEmpty ? NSHomeDirectory() : entry.cwd)
       model.register(c)
     }
+    // Only a confirmed, account-filtered server row can rebind an old tab.
+    // Never trust a cached title, local draft or just the selected folder.
+    if c.requiresAccountConfirmation, live, identified, !scope.isEmpty,
+      rpc?.supportsIncludedThreadIDs == true, !entry.id.isEmpty, c.sessionID == entry.id,
+      validated.contains(entry.id), rows.contains(where: { $0.id == entry.id && !$0.isActive }) {
+      c.confirmLogin()
+      if !c.requiresAccountConfirmation {
+        model.previousLoginTabs.remove(c.id)
+        suspended.remove(c.id)
+      }
+    }
     if let previous = model.chat, previous !== c, !previous.opened, !previous.sessionID.isEmpty,
       !previous.running, !previous.hasDraft, previous.lines.isEmpty,
       opened.contains(previous.id), model.alerts[previous.id] == nil
@@ -2359,12 +2406,11 @@ struct TitleExcerpt {
   private func retireIdle() {
     guard let model else { return }
     for c in model.tabs
-    where c.codex && c !== model.chat && !opened.contains(c.id)
+    where c.codex && !c.archiving && c !== model.chat && !opened.contains(c.id)
       && !c.running && c.ready && c.link == .normal && c.requests.isEmpty && !c.loadingOlder
       && c.rpc.connected
     {
-      c.rpc.close()
-      c.ready = false
+      c.retireConnection()
       suspended.insert(c.id)
     }
   }

@@ -1,6 +1,7 @@
 import Foundation
 #if canImport(AppKit)
 import SwiftUI
+import Combine
 import QuartzCore
 #endif
 
@@ -408,9 +409,66 @@ enum InspectorTab: String, CaseIterable, Sendable {
   weak var readingStore: ReadingStore?
   let id = UUID()
   weak var meter: Meter? {
-    didSet { if oldValue !== meter { quotaAccount = meter?.account } }
+    didSet {
+      guard oldValue !== meter else { return }
+      quotaAccount = meter?.account
+      #if canImport(AppKit)
+        accountObserver = meter?.accountInvalidated.sink { [weak self] in self?.invalidateLogin() }
+      #endif
+    }
   }
+  #if canImport(AppKit)
+    private var accountObserver: AnyCancellable?
+  #endif
   private var quotaAccount: Int?
+  @Published private(set) var requiresAccountConfirmation = false
+
+  // Keep the original transport for the in-flight turn and its approvals.
+  // A new login must not adopt the tab merely by opening a new CLI.
+  func invalidateLogin() {
+    guard codex, !ended else { return }
+    requiresAccountConfirmation = true
+    recovery?.cancel()
+    recovery = nil
+    syncing?.cancel()
+    idleWriter?.cancel()
+    guard !running, requests.isEmpty else { return }
+    retireConnection()
+    link = .offline
+    let notice = isLocalFirstDraft
+      ? "账号已切换。继续后仍需手动发送。"
+      : "账号已切换。请在原账号的最近会话中重新选择此会话，草稿已保留。"
+    if !error.contains(notice) { error = error.isEmpty ? notice : error + "\n" + notice }
+  }
+
+  // No server row exists before the first send. Only the explicit composer
+  // action may move this local draft to a fresh connection.
+  var isLocalFirstDraft: Bool {
+    codex && sessionID.isEmpty && lines.isEmpty && !running && !attached
+      && activeTurn.isEmpty && pendingUser == nil && uncertainTurn == nil
+      && !sent && requests.isEmpty && !awaitingSupplement
+  }
+
+  func continueFirstDraft() async {
+    guard requiresAccountConfirmation, isLocalFirstDraft else { return }
+    confirmLogin()
+    guard !requiresAccountConfirmation else { return }
+    #if canImport(AppKit)
+      workspace?.previousLoginTabs.remove(id)
+    #endif
+    opened = true
+    await open()
+  }
+
+  func confirmLogin() {
+    guard requiresAccountConfirmation, !ended, !running, !changingConnection,
+      !archiving, !loadingOlder, requests.isEmpty, !rpc.connected else { return }
+    quotaAccount = meter?.account
+    resetConnection()
+    requiresAccountConfirmation = false
+    opened = false
+    link = .normal
+  }
   private(set) var rpc = RPC()
   let engine: Engine
   let cwd: String
@@ -613,7 +671,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private let flushClock = DeltaClock()
   private var usageTask: Task<Void, Never>?
   private var generation = 0
-  private var opening = false
+  @Published private var opening = false
+  @Published var archiving = false
+  private var idleWriter: Task<Void, Never>?
+  var changingConnection: Bool { opening || recovery != nil }
+
   private var stopDeadline: Task<Void, Never>?
   private var interruptSent = false
   @Published private(set) var link = AgentLink.normal
@@ -942,7 +1004,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var effort = ""
   var choice: Choice? { choices.first { $0.id == selected } }
   var canSend: Bool {
-    ready && !running && !importingImages
+    ready && !requiresAccountConfirmation && !archiving && !running && !importingImages
       && (!photos.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
   }
   var manualModel = false
@@ -1050,11 +1112,47 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
   }
 
-  private func resetConnection() {
+  // Each tab owns a dedicated CLI. Unsubscribing its listener alone can
+  // leave the CLI holding the writer. Reopen through the read-only path.
+  func scheduleWriterRelease(after delay: Duration = .seconds(60)) {
+    idleWriter?.cancel()
+    guard !requiresAccountConfirmation, codex, !ended, ready, !sessionID.isEmpty, rpc.connected else { return }
+    let source = rpc, ticket = submission, id = sessionID
+    idleWriter = Task { [weak self, weak source] in
+      do { try await Task.sleep(for: delay) } catch { return }
+      // A refresh borrows this RPC without extending the writer's lifetime.
+      // Drain it (and any replacement) before checking the turn and connection.
+      while !Task.isCancelled, let refresh = self?.syncing {
+        await refresh.value
+      }
+      guard let self, let source, !Task.isCancelled, !ended, ready, !running,
+        source === rpc, rpc.connected, ticket == submission, sessionID == id,
+        uncertainTurn == nil, requests.isEmpty,
+        quotaAccount == meter?.account else { return }
+      guard link == .normal, !archiving, !changingConnection, !loadingOlder else {
+        scheduleWriterRelease()
+        return
+      }
+      idleWriter = nil
+      let priorError = error
+      resetConnection()
+      await open()
+      if ready, !ended, ticket == submission, error.isEmpty { error = priorError }
+    }
+  }
+
+  func retireConnection() {
+    idleWriter?.cancel()
+    idleWriter = nil
+    attached = false
     rpc.close()
+    if ready { ready = false }
+  }
+
+  private func resetConnection() {
+    retireConnection()
     rpc = RPC()
     bindRPC()
-    attached = false
     usesFullHistory = false
     historyReady = false
     error = ""
@@ -1076,7 +1174,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   // A resume can rebuild Codex's local index. Only the explicit recovery
   // action may do this, never a background refresh or a reconnect.
   func restoreHistory() async {
-    guard codex, needsHistoryRestore, !sessionID.isEmpty, !ended, !ready, !running, !opening,
+    guard !requiresAccountConfirmation, !archiving, codex, needsHistoryRestore, !sessionID.isEmpty, !ended, !ready, !running, !opening,
       !loadingOlder, recovery == nil else { return }
     let id = sessionID
     link = .refreshing
@@ -1085,7 +1183,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
 
   private func scheduleRecovery(manual: Bool = false) {
-    guard codex, !ended, !ready, manual || recovery == nil else { return }
+    guard !requiresAccountConfirmation, !archiving, codex, !ended, !ready, manual || recovery == nil else { return }
     recovery?.cancel()
     recovery = Task { [weak self] in
       let delays: [Int] = manual ? [0] : [1, 3, 8]
@@ -1113,7 +1211,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   // Only reconcile idle sessions. A new prompt, another page read or a new
   // connection makes the outstanding snapshot ineligible to replace live data.
   func reconcile(force: Bool = false) {
-    guard codex, !ended, !opening, !running, !loadingOlder, recovery == nil,
+    guard codex, !requiresAccountConfirmation, !archiving, !ended, !opening, !running, !loadingOlder, recovery == nil,
       syncing == nil
     else { return }
     if !ready {
@@ -1135,7 +1233,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
         if self.link == .refreshing { self.link = .normal }
       }
       @MainActor func valid() -> Bool {
-        !Task.isCancelled && !self.ended && self.ready && !self.running && !self.loadingOlder
+        !Task.isCancelled && !self.ended && !self.archiving && self.ready && !self.running && !self.loadingOlder
           && source === self.rpc && self.generation == stamp && self.submission == ticket
           && self.revision == rev && self.sessionID == sid
       }
@@ -1352,7 +1450,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
         return
       }
     #endif
-    guard !ended, !opening, !ready, !running, !loadingOlder else { return }
+    guard !requiresAccountConfirmation, !archiving, !ended, !opening, !ready, !running, !loadingOlder else { return }
     let source = rpc
     opening = true
     defer {
@@ -1360,17 +1458,24 @@ enum InspectorTab: String, CaseIterable, Sendable {
       releaseUnavailable(source)
     }
     do {
-      // A restored draft or an evicted tab can reconnect after login changed.
-      quotaAccount = meter?.account
+      let account = meter?.account
+      if codex && !sessionID.isEmpty {
+        let id = sessionID
+        try await RPC.waitForExit(of: id)
+        guard !requiresAccountConfirmation, !ended, !archiving, source === rpc, sessionID == id else { return }
+        guard account == meter?.account else { throw Issue("账号已切换，请核对后重新连接。") }
+      }
+      quotaAccount = account
       try await source.connect(engine, cwd: cwd)
       guard !ended, source === rpc else { return }
       if codex {
+        guard account == meter?.account else { throw Issue("连接期间账号已切换。") }
         if !sessionID.isEmpty {
           let sid = sessionID
           let stamp = generation, ticket = submission, rev = revision
           func current() -> Bool {
             !Task.isCancelled && !ended && !running && !loadingOlder
-              && sid == sessionID && source === rpc && generation == stamp
+              && account == meter?.account && sid == sessionID && source === rpc && generation == stamp
               && submission == ticket && revision == rev
           }
           guard let (page, metadata) = try await openingHistory(source, id: sid, restore: requested == sid,
@@ -1436,11 +1541,13 @@ enum InspectorTab: String, CaseIterable, Sendable {
         agyStream = ""
       }
       guard !ended, source === rpc, source.connected else { throw Issue("CLI 连接已中断。") }
+      if codex && account != meter?.account { throw Issue("连接期间账号已切换。") }
       ready = true
       link = .normal
+      if attached { scheduleWriterRelease() }
       lastChecked = Date()
     } catch {
-      guard !ended, source === rpc else { return }
+      guard !ended, !requiresAccountConfirmation, source === rpc else { return }
       ready = false
       if recovery == nil && link != .occupied && !needsHistoryRestore { link = .offline }
       if !(error is CancellationError) || self.error.isEmpty {
@@ -1804,7 +1911,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   var hasDraft: Bool { importingImages || !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty }
   var awaitingSupplement: Bool { supplements.contains { !$0.failed } }
   var canSupplement: Bool {
-    codex && running && !stopping && !ended && ready && !importingImages && !activeTurn.isEmpty
+    codex && !requiresAccountConfirmation && running && !stopping && !ended && ready && !importingImages && !activeTurn.isEmpty
       && !sessionID.isEmpty && photos.isEmpty && !supplements.contains { $0.ticket == submission }
       && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
@@ -1818,7 +1925,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     draft = ""
     Task {
       @MainActor func checkTurn() throws {
-        guard !ended, ready, running, !stopping, ticket == submission,
+        guard !requiresAccountConfirmation, !ended, ready, running, !stopping, ticket == submission,
           turn == activeTurn, thread == sessionID, rpc === source else { throw CancellationError() }
       }
       do {
@@ -1895,6 +2002,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     promptID = ""
     promptSteers = PromptSteers()
     restoreFailedSupplements()
+    if requiresAccountConfirmation { invalidateLogin() } else { scheduleWriterRelease() }
     finalized.removeAll(keepingCapacity: true)
   }
 
@@ -1924,6 +2032,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     agyStream = ""
     Task {
       guard !ended, running, submission == ticket else { return }
+      guard !requiresAccountConfirmation else { endUnsent(); return }
       let previousInterruption = uncertainTurn
       let previousReceipt = promptReceipt
       do {
@@ -1937,6 +2046,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
           let source = rpc
           let reply = try await source.call(fresh ? "thread/start" : "thread/resume", params)
           guard !ended, running, submission == ticket, source === rpc else { return }
+          guard !requiresAccountConfirmation else { endUnsent(); return }
           let thread = reply.obj("thread")
           if fresh { sessionID = thread.str("id") }
           guard !sessionID.isEmpty else { throw Issue("无法创建会话。") }
@@ -1981,7 +2091,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
           }, willSend: {
             // While encoding attachments, Stop and workspace autosave
             // must still see an unsent draft. Don't reuse a changed mode.
-            guard !ended, running, submission == ticket, source === rpc, sid == sessionID
+            guard !requiresAccountConfirmation, !ended, running, submission == ticket, source === rpc, sid == sessionID
             else { throw CancellationError() }
             guard !codex || mode == access else { throw Issue("访问模式已更改，请确认后重新发送。") }
             if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
@@ -2097,6 +2207,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   func close() {
     ended = true
+    idleWriter?.cancel()
     if !requests.isEmpty { requests = [] }
     turnPlan = nil
     turnDiff.replace("")
@@ -2117,8 +2228,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     flushClock.bind(nil)
     flushText()
     usageTask?.cancel()
-    ready = false
-    rpc.close()
+    retireConnection()
   }
   private func acceptTurn(_ id: String, method: String) -> Bool {
     guard !waitingToSend else { return false }

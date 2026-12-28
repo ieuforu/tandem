@@ -430,6 +430,7 @@ private final class LogWatch {
   // Initializing another CLI can emit account/updated for the same login.
   // Only an observed login change should retire existing chat connections.
   private(set) var account = 0
+  let accountInvalidated = PassthroughSubject<Void, Never>()
   private var snapshotVersion = 0
   private var confirmingLogin = false
   private var needsRead = false
@@ -555,6 +556,7 @@ private final class LogWatch {
   }
   func invalidateAccount() {
     account &+= 1
+    accountInvalidated.send()
     confirmingLogin = false
     resetSnapshot()
   }
