@@ -12,7 +12,7 @@ struct WeekButton: View {
       presented.toggle()
     } label: {
       HStack {
-        Label("本周用量", systemImage: "chart.bar").foregroundStyle(Color(nsColor: .labelColor))
+        Label("Codex 用量", systemImage: "chart.bar").foregroundStyle(Color(nsColor: .labelColor))
         Spacer()
         if let limit = meter.limits.first(where: { $0.minutes == 10080 }) {
           Text("\(limit.used)%").monospacedDigit().foregroundStyle(.secondary)
@@ -20,31 +20,102 @@ struct WeekButton: View {
           Image(systemName: "chevron.right").font(.caption2)
         }
       }.padding(.horizontal, 11).frame(height: 32).contentShape(Rectangle())
-    }.buttonStyle(.plain).help("Codex 周额度已用比例与本机用量")
+    }.buttonStyle(.plain).help("Codex 周额度、账号近 30 天和本机近 7 天用量")
       .popover(isPresented: $presented, arrowEdge: .trailing) {
         WeekPanel(meter: meter)
       }
   }
 }
+#if !LEGACY_MONTH
+private struct AccountChart: View {
+  let month: AccountMonth
+  @State private var selected: String?
+
+  var body: some View {
+    let days = month.days
+    let peak = days.compactMap(\.tokens).max() ?? 0
+    let focus = days.first { $0.id == selected } ?? days.last { $0.tokens != nil } ?? days[29]
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text(days[0].label + " – " + days[29].label)
+        Spacer()
+        Text("已返回 \(month.reported) / 30 天")
+      }.font(.callout).foregroundStyle(.secondary)
+      if month.reported > 0 {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text(month.total.formatted()).font(.system(size: 26, weight: .semibold))
+          Text("tokens").foregroundStyle(.secondary)
+        }.textSelection(.enabled)
+      } else {
+        Text("这段时间暂无账号用量数据").font(.headline)
+      }
+      HStack(alignment: .bottom, spacing: 0) {
+        ForEach(days) { day in
+          let active = day.id == focus.id
+          let height = 90 * CGFloat(day.tokens ?? 0) / CGFloat(max(1, peak))
+          Button {
+            selected = day.id
+          } label: {
+            RoundedRectangle(cornerRadius: 2)
+              .fill(day.tokens == nil ? Color.secondary.opacity(0.35) :
+                Color.accentColor.opacity(active ? 1 : 0.52))
+              .frame(height: max(3, height)).padding(.horizontal, 1.5)
+              .frame(maxWidth: .infinity, minHeight: 96, alignment: .bottom)
+              .background(active ? Color.accentColor.opacity(0.10) : .clear)
+              .contentShape(Rectangle())
+          }.buttonStyle(.plain)
+            .onHover { if $0 { selected = day.id } }
+            .accessibilityLabel(day.label + " " + (day.tokens.map { $0.formatted() + " tokens" } ?? "未返回"))
+        }
+      }
+      HStack {
+        ForEach([0, 6, 12, 18, 24, 29], id: \.self) { index in
+          if index != 0 { Spacer() }
+          Text(days[index].label)
+        }
+      }.font(.caption).foregroundStyle(.secondary)
+      HStack {
+        Text(focus.label).foregroundStyle(.secondary)
+        Text(focus.tokens.map { $0.formatted() + " tokens" } ?? "未返回").bold()
+        Spacer()
+        if peak > 0 && focus.tokens == peak { Text("单日最高").foregroundStyle(Color.accentColor) }
+      }.font(.callout)
+      Text("仅合计 Codex 账号已返回的日期，灰线表示缺失。Cloud 未单列，本机用量不另加。普通 ChatGPT 和独立 API 的用量无法核实。").font(.caption)
+        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }.monospacedDigit()
+  }
+}
+#endif
 struct WeekPanel: View {
+  @State private var local = false
+  private var busy: Bool {
+    #if LEGACY_MONTH
+      meter.loading
+    #else
+      meter.loading || meter.monthLoading
+    #endif
+  }
   @ObservedObject var meter: Meter
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack {
-        Text("本周用量").font(.title2.bold())
+        Text("Codex 用量").font(.title2.bold())
         Spacer()
-        if meter.loading && meter.updated == nil { ProgressView().controlSize(.small) }
+        if busy { ProgressView().controlSize(.small) }
         Button {
           Task { await meter.refresh() }
+          #if !LEGACY_MONTH
+            Task { await meter.readMonth() }
+          #endif
         } label: {
           Image(systemName: "arrow.clockwise")
-        }.disabled(meter.loading).help("刷新")
+        }.disabled(busy).help("刷新")
       }
       HStack {
-        Text("Codex · 当前账号")
+        Text("当前账号 · 订阅额度")
         Spacer()
         if let date = meter.updated {
-          Text("更新于 " + date.formatted(date: .omitted, time: .standard)).monospacedDigit()
+          Text("额度更新于 " + date.formatted(date: .omitted, time: .standard)).monospacedDigit()
         }
       }.font(.callout).foregroundStyle(.secondary)
       #if LEGACY_USAGE
@@ -81,6 +152,34 @@ struct WeekPanel: View {
         Text("账号未返回周额度").foregroundStyle(.secondary)
       }
       Divider()
+      #if LEGACY_MONTH
+        Text("退出并重新打开 Tandem 后可查看账号近 30 天用量。").font(.caption).foregroundStyle(.secondary)
+        localUsage
+      #else
+        Picker("用量来源", selection: $local) {
+          Text("账号 · 近 30 天").tag(false)
+          Text("本机 · 近 7 天").tag(true)
+        }.pickerStyle(.segmented).labelsHidden()
+        if local {
+          localUsage
+        } else if let month = meter.month {
+          AccountChart(month: month)
+        } else if meter.monthFailed {
+          Text("无法读取账号用量，请检查 Codex 登录状态和 CLI 版本后刷新。")
+            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else {
+          HStack { ProgressView().controlSize(.small); Text("正在读取账号用量…") }
+        }
+      #endif
+    }.padding(20).frame(width: 420).lineLimit(nil).foregroundStyle(.primary)
+    #if !LEGACY_MONTH
+      // The shared meter owns the read even when switching popovers mid-request.
+      .onChange(of: meter.usageRevision, initial: true) {
+        Task { await meter.readMonth() }
+      }
+    #endif
+  }
+  @ViewBuilder private var localUsage: some View {
       if let week = meter.week {
         HStack {
           Text("本机近 7 天 · 含今天").font(.headline)
@@ -124,7 +223,6 @@ struct WeekPanel: View {
           Text("正在汇总本机近 7 天用量…").foregroundStyle(.secondary)
         #endif
       }
-    }.padding(20).frame(width: 380).lineLimit(nil).foregroundStyle(.primary)
   }
 }
 @MainActor enum ProjectMode {
@@ -254,7 +352,7 @@ struct UsageStrip: View {
     }.frame(width: 38, height: 7).accessibilityHidden(true)
   }
   private var quotaHelp: String {
-    meter.limits.isEmpty ? "查看额度与本机用量" : meter.limits.map { limit in
+    meter.limits.isEmpty ? "查看 Codex 账号与本机用量" : meter.limits.map { limit in
       let reset = limit.reset.map { " · " + $0.formatted(date: .abbreviated, time: .shortened) + " 重置" } ?? ""
       return "\(limit.label)已用 \(limit.used)%，剩余 \(100 - limit.used)%" + reset
     }.joined(separator: "\n")
@@ -262,7 +360,7 @@ struct UsageStrip: View {
   @ViewBuilder private func limits(compact: Bool) -> some View {
     HStack(spacing: 6) {
       if meter.limits.isEmpty {
-        Label("周用量", systemImage: "chart.bar")
+        Label("Codex 用量", systemImage: "chart.bar")
       } else {
         ForEach(meter.limits) { limit in
           let remaining = max(0, min(100, 100 - limit.used))

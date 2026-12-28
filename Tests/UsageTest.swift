@@ -242,6 +242,32 @@ import SwiftUI
     print("PASS custom Codex home, archived usage, reverse block boundary and rejected symlink escape")
   }
   @MainActor static func main() async throws {
+    let monthNow = ISO8601DateFormatter().date(from: "2026-12-27T17:00:00Z")!
+    let rows: [JSON] = [
+      ["startDate": "2026-11-28", "tokens": 77],
+      ["startDate": "2026-11-29", "tokens": 0],
+      ["startDate": "2026-12-27", "tokens": 3_000_000_000],
+      ["startDate": "2026-12-27", "tokens": 3_000_000_000],
+      ["startDate": "2026-12-29", "tokens": 88]
+    ]
+    let month = AccountMonth(["dailyUsageBuckets": rows], now: monthNow, zone: TimeZone(secondsFromGMT: 28800)!)!
+    precondition(month.days.count == 30 && month.days.first?.tokens == 0)
+    precondition(month.days.last?.id == "2026-12-28" && month.days.last?.tokens == nil)
+    precondition(month.reported == 2 && month.total == 3_000_000_000)
+    precondition(AccountMonth([:]) == nil)
+    print("PASS account month, local midnight, sparse dates, duplicate rows and large totals")
+    for invalid: Any in [true, -1, 2.5, NSNull(), "12"] {
+      let bad: [JSON] = [["startDate": "2026-12-27", "tokens": invalid]]
+      precondition(AccountMonth(["dailyUsageBuckets": bad], now: monthNow) == nil)
+    }
+    for n in [2, Int.max] {
+      let bad: [JSON] = [["startDate": "2026-12-27", "tokens": 1],
+        ["startDate": n == 2 ? "2026-12-27" : "2026-12-26", "tokens": n]]
+      precondition(AccountMonth(["dailyUsageBuckets": bad], now: monthNow) == nil)
+    }
+    let empty = AccountMonth(["dailyUsageBuckets": [JSON]()])!
+    precondition(empty.reported == 0 && empty.days.allSatisfy { $0.tokens == nil })
+    print("PASS missing month, malformed usage, conflicting dates and overflow")
     #if !USAGE_LOG_TEST
       _ = NSApplication.shared
     #endif
@@ -327,6 +353,31 @@ import SwiftUI
       }
     }
     do {
+      let service = Fixture()
+      let meter = Meter(root: root, buckets: {
+        _ = try await service.reply()
+        return ["dailyUsageBuckets": [JSON]()]
+      })
+      service.hold = true
+      let stale = Task { await meter.readMonth() }
+      for _ in 0..<100 where service.resume == nil { try await Task.sleep(for: .milliseconds(10)) }
+      guard let release = service.resume else { throw Issue("month request missing") }
+      await meter.readMonth()
+      precondition(service.calls == 1 && meter.monthLoading)
+      meter.invalidateAccount()
+      service.hold = false
+      release.resume()
+      await stale.value
+      precondition(meter.month == nil && !meter.monthLoading && !meter.monthFailed)
+      service.fail = true
+      await meter.readMonth()
+      precondition(meter.monthFailed && meter.month == nil)
+      service.fail = false
+      await meter.readMonth()
+      precondition(!meter.monthFailed && meter.month?.reported == 0)
+      print("PASS shared month request, stale account response, offline failure and retry")
+    }
+    do {
       let startup = Fixture()
       let meter = Meter(root: root, snapshot: { try await startup.reply() })
       let tab = Chat(.codex, nil, root.path)
@@ -384,7 +435,11 @@ import SwiftUI
       print("PASS primary-only pushes retain the throttled retry for a missing weekly window")
     }
     let f = Fixture()
-    let m = Meter(root: root, snapshot: { try await f.reply() })
+    let usage = Fixture()
+    let m = Meter(root: root, snapshot: { try await f.reply() }, buckets: {
+      _ = try await usage.reply()
+      return ["dailyUsageBuckets": [JSON]()]
+    })
     let c = Chat(.codex, nil, root.path)
     c.meter = m
     func push(_ n: Int) {
@@ -465,7 +520,8 @@ import SwiftUI
       w.orderOut(nil)
     }
     precondition(f.calls == reads)
-    print("PASS 3 panel mounts, 0 extra requests")
+    precondition(usage.calls == 3 && m.month?.reported == 0)
+    print("PASS 3 panel mounts, 3 monthly reads, 0 extra quota requests")
     f.fail = false
     m.reconcile(now: Date().addingTimeInterval(300))
     try await Task.sleep(for: .milliseconds(180))

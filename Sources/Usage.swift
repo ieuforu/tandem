@@ -10,6 +10,46 @@ import Combine
 import CoreServices
 #endif
 
+// Server dates are calendar labels. Never shift them by a time-zone offset.
+struct AccountMonth {
+  struct Day: Identifiable {
+    let id: String
+    let tokens: Int?
+    var label: String { String(id.suffix(5)).replacingOccurrences(of: "-", with: "/") }
+  }
+  let days: [Day]
+  let total: Int
+  var reported: Int { days.compactMap(\.tokens).count }
+
+  init?(_ reply: JSON, now: Date = Date(), zone: TimeZone = .current) {
+    guard let rows = reply["dailyUsageBuckets"] as? [JSON] else { return nil }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = zone
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.calendar = cal
+    formatter.timeZone = zone
+    formatter.dateFormat = "yyyy-MM-dd"
+    let keys = (-29...0).map { formatter.string(from: cal.date(byAdding: .day, value: $0, to: now)!) }
+    var values = [String: Int]()
+    var sum = 0
+    for row in rows {
+      let key = row.str("startDate")
+      guard keys.contains(key) else { continue }
+      guard let n = WireJSON.integerID(row["tokens"]), n >= 0 else { return nil }
+      if let previous = values[key] {
+        guard previous == n else { return nil }
+        continue
+      }
+      guard sum <= Int.max - n else { return nil }
+      values[key] = n
+      sum += n
+    }
+    days = keys.map { Day(id: $0, tokens: values[$0]) }
+    total = sum
+  }
+}
+
 // The seven-day chart includes all local clients and archived sessions.
 // Keep only usage deltas and byte offsets. Never persist message content.
 actor WeekIndex {
@@ -344,12 +384,34 @@ private final class LogWatch {
 @MainActor final class Meter: ObservableObject {
   @Published var limits = [WindowLimit]()
   @Published var week: Week?
+  @Published private(set) var usageRevision = 0
+  @Published private(set) var month: AccountMonth?
+  @Published private(set) var monthFailed = false
+  @Published private(set) var monthLoading = false
+
+  func readMonth() async {
+    guard !monthLoading else { return }
+    let revision = usageRevision
+    monthLoading = true
+    monthFailed = false
+    defer { if revision == usageRevision { monthLoading = false } }
+    do {
+      let reply = try await readBuckets()
+      guard revision == usageRevision else { return }
+      month = AccountMonth(reply)
+      monthFailed = month == nil
+    } catch {
+      if revision == usageRevision { month = nil; monthFailed = true }
+    }
+  }
+
   @Published var loading = false
   @Published var updated: Date?
   @Published var localUpdated: Date?
   @Published var unavailable = false
   private let root: URL
   private let readSnapshot: @MainActor () async throws -> JSON
+  private let readBuckets: @MainActor () async throws -> JSON
   private let index = WeekIndex()
   private var bucket = "codex"
   private var readingLocal = false
@@ -377,7 +439,15 @@ private final class LogWatch {
   private var changes = Set<AnyCancellable>()
   private var pending: Task<Void, Never>?
   private var timer: Task<Void, Never>?
-  init(root: URL? = nil, snapshot: (@MainActor () async throws -> JSON)? = nil) {
+  init(root: URL? = nil, snapshot: (@MainActor () async throws -> JSON)? = nil,
+    buckets: (@MainActor () async throws -> JSON)? = nil
+  ) {
+    readBuckets = buckets ?? {
+      let rpc = RPC()
+      defer { rpc.close() }
+      try await rpc.connect(.codex, cwd: NSHomeDirectory())
+      return try await rpc.call("account/usage/read", [:], timeout: 15)
+    }
     self.root =
       root ?? ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
       ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
@@ -489,6 +559,10 @@ private final class LogWatch {
     resetSnapshot()
   }
   private func resetSnapshot() {
+    usageRevision &+= 1
+    month = nil
+    monthLoading = false
+    monthFailed = false
     snapshotVersion &+= 1
     limits = []
     bucket = "codex"
