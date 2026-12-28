@@ -106,19 +106,31 @@ extension InspectorTab {
 struct InspectorButtons: View {
   @Binding var selection: InspectorTab?
   @State private var hover: InspectorTab?
+  private var glass = GlassMode()
   var body: some View {
-    HStack(spacing: 2) {
-      button(.activity)
-      Divider().frame(height: 16).opacity(selection == nil ? 0.8 : 0)
-      button(.files)
-    }
-    .fixedSize().padding(3)
-    .background {
-      Capsule()
-        .fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
-        .surface(18)
-        .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
-    }
+    Group {
+      if #available(macOS 26, *), glass.active {
+        GlassEffectContainer(spacing: 10) {
+          HStack(spacing: 6) {
+            button(.activity).glassEffect(.regular.interactive(), in: Capsule())
+            button(.files).glassEffect(.regular.interactive(), in: Capsule())
+          }
+        }.padding(.vertical, 3)
+      } else {
+        HStack(spacing: 2) {
+          button(.activity)
+          Divider().frame(height: 16).opacity(selection == nil ? 0.8 : 0)
+          button(.files)
+        }
+        .padding(3)
+        .background {
+          Capsule()
+            .fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
+            .surface(18)
+            .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
+        }
+      }
+    }.fixedSize()
     .contextMenu { Button("查看 Git 差异") { selection = .diff } }
   }
 
@@ -1496,6 +1508,7 @@ struct InspectorPane: View {
           .fill(Color(nsColor: .textBackgroundColor).opacity(0.94))
           .surface(20)
           .shadow(color: .black.opacity(0.11), radius: 14, y: 5)
+          .glassBackground(20)
       }
       .onChange(of: chat.running) { _, running in if !running { revision += 1 } }
   }

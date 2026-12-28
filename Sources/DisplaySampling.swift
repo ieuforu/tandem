@@ -78,7 +78,10 @@ final class TandemWindow: NSWindow {
 @MainActor final class SessionSampler: NSObject, ObservableObject {
   @Published private(set) var report = ""
   @Published private(set) var active = false
-  private weak var window: TandemWindow?
+  private weak var window: NSWindow?
+  #if LEGACY_SETTINGS
+    private var wheelMonitor: Any?
+  #endif
   private weak var scroll: NSScrollView?
   private var link: CADisplayLink?
   private var samples = ScrollSamples()
@@ -88,7 +91,7 @@ final class TandemWindow: NSWindow {
   private var sourceScreen: NSScreen?
   private var finishTask: Task<Void, Never>?
 
-  func start(_ window: TandemWindow, done: @escaping @MainActor () -> Void) {
+  func start(_ window: NSWindow, done: @escaping @MainActor () -> Void) {
     guard !active else { return }
     func find(_ root: NSView) -> NSScrollView? {
       if root.isHidden { return nil }
@@ -112,7 +115,15 @@ final class TandemWindow: NSWindow {
     invalid = false
     active = true
     report = "采样中，请在消息区上下滚动，快速滑动后松手，等待惯性停止。"
-    window.recorder = self
+    #if LEGACY_SETTINGS
+      // The existing main window belongs to the executable, not this UI module.
+      wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self, weak window] event in
+        if let window, event.window === window, event.hasPreciseScrollingDeltas { self?.record(event) }
+        return event
+      }
+    #else
+      (window as? TandemWindow)?.recorder = self
+    #endif
     for name in [NSWindow.didChangeScreenNotification, NSWindow.didChangeOcclusionStateNotification,
                  NSWindow.didResignKeyNotification] {
       NotificationCenter.default.addObserver(self, selector: #selector(interrupted), name: name, object: window)
@@ -153,7 +164,12 @@ final class TandemWindow: NSWindow {
     link = nil
     finishTask?.cancel()
     finishTask = nil
-    window?.recorder = nil
+    #if LEGACY_SETTINGS
+      if let wheelMonitor { NSEvent.removeMonitor(wheelMonitor) }
+      wheelMonitor = nil
+    #else
+      (window as? TandemWindow)?.recorder = nil
+    #endif
     active = false
     NotificationCenter.default.removeObserver(self)
     NSWorkspace.shared.notificationCenter.removeObserver(self)

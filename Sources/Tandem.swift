@@ -111,17 +111,19 @@ import SwiftUI
     if updates.canCheck { updates.check() }
   }
   @objc private func checkIfDue() { updates.automatic() }
+  static func makePreferencesWindow() -> NSWindow {
+    let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 680),
+      styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+    panel.title = "Tandem 设置"
+    PreferencesPane.configure(panel)
+    panel.isReleasedWhenClosed = false
+    panel.center()
+    return panel
+  }
   private func show(_ page: PreferencesPane.Page) {
     model.projectCheck.cancel()
-    let panel = preferences ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 510),
-      styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-    if preferences == nil {
-      panel.title = "Tandem 设置"
-      panel.isReleasedWhenClosed = false
-      panel.center()
-      panel.contentMinSize = NSSize(width: 660, height: 480)
-      preferences = panel
-    }
+    let panel = preferences ?? Self.makePreferencesWindow()
+    preferences = panel
     panel.contentView = NSHostingView(rootView: PreferencesPane(page: page,
       updates: updates, sampler: sampler, model: model) { [weak self] in
         guard let self else { return }

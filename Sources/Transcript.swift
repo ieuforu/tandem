@@ -1172,7 +1172,7 @@ struct Conversation: View {
             Text("正在添加图片…")
             Spacer()
             Button("取消") { if chat.acceptsComposerInput { chat.cancelImageImports() } }.accessibilityLabel("取消添加图片")
-          }.font(.callout)
+          }.font(.callout).modifier(ComposerHint())
         }
       #endif
       #if !LEGACY_IMAGE_IMPORT_NOTICE
@@ -1183,13 +1183,13 @@ struct Conversation: View {
             Button { chat.imageImportError = "" } label: {
               Image(systemName: "xmark").frame(width: 22, height: 22).contentShape(Rectangle())
             }.buttonStyle(.plain).help("关闭图片提示").accessibilityLabel("关闭图片提示")
-          }.font(.callout).foregroundStyle(.orange)
+          }.font(.callout).foregroundStyle(.orange).modifier(ComposerHint())
         }
       #endif
       #if !LEGACY_SUPPLEMENT
         if !chat.supplementNotice.isEmpty {
           Label(chat.supplementNotice, systemImage: "exclamationmark.triangle")
-            .font(.callout).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
+            .font(.callout).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).modifier(ComposerHint())
         }
       #endif
       if !chat.error.isEmpty || chat.requests.first != nil {
@@ -1336,15 +1336,7 @@ struct Conversation: View {
           if h > 0 { footerHeight = h }
         }
         .background {
-          // Keep the transition above the controls. A gradient spanning the
-          // entire footer leaves text readable behind the draft and buttons,
-          // especially when the draft grows to several lines.
-          VStack(spacing: 0) {
-            LinearGradient(colors: [.clear, Color(nsColor: .textBackgroundColor)],
-              startPoint: .top, endPoint: .bottom).frame(height: 16)
-            Color(nsColor: .textBackgroundColor)
-          }
-          .padding(.top, -16).softWindowEdges().allowsHitTesting(false)
+          ComposerBackdrop().allowsHitTesting(false)
         }
     }
   }
@@ -1388,6 +1380,42 @@ struct Conversation: View {
         available = $0
       }
       .ignoresSafeArea(.container, edges: .top)
+  }
+}
+
+// Leave the transcript directly behind the native glass. Only the unglazed
+// usage labels need a soft fade, independent of the editor's growing height.
+private struct ComposerBackdrop: View {
+  private var glass = GlassMode()
+  private let canvas = Color(nsColor: .textBackgroundColor)
+
+  var body: some View {
+    if glass.active {
+      LinearGradient(stops: [
+        .init(color: .clear, location: 0),
+        .init(color: canvas, location: 0.42),
+        .init(color: canvas, location: 1),
+      ], startPoint: .top, endPoint: .bottom)
+        .frame(maxWidth: 864).frame(height: 50)
+        .softWindowEdges().frame(maxHeight: .infinity, alignment: .bottom)
+    } else {
+      VStack(spacing: 0) {
+        LinearGradient(colors: [.clear, canvas], startPoint: .top, endPoint: .bottom).frame(height: 16)
+        canvas
+      }.padding(.top, -16).softWindowEdges()
+    }
+  }
+}
+
+private struct ComposerHint: ViewModifier {
+  private var glass = GlassMode()
+  func body(content: Content) -> some View {
+    content.background {
+      if #available(macOS 26, *), glass.active {
+        Color.clear.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
+          .padding(.vertical, -3).allowsHitTesting(false)
+      }
+    }
   }
 }
 
@@ -1532,9 +1560,12 @@ struct JumpToBottom: View {
     }
     .buttonStyle(.plain)
     .foregroundStyle(scheme == .dark ? Color.white : Color.black.opacity(0.84))
-    .background((scheme == .dark ? Color(white: 0.2) : Color.white).opacity(0.96), in: Capsule())
-    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
-    .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+    .background {
+      Capsule().fill((scheme == .dark ? Color(white: 0.2) : Color.white).opacity(0.96))
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
+        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+        .glassBackground(15, interactive: true)
+    }
     .help("回到最新消息  ⌥⌘↓")
     .accessibilityLabel(control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
     // Keep the button laid out so that the first scroll doesn't have to
@@ -1567,6 +1598,7 @@ extension View {
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
           .strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
         .shadow(color: .black.opacity(0.075), radius: 12, y: 4)
+        .glassBackground(20)
     }
   }
 }

@@ -618,13 +618,13 @@ private struct PreviewControl: ButtonStyle {
       .labelStyle(.iconOnly)
       .font(.system(size: 15, weight: .medium))
       .frame(minWidth: 32, minHeight: 32)
-      .foregroundStyle(.white.opacity(enabled ? (hovering ? 1 : 0.78) : 0.28))
+      .foregroundStyle(.primary.opacity(enabled ? (hovering ? 1 : 0.78) : 0.28))
       .background {
         if circular {
-          Circle().fill(.white.opacity(enabled ? max(0.07, fill) : 0))
+          Circle().fill(.primary.opacity(enabled ? max(0.07, fill) : 0))
         } else {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(.white.opacity(enabled ? fill : 0))
+            .fill(.primary.opacity(enabled ? fill : 0))
         }
       }
       .contentShape(Rectangle())
@@ -660,7 +660,7 @@ struct ImagePreview: View {
   }
 
   private var divider: some View {
-    Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 16).padding(.horizontal, 5)
+    Rectangle().fill(.primary.opacity(0.14)).frame(width: 1, height: 16).padding(.horizontal, 5)
   }
 
   private func copy() -> Bool {
@@ -706,7 +706,7 @@ struct ImagePreview: View {
     let scale = fit * min(maximum, max(minimum, zoom * pinch))
     VStack(spacing: 0) {
       ZStack {
-        Text(verbatim: title).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.64))
+        Text(verbatim: title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
           .lineLimit(1).truncationMode(.middle).padding(.horizontal, 106)
         HStack {
           control("xmark", "关闭预览") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -714,7 +714,7 @@ struct ImagePreview: View {
           Spacer()
           if let rep = image?.representations.first, rep.pixelsWide > 0 {
             Text("\(rep.pixelsWide) × \(rep.pixelsHigh)")
-              .font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.52))
+              .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
               .help("预览像素尺寸")
           }
         }.padding(.horizontal, 14)
@@ -765,14 +765,17 @@ struct ImagePreview: View {
           ClipboardButton(title: "复制图片", write: copy).keyboardShortcut("c")
           control("square.and.arrow.down", "存储预览为 PNG", save).keyboardShortcut("s")
         }.disabled(image == nil)
-      }.frame(height: 74)
+      }.padding(.horizontal, 10).padding(.vertical, 6)
+        .background {
+          Capsule().fill(Color(nsColor: .textBackgroundColor).opacity(0.24)).surface(22)
+            .glassBackground(22)
+        }
+        .frame(height: 74)
     }
     .buttonStyle(PreviewControl())
     .frame(width: size.width, height: size.height)
-    .background(LinearGradient(colors: [Color(white: 0.18).opacity(0.82), Color(white: 0.095).opacity(0.88)],
-      startPoint: .topLeading, endPoint: .bottomTrailing))
-    .presentationBackground(.ultraThinMaterial)
-    .preferredColorScheme(.dark)
+    .background(Color(nsColor: .windowBackgroundColor).opacity(0.72))
+    .presentationBackground(.regularMaterial)
     .alert("无法存储图片", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
       Button("好", role: .cancel) {}
     } message: { Text(saveError ?? "") }

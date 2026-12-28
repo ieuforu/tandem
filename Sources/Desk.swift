@@ -4,7 +4,43 @@ import SwiftUI
 #if LIVE
   @testable import TandemCore
 #endif
+
+// Observe only the chrome. Switching materials must not recreate the editor,
+// timeline or any of their state while a turn is running.
+struct GlassMode: DynamicProperty {
+  @AppStorage("Tandem.enhancedGlass") var enabled = false
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.colorSchemeContrast) private var contrast
+
+  var active: Bool {
+    if #available(macOS 26, *) { return enabled && !reduceTransparency && contrast != .increased }
+    return false
+  }
+}
+
+private struct GlassBackground<Standard: View>: View {
+  private var mode = GlassMode()
+  let radius: CGFloat
+  let interactive: Bool
+  let standard: Standard
+
+  var body: some View {
+    if #available(macOS 26, *), mode.active {
+      let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+      shape.strokeBorder(Color.primary.opacity(0.065), lineWidth: 0.5)
+        .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+    } else {
+      standard
+    }
+  }
+}
+
 extension View {
+  // Apply only to the background, never to a view containing controls.
+  func glassBackground(_ radius: CGFloat, interactive: Bool = false) -> some View {
+    GlassBackground(radius: radius, interactive: interactive, standard: self)
+  }
+
   @ViewBuilder func surface(_ radius: CGFloat) -> some View {
     let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
     if #available(macOS 26, *) {
@@ -832,6 +868,7 @@ private struct WorkspaceStatus: View {
 }
 
 private struct Recents: View {
+  private var glass = GlassMode()
   let model: Model
   let sessions: Sessions
   @ObservedObject var store: RecentStore
@@ -1264,6 +1301,11 @@ private struct Recents: View {
         } label: {
           Image(systemName: "gearshape").frame(width: 26, height: 26)
         }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
+          .contextMenu {
+            if #available(macOS 26, *) {
+              Toggle("增强玻璃效果", isOn: glass.$enabled)
+            }
+          }
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
       .onChange(of: store.query) { _, query in if choice?.query != query { choice = nil } }
@@ -1647,7 +1689,8 @@ struct Desk: View {
           .merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification),
             center.publisher(for: NSApplication.didUnhideNotification),
             center.publisher(for: NSWindow.didDeminiaturizeNotification))
-          .map { _ in () }
+          // AsyncPublisher can request a buffered value off the main actor.
+          .map { @Sendable _ in () }
           .receive(on: DispatchQueue.main)
         for await _ in changes.values {
           if store.workspaceIsFront { break }
@@ -1680,6 +1723,7 @@ struct Desk: View {
               ], startPoint: .topLeading, endPoint: .bottomTrailing))
               .surface(24)
               .shadow(color: .black.opacity(0.07), radius: 13, y: 5)
+              .glassBackground(24)
           }
           .padding(.horizontal, 10).padding(.top, 38).padding(.bottom, 10)
           .overlay(alignment: .trailing) {
@@ -1751,6 +1795,7 @@ struct Desk: View {
                 Capsule().fill(Color(nsColor: .textBackgroundColor).opacity(0.72))
                   .surface(15)
                   .shadow(color: .black.opacity(0.055), radius: 5, y: 2)
+                  .glassBackground(15)
               }
               .padding(.top, 54 + (showingFind ? Conversation.findSpace : 0)).id(note.id)
               .task(id: note.id) { await expireNotice(note.id) }
@@ -1775,6 +1820,7 @@ struct Desk: View {
                 Circle().fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
                   .surface(18)
                   .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
+                  .glassBackground(18, interactive: true)
               }
               .padding(.leading, 90).padding(.top, 8)
               .transition(.offset(x: -8).combined(with: .opacity))

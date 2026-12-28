@@ -557,21 +557,58 @@ import SwiftUI
     model.chat = local
     try await wait("local project row") { visibleRow(host, local.id) != nil }
     print("PASS sidebar follows tab changes across a long list and respects manual scroll")
-    window.styleMask.remove(.fullSizeContentView)
+    for (term, target) in [("glass", PreferencesPane.Page.general), ("归档", .reading),
+                           ("采样", .display), ("GitHub", .updates)] {
+      guard PreferencesPane.Page.allCases.filter({ $0.matches(term) }) == [target] else {
+        throw Issue("Wrong settings search result for " + term)
+      }
+    }
+    let settingsWindow = Delegate.makePreferencesWindow()
+    settingsWindow.alphaValue = 0
+    settingsWindow.ignoresMouseEvents = true
+    settingsWindow.orderFront(nil)
+    defer { settingsWindow.orderOut(nil) }
     for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display),
                          ("preferences-reading", .reading), ("updates", .updates)] {
       let content = NSHostingView(rootView: PreferencesPane(page: page,
         updates: updates, sampler: sampler, model: model, startSample: {}))
-      window.contentView = content
-      window.setContentSize(NSSize(width: 700, height: 510))
+      settingsWindow.contentView = content
       try await Task.sleep(for: .milliseconds(240))
       content.layoutSubtreeIfNeeded()
       let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
       content.cacheDisplay(in: content.bounds, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent(name + ".png"))
     }
+    try await checkGlass(PreferencesPane(page: .general, updates: updates, sampler: sampler,
+      model: model, startSample: {}), in: settingsWindow)
     print("PASS native settings and math previews")
+    window.styleMask.remove(.fullSizeContentView)
+    window.appearance = nil
     try await checkPhotos(window, root: root)
+  }
+
+  // Use a private preference domain. Press the switch in the actual settings
+  // window, including when SwiftUI renders it without an NSSwitch subview.
+  @MainActor static func checkGlass(_ settings: PreferencesPane, in window: NSWindow) async throws {
+    guard #available(macOS 26, *) else { return }
+    let domain = "Tandem.GlassTest." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let host = NSHostingView(rootView: settings.defaultAppStorage(defaults))
+    window.contentView = host
+    try await Task.sleep(for: .milliseconds(350))
+    host.layoutSubtreeIfNeeded()
+    let point = NSPoint(x: host.bounds.width - 46, y: host.bounds.height - 351)
+    for expected in [true, false] {
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+      }
+      try await Task.sleep(for: .milliseconds(300))
+      guard defaults.bool(forKey: "Tandem.enhancedGlass") == expected else { throw Issue("Glass preference lost") }
+    }
+    print("PASS native glass preference on and off")
   }
 
   @MainActor static func checkPhotoUndo(_ editor: MessageView, chat: Chat, sender: ComposerSender,
@@ -755,6 +792,19 @@ import SwiftUI
     try await Task.sleep(for: .milliseconds(450))
     let preview = try await expect(red: true)
     try preview.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("photos.png"))
+    let priorAppearance = NSApp.appearance
+    defer { NSApp.appearance = priorAppearance }
+    for (choice, expected) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+      TandemAppearance.apply(choice)
+      for _ in 0..<40 where sheet.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) != expected {
+        try await Task.sleep(for: .milliseconds(25))
+      }
+      guard window.attachedSheet === sheet,
+        sheet.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected
+      else { throw Issue("open image preview did not follow " + choice) }
+      _ = try await expect(red: true)
+    }
+    print("PASS open photo sheet follows dark and light appearance without losing selection")
     key("\u{F703}", 124)
     _ = try await expect(red: false)
     key("\u{F702}", 123)
