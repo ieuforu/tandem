@@ -639,6 +639,7 @@ struct ImagePreview: View {
   var next: (() -> Void)?
   var copyPhoto: (() -> Bool)?
   var loading = false
+  var failure: String?
   @Environment(\.dismiss) private var dismiss
   @Environment(\.displayScale) private var displayScale
   @State private var zoom: CGFloat = 1
@@ -736,7 +737,7 @@ struct ImagePreview: View {
       } else {
         Group {
           if loading { ProgressView().controlSize(.small) }
-          else { Label("无法显示图片", systemImage: "photo.badge.exclamationmark").foregroundStyle(.secondary) }
+          else { Label(failure ?? "无法显示图片", systemImage: "photo.badge.exclamationmark").foregroundStyle(.secondary) }
         }.frame(width: area.width, height: area.height)
       }
       HStack(spacing: 6) {

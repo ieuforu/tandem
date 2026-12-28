@@ -83,7 +83,52 @@ import SwiftUI
     try await preparedParagraph(in: window)
     try await tables(in: window, output: dir)
     try await checkDrag(output: dir)
+    try await checkLinkedPictures(in: dir)
     print("PASS background prefetch, cancellation, cache reuse and Markdown layout")
+  }
+
+  @MainActor static func checkLinkedPictures(in dir: URL) async throws {
+    let chat = Chat(.codex, Session(id: "links", title: "图片链接", cwd: dir.path), dir.path)
+    chat.ready = true
+    chat.opened = true
+    chat.historyReady = true
+    chat.lines = [Line(id: "t/a", kind: .agent,
+      text: "[浅色效果](markdown.png)")]
+    let window = NSWindow(contentRect: NSRect(x: -5000, y: -5000, width: 900, height: 680),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: Conversation(chat: chat, collapsed: false, meter: Meter()))
+    window.contentView = host
+    window.alphaValue = 0
+    window.orderFront(nil)
+    defer { chat.close(); window.orderOut(nil) }
+    try await Task.sleep(for: .milliseconds(400))
+    host.layoutSubtreeIfNeeded()
+    func find(_ node: NSView) -> SelectionView? {
+      if let text = node as? SelectionView, text.string.contains("浅色效果") { return text }
+      for child in node.subviews { if let result = find(child) { return result } }
+      return nil
+    }
+    guard let text = find(host), let layout = text.layoutManager, let container = text.textContainer
+    else { throw Issue("Missing image links") }
+    let index = (text.string as NSString).range(of: "浅色效果").location + 1
+    guard let url = text.textStorage?.attribute(.link, at: index, effectiveRange: nil) as? URL
+    else { throw Issue("Missing link target") }
+    let glyph = layout.glyphIndexForCharacter(at: index)
+    let bounds = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+    let point = text.convert(NSPoint(x: bounds.midX + text.textContainerOrigin.x,
+      y: bounds.midY + text.textContainerOrigin.y), to: nil)
+    let event = NSEvent.mouseEvent(with: .rightMouseDown, location: point, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    let menu = text.menu(for: event)
+    menu?.update()
+    guard menu?.item(withTitle: "在访达中显示")?.isEnabled == true,
+      menu?.item(withTitle: "预览图片")?.isEnabled == true else { throw Issue("Missing image actions") }
+    text.clicked(onLink: url, at: index)
+    for _ in 0..<75 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(20)) }
+    guard let sheet = window.attachedSheet else { throw Issue("Missing linked image preview") }
+    window.endSheet(sheet)
+    print("PASS project image link presents a sheet and offers Finder in the context menu")
   }
 
   @MainActor static func checkDrag(output: URL) async throws {
@@ -215,6 +260,16 @@ import SwiftUI
       guard let url = URL(string: input), case .reveal(let file)? = ReplyLink(url, project: root.path),
         file.path == expected.path else { preconditionFailure("wrong Finder target for " + input) }
     }
+    let picture = root.appendingPathComponent("A B.PNG")
+    try Data().write(to: picture)
+    for url in [picture, URL(string: "./A%20B.PNG")!, URL(string: picture.absoluteString + ":18")!] {
+      precondition(ReplyLink(url, project: root.path) == .image(picture))
+    }
+    let alias = root.appendingPathComponent("outside.png")
+    try fs.createSymbolicLink(at: alias, withDestinationURL: outside)
+    precondition(ReplyLink(alias, project: root.path) == nil)
+    let web = URL(string: "https://example.org/example.png")!
+    precondition(ReplyLink(web, project: root.path) == .external(web))
     reveal("Reply.swift:12:5", swift)
     reveal("Reply.swift:3", literal)
     reveal("./Reply.swift#L23", swift)

@@ -902,6 +902,7 @@ struct ChatThumbnail: View {
 struct Picture: View {
   let url: URL
   let alt: String
+  var previewOnly = false
   @State private var image: NSImage?
   @State private var enlarged = false
   @State private var attempt = 0
@@ -918,7 +919,9 @@ struct Picture: View {
   var body: some View {
     let request = attempt
     VStack(alignment: .leading, spacing: 0) {
-      if let image {
+      if previewOnly {
+        ImagePreview(image: image, title: name, loading: image == nil && failure == nil, failure: failure)
+      } else if let image {
         Button {
           enlarged = true
         } label: {
@@ -927,7 +930,12 @@ struct Picture: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }.buttonStyle(.plain).help("放大 · " + alt).accessibilityLabel(alt.isEmpty ? "查看图片" : alt)
           .contextMenu {
-            if url.isFileURL { Button("刷新图片", systemImage: "arrow.clockwise", action: reload) }
+            if url.isFileURL {
+              Button("刷新图片", systemImage: "arrow.clockwise", action: reload)
+              Button("在访达中显示", systemImage: "folder") {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+              }
+            }
           }
           .sheet(isPresented: $enlarged) { ImagePreview(image: image, title: name) }
       } else if let failure {

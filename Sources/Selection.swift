@@ -67,11 +67,11 @@ private struct CommentPill: View {
   }
 }
 
-// SwiftUI draws short live lines. TextKit draws the
-// rest. Both should reveal a project file in Finder without launching it.
+// SwiftUI and TextKit share one link policy. Never launch a local file.
 enum ReplyLink: Equatable {
   case external(URL)
   case reveal(URL)
+  case image(URL)
 
   private static func droppingLocation(_ path: String) -> String? {
     guard path.contains(":"),
@@ -104,17 +104,25 @@ enum ReplyLink: Equatable {
     }
     // A real filename may end with a colon and digits. Give it priority.
     guard let file = existing(path) ?? Self.droppingLocation(path).flatMap(existing) else { return nil }
-    self = .reveal(file)
+    self = !file.hasDirectoryPath && Picture.extensions.contains(file.pathExtension.lowercased())
+      ? .image(file) : .reveal(file)
   }
 
-  @MainActor static func open(_ url: URL, project: String?) -> Bool {
+  @MainActor static func open(_ url: URL, project: String?, preview: (URL?) -> Void) -> Bool {
     switch Self(url, project: project) {
+    case .image(let file):
+      preview(file)
+      return true
     case .external(let link):
       if NSWorkspace.shared.open(link) { return true }
     case .reveal(let file):
       NSWorkspace.shared.activateFileViewerSelecting([file])
       return true
-    case nil: break
+    case nil:
+      if (url.scheme == nil || url.isFileURL), Picture.extensions.contains(url.pathExtension.lowercased()) {
+        preview(nil)
+        return true
+      }
     }
     NSSound.beep()
     return false
@@ -262,6 +270,7 @@ struct ReplyPosition {
   #endif
   private weak var activeContainer: FeedContainer?
   var project: String?
+  var openReplyURL: OpenURLAction?
   var isCode = false
   private var selecting = false
   var isTable = false
@@ -491,7 +500,41 @@ struct ReplyPosition {
   }
   override func clicked(onLink link: Any, at charIndex: Int) {
     guard let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:)) else { return }
-    _ = ReplyLink.open(url, project: project)
+    openReplyURL?(url)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    // Hit-test the glyph, not the nearest insertion point (including
+    // whitespace to the right of a line ending with a link).
+    var point = convert(event.locationInWindow, from: nil)
+    point.x -= textContainerOrigin.x
+    point.y -= textContainerOrigin.y
+    guard let manager = layoutManager, let container = textContainer, let storage = textStorage,
+      manager.usedRect(for: container).contains(point) else { return super.menu(for: event) }
+    let glyph = manager.glyphIndex(for: point, in: container)
+    guard glyph < manager.numberOfGlyphs,
+      manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(point),
+      let url = storage.attribute(.link, at: manager.characterIndexForGlyph(at: glyph),
+        effectiveRange: nil) as? URL, case .image = ReplyLink(url, project: project)
+    else { return super.menu(for: event) }
+    let menu = NSMenu()
+    for (name, action) in [("预览图片", #selector(previewLinkedImage(_:))),
+      ("在访达中显示", #selector(revealLinkedImage(_:)))] {
+      let item = menu.addItem(withTitle: name, action: action, keyEquivalent: "")
+      item.target = self
+      item.representedObject = url
+    }
+    return menu
+  }
+
+  @objc private func previewLinkedImage(_ item: NSMenuItem) {
+    if let url = item.representedObject as? URL { openReplyURL?(url) }
+  }
+
+  @objc private func revealLinkedImage(_ item: NSMenuItem) {
+    guard let url = item.representedObject as? URL,
+      case .image(let file) = ReplyLink(url, project: project) else { NSSound.beep(); return }
+    NSWorkspace.shared.activateFileViewerSelecting([file])
   }
   fileprivate func selectionBounds(_ range: NSRange, in container: FeedContainer) -> NSRect {
     guard range.length > 0, range.location != NSNotFound, NSMaxRange(range) <= string.utf16.count,
@@ -931,6 +974,7 @@ struct SelectableRun: NSViewRepresentable {
   func updateNSView(_ host: NSView, context: Context) {
     let view = textView(host)
     view.project = project
+    view.openReplyURL = context.environment.openURL
     view.position = position
     view.isTable = tableWidth != nil
     if view.tabularRows != tabularRows {

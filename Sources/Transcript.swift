@@ -196,6 +196,11 @@ private struct CopyTextButton: View {
 }
 
 struct RichReply: View {
+  private struct LinkedImage: Identifiable {
+    let id = UUID()
+    let url: URL?
+  }
+  @State private var linkedImage: LinkedImage?
   private typealias ListItem = ReplyMarkdown.ListItem
   private typealias Part = ReplyMarkdown.Part
   let text: String
@@ -522,7 +527,7 @@ struct RichReply: View {
                   // Keep the ink effect on short lines. Animating a whole
                   // screenful of glyphs per delta stalls long single paragraphs.
                   let live = streaming && i == parts.count - 1 && j == lines.count - 1
-                  if live && line.utf8.count < 1024 && !Formula.possible(line) {
+                  if live && line.utf8.count < 1024 && !Formula.possible(line) && !line.contains("](") {
                     StreamLine(rendered: inline(line), length: line.count, active: true)
                   } else {
                     SelectableRun(value: ReplyTypography.prose(line, live: live),
@@ -537,9 +542,19 @@ struct RichReply: View {
         }
       }
     }.lineSpacing(8).textSelection(.enabled)
-      .environment(\.openURL, OpenURLAction { [project] url in
-        ReplyLink.open(url, project: project) ? .handled : .discarded
+      .environment(\.openURL, OpenURLAction { [project, $linkedImage] url in
+        let handled = ReplyLink.open(url, project: project) { file in
+          $linkedImage.wrappedValue = LinkedImage(url: file)
+        }
+        return handled ? .handled : .discarded
       })
+      .sheet(item: $linkedImage) { link in
+        if let file = link.url {
+          Picture(url: file, alt: file.lastPathComponent, previewOnly: true)
+        } else {
+          ImagePreview(image: nil, title: "无法预览图片", failure: "图片不存在或不在当前项目内")
+        }
+      }
   }
 }
 // Keep a snapshot of the thumbnails the user clicked. A recovered draft
