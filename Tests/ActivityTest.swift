@@ -527,13 +527,37 @@ import UniformTypeIdentifiers
     panel.cacheDisplay(in: panel.bounds, to: rep)
     try rep.representation(using: .png, properties: [:])!.write(
       to: root.appendingPathComponent("preview.png"))
-    click(panel, x: 647, y: 23)
+    // Use the sheet's real shortcuts, independent of the parent window size.
+    func previewKey(_ text: String, _ code: UInt16) {
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+        context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!
+      if !sheet.performKeyEquivalent(with: event) { sheet.sendEvent(event) }
+    }
+    previewKey("=", 24)
     try await Task.sleep(for: .milliseconds(200))
     let zoomed = panel.bitmapImageRepForCachingDisplay(in: panel.bounds)!
     panel.cacheDisplay(in: panel.bounds, to: zoomed)
     try zoomed.representation(using: .png, properties: [:])!.write(
       to: root.appendingPathComponent("zoom.png"))
     precondition(zoomed.representation(using: .png, properties: [:]) != rep.representation(using: .png, properties: [:]))
+    previewKey("r", 15)
+    try await Task.sleep(for: .milliseconds(200))
+    let rotated = panel.bitmapImageRepForCachingDisplay(in: panel.bounds)!
+    panel.cacheDisplay(in: panel.bounds, to: rotated)
+    // The fixture is a solid blue 128 × 80 rectangle. Check the actual
+    // orientation rather than a fixed point in a screen-dependent sheet.
+    func blueAspect(_ bitmap: NSBitmapImageRep) -> Int {
+      let x = bitmap.pixelsWide / 2, y = bitmap.pixelsHigh / 2
+      func blue(_ x: Int, _ y: Int) -> Bool {
+        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+        return color.blueComponent - color.redComponent > 0.45
+      }
+      let width = stride(from: 0, to: bitmap.pixelsWide, by: 8).filter { blue($0, y) }.count
+      let height = stride(from: 0, to: bitmap.pixelsHigh, by: 8).filter { blue(x, $0) }.count
+      return width - height
+    }
+    precondition(blueAspect(rep) > 0 && blueAspect(rotated) < 0)
     sheet.sendEvent(
       NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: [],

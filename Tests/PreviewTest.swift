@@ -753,8 +753,8 @@ import SwiftUI
       if !sheet.performKeyEquivalent(with: event) { sheet.sendEvent(event) }
     }
     try await Task.sleep(for: .milliseconds(450))
-    let image = try await expect(red: true)
-    try image.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("photos.png"))
+    let preview = try await expect(red: true)
+    try preview.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("photos.png"))
     key("\u{F703}", 124)
     _ = try await expect(red: false)
     key("\u{F702}", 123)

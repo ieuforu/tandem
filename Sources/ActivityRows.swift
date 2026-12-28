@@ -2,6 +2,7 @@
 import Foundation
 #else
 import SwiftUI
+import UniformTypeIdentifiers
 #endif
 
 #if LIVE
@@ -519,12 +520,13 @@ struct ViewedImage: View {
   @State private var image: NSImage?
   @State private var failure: ViewedImageSource.Failure?
   @State private var attempt = 0
-  @State private var preview = false
+  var siblings: [ViewedImageSource] = []
+  @State private var preview: ToolGallery?
   var body: some View {
     let name = (source.path as NSString).lastPathComponent
     Button {
-      if image != nil {
-        preview = true
+      if let image {
+        preview = ToolGallery(id: source, initial: image, sources: siblings.isEmpty ? [source] : siblings)
       } else {
         failure = nil
         attempt += 1
@@ -567,9 +569,66 @@ struct ViewedImage: View {
           if !Task.isCancelled { failure = error as? ViewedImageSource.Failure ?? .invalid }
         }
       }
-      .sheet(isPresented: $preview) {
-        ImagePreview(image: image, title: name)
+      .sheet(item: $preview) { group in
+        ToolGalleryPreview(gallery: group, project: project, index: group.sources.firstIndex(of: group.id) ?? 0)
       }
+  }
+}
+
+// Keep a snapshot of the group the user opened. New tool results must not
+// change the position of the displayed image while the sheet is open.
+private struct ToolGallery: Identifiable {
+  let id: ViewedImageSource
+  let initial: NSImage
+  let sources: [ViewedImageSource]
+}
+
+private struct ToolGalleryPreview: View {
+  let gallery: ToolGallery
+  let project: String
+  @State var index: Int
+  @State private var loaded: (ViewedImageSource, NSImage?)?
+
+  var body: some View {
+    let source = gallery.sources[index]
+    let current = source == gallery.id ? gallery.initial : loaded?.0 == source ? loaded?.1 : nil
+    let name = (source.path as NSString).lastPathComponent
+    let title = gallery.sources.count == 1 ? name : "\(name)   ·   \(index + 1) / \(gallery.sources.count)"
+    ImagePreview(image: current, title: title,
+      previous: index > 0 ? { index -= 1 } : nil,
+      next: index + 1 < gallery.sources.count ? { index += 1 } : nil,
+      loading: current == nil && loaded?.0 != source)
+      .id(index)
+      .task(id: index) {
+        guard source != gallery.id else { return }
+        let result = try? await source.load(project: project)
+        if !Task.isCancelled { loaded = (source, result) }
+      }
+  }
+}
+
+private struct PreviewControl: ButtonStyle {
+  var circular = false
+  @Environment(\.isEnabled) private var enabled
+  @State private var hovering = false
+
+  func makeBody(configuration: Configuration) -> some View {
+    let fill = configuration.isPressed ? 0.20 : hovering ? 0.12 : 0.0
+    return configuration.label
+      .labelStyle(.iconOnly)
+      .font(.system(size: 15, weight: .medium))
+      .frame(minWidth: 32, minHeight: 32)
+      .foregroundStyle(.white.opacity(enabled ? (hovering ? 1 : 0.78) : 0.28))
+      .background {
+        if circular {
+          Circle().fill(.white.opacity(enabled ? max(0.07, fill) : 0))
+        } else {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(.white.opacity(enabled ? fill : 0))
+        }
+      }
+      .contentShape(Rectangle())
+      .onHover { hovering = $0 }
   }
 }
 
@@ -579,56 +638,144 @@ struct ImagePreview: View {
   var previous: (() -> Void)?
   var next: (() -> Void)?
   var copyPhoto: (() -> Bool)?
+  var loading = false
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.displayScale) private var displayScale
   @State private var zoom: CGFloat = 1
+  @State private var rotation = 0
   @GestureState private var pinch: CGFloat = 1
-  private func bounded(_ value: CGFloat) -> CGFloat { min(5, max(1, value)) }
+  @State private var saveError: String?
+
+  // Size from the presenting window, never from the image or the sheet itself.
+  @State private var panelSize: CGSize = {
+    let owner = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow
+    let available = owner?.contentLayoutRect.size ?? NSScreen.main?.visibleFrame.size ?? CGSize(width: 960, height: 720)
+    return CGSize(width: min(1140, max(460, available.width - 78)),
+      height: min(900, max(320, available.height - 86)))
+  }()
+
+  private func control(_ icon: String, _ name: String, _ action: @escaping () -> Void) -> some View {
+    Button(action: action) { Label(name, systemImage: icon) }
+      .help(name).accessibilityLabel(name)
+  }
+
+  private var divider: some View {
+    Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 16).padding(.horizontal, 5)
+  }
+
+  private func copy() -> Bool {
+    if let copyPhoto { return copyPhoto() }
+    guard let image, image.isValid else { return false }
+    NSPasteboard.general.clearContents()
+    return NSPasteboard.general.writeObjects([image])
+  }
+
+  private func save() {
+    guard let image, let window = NSApp.keyWindow else { return }
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [.png]
+    panel.nameFieldStringValue = "Tandem.png"
+    panel.beginSheetModal(for: window) { result in
+      guard result == .OK, let url = panel.url else { return }
+      guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        saveError = "图片无法解码。"
+        return
+      }
+      Task {
+        do {
+          try await Task.detached(priority: .userInitiated) {
+            guard let data = NSBitmapImageRep(cgImage: pixels).representation(using: .png, properties: [:])
+            else { throw Issue("无法生成 PNG。") }
+            try data.write(to: url, options: .atomic)
+          }.value
+        } catch { saveError = error.localizedDescription }
+      }
+    }
+  }
+
   var body: some View {
+    let size = panelSize
+    let area = CGSize(width: size.width - 72, height: size.height - 130)
+    let source = image?.size ?? CGSize(width: 1, height: 1)
+    let rotated = rotation % 2 != 0
+    let bounds = rotated ? CGSize(width: source.height, height: source.width) : source
+    let fit = min(area.width / max(1, bounds.width), area.height / max(1, bounds.height))
+    let pixels = image?.representations.first?.pixelsWide ?? 0
+    let actual = pixels > 0 ? CGFloat(pixels) / max(1, source.width) / displayScale / fit : 1
+    let minimum = min(0.25, actual), maximum = max(5, actual)
+    let scale = fit * min(maximum, max(minimum, zoom * pinch))
     VStack(spacing: 0) {
-      HStack(spacing: 12) {
-        Image(systemName: "photo").foregroundStyle(.secondary)
-        Text(verbatim: title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-        if previous != nil || next != nil {
-          Button { previous?() } label: { Image(systemName: "chevron.left").frame(width: 24, height: 24) }
-            .keyboardShortcut(.leftArrow, modifiers: []).disabled(previous == nil)
-            .help("上一张  ←").accessibilityLabel("上一张图片")
-          Button { next?() } label: { Image(systemName: "chevron.right").frame(width: 24, height: 24) }
-            .keyboardShortcut(.rightArrow, modifiers: []).disabled(next == nil)
-            .help("下一张  →").accessibilityLabel("下一张图片")
-        }
-        Spacer()
-        if let copyPhoto {
-          ClipboardButton(title: "复制图片", write: copyPhoto).keyboardShortcut("c")
-            .disabled(image == nil)
-          Divider().frame(height: 16)
-        }
-        Button { zoom = bounded(zoom / 1.5) } label: { Image(systemName: "minus.magnifyingglass") }
-          .keyboardShortcut("-").disabled(zoom <= 1).help("缩小  ⌘−").accessibilityLabel("缩小")
-        Button("适应窗口") { zoom = 1 }.disabled(zoom <= 1)
-        Button { zoom = bounded(zoom * 1.5) } label: { Image(systemName: "plus.magnifyingglass") }
-          .keyboardShortcut("=").disabled(image == nil || zoom >= 5).help("放大  ⌘=").accessibilityLabel("放大")
-        Divider().frame(height: 16)
-        Button { dismiss() } label: {
-          Image(systemName: "xmark.circle.fill").font(.system(size: 18))
-        }.keyboardShortcut(.cancelAction).help("关闭预览  Esc").accessibilityLabel("关闭预览")
-      }.buttonStyle(.plain).padding(.horizontal, 18).frame(height: 46)
+      ZStack {
+        Text(verbatim: title).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.64))
+          .lineLimit(1).truncationMode(.middle).padding(.horizontal, 106)
+        HStack {
+          control("xmark", "关闭预览") { dismiss() }.keyboardShortcut(.cancelAction)
+            .buttonStyle(PreviewControl(circular: true))
+          Spacer()
+          if let rep = image?.representations.first, rep.pixelsWide > 0 {
+            Text("\(rep.pixelsWide) × \(rep.pixelsHigh)")
+              .font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.52))
+              .help("预览像素尺寸")
+          }
+        }.padding(.horizontal, 14)
+      }.frame(height: 56)
       if let image {
-        GeometryReader { g in
-          let scale = min(g.size.width / max(image.size.width, 1), g.size.height / max(image.size.height, 1))
-            * bounded(zoom * pinch)
-          ScrollView([.vertical, .horizontal]) {
-            Image(nsImage: image).resizable().scaledToFit()
-              .frame(width: image.size.width * scale, height: image.size.height * scale)
-              .frame(minWidth: g.size.width, minHeight: g.size.height)
-              .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
-          }.defaultScrollAnchor(.center)
-            .simultaneousGesture(MagnifyGesture()
-              .updating($pinch) { value, factor, _ in factor = value.magnification }
-              .onEnded { value in zoom = bounded(zoom * value.magnification) })
-        }.background(.black.opacity(0.045)).clipShape(RoundedRectangle(cornerRadius: 12))
-          .padding([.horizontal, .bottom], 12)
-      } else { Text("无法显示图片").frame(maxWidth: .infinity, maxHeight: .infinity) }
-    }.frame(width: 720, height: 480).background(Color(nsColor: .windowBackgroundColor))
+        ScrollView([.horizontal, .vertical]) {
+          Image(nsImage: image).resizable()
+            .frame(width: source.width * scale, height: source.height * scale)
+            .rotationEffect(.degrees(Double(rotation) * 90))
+            .frame(width: bounds.width * scale, height: bounds.height * scale)
+            .frame(minWidth: area.width, minHeight: area.height)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
+        }.defaultScrollAnchor(.center)
+          .frame(width: area.width, height: area.height)
+          .simultaneousGesture(MagnifyGesture()
+            .updating($pinch) { value, factor, _ in factor = value.magnification }
+            .onEnded { value in zoom = min(maximum, max(minimum, zoom * value.magnification)) })
+      } else {
+        Group {
+          if loading { ProgressView().controlSize(.small) }
+          else { Label("无法显示图片", systemImage: "photo.badge.exclamationmark").foregroundStyle(.secondary) }
+        }.frame(width: area.width, height: area.height)
+      }
+      HStack(spacing: 6) {
+        if previous != nil || next != nil {
+          control("arrow.left", "上一张图片") { previous?() }
+            .keyboardShortcut(.leftArrow, modifiers: []).disabled(previous == nil)
+          control("arrow.right", "下一张图片") { next?() }
+            .keyboardShortcut(.rightArrow, modifiers: []).disabled(next == nil)
+          divider
+        }
+        Group {
+          control("minus.magnifyingglass", "缩小") { zoom = max(minimum, zoom / 1.5) }
+            .keyboardShortcut("-").disabled(zoom <= minimum)
+          control("plus.magnifyingglass", "放大") { zoom = min(maximum, zoom * 1.5) }
+            .keyboardShortcut("=").disabled(zoom >= maximum)
+          Button { zoom = actual } label: {
+            Text("1:1").font(.system(size: 11, weight: .semibold))
+              .padding(.horizontal, 4).padding(.vertical, 1)
+              .overlay(RoundedRectangle(cornerRadius: 3).stroke(lineWidth: 1.3))
+          }.keyboardShortcut("1").help("实际像素  ⌘1").accessibilityLabel("实际像素")
+          control("arrow.up.left.and.arrow.down.right", "适应窗口") { zoom = 1 }
+            .keyboardShortcut("0").disabled(zoom == 1)
+          control("rotate.right", "向右旋转预览") { rotation = (rotation + 1) % 4; zoom = 1 }
+            .keyboardShortcut("r")
+          divider
+          ClipboardButton(title: "复制图片", write: copy).keyboardShortcut("c")
+          control("square.and.arrow.down", "存储预览为 PNG", save).keyboardShortcut("s")
+        }.disabled(image == nil)
+      }.frame(height: 74)
+    }
+    .buttonStyle(PreviewControl())
+    .frame(width: size.width, height: size.height)
+    .background(LinearGradient(colors: [Color(white: 0.18).opacity(0.82), Color(white: 0.095).opacity(0.88)],
+      startPoint: .topLeading, endPoint: .bottomTrailing))
+    .presentationBackground(.ultraThinMaterial)
+    .preferredColorScheme(.dark)
+    .alert("无法存储图片", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+      Button("好", role: .cancel) {}
+    } message: { Text(saveError ?? "") }
   }
 }
 
@@ -787,7 +934,7 @@ struct WorkSummary: View {
         ScrollView(.horizontal) {
           LazyHStack(spacing: 7) {
             ForEach(digest.images, id: \.self) { source in
-              ViewedImage(source: source, project: project).id(source.key(project))
+              ViewedImage(source: source, project: project, siblings: digest.images).id(source.key(project))
             }
           }.padding(.vertical, 1)
         }.scrollIndicators(.hidden).frame(height: 80).padding(.leading, 15)
