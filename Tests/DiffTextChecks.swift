@@ -18,6 +18,35 @@ enum DiffTextChecks {
     precondition(dense[0] == "-a" && dense[319_101] == "-a" && dense[599_999] == "-a" && dense[600_000].isEmpty)
     print("PASS lazy diff indexing, UTF-8, split CRLF, trailing lines and 1.8 MB patch")
 
+    let changed = """
+    diff --git a/a file.md b/a file.md
+    --- a/a file.md
+    +++ b/a file.md
+    @@ -1 +1,2 @@
+    --- a/this-is-content
+    +++ b/this-is-content
+    +\u{301}abc
+    @@ -9 +10 @@
+    -old
+    +new
+
+    """.replacingOccurrences(of: "\n", with: "\r\n")
+    let deleted = "diff --git a/旧.md b/旧.md\n--- a/旧.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
+    let renamed = "diff --git a/a b/b\nrename from a\nrename to b\n"
+    let created = "diff --git a/c b/c\n--- /dev/null\n+++ b/c\n@@ -0,0 +1 @@\n+new"
+    let chunks = [changed, deleted, renamed, created]
+    let patch = try TurnPatch(chunks.joined())
+    precondition(patch.files.map(\.path) == ["a file.md", "旧.md", "b", "c"])
+    precondition(patch.files.map(\.added) == [3, 0, 0, 1] && patch.added == 4)
+    precondition(patch.files.map(\.removed) == [2, 1, 0, 0] && patch.removed == 3)
+    for i in chunks.indices { precondition(patch.text(for: i).utf8.elementsEqual(chunks[i].utf8)) }
+    precondition(patch.text(for: -1).utf8.elementsEqual(chunks.joined().utf8))
+    let quoted = try TurnPatch("diff --git a/x b/x\n+++ \"b/\\346\\226\\207.txt\"\n")
+    precondition(quoted.files.first?.path == "文.txt")
+    let unknown = try TurnPatch("legacy\n+content")
+    precondition(unknown.files.isEmpty && unknown.text(for: -1) == "legacy\n+content")
+    print("PASS turn patch file selection, exact copy, multiple hunks, move, add, delete and raw fallback")
+
     let root = URL(fileURLWithPath: "/fixture", isDirectory: true)
     // Darwin normalizes both spellings when appending file path components.
     let firstFile = URL(string: "file:///fixture/%C3%A9.txt")!

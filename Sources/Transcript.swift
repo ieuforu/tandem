@@ -1165,6 +1165,11 @@ struct Conversation: View {
   }
   private var composer: some View {
     VStack(spacing: 8) {
+      #if !LEGACY_TURN_DIFF
+        if chat.codex && !chat.running {
+          TurnDiffButton(patch: chat.turnDiff, summary: true).id(chat.id).modifier(ComposerHint())
+        }
+      #endif
       #if !LEGACY_IMAGE_IMPORT_QUEUE
         if chat.importingImages {
           HStack(spacing: 6) {

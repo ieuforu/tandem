@@ -12,7 +12,7 @@ import Glibc
 // text only for visible lines, even for a multi-megabyte patch.
 struct DiffLines: Sendable {
   let source: String
-  private let starts: [Int]
+  fileprivate let starts: [Int]
   var indices: Range<Int> { starts.indices }
 
   init(_ value: String) throws {
@@ -40,6 +40,111 @@ struct DiffLines: Sendable {
         if end > start && bytes[end - 1] == 13 { end -= 1 } // CRLF
       }
       return String(decoding: bytes[start..<end], as: UTF8.self)
+    }
+  }
+}
+
+private func displayDiffPath(_ name: String) -> String {
+  func hidden(_ scalar: Unicode.Scalar) -> Bool {
+    scalar.properties.isBidiControl || scalar.properties.generalCategory == .control
+      || scalar == "\u{2028}" || scalar == "\u{2029}"
+  }
+  guard name.unicodeScalars.contains(where: hidden) else { return name }
+  let escaped = name.unicodeScalars.map { $0.escaped(asASCII: hidden($0)) }.joined()
+  return "\"" + escaped + "\""
+}
+
+// A turn patch is a complete replacement. Index its Git sections once, without
+// consulting the worktree (which can also contain unrelated local changes).
+struct TurnPatch: Sendable {
+  struct File: Identifiable, Sendable {
+    let id: Int
+    var path: String
+    var added = 0
+    var removed = 0
+  }
+  let id = UUID()
+  let lines: DiffLines
+  let files: [File]
+  let added: Int
+  let removed: Int
+
+  init(_ text: String) throws {
+    let lines = try DiffLines(text)
+    self.lines = lines
+    var source = lines.source
+    files = try source.withUTF8 { bytes -> [File] in
+      var files = [File]()
+      var inHunk = false
+      for row in lines.indices {
+        if row.isMultiple(of: 4096) { try Task.checkCancellation() }
+        let offset = lines.starts[row]
+        guard offset < bytes.count else { break }
+        let byte = bytes[offset]
+        if byte == UInt8(ascii: "d"), bytes[offset...].starts(with: "diff --git ".utf8) {
+          let header = lines[row]
+          let path = header.range(of: " b/").map { String(header[$0.upperBound...]) }
+          files.append(File(id: row, path: displayDiffPath(path ?? String(header.dropFirst("diff --git ".count)))))
+          inHunk = false
+        } else if files.isEmpty {
+          // Still allow viewing and copying an unrecognized patch verbatim.
+          return []
+        } else if inHunk {
+          // Inside a hunk even +++ and --- are content, not file headers.
+          if byte == UInt8(ascii: "+") { files[files.count - 1].added += 1 }
+          if byte == UInt8(ascii: "-") { files[files.count - 1].removed += 1 }
+        } else if bytes[offset...].starts(with: "@@ ".utf8) {
+          inHunk = true
+        } else {
+          let line = lines[row]
+          if let path = Self.headerPath(line) { files[files.count - 1].path = displayDiffPath(path) }
+        }
+      }
+      return files
+    }
+    added = files.reduce(0) { $0 + $1.added }
+    removed = files.reduce(0) { $0 + $1.removed }
+  }
+
+  private static func headerPath(_ line: String) -> String? {
+    guard let prefix = ["--- ", "+++ ", "rename to ", "copy to "].first(where: { line.hasPrefix($0) }) else {
+      return nil
+    }
+    var path = String(line.dropFirst(prefix.count).prefix { $0 != "\t" })
+    if path == "/dev/null" { return nil }
+    // Git can quote non-ASCII filenames as octal UTF-8. Keep unusual escape
+    // sequences literal rather than injecting controls into the file list.
+    if path.hasPrefix("\""), path.hasSuffix("\"") {
+      var input = path.utf8.dropFirst().dropLast()
+      var bytes = [UInt8]()
+      while let first = input.popFirst() {
+        if first == UInt8(ascii: "\\"), input.count >= 3,
+          let byte = UInt8(String(decoding: input.prefix(3), as: UTF8.self), radix: 8) {
+          bytes.append(byte)
+          input = input.dropFirst(3)
+        } else { bytes.append(first) }
+      }
+      path = SourceText.validUTF8(bytes) ?? path
+    }
+    if (prefix == "--- " && path.hasPrefix("a/")) || (prefix == "+++ " && path.hasPrefix("b/")) {
+      path.removeFirst(2)
+    }
+    return path
+  }
+
+  func rows(for index: Int) -> Range<Int> {
+    guard files.indices.contains(index) else { return lines.indices }
+    let end = index + 1 < files.count ? files[index + 1].id : lines.indices.endIndex
+    return files[index].id..<end
+  }
+
+  func text(for index: Int) -> String {
+    guard files.indices.contains(index) else { return lines.source }
+    let rows = rows(for: index)
+    var source = lines.source
+    return source.withUTF8 { bytes in
+      let end = rows.upperBound < lines.starts.count ? lines.starts[rows.upperBound] : bytes.count
+      return String(decoding: bytes[lines.starts[rows.lowerBound]..<end], as: UTF8.self)
     }
   }
 }
@@ -263,17 +368,8 @@ struct Change: Identifiable, Sendable {
     id.dropFirst(2) == other.id.dropFirst(2)
   }
   var displayPath: String {
-    func label(_ name: String) -> String {
-      func hidden(_ scalar: Unicode.Scalar) -> Bool {
-        scalar.properties.isBidiControl || scalar.properties.generalCategory == .control
-          || scalar == "\u{2028}" || scalar == "\u{2029}"
-      }
-      guard name.unicodeScalars.contains(where: hidden) else { return name }
-      let escaped = name.unicodeScalars.map { $0.escaped(asASCII: hidden($0)) }.joined()
-      return "\"" + escaped + "\""
-    }
-    guard let originalPath else { return label(path) }
-    return label(originalPath) + " → " + label(path)
+    guard let originalPath else { return displayDiffPath(path) }
+    return displayDiffPath(originalPath) + " → " + displayDiffPath(path)
   }
 
   init(path: String, status: String, originalPath: String? = nil) {
@@ -880,29 +976,38 @@ struct Picture: View {
   }
 }
 
+private struct DiffRequest: Equatable, Sendable {
+  let text: String
+  static func == (lhs: Self, rhs: Self) -> Bool { SourceText.identical(lhs.text, rhs.text) }
+}
+
+private struct DiffRows: View {
+  let lines: DiffLines
+  let rows: Range<Int>
+  var body: some View {
+    LazyVStack(alignment: .leading, spacing: 0) {
+      ForEach(rows, id: \.self) { i in
+        let line = lines[i]
+        let tint: Color =
+          line.hasPrefix("+")
+          ? .green : line.hasPrefix("-") ? .red : line.hasPrefix("@@") ? .blue : .clear
+        Text(line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
+          .fixedSize().padding(.horizontal, 6).padding(.vertical, 2)
+          .background(tint.opacity(0.16))
+      }
+    }.textSelection(.enabled)
+  }
+}
+
 struct DiffText: View {
   let value: String
-  private struct Request: Equatable, Sendable {
-    let text: String
-    static func == (lhs: Self, rhs: Self) -> Bool { SourceText.identical(lhs.text, rhs.text) }
-  }
   @State private var indexed: DiffLines?
 
   var body: some View {
-    let request = Request(text: value)
+    let request = DiffRequest(text: value)
     ScrollView([.horizontal, .vertical]) {
       if let lines = indexed, SourceText.identical(lines.source, value) {
-        LazyVStack(alignment: .leading, spacing: 0) {
-          ForEach(lines.indices, id: \.self) { i in
-            let line = lines[i]
-            let tint: Color =
-              line.hasPrefix("+")
-              ? .green : line.hasPrefix("-") ? .red : line.hasPrefix("@@") ? .blue : .clear
-            Text(line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
-              .fixedSize().padding(.horizontal, 6).padding(.vertical, 2)
-              .background(tint.opacity(0.16))
-          }
-        }.textSelection(.enabled)
+        DiffRows(lines: lines, rows: lines.indices)
       } else if !value.isEmpty {
         ProgressView().controlSize(.small)
       }
@@ -1216,42 +1321,119 @@ struct FileBrowser: View {
   }
 }
 #if !LEGACY_TURN_DIFF
+private struct TurnCounts: View {
+  let added: Int
+  let removed: Int
+
+  var body: some View {
+    if added + removed > 0 {
+      HStack(spacing: 7) {
+        Text("+\(added)").foregroundStyle(.green)
+        Text("−\(removed)").foregroundStyle(.red)
+      }.monospacedDigit().fixedSize()
+    }
+  }
+}
+
 private struct TurnDiffPreview: View {
-  @ObservedObject var patch: TurnDiff
+  let index: TurnPatch
+  @State private var selection = -1
   @Environment(\.dismiss) private var dismiss
+
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
         Text("Codex 本轮差异").font(.headline)
         Spacer()
-        ClipboardButton(title: "复制差异") { MessageClipboard.copy(patch.text, to: .general) }
-          .disabled(patch.text.isEmpty)
+        ClipboardButton(title: "复制差异") { MessageClipboard.copy(index.text(for: selection), to: .general) }
+          .id(selection)
         Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
       }
       Text("仅显示 Codex 跟踪的补丁，可能不含命令或其他来源的改动。")
         .font(.callout).foregroundStyle(.secondary)
+      if index.files.count > 1 {
+        ScrollView {
+          LazyVStack(spacing: 0) {
+            ForEach(-1..<index.files.count, id: \.self) { i in
+              let file = i >= 0 ? index.files[i] : nil
+              let title = file?.path ?? "全部文件（\(index.files.count)）"
+              Button {
+                selection = i
+              } label: {
+                HStack(spacing: 7) {
+                  Image(systemName: file == nil ? "doc.on.doc" : "doc").frame(width: 16)
+                  Text(verbatim: title).lineLimit(1).truncationMode(.middle)
+                  Spacer()
+                  TurnCounts(added: file?.added ?? index.added, removed: file?.removed ?? index.removed)
+                }.padding(.horizontal, 8).frame(height: 26)
+                  .background(selection == i ? Color.accentColor.opacity(0.12) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6))
+                  .contentShape(Rectangle())
+              }.buttonStyle(.plain).help(title)
+                .accessibilityAddTraits(selection == i ? .isSelected : [])
+            }
+          }
+        }.font(.callout).frame(height: CGFloat(min(index.files.count + 1, 5)) * 26)
+      }
       Divider()
-      DiffText(value: patch.text)
+      ScrollView([.horizontal, .vertical]) {
+        DiffRows(lines: index.lines, rows: index.rows(for: selection))
+      }.id(selection).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }.padding(18).frame(minWidth: 560, idealWidth: 760, minHeight: 340, idealHeight: 520)
   }
 }
 
-private struct TurnDiffButton: View {
+struct TurnDiffButton: View {
   @ObservedObject var patch: TurnDiff
+  var summary = false
   @State private var showing = false
+  @State private var indexed: TurnPatch?
+
   var body: some View {
     if !patch.text.isEmpty {
+      let request = DiffRequest(text: summary || showing ? patch.text : "")
+      let index = indexed.flatMap { SourceText.identical($0.lines.source, patch.text) ? $0 : nil }
       Button {
         showing = true
       } label: {
-        HStack {
-          Label("查看本轮差异", systemImage: "doc.text.magnifyingglass")
-          Spacer()
-          Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
-        }.contentShape(Rectangle())
-      }.buttonStyle(.plain).foregroundStyle(.tint)
+        if summary {
+          HStack(spacing: 7) {
+            Image(systemName: "doc.text.magnifyingglass").foregroundStyle(.secondary)
+            if let index, !index.files.isEmpty {
+              Text("本轮改动 · \(index.files.count) 个文件").fontWeight(.medium).fixedSize()
+              Text(verbatim: index.files.prefix(2).map { ($0.path as NSString).lastPathComponent }
+                .joined(separator: "、") + (index.files.count > 2 ? "…" : ""))
+                .foregroundStyle(.secondary).truncationMode(.middle)
+              Spacer(minLength: 0)
+              TurnCounts(added: index.added, removed: index.removed)
+            } else {
+              Text("查看本轮差异")
+              Spacer()
+            }
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+          }.font(.callout).lineLimit(1).padding(.horizontal, 14).frame(height: 28)
+            .contentShape(Rectangle())
+        } else {
+          HStack {
+            Label("查看本轮差异", systemImage: "doc.text.magnifyingglass")
+            Spacer()
+            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
+          }.foregroundStyle(.tint).contentShape(Rectangle())
+        }
+      }.buttonStyle(.plain)
         .help("查看 Codex 本轮跟踪的补丁")
-        .sheet(isPresented: $showing) { TurnDiffPreview(patch: patch) }
+        .sheet(isPresented: $showing) {
+          if let index {
+            TurnDiffPreview(index: index).id(index.id)
+          } else {
+            ProgressView().frame(width: 560, height: 340)
+          }
+        }
+        .task(id: request) {
+          guard !request.text.isEmpty else { indexed = nil; return }
+          guard let result = try? await readProject({ try TurnPatch(request.text) }), !Task.isCancelled else { return }
+          indexed = result
+        }
         .onDisappear { showing = false }
     }
   }
