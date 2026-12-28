@@ -91,6 +91,7 @@ private struct TimelineRow {
     case reply(Line, String?, String, Bool, Bool)
     case generated(ViewedImageSource, Attachment?)
     case browserCompletion(String)
+    case work(String, Bool)
     case badge(ReplyState)
   }
   let id: String
@@ -164,6 +165,7 @@ private struct TimelineRow {
     case (.earlier(let a, let b), .earlier(let c, let d)): return a == c && SourceText.identical(b, d)
     case (.browserCompletion(let a), .browserCompletion(let b)): return a == b
     case (.generated(let a, let b), .generated(let c, let d)): return a == c && b?.id == d?.id
+    case (.work(let a, let b), .work(let c, let d)): return a == c && b == d
     case (.badge(let a), .badge(let b)): return a == b
     case (.reply(let a, let q, let b, let c, let d), .reply(let x, let r, let y, let z, let w)):
       #if !LEGACY_SUGGESTIONS
@@ -188,6 +190,7 @@ private struct RowContent: View {
   let chat: Chat
   let width: CGFloat
   var paragraphBuffer: ParagraphBuffer?
+  let toggleWork: () -> Void
   let resized: (CGFloat) -> Void
   @ViewBuilder var bodyContent: some View {
     switch row.content {
@@ -235,6 +238,8 @@ private struct RowContent: View {
         Text(verbatim: title).lineLimit(1).foregroundStyle(.tertiary)
       }.font(.system(size: 13)).foregroundStyle(.secondary)
         .help(title).accessibilityElement(children: .combine)
+    case .work(let turn, let expanded):
+      WorkDisclosure(chat: chat, turn: turn, expanded: expanded, toggle: toggleWork)
     case .badge(let phase): ReplyBadge(state: phase)
     }
   }
@@ -891,7 +896,20 @@ private final class PageCanvas: NSView {
     if rows.indices.contains(hint), matches(hint) { index = hint }
     else if rows.indices.contains(fromEnd), matches(fromEnd) { index = fromEnd }
     else if let found = rows.indices.first(where: matches) { index = found }
-    else { return false }
+    else {
+      // A search result may refer to commentary inside a folded turn.
+      guard !committing, let slash = match.firstIndex(of: "/") else { return false }
+      let turn = match[..<slash]
+      let hidden = rows.compactMap { row -> String? in
+        if case .work(let key, false) = row.content, key == turn { return row.id }
+        return nil
+      }
+      guard !hidden.isEmpty else { return false }
+      Timeline.memory(chat.id).openWork.formUnion(hidden)
+      refreshDisclosure()
+      guard let found = rows.indices.first(where: matches) else { return false }
+      index = found
+    }
     let id = rows[index].id
     // The detached hit was checked against this revision before reveal.
     // Only translate within the same published projection. A synchronous
@@ -1453,6 +1471,67 @@ private final class PageCanvas: NSView {
     #endif
   }
 
+  private func refreshDisclosure() {
+    stamp = -1
+    currentPhase = .idle
+    submit(.content)
+  }
+
+  func toggleWork(_ id: String) {
+    guard !committing, let i = rows.firstIndex(where: { $0.id == id }),
+      case .work(_, let expanded) = rows[i].content else { return }
+    let memory = Timeline.memory(chat.id)
+    if expanded { memory.openWork.remove(id) } else { memory.openWork.insert(id) }
+    // Keep the disclosure under the pointer even for a screenful of tools.
+    let wasPinned = pinned
+    pinned = false
+    saved = readingAnchor(at: i, top: y)
+    refreshDisclosure()
+    if abs(maximum - y) < 1 { pinned = true }
+    if wasPinned != pinned { notify() }
+  }
+
+  // Only inspect the completed suffix. A user steering message is a hard
+  // boundary, even when Codex keeps the same turn ID. Preserve every slice
+  // after the last tool, along with any generated assets outside this range.
+  private static func foldWork(_ items: inout [TimelineRow], memory: RowMemory, anchor: inout Anchor?) -> Int? {
+    guard let last = items.last, case .reply(let answer, _, _, true, false) = last.content,
+      let turn = answer.activityTurn, !turn.isEmpty,
+      answer.text.utf8.contains(where: { $0 > 32 }) else { return nil }
+    var start = items.count
+    var lastTool: Int?
+    var firstTool: Int?
+    scan: while start > 0 {
+      let i = start - 1
+      switch items[i].content {
+      case .reply(let line, _, _, _, _) where line.activityTurn == turn: break
+      case .group(let group, _, _) where group.rows[0].kind == .tool && group.rows[0].activityTurn == turn:
+        firstTool = i
+        if lastTool == nil { lastTool = i }
+      case .browserCompletion where items[i].id.dropFirst(3).prefix(while: { $0 != "/" }) == turn: break
+      default: break scan
+      }
+      start = i
+    }
+    guard let firstTool, let lastTool else { return nil }
+    guard !memory.unfinishedWork.contains(String(turn)) else { return nil }
+    let id = "work/" + items[firstTool].id
+    let expanded = memory.openWork.contains(id)
+    let header = TimelineRow(id: id, content: .work(String(turn), expanded), estimate: 22)
+    if expanded {
+      if case .group(let group, _, let landing) = items[firstTool].content {
+        items[firstTool] = TimelineRow(id: items[firstTool].id, content: .group(group, nil, landing), estimate: 20)
+      }
+      items.insert(header, at: start)
+    } else {
+      if let mark = anchor, items[start...lastTool].contains(where: { $0.id == mark.id }) {
+        anchor = Anchor(id: id, offset: min(mark.offset, 0), indexHint: start)
+      }
+      items.replaceSubrange(start...lastTool, with: [header])
+    }
+    return start
+  }
+
   private func project(_ state: Timeline) {
     let resuming = jumping == nil
     let jump = jumping != nil && jumping != state.jump
@@ -1521,6 +1600,17 @@ private final class PageCanvas: NSView {
       }
     #endif
     deferredThrough = nil
+    // Incremental completion can settle via several fast paths. Fold once
+    // after the final splice, without scanning or rebuilding older turns.
+    let finished = chat.codex && !chat.running && state.phase == .done
+    var settleWork = finished && currentPhase == .working
+    defer {
+      if settleWork, let start = Self.foldWork(&rows, memory: Timeline.memory(chat.id), anchor: &layoutAnchor) {
+        previewLookup = nil
+        ready = 0..<0
+        rebuildOffsets(from: start)
+      }
+    }
     let mark = beforeInset ?? reading
     #if !LEGACY_PROMPT && !LEGACY_CORE
       if (state.pending != nil || preview != nil || arriving != nil || state.arriving != nil
@@ -1780,11 +1870,26 @@ private final class PageCanvas: NSView {
     // Remember just the last visible prose slice until the turn boundary.
     // Tool groups and browser markers don't own reply actions.
     var lastAnswer: Int?
+    var hasTools = false
+    func finishWork() {
+      guard hasTools else { return }
+      hasTools = false
+      let oldCount = next.count
+      if Self.foldWork(&next, memory: Timeline.memory(chat.id), anchor: &layoutAnchor) != nil, let last = lastAnswer {
+        lastAnswer = last + next.count - oldCount
+      }
+    }
     for (index, original) in groups.enumerated() {
       var group = original
       let first = group.rows[0]
-      if !outputs.isEmpty && (first.kind == .user || first.activityTurn != groups[index - 1].rows[0].activityTurn) {
-        flushOutputs()
+      if hasTools || !outputs.isEmpty {
+        let newTurn = first.activityTurn != groups[index - 1].rows[0].activityTurn
+        if newTurn { finishWork() }
+        if newTurn || first.kind == .user {
+          // Never fold across a mid-turn user message or report a duration twice.
+          hasTools = false
+          flushOutputs()
+        }
       }
       if prepend == 0 && index == firstTool && outputs.isEmpty {
         // A later tool correction can turn any member into a group
@@ -1857,6 +1962,8 @@ private final class PageCanvas: NSView {
       } else {
         var durationTurn: String?
         #if !LEGACY_CORE
+          if chat.codex, line.kind == .tool, line.activityTurn != nil,
+            !chat.running || line.activityTurn != chat.activeTurn[...] { hasTools = true }
           if line.kind == .tool, let key = line.activityTurn.map(String.init),
             timed.insert(key).inserted
           {
@@ -1877,6 +1984,16 @@ private final class PageCanvas: NSView {
             estimate: line.kind == .tool ? 20 : 60))
       }
     }
+    if prepend == 0 { settleWork = false }
+    if hasTools, prepend == 0, !chat.running, let turn = groups.last?.rows.first?.activityTurn {
+      // Keep a stopped turn visible after the next prompt resets lastStatus.
+      let memory = Timeline.memory(chat.id)
+      if finished { memory.unfinishedWork.remove(String(turn)) }
+      else if state.phase == .failed || state.phase == .stopped || state.phase == .unknown {
+        memory.unfinishedWork.insert(String(turn))
+      }
+    }
+    if prepend > 0 || finished { finishWork() }
     if let lastAnswer, prepend > 0 || !chat.running || showingPrompt {
       next[lastAnswer].showsReplyCopy = true
     }
@@ -3130,7 +3247,8 @@ private final class PageCanvas: NSView {
       buffer = pending
       paragraphBuffer = nil
     }
-    let content = RowContent(row: row, chat: chat, width: width, paragraphBuffer: buffer) { [weak self] h in
+    let content = RowContent(row: row, chat: chat, width: width, paragraphBuffer: buffer,
+      toggleWork: { [weak self] in self?.toggleWork(id) }) { [weak self] h in
       self?.sizeChanged(id, h)
     }
     let host: NSHostingView<RowContent>

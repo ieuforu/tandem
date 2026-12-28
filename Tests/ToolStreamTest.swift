@@ -54,6 +54,43 @@ import SwiftUI
     print("PASS timing correction, hidden summary, stable row and no whole-chat notification")
   }
 
+  @MainActor static func checkWorkBoundaries() {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.ready = true
+    let feed = FeedScroll(chat, saved: nil)
+    func update(_ phase: ReplyState) {
+      feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: phase,
+        jump: 0, footer: 86, follow: .constant(true))) { _ in }
+    }
+    let header = WorkDisclosure(chat: chat, turn: "t", expanded: false, toggle: {})
+    precondition(header.title == "执行过程")
+    for (seconds, text) in [(4, "4s"), (60, "1m"), (136, "2m 16s")] {
+      chat.durations["t"] = seconds
+      precondition(header.title == "Worked for " + text)
+    }
+    chat.lines = [Line(id: "t/q", kind: .user, text: "检查"),
+      Line(id: "t/a", kind: .agent, text: "进度"), Line(id: "t/s", kind: .tool, text: "日志")]
+    update(.done)
+    precondition(feed.projectedOffset(for: "m/t/s") != nil)
+    chat.lines.append(Line(id: "t/r", kind: .agent, text: "未完成"))
+    for phase in [ReplyState.failed, .stopped, .unknown] {
+      update(phase)
+      precondition(feed.projectedOffset(for: "m/t/s") != nil && feed.renderedText(for: "t/a") == "进度")
+    }
+    chat.lines += [Line(id: "u/q", kind: .user, text: "再试"),
+      Line(id: "u/s", kind: .tool, text: "第一次"),
+      Line(id: "u/next", kind: .user, text: "补充"),
+      Line(id: "u/step", kind: .agent, text: "第二次"),
+      Line(id: "u/cmd", kind: .tool, text: "日志"),
+      Line(id: "u/final", kind: .agent, text: "最终答复")]
+    update(.done)
+    precondition(feed.projectedOffset(for: "m/t/s") != nil && feed.projectedOffset(for: "m/u/next") != nil)
+    precondition(feed.projectedOffset(for: "work/m/u/cmd") != nil && feed.renderedText(for: "u/step").isEmpty)
+    precondition(feed.renderedText(for: "u/final") == "最终答复")
+    print("PASS duration fallback, unfinished work, interrupted turns and user steering boundaries")
+  }
+
   @MainActor static func checkFirstReply() {
     let chat = Chat(.codex, Session(id: "fixture", title: "fixture", cwd: "/tmp"), "/tmp")
     chat.ready = true
@@ -86,7 +123,7 @@ import SwiftUI
     event("item/completed", ["item": ["id": "s", "type": "commandExecution",
       "status": "completed", "command": "fixture"]])
     update()
-    guard let (host, clock) = feed.mountedTime("m/t/s") else { preconditionFailure("missing tool") }
+    guard let (_, clock) = feed.mountedTime("m/t/s") else { preconditionFailure("missing tool") }
     precondition(clock.text == nil)
     event("item/started", ["item": ["id": "a", "type": "agentMessage", "text": "a"]])
     for part in ["中", "🙂"] {
@@ -108,8 +145,18 @@ import SwiftUI
     feed.resumeDisplay()
     update(.done)
     precondition(feed.settledReplies == 1 && clock.text == "本轮 1 分 5 秒")
-    precondition(feed.mountedTime("m/t/s")?.0 === host && feed.mountedTime("m/t/f") == nil)
-    print("PASS inserted replies, hidden settlement and first tool duration")
+    let work = "work/m/t/s"
+    precondition(feed.projectedOffset(for: work) != nil)
+    precondition(feed.projectedOffset(for: "m/t/s") == nil && feed.projectedOffset(for: "m/t/f") == nil)
+    precondition(feed.renderedText(for: "t/a").isEmpty && feed.renderedText(for: "t/b") == "完成")
+    feed.toggleWork(work)
+    update(.done)
+    precondition(feed.projectedOffset(for: "m/t/s") != nil && feed.projectedOffset(for: "m/t/f") != nil)
+    precondition(feed.renderedText(for: "t/a") == "a中🙂" && feed.renderedText(for: "t/b") == "完成")
+    feed.toggleWork(work)
+    update(.done)
+    precondition(feed.projectedOffset(for: "m/t/s") == nil && feed.renderedText(for: "t/a").isEmpty)
+    print("PASS streaming stays visible, hidden settlement folds tools and commentary, disclosure round trip")
   }
 
   @MainActor static func checkBatchedReply() {
@@ -216,10 +263,16 @@ import SwiftUI
       update(.done)
       if late { precondition(chat.lines.dropLast().last?.text == "fixture\nA\n") }
       if mode == "hidden correction" { precondition(chat.lines.dropLast().last?.text == "fixture\n") }
-      if !first.isEmpty { precondition(feed.renderedText(for: "t/first").utf8.elementsEqual(first.utf8), mode) }
+      precondition(feed.projectedOffset(for: "work/m/t/s") != nil && feed.projectedOffset(for: "m/t/s") == nil, mode)
+      if !first.isEmpty {
+        precondition(feed.renderedText(for: "t/first").isEmpty, mode)
+        feed.toggleWork("work/m/t/s")
+        precondition(feed.renderedText(for: "t/first").utf8.elementsEqual(first.utf8), mode)
+      }
       if overlap { precondition(feed.overlappingUpdates == 3, mode) }
       precondition(feed.insertedReplies == 1 && feed.renderedText(for: "t/a").utf8.elementsEqual(text.utf8), mode)
-      precondition(feed.mountedTime("m/t/s")?.1.text == "本轮 1 分 5 秒", mode)
+      let header = WorkDisclosure(chat: chat, turn: "t", expanded: false, toggle: {})
+      precondition(header.title == "Worked for 1m 5s", mode)
     }
     print("PASS command, first reply and completed turn in one projection")
   }
@@ -479,6 +532,7 @@ import SwiftUI
   @MainActor static func main() {
     NSApplication.shared.setActivationPolicy(.prohibited)
     checkTimes()
+    checkWorkBoundaries()
     checkFirstReply()
     checkBatchedReply()
     checkReplyCorrection()

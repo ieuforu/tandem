@@ -801,6 +801,8 @@ struct ActivityStatus: View {
   #if LEGACY_SUPPLEMENT
     var steering = false
   #endif
+  var openWork = Set<String>()
+  var unfinishedWork = Set<String>()
   var expanded = Set<String>()
   var collapsed = Set<String>()
   var details = Set<String>()
@@ -851,6 +853,38 @@ struct ActivityDetail: View {
 
 // Keep the timing dependency on this small label, separate from the
 // digest, disclosure buttons, images and selectable tool output.
+struct WorkDisclosure: View {
+  let chat: Chat
+  let turn: String
+  let expanded: Bool
+  let toggle: () -> Void
+
+  var title: String {
+    #if !LEGACY_CORE
+      if let seconds = chat.durations[turn] {
+        let minutes = seconds / 60, rest = seconds % 60
+        if minutes == 0 { return "Worked for \(rest)s" }
+        return rest == 0 ? "Worked for \(minutes)m" : "Worked for \(minutes)m \(rest)s"
+      }
+    #endif
+    return "执行过程"
+  }
+
+  var body: some View {
+    Button(action: toggle) {
+      HStack(spacing: 7) {
+        Text(verbatim: title)
+        Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+          .rotationEffect(.degrees(expanded ? 90 : 0))
+      }
+      .font(.system(size: 14)).foregroundStyle(.secondary)
+      .frame(height: 22).contentShape(Rectangle())
+    }.buttonStyle(.plain)
+      .accessibilityLabel(title).accessibilityValue(expanded ? "已展开" : "已折叠")
+      .help(expanded ? "收起执行过程" : "展开执行过程")
+  }
+}
+
 struct TurnTime: View {
   let chat: Chat
   let turn: String
