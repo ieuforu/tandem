@@ -1006,7 +1006,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var stopping = false
   @Published var error = ""
   @Published var choices: [Choice] = []
-  @Published var selected = ""
+  @Published var selected = "" {
+    didSet { if !SourceText.identical(oldValue, selected) { pauseQueue() } }
+  }
   @Published var photos: [Attachment] = [] {
     didSet { clearImageErrorIfEmpty() }
   }
@@ -1045,7 +1047,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
     imageImports.removeAll()
     importingImages = false
   }
-  @Published var effort = ""
+  @Published var effort = "" {
+    didSet { if !SourceText.identical(oldValue, effort) { pauseQueue() } }
+  }
   var choice: Choice? { choices.first { $0.id == selected } }
   var canSend: Bool {
     ready && !requiresAccountConfirmation && !archiving && !running && !importingImages
@@ -1070,6 +1074,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
   }
   func setEffort(_ value: String) {
+    if !manualEffort { pauseQueue() }
     effort = value
     manualEffort = true
   }
@@ -1132,7 +1137,10 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
     didSet {
       if oldValue != activeTurn, turnPlan != nil { updatePlan(nil) }
-      if oldValue.isEmpty && !activeTurn.isEmpty { restoreFailedSupplements() }
+      if oldValue.isEmpty && !activeTurn.isEmpty {
+        restoreFailedSupplements()
+        if pendingQueued != nil { workspace?.scheduleSave() }
+      }
     }
   }
   var promptID = "", agyStream = "", agyConfigKey = ""
@@ -2002,6 +2010,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
               lines[i].id = activeTurn + "/pending"
             }
           }
+          // The queue entry owns its original text independently of the transcript.
+          if activeTurn.isEmpty && pendingQueued != nil { restorePrompt() }
           clearTurn()
           changed?("结果待确认")
         } else {
@@ -2070,9 +2080,13 @@ enum InspectorTab: String, CaseIterable, Sendable {
     workspace?.scheduleSave()
   }
   func pauseQueue() {
-    if !queuePaused && (!queuedMessages.isEmpty || (pendingQueued != nil && !sent)) {
+    let withdrawn = withdrawQueuedWrite()
+    if !queuePaused && (withdrawn || !queuedMessages.isEmpty || (pendingQueued != nil && !sent)) {
       queuePaused = true
     }
+  }
+  private func withdrawQueuedWrite() -> Bool {
+    pendingQueued != nil && sent && activeTurn.isEmpty && rpc.withdrawQueuedPrompt()
   }
   @discardableResult func withdrawQueued(_ id: UUID) -> String? {
     guard !ended, let index = queuedMessages.firstIndex(where: { $0.id == id }) else { return nil }
@@ -2115,7 +2129,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
       snapshot.text = (queuedMessages.map(\.text) + [snapshot.text]).filter { !$0.isEmpty }
         .joined(separator: "\n")
     }
-    if running, !sent || awaitingSharedStart != nil || (activeTurn.isEmpty && rpc.hasUnwrittenPrompt),
+    if running, !sent || (activeTurn.isEmpty && (pendingQueued != nil || rpc.hasUnwrittenPrompt)),
       let user = pendingUser {
       snapshot.text = [pendingDraft, snapshot.text].filter { !$0.isEmpty }.joined(separator: "\n")
       snapshot.photos = user.photos + snapshot.photos
@@ -2360,14 +2374,17 @@ enum InspectorTab: String, CaseIterable, Sendable {
             includeRowID(user, checked: false)
             lines.append(user)
           }, didWrite: { [weak self, weak source] in
-            guard let self, !self.ended, self.running, self.submission == ticket, self.rpc === source else { return }
+            guard let self, !self.ended, self.running, self.submission == ticket, self.rpc === source,
+              self.pendingQueued == nil else { return }
             self.workspace?.scheduleSave()
-          })
+          }, withdrawablePrompt: queued != nil)
         if codex {
           if !ended, running, submission == ticket {
             let start = response.obj("turn")
             let id = start.str("id")
-            if awaitingSharedStart != nil, id.isEmpty || retiredTurns.contains(id) {
+            if queued != nil, id.isEmpty || retiredTurns.contains(id) {
+              // A scoped event may already have confirmed a private write.
+              guard activeTurn.isEmpty else { return }
               receive(.disconnected("未能确认排队消息的任务编号。"))
               source.close()
               return
@@ -2378,7 +2395,6 @@ enum InspectorTab: String, CaseIterable, Sendable {
             }
             if let buffered = awaitingSharedStart {
               awaitingSharedStart = nil
-              workspace?.scheduleSave()
               replaySharedEvents(buffered)
               guard !ended, running, submission == ticket else { return }
             }
@@ -2395,6 +2411,13 @@ enum InspectorTab: String, CaseIterable, Sendable {
       } catch {
         if !ended, running, submission == ticket {
           let timeout = error as? RPCTimeout
+          if let queued, !queued.shared, !rpc.shared, ready, attached, rpc.connected,
+            queued.source == ObjectIdentifier(rpc), SourceText.identical(queued.thread, sessionID),
+            sent, !activeTurn.isEmpty,
+            error is Issue || (timeout?.method == "turn/start" && timeout?.unsent == false) {
+            // The private writer already confirmed this turn in a scoped event.
+            return
+          }
           // A rejected start and a timeout before writing both leave
           // the prior turn intact. An observed turn ID takes precedence.
           if codex, sent, activeTurn.isEmpty,
@@ -2533,17 +2556,36 @@ enum InspectorTab: String, CaseIterable, Sendable {
         syncSharedDirectory(p.obj("threadSettings").str("cwd"))
         return
       }
+      // A scoped item can precede turn/started. It can veto an idle read,
+      // but only the turn notification can take over an idle transcript.
+      var busy = method == "thread/status/changed" && requestID == nil && p.obj("status").str("type") == "active"
+      var started = ""
+      if method == "turn/started" || method == "item/started" {
+        let inner = p.obj("turn").str("id"), outer = p.str("turnId")
+        guard requestID == nil, inner.isEmpty || outer.isEmpty || inner == outer else { return }
+        if method == "turn/started" {
+          guard !inner.isEmpty, !retiredTurns.contains(inner) else { return }
+          started = inner
+        } else {
+          busy = !outer.isEmpty && !retiredTurns.contains(outer) && !p.obj("item").str("id").isEmpty
+        }
+      }
       if awaitingSharedStart != nil {
+        // If the writer already claimed the packet, these events wait for the
+        // receipt. Otherwise the phone can still prevent the queued write.
+        if (busy || !started.isEmpty) && withdrawQueuedWrite() { queuePaused = true }
         awaitingSharedStart?.append((method, p, requestID, prepared))
         return
       }
-      if method == "turn/started", ready, attached {
-        let id = p.obj("turn").str("id")
-        if !id.isEmpty, !retiredTurns.contains(id) {
-          // The phone won the race between the idle read and the write.
-          if pendingQueued != nil && waitingToSend { endUnsent() }
-          if !running { adoptSharedTurn(id) }
-        }
+      if busy, checkingQueue || (pendingQueued != nil && waitingToSend) {
+        // Busy can arrive before turn/started, after the idle read was sent.
+        pauseQueue()
+        return
+      }
+      if !started.isEmpty, ready, attached {
+        // The phone won the race between the idle read and the write.
+        if pendingQueued != nil && waitingToSend { endUnsent() }
+        if !running { adoptSharedTurn(started) }
       }
     }
     if let key = requestID {
@@ -2643,6 +2685,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
     let turn = p.obj("turn")
     if !turn.str("id").isEmpty, !p.str("turnId").isEmpty, turn.str("id") != p.str("turnId") { return }
     let tid = p.str("turnId").isEmpty ? turn.str("id") : p.str("turnId")
+    // An event without a turn ID cannot replace or retire the queued prompt.
+    if pendingQueued != nil, tid.isEmpty, method.hasPrefix("item/") || method.hasPrefix("turn/") { return }
     guard acceptTurn(tid, method: method) else { return }
     switch method {
     case "serverRequest/resolved":

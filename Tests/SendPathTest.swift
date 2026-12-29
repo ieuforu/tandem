@@ -40,6 +40,9 @@ import Foundation
   var resumeStatus = "idle"
   var interrupts = [String]()
   var duringPreparation: (() async -> Void)?
+  var beforeQueueClaim: (() -> Void)?
+  private var willClaimQueue = false
+  private var withdrewQueue = false
   var holdWrite = false
   var pendingWrite: (@MainActor @Sendable () -> Void)?
   var hasUnwrittenPrompt: Bool { pendingWrite != nil }
@@ -48,11 +51,25 @@ import Foundation
     pendingWrite = nil
     callback?()
   }
+  func withdrawQueuedPrompt() -> Bool {
+    guard willClaimQueue else { return false }
+    willClaimQueue = false
+    withdrewQueue = true
+    return true
+  }
   func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
-    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
+    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil,
+    withdrawablePrompt: Bool = false) async throws -> JSON {
     let params = prepare()
     await duringPreparation?()
     try willSend()
+    if withdrawablePrompt, let beforeQueueClaim {
+      willClaimQueue = true
+      withdrewQueue = false
+      beforeQueueClaim()
+      willClaimQueue = false
+      if withdrewQueue { throw Issue("排队已暂停，消息未发送。") }
+    }
     if let didWrite {
       pendingWrite = didWrite
       if !holdWrite { completeWrite() }
@@ -114,7 +131,7 @@ import Foundation
   @MainActor static func checkMessageQueue() async throws {
     enum Scenario: CaseIterable {
       case success, failed, stopped, lost, unscoped, login, thread, shared, newMode
-      case rejected, lostReceipt, cancelPreparation, switchDuringPreparation
+      case rejected, lostReceipt, cancelPreparation, switchDuringPreparation, modelChangedBack
     }
     for scenario in Scenario.allCases {
       let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
@@ -176,6 +193,7 @@ import Foundation
       case .thread: chat.sessionID = "other"; chat.sessionID = "demo"; finish("t1")
       case .shared: rpc.shared = true; finish("t1")
       case .newMode: chat.mode = .fullAccess; finish("t1")
+      case .modelChangedBack: chat.select("other"); chat.select(""); finish("t1")
       case .cancelPreparation, .switchDuringPreparation:
         rpc.duringPreparation = { [weak chat] in
           if scenario == .cancelPreparation { chat?.stop() }
@@ -209,10 +227,144 @@ import Foundation
     }
     print("PASS queued prompts in order, duplicate completions, ownership, cancellation and failed writes")
   }
+  @MainActor static func checkPrivateQueueReceipt() async throws {
+    enum Scenario: CaseIterable { case unscopedCompletion, lostAfterUnscoped, missingID, retiredID, observed }
+    for scenario in Scenario.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "private", cwd: "/tmp"), "/tmp")
+      let rpc = chat.rpc
+      defer { chat.close() }
+      chat.ready = true
+      chat.attached = true
+      let queued = "\t检查 e\u{301}\r\n"
+      var writes = [String](), receipt: CheckedContinuation<JSON, Error>?, receiptReturned = false
+      rpc.read = { method, params in
+        precondition(method == "turn/start")
+        writes.append(params.rows("input")[0].str("text"))
+        if writes.count == 1 { return ["turn": ["id": "old", "status": "inProgress"]] }
+        defer { receiptReturned = true }
+        return try await withCheckedThrowingContinuation { receipt = $0 }
+      }
+      func event(_ method: String, _ id: String) {
+        chat.event(method, ["threadId": "demo", "turn": ["id": id, "status": "completed"]], nil)
+      }
+      chat.draft = "first"
+      chat.submit()
+      try await waitFor("initial private turn") { chat.activeTurn == "old" }
+      chat.draft = queued
+      chat.enqueueDraft(after: "old")
+      chat.draft = "later"
+      event("turn/completed", "old")
+      try await waitFor("write before private receipt") { receipt != nil }
+      precondition(!rpc.hasUnwrittenPrompt && chat.workspaceDraft.text.utf8.elementsEqual((queued + "\nlater").utf8))
+      event("turn/completed", "")
+      precondition(chat.running && chat.activeTurn.isEmpty, "Unscoped completion cleared the pending queue entry")
+      if scenario == .observed { event("turn/started", "new") }
+      if scenario == .lostAfterUnscoped { rpc.onLoss?("offline") }
+      let id = scenario == .retiredID ? "old" : scenario == .unscopedCompletion ? "new" : ""
+      if scenario == .missingID {
+        rpc.onEvent?("item/started", ["threadId": "demo", "item": [
+          "id": "unscoped", "type": "userMessage", "content": [["type": "text", "text": "other"]],
+        ]], nil)
+        precondition(chat.lines.last?.text == queued.trimmingCharacters(in: .whitespacesAndNewlines))
+      }
+      receipt?.resume(returning: ["turn": ["id": id, "status": scenario == .observed ? "completed" : "inProgress"]])
+      let accepted = scenario == .unscopedCompletion || scenario == .observed
+      try await waitFor("private receipt settled") {
+        receiptReturned && (accepted ? chat.activeTurn == "new" : !chat.running)
+      }
+      precondition(writes == ["first", queued.trimmingCharacters(in: .whitespacesAndNewlines)])
+      if accepted {
+        event("turn/completed", "new")
+        precondition(chat.lastStatus == "completed" && chat.workspaceDraft.text == "later" && !chat.queuePaused)
+      } else {
+        precondition(chat.lastStatus == "unknown" && chat.queuePaused && chat.queuedMessages.count == 1)
+        precondition(chat.workspaceDraft.text.utf8.elementsEqual((queued + "\nlater").utf8))
+        precondition(chat.lines.map(\.text) == ["first"])
+      }
+    }
+    print("PASS private queue needs a scoped receipt and preserves exact text after an uncertain write")
+  }
+  @MainActor static func checkQueueAfterObservedStart(_ root: String) async throws {
+    enum Outcome: CaseIterable { case timeout, rejected, closed }
+    for outcome in Outcome.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "private", cwd: "/tmp"), "/tmp")
+      let rpc = chat.rpc
+      defer { chat.close() }
+      #if canImport(AppKit)
+        let model = Model()
+        model.storage = URL(fileURLWithPath: root).appendingPathComponent("late-queue-\(outcome).plist")
+        model.register(chat)
+        model.chat = chat
+        chat.changed = nil
+        var file = WorkspaceFile(model.storage)
+        defer { model.pendingSave?.cancel() }
+      #endif
+      chat.ready = true
+      chat.attached = true
+      var writes = [String](), receipt: CheckedContinuation<JSON, Error>?, receiptReturned = false
+      rpc.read = { method, params in
+        precondition(method == "turn/start")
+        writes.append(params.rows("input")[0].str("text"))
+        if writes.count == 2 {
+          defer { receiptReturned = true }
+          return try await withCheckedThrowingContinuation { receipt = $0 }
+        }
+        return ["turn": ["id": "t\(writes.count)", "status": "inProgress"]]
+      }
+      func event(_ method: String, _ id: String) {
+        rpc.onEvent?(method, ["threadId": "demo", "turn": [
+          "id": id, "status": method == "turn/completed" ? "completed" : "inProgress",
+        ]], nil)
+      }
+      chat.draft = "first"
+      chat.submit()
+      try await waitFor("first private turn") { chat.activeTurn == "t1" }
+      for text in ["second", "third"] {
+        chat.draft = text
+        chat.enqueueDraft(after: "t1")
+      }
+      event("turn/completed", "t1")
+      try await waitFor("write pending receipt") { receipt != nil }
+      #if canImport(AppKit)
+        if outcome == .timeout {
+          try await waitFor("save queued write without a turn ID") { model.pendingSave == nil }
+          precondition(file.read().first?.restoredDraft == "second\nthird")
+        }
+      #endif
+      event("turn/started", "t2")
+      precondition(chat.activeTurn == "t2" && chat.workspaceDraft.text == "third")
+      #if canImport(AppKit)
+        if outcome == .timeout {
+          precondition(model.pendingSave != nil)
+          try await waitFor("save queue after a scoped start") { model.pendingSave == nil }
+          precondition(file.read().first?.restoredDraft == "third")
+        }
+      #endif
+      if outcome == .closed { rpc.close() }
+      let failure: Error = outcome == .rejected ? Issue("late rejection") : RPCTimeout(method: "turn/start")
+      receipt?.resume(throwing: failure)
+      try await waitFor("late private receipt settled") { receiptReturned }
+      if outcome == .closed {
+        precondition(!chat.running && !chat.ready && chat.lastStatus == "unknown")
+        precondition(chat.queuePaused && chat.workspaceDraft.text == "third" && writes == ["first", "second"])
+      } else {
+        precondition(chat.running && chat.ready && chat.activeTurn == "t2" && rpc.connected,
+          "Late reply closed the live connection after a scoped start")
+        event("turn/completed", "t2")
+        try await waitFor("next queued turn after confirmed completion") { chat.activeTurn == "t3" }
+        event("turn/completed", "t3")
+        precondition(writes == ["first", "second", "third"] && !chat.running && chat.lastStatus == "completed")
+        precondition(chat.queuedMessages.isEmpty && chat.workspaceDraft.text.isEmpty)
+      }
+    }
+    print("PASS private queue follows a confirmed start after a late reply error on a live connection")
+  }
   @MainActor static func checkSharedQueue() async throws {
     enum Scenario: CaseIterable {
       case idle, active, missing, mismatch, moved, noDirectory, raced, cancelled, withdrawn
-      case accountChanged, directoryChanged, phoneCompleted
+      case accountChanged, directoryChanged, phoneCompleted, busyDuringRead, busyBeforeWrite, effortChanged
+      case busyBeforeClaim, phoneBeforeClaim, effortBeforeClaim
+      case itemDuringRead, itemBeforeClaim, unrelatedBeforeClaim
     }
     for scenario in Scenario.allCases {
       let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
@@ -220,6 +372,7 @@ import Foundation
       defer { chat.close() }
       chat.ready = true
       chat.attached = true
+      chat.effort = "high"
       rpc.shared = true
       var writes = 0, read: CheckedContinuation<Void, Never>?
       rpc.read = { method, params in
@@ -245,6 +398,13 @@ import Foundation
       chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "phone", "status": "completed"]], nil)
       await Task.yield()
       precondition(writes == 0 && chat.canConfirmQueued && read == nil)
+      if scenario == .effortChanged {
+        // Selecting the same level explicitly changes the outgoing override.
+        chat.setEffort("high")
+        precondition(chat.queuePaused && !chat.canConfirmQueued)
+        precondition(chat.workspaceDraft.text == "first\nsecond")
+        continue
+      }
       let confirming = Task { await chat.confirmQueued(id) }
       try await waitFor("read shared state") { read != nil }
       // Another click during the read must not issue a second request.
@@ -262,14 +422,44 @@ import Foundation
         chat.event("turn/started", ["threadId": "demo", "turn": ["id": "next"]], nil)
         chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "next", "status": "completed"]], nil)
       }
+      if scenario == .busyDuringRead {
+        chat.event("thread/status/changed", ["threadId": "demo", "status": ["type": "active"]], nil)
+      }
+      if scenario == .itemDuringRead {
+        chat.event("item/started", ["threadId": "demo", "turnId": "new-phone", "item": ["id": "i"]], nil)
+      }
       if scenario == .raced {
         rpc.duringPreparation = { [weak chat] in
           chat?.event("turn/started", ["threadId": "demo", "turn": ["id": "new-phone"]], nil)
         }
       }
+      if scenario == .busyBeforeWrite {
+        rpc.duringPreparation = { [weak chat] in
+          chat?.event("thread/status/changed", ["threadId": "demo", "status": ["type": "active"]], nil)
+        }
+      }
+      if [.busyBeforeClaim, .phoneBeforeClaim, .effortBeforeClaim, .itemBeforeClaim, .unrelatedBeforeClaim].contains(scenario) {
+        rpc.beforeQueueClaim = { [weak chat] in
+          switch scenario {
+          case .phoneBeforeClaim:
+            chat?.event("turn/started", ["threadId": "demo", "turn": ["id": "new-phone"]], nil)
+          case .itemBeforeClaim:
+            chat?.event("item/started", ["threadId": "demo", "turnId": "new-phone", "item": ["id": "i"]], nil)
+            precondition(chat?.queuePaused == true && chat?.activeTurn.isEmpty == true)
+            chat?.event("turn/started", ["threadId": "demo", "turn": ["id": "new-phone"]], nil)
+          case .unrelatedBeforeClaim:
+            chat?.event("turn/started", ["threadId": "demo", "turnId": "a", "turn": ["id": "b"]], nil)
+            chat?.event("item/started", ["threadId": "demo", "turnId": "phone", "item": ["id": "i"]], nil)
+            chat?.event("item/started", ["threadId": "other", "turnId": "new-phone", "item": ["id": "i"]], nil)
+          case .effortBeforeClaim: chat?.setEffort("medium")
+          default:
+            chat?.event("thread/status/changed", ["threadId": "demo", "status": ["type": "active"]], nil)
+          }
+        }
+      }
       read?.resume()
       await confirming.value
-      if scenario == .idle {
+      if scenario == .idle || scenario == .unrelatedBeforeClaim {
         try await waitFor("one manual send") { chat.activeTurn == "local" }
         chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "local", "status": "completed"]], nil)
         await Task.yield()
@@ -277,7 +467,12 @@ import Foundation
       } else if scenario == .withdrawn {
         precondition(writes == 0 && chat.canConfirmQueued && chat.workspaceDraft.text == "second")
       } else {
-        if scenario == .raced { try await waitFor("remote handoff") { chat.activeTurn == "new-phone" } }
+        if [.raced, .phoneBeforeClaim, .itemBeforeClaim].contains(scenario) {
+          try await waitFor("remote handoff") { chat.activeTurn == "new-phone" }
+        }
+        if [.busyBeforeWrite, .busyBeforeClaim, .effortBeforeClaim].contains(scenario) {
+          try await waitFor("shared stale idle read") { !chat.running }
+        }
         precondition(writes == 0 && chat.queuePaused && chat.workspaceDraft.text == "first\nsecond")
       }
     }
@@ -1960,6 +2155,8 @@ import Foundation
   #endif
 
   @MainActor static func run() async throws {
+    try await checkQueueAfterObservedStart(CommandLine.arguments[1])
+    try await checkPrivateQueueReceipt()
     try await checkMessageQueue()
     try await checkSharedQueue()
     try await checkQueueProject(CommandLine.arguments[1])

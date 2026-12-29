@@ -96,6 +96,11 @@ struct WireUserMessage: Sendable {
   private var sequence = 0
   private let requests = RPCRequests()
   var hasUnwrittenPrompt: Bool { requests.hasUnwrittenPrompt }
+  func withdrawQueuedPrompt() -> Bool {
+    guard let id = requests.withdrawQueuedPrompt() else { return false }
+    pending.removeValue(forKey: id)?(.failure(Issue("排队已暂停，消息未发送。")))
+    return true
+  }
   private var reader: Task<Void, Never>?
   isolated deinit { close() }
   private var pending = [Int: (Result<JSON, Error>) -> Void]()
@@ -445,7 +450,8 @@ struct WireUserMessage: Sendable {
   // the UI actor. Only the final bytes cross back. Check the submission
   // ticket after that suspension, before publishing a prompt or writing.
   func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
-    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
+    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil,
+    withdrawablePrompt: Bool = false) async throws -> JSON {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
     sequence += 1
     let id = sequence
@@ -453,9 +459,8 @@ struct WireUserMessage: Sendable {
       try Self.encode(["id": id, "method": method, "params": prepare()])
     }.value
     try Task.checkCancellation()
-    guard !closed else { throw Issue("连接已断开，请返回后重试。") }
-    try willSend()
-    return try await submit(data, id: id, method: method, timeout: timeout, didWrite: didWrite)
+    return try await submit(data, id: id, method: method, timeout: timeout, didWrite: didWrite,
+      willSend: willSend, withdrawablePrompt: withdrawablePrompt)
   }
   // A superseded history read can be abandoned on a shared connection.
   // Writes (including prompts) need their original acknowledgement even
@@ -464,14 +469,29 @@ struct WireUserMessage: Sendable {
     "thread/turns/list", "thread/read", "thread/list", "thread/search",
   ]
   private func submit(_ data: Data, id: Int, method: String, timeout: Int,
-    didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
+    didWrite: (@MainActor @Sendable () -> Void)? = nil, willSend: () throws -> Void = {},
+    withdrawablePrompt: Bool = false) async throws -> JSON {
     guard !closed else { throw Issue("连接已断开，请返回后重试。") }
     let canCancel = Self.historyReads.contains(method)
-    if canCancel { try Task.checkCancellation() }
-    requests.add(id, page: method == "thread/turns/list", prompt: didWrite != nil)
+    if canCancel {
+      try Task.checkCancellation()
+      requests.add(id, page: method == "thread/turns/list", prompt: didWrite != nil)
+    }
     let reply = try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation {
         (continuation: CheckedContinuation<Reply, Error>) in
+        do {
+          guard !closed else { throw Issue("连接已断开，请返回后重试。") }
+          try willSend()
+        } catch {
+          if canCancel { _ = requests.finish(id) }
+          continuation.resume(throwing: error)
+          return
+        }
+        if !canCancel {
+          // Keep validation, registration and callback installation on the same actor turn.
+          requests.add(id, page: false, prompt: didWrite != nil, withdrawablePrompt: withdrawablePrompt)
+        }
         let timer = Task { [weak self] in
           guard timeout > 0 else { return }
           do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
@@ -577,6 +597,7 @@ private final class RPCRequests: Sendable {
   enum Phase: Sendable { case queued, claimed, cancelled }
   private struct Request: Sendable {
     let page: Bool
+    let withdrawablePrompt: Bool
     var phase = Phase.queued
   }
   private struct State: Sendable {
@@ -590,15 +611,24 @@ private final class RPCRequests: Sendable {
     private let state = Mutex(State())
   #endif
 
-  func add(_ id: Int, page: Bool, prompt: Bool) {
+  func add(_ id: Int, page: Bool, prompt: Bool, withdrawablePrompt: Bool = false) {
     state.withLock {
-      $0.requests[id] = Request(page: page)
+      $0.requests[id] = Request(page: page, withdrawablePrompt: withdrawablePrompt)
       if prompt { $0.prompt = id }
     }
   }
   // A claimed request may be stalled halfway through a large image. Keep
   // its draft until the writer completes the entire newline-framed packet.
   var hasUnwrittenPrompt: Bool { state.withLock { $0.prompt != nil } }
+  func withdrawQueuedPrompt() -> Int? {
+    state.withLock {
+      guard !$0.closed, let id = $0.prompt, let request = $0.requests[id],
+        request.withdrawablePrompt, request.phase == .queued else { return nil }
+      $0.requests.removeValue(forKey: id)
+      $0.prompt = nil
+      return id
+    }
+  }
   func wrotePrompt(_ id: Int) -> Bool {
     state.withLock {
       guard !$0.closed, $0.prompt == id else { return false }

@@ -41,6 +41,7 @@ struct HistoryPage {
     #endif
     try await timeoutAndClose()
     try await peerLifecycle()
+    try await withdrawQueuedPrompt()
     try await writerLifecycle()
   }
 
@@ -207,7 +208,7 @@ struct HistoryPage {
       case "fixture/bulk":
         bulk = p.obj("params").str("text").utf8.count == 1 << 20
         try reply(["id": p["id"]!, "result": ["intact": bulk]])
-      case "fixture/expired", "thread/list": late = true
+      case "fixture/expired", "fixture/withdrawn", "thread/list": late = true
       case "fixture/no-reply": received = true
       case "thread/turns/list":
         pageID = p["id"] as? Int
@@ -263,6 +264,44 @@ struct HistoryPage {
       precondition(!child.isRunning && child.terminationStatus == 0)
       print("PASS delayed exit, unrelated thread and RPC deallocation", mode)
     }
+  }
+
+  static func withdrawQueuedPrompt() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let gate = dir.appendingPathComponent("go")
+    let rpc = RPC(), child = Process()
+    defer { rpc.close() }
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    child.arguments = ["--peer", gate.path]
+    child.environment = [:]
+    try await rpc.launch(child, engine: .codex, useRust: false)
+    _ = try await rpc.call("fixture/pause", [:], timeout: 3)
+    var bulkQueued = false
+    let upload = Task {
+      try await rpc.call("fixture/bulk", timeout: 6, prepare: {
+        ["text": String(repeating: "x", count: 1 << 20)]
+      }, willSend: { bulkQueued = true })["intact"] as? Bool
+    }
+    // Make sure the larger packet is queued ahead of the prompt.
+    for _ in 0..<200 where !bulkQueued { try await Task.sleep(for: .milliseconds(5)) }
+    precondition(bulkQueued)
+    var validated = false
+    let withdrawn = Task {
+      _ = try await rpc.call("fixture/withdrawn", timeout: 5, prepare: { ["text": "queued"] },
+        willSend: { validated = true }, didWrite: { preconditionFailure("Withdrawn prompt was written") },
+        withdrawablePrompt: true)
+    }
+    for _ in 0..<200 where !validated { try await Task.sleep(for: .milliseconds(5)) }
+    precondition(validated && rpc.hasUnwrittenPrompt && rpc.withdrawQueuedPrompt())
+    do { try await withdrawn.value; preconditionFailure("Withdrawn prompt succeeded") }
+    catch let error as Issue { precondition(error.message == "排队已暂停，消息未发送。") }
+    try Data().write(to: gate)
+    let intact = try await upload.value
+    let check = try await rpc.call("fixture/check", [:], timeout: 4)
+    precondition(intact == true && check["late"] as? Bool == false && !rpc.hasUnwrittenPrompt)
+    print("PASS withdraw a validated queued prompt before the blocked writer can claim it")
   }
 
   static func peerLifecycle() async throws {

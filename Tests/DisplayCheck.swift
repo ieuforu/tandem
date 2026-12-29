@@ -5,6 +5,7 @@ import QuartzCore
 @MainActor final class RPC {
   let shared = false
   var experimentalSearch = false
+  let supportsIncludedThreadIDs = false
   var images = false
   let hasUnwrittenPrompt = false
   let connected = false
@@ -14,9 +15,11 @@ import QuartzCore
   func connect(_ engine: Engine, cwd: String) async throws { throw Issue("离线采样") }
   static func waitForExit(of thread: String) async throws {}
   func close() {}
+  func withdrawQueuedPrompt() -> Bool { false }
   func send(_ payload: JSON) {}
   func call(_ method: String, timeout: Int, prepare: @escaping @Sendable () -> JSON,
-    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil) async throws -> JSON {
+    willSend: () throws -> Void, didWrite: (@MainActor @Sendable () -> Void)? = nil,
+    withdrawablePrompt: Bool = false) async throws -> JSON {
     throw Issue("离线采样")
   }
   func call(_ method: String, _ params: JSON, timeout: Int = 45) async throws -> JSON {

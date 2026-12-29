@@ -58,6 +58,11 @@ import Foundation
     print("PASS same thread, turn, snapshot and live text")
     a.close()
     let turn = b.activeTurn
+    let queued = "\t接力期间排队 e\u{301}\r\n"
+    b.draft = queued
+    b.enqueueDraft(after: turn)
+    guard let entry = b.queuedMessages.first, !b.queuePaused else { throw Issue("Could not queue during handoff") }
+    b.draft = "保留草稿"
     precondition(b.completionTimes[turn] == nil)
     b.rpc.lost()
     precondition(!b.ready)
@@ -68,7 +73,10 @@ import Foundation
     try await until(b, "disconnect A") { !b.running }
     precondition(b.lines.filter { $0.kind == .agent }.map(\.text) == ["第一段 / 第二段 / 第三段"])
     precondition(b.draft == "保留草稿")
-    print("PASS no replayed draft, B continues after A closes")
+    precondition(b.queuePaused && !b.canConfirmQueued)
+    precondition(b.workspaceDraft.text.utf8.elementsEqual((queued + "\n保留草稿").utf8))
+    precondition(b.withdrawQueued(entry.id)?.utf8.elementsEqual(queued.utf8) == true)
+    print("PASS B continues after A closes, reconnect keeps the draft and paused queue")
     let c = Chat(.codex, session, cwd)
     defer { c.close() }
     await c.open()
