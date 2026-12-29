@@ -1993,6 +1993,126 @@ extension Model {
   }
 }
 
+// The shelf keeps several hosting views mounted. Only the selected page presents
+// notices, and only the pill subscribes to timer, hover and window events.
+struct ReplyNotices: View {
+  let model: Model
+  let store: RecentStore
+  let page: UUID?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var group: [RecentStore.Notice] = []
+
+  var body: some View {
+    ZStack {
+      if let first = group.first {
+        NoticePill(store: store, first: first, group: group, current: page)
+          .transition(reduceMotion ? .opacity : .offset(y: 8).combined(with: .opacity))
+      }
+    }
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: group.isEmpty)
+    .onReceive(model.$chat.map { $0?.id }.removeDuplicates().combineLatest(store.$notices)) { id, notes in
+      let next = id == page ? RecentStore.noticeGroup(notes) : []
+      if next.map(\.id) != group.map(\.id) { group = next }
+    }
+  }
+}
+
+struct NoticeTimer {
+  private(set) var remaining: Duration = .seconds(8)
+  private(set) var deadline: ContinuousClock.Instant?
+
+  mutating func update(paused: Bool, at now: ContinuousClock.Instant = .now) {
+    if paused, let deadline {
+      remaining = max(.zero, now.duration(to: deadline))
+      self.deadline = nil
+    } else if !paused && deadline == nil {
+      deadline = now.advanced(by: remaining)
+    }
+  }
+}
+
+private struct NoticePill: View {
+  let store: RecentStore
+  let first: RecentStore.Notice
+  let group: [RecentStore.Notice]
+  let current: UUID?
+  @State private var inside = false
+  @State private var foreground = false
+  @State private var tracking = false
+  @State private var timer = NoticeTimer()
+  private var paused: Bool { inside || !foreground || tracking }
+  private var done: Bool { first.result.status == "completed" }
+  private var label: String { done ? "回复完成" : first.result.label }
+  private var title: String { first.title.isEmpty ? "新对话" : first.title }
+  private static let focusChanges = Publishers.MergeMany([
+    NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+    NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+    NSApplication.didUnhideNotification, NSWindow.didDeminiaturizeNotification,
+  ].map { NotificationCenter.default.publisher(for: $0) })
+    .map { @Sendable _ in () }.receive(on: DispatchQueue.main)
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Button { store.openNotice(first.chatID) } label: {
+        HStack(spacing: 7) {
+          Image(systemName: done ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(done ? Color.green : Color.orange)
+          if first.chatID != current {
+            Text(verbatim: title).fontWeight(.semibold).lineLimit(1)
+              .truncationMode(.middle)
+          }
+          Text(label).lineLimit(1).fixedSize()
+        }.frame(height: 34).contentShape(Rectangle())
+      }
+      .help("查看「\(title)」").accessibilityIdentifier("notice.open")
+      if group.count > 1 {
+        Menu {
+          ForEach(group.dropFirst()) { note in
+            Button { store.openNotice(note.chatID) } label: {
+              Text(verbatim: note.title.isEmpty ? "新对话" : note.title)
+            }
+          }
+        } label: {
+          Text("+\(group.count - 1)").monospacedDigit().fontWeight(.medium)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .padding(.horizontal, 6).frame(height: 22).background(.primary.opacity(0.08), in: Capsule())
+        .help("查看其他已完成的会话").accessibilityLabel("还有 \(group.count - 1) 个会话已完成")
+        .accessibilityIdentifier("notice.more")
+      }
+      Button { store.dismissNotices(group) } label: {
+        Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(.secondary).frame(width: 26, height: 30).contentShape(Rectangle())
+      }.help("关闭提示").accessibilityLabel("关闭提示").accessibilityIdentifier("notice.close")
+    }
+    .buttonStyle(.plain).font(.system(size: 13, weight: .medium))
+    .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 2)
+    .background {
+      Capsule().fill(Color(nsColor: .textBackgroundColor).opacity(0.78)).padding(1)
+      ChromeSurface(Capsule()).shadow(color: .black.opacity(0.10), radius: 7, y: 2)
+      Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+    }
+    .background(HoverRegion(inside: $inside, identifier: "notice.pill"))
+    .frame(maxWidth: 334)
+    .onAppear { foreground = store.workspaceIsFront }
+    .onReceive(Self.focusChanges) { foreground = store.workspaceIsFront }
+    .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in tracking = true }
+    .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in tracking = false }
+    .onChange(of: group.map(\.id), initial: true) { _, _ in
+      timer = NoticeTimer()
+      timer.update(paused: paused)
+    }
+    .onChange(of: paused) { _, value in timer.update(paused: value) }
+    .task(id: timer.deadline) {
+      guard let deadline = timer.deadline else { return }
+      do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+      guard !Task.isCancelled, !paused, timer.deadline == deadline else { return }
+      store.dismissNotices(group)
+    }
+  }
+}
+
 struct Desk: View {
   @ObservedObject var model: Model
   @StateObject private var sessions = Sessions()
@@ -2191,30 +2311,6 @@ struct Desk: View {
     .frame(width: hidden ? 0 : width, alignment: .leading)
     .allowsHitTesting(!hidden).zIndex(1)
   }
-  private func expireNotice(_ id: UUID) async {
-    var remaining = 5
-    while remaining > 0 && !Task.isCancelled {
-      if !store.workspaceIsFront {
-        // Keep the remaining reading time without a one-second wakeup
-        // through the entire night. Check after AppKit's delegate callbacks.
-        let center = NotificationCenter.default
-        let changes = center.publisher(for: NSWindow.didBecomeKeyNotification)
-          .merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification),
-            center.publisher(for: NSApplication.didUnhideNotification),
-            center.publisher(for: NSWindow.didDeminiaturizeNotification))
-          // AsyncPublisher can request a buffered value off the main actor.
-          .map { @Sendable _ in () }
-          .receive(on: DispatchQueue.main)
-        for await _ in changes.values {
-          if store.workspaceIsFront { break }
-        }
-        continue
-      }
-      do { try await Task.sleep(for: .seconds(1)) } catch { return }
-      if store.workspaceIsFront { remaining -= 1 }
-    }
-    if !Task.isCancelled { store.notices.removeAll { $0.id == id } }
-  }
   var body: some View {
     GeometryReader { geo in
       let hidden = visibility == 0 ? geo.size.width < 940 : visibility < 0
@@ -2256,7 +2352,8 @@ struct Desk: View {
         }
         VStack(spacing: 0) {
           if let chat = model.chat {
-            ConversationShelf(model: model, selected: chat, collapsed: hidden, finding: showingFind)
+            ConversationShelf(model: model, selected: chat, collapsed: hidden, finding: showingFind,
+              notices: ReplyNotices(model: model, store: store, page: chat.id))
               .environment(\.tandemListSync, store.lastSync == .distantPast ? nil : store.lastSync)
               .overlay(alignment: .topTrailing) {
                 #if !LEGACY_CHAT_FIND
@@ -2278,37 +2375,11 @@ struct Desk: View {
               }
           } else {
             welcome(hidden: hidden)
+              .overlay(alignment: .bottom) {
+                ReplyNotices(model: model, store: store, page: nil).padding(.bottom, 20)
+              }
           }
           WorkspaceStatus(model: model)
-        }
-        .overlay(alignment: .top) {
-          if let note = store.notices.first {
-            HStack(spacing: 5) {
-              Button {
-                store.openNotice(note.chatID)
-              } label: {
-                HStack(spacing: 6) {
-                  let done = note.result.status == "completed"
-                  Image(systemName: done ? "checkmark" : "exclamationmark.circle")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(done ? Color.green : Color.orange)
-                  if note.chatID != model.chat?.id {
-                    Text(verbatim: note.title).lineLimit(1).truncationMode(.tail)
-                      .frame(maxWidth: 170, alignment: .leading).fixedSize()
-                  }
-                  Text(done ? "回复完成" : note.result.label).lineLimit(1).layoutPriority(1)
-                }.contentShape(Rectangle())
-              }
-              Button { store.notices.removeAll { $0.id == note.id } } label: {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .medium))
-                  .foregroundStyle(.secondary).frame(width: 22, height: 22).contentShape(Rectangle())
-              }.help("关闭提示").accessibilityLabel("关闭提示")
-            }.buttonStyle(.plain).font(.system(size: 12, weight: .medium))
-              .padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 4)
-              .background { ChromeSurface(Capsule()) }
-              .padding(.top, 54 + (showingFind ? Conversation.findSpace : 0)).id(note.id)
-              .task(id: note.id) { await expireNotice(note.id) }
-          }
         }
       }.background {
         // A continuous window canvas avoids a vertical edge behind the floating panel.

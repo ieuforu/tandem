@@ -1526,6 +1526,19 @@ struct TitleExcerpt {
     let result: TurnResult
   }
   @Published var notices = [Notice]()
+
+  // Do not bury a failure or interruption in a batch of successful replies.
+  static func noticeGroup(_ notes: [Notice]) -> [Notice] {
+    if let problem = notes.first(where: { $0.result.status != "completed" }) { return [problem] }
+    return notes
+  }
+
+  func dismissNotices(_ group: [Notice]) {
+    // A newer turn may have replaced a notice while its close action was pending.
+    let ids = Set(group.map(\.id))
+    notices.removeAll { ids.contains($0.id) }
+  }
+
   let completionAlerts = CompletionAlerts()
   @Published var alertsAllowed = false
   @Published var notificationError: String?
@@ -2379,7 +2392,9 @@ struct TitleExcerpt {
             }
           #endif
           let note = Notice(chatID: c.id, title: c.title, result: result)
-          if UserDefaults.standard.object(forKey: "Tandem.inAppNotifications") as? Bool ?? true {
+          let watching = self.workspaceIsFront && self.model?.chat === c
+          if !(watching && result.status == "completed"),
+            UserDefaults.standard.object(forKey: "Tandem.inAppNotifications") as? Bool ?? true {
             self.notices.append(note)
           }
           if self.live { self.completionAlerts.post(note) }

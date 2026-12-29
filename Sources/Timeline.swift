@@ -4166,6 +4166,7 @@ struct ConversationShelf: NSViewRepresentable {
   let selected: Chat
   let collapsed: Bool
   var finding = false
+  var notices: ReplyNotices? = nil
   final class Shelf: NSView {
     private final class Page: NSHostingView<Conversation> {
       weak var transcript: FeedScroll?
@@ -4233,7 +4234,8 @@ struct ConversationShelf: NSViewRepresentable {
       let page: Page
       let make = {
         Conversation(
-          chat: chat, collapsed: state.collapsed, meter: state.model.meter, finding: state.finding)
+          chat: chat, collapsed: state.collapsed, meter: state.model.meter, finding: state.finding,
+          notices: state.notices)
       }
       if let i = pages.firstIndex(where: { $0.rootView.chat === chat }) {
         page = pages.remove(at: i)

@@ -1706,6 +1706,7 @@ struct Conversation: View {
   let collapsed: Bool
   let meter: Meter
   var finding = false
+  var notices: ReplyNotices? = nil
   @AppStorage("Tandem.commandReturn") private var commandReturn = false
   private func addImage() {
     guard chat.acceptsComposerInput else { return }
@@ -2081,7 +2082,7 @@ struct Conversation: View {
       }
     }
     .overlay(alignment: .bottom) {
-      JumpToBottom(follow: $follow, control: returnControl)
+      JumpToBottom(follow: $follow, control: returnControl, notices: notices)
         .padding(.bottom, footerHeight + 10)
     }
     .overlay(alignment: .bottom) {
@@ -2187,6 +2188,7 @@ extension View {
 struct HoverRegion: NSViewRepresentable {
   @Binding var inside: Bool
   var message = false
+  var identifier: String?
   final class Region: NSView {
     var change: ((Bool) -> Void)?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -2228,6 +2230,7 @@ struct HoverRegion: NSViewRepresentable {
   }
   func makeNSView(context: Context) -> Region {
     let view = Region()
+    if let identifier { view.identifier = .init(identifier) }
     view.installTracking(message: message)
     return view
   }
@@ -2250,8 +2253,15 @@ struct JumpToBottom: View {
   @Binding var follow: Bool
   @Environment(\.colorScheme) private var scheme
   @ObservedObject var control: ReturnControl
+  var notices: ReplyNotices? = nil
   var body: some View {
     let hidden = follow && !control.restoring
+    ZStack(alignment: .bottom) {
+      jumpButton(hidden: hidden)
+      notices?.padding(.horizontal, 12).padding(.bottom, hidden ? 0 : 37)
+    }
+  }
+  private func jumpButton(hidden: Bool) -> some View {
     Button {
       control.scroll?.returnToLatest()
     } label: {

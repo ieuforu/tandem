@@ -1281,19 +1281,50 @@ import SwiftUI
     }
     e.unmarkText()
     e.didChangeText()
-    // The hosted Mac may shrink the requested 1150 pt window to the screen.
-    // The notification is centered over the transcript, not the whole window.
-    guard let visible = feed(host) else { exit(5) }
-    let center = visible.convert(visible.bounds, to: host).midX
-    print("window", host.bounds.size, "center", center, "key", w.isKeyWindow)
-    for i in 0...1 {
-      index.notices = [.init(chatID: chats[i].id, title: "示例会话", result: .init(status: "completed"))]
-      try await Task.sleep(for: .milliseconds(100))
-      try snap("notice-\(i)")
-      try await click(center + (i == 0 ? 36 : 63), 69)
-      guard index.notices.isEmpty, model.chat === chats[0] else { print("dismiss failed", i); exit(12) }
+    let started = ContinuousClock.now
+    var timer = NoticeTimer()
+    timer.update(paused: false, at: started)
+    precondition(timer.deadline == started.advanced(by: .seconds(8)))
+    timer.update(paused: true, at: started.advanced(by: .seconds(3)))
+    precondition(timer.deadline == nil && timer.remaining == .seconds(5))
+    timer.update(paused: false, at: started.advanced(by: .seconds(40)))
+    precondition(timer.deadline == started.advanced(by: .seconds(45)))
+
+    // Use the actual pill bounds so the test works with a tall draft and the scroll-to-bottom button.
+    func banner(_ view: NSView) -> NSView? {
+      if view.isHidden { return nil }
+      if view.identifier?.rawValue == "notice.pill" { return view }
+      for child in view.subviews { if let found = banner(child) { return found } }
+      return nil
     }
-    print("PASS notice dismissal")
+    let replies = chats[1...3].map {
+      RecentStore.Notice(chatID: $0.id, title: $0.title, result: .init(status: "completed"))
+    }
+    let failure = RecentStore.Notice(chatID: chats[4].id, title: chats[4].title, result: .init(status: "failed"))
+    precondition(RecentStore.noticeGroup(replies + [failure]).map(\.id) == [failure.id])
+    let newer = RecentStore.Notice(chatID: chats[1].id, title: chats[1].title, result: .init(status: "completed"))
+    index.notices = [newer, replies[1]]
+    index.dismissNotices(replies)
+    precondition(index.notices.map(\.id) == [newer.id])
+    index.notices = []
+    try await Task.sleep(for: .milliseconds(270))
+    draw()
+    guard let visible = feed(host) else { exit(5) }
+    let center = visible.convert(visible.bounds, to: nil).midX
+    let draftRect = e.convert(e.bounds, to: nil)
+    for count in [1, 3] {
+      index.notices = Array(replies.prefix(count))
+      try await Task.sleep(for: .milliseconds(300))
+      try snap("notice-\(count)")
+      guard let pill = banner(host) else { throw Issue("Missing completion notice") }
+      let rect = pill.convert(pill.bounds, to: nil)
+      guard abs(rect.midX - center) <= 2, rect.minY > draftRect.maxY, e.convert(e.bounds, to: nil) == draftRect
+      else { throw Issue("Notice overlapped or moved the composer") }
+      try await click(rect.maxX - 17, host.bounds.height - rect.midY)
+      guard index.notices.isEmpty, model.chat === chats[0] else { throw Issue("Notice dismissal failed") }
+      try await Task.sleep(for: .milliseconds(220))
+    }
+    print("PASS notice timing, grouping, placement and dismissal")
     let current = chats[0], other = chats[1]
     index.notices = [current, other].map {
       .init(chatID: $0.id, title: $0.title, result: .init(status: "completed"))
