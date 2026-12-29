@@ -220,8 +220,9 @@ enum HistorySearch {
     let snippet: String
     let loaded: Loaded?
 
-    init?(thread: [String: Any], body: String, query: String, archived: Bool,
-      fromFullTextSearch: Bool = false, loaded: Loaded? = nil, archiveTitle: Bool = false) {
+    init?(thread: [String: Any], body: String = "", query: String, archived: Bool,
+      fromFullTextSearch: Bool = false, loaded: Loaded? = nil, archiveTitle: Bool = false,
+      matchedSnippet: String? = nil) {
       guard let key = thread["id"] as? String, !key.isEmpty else { return nil }
       id = key
       let name = ["name", "title", "preview"].compactMap { thread[$0] as? String }
@@ -241,17 +242,30 @@ enum HistorySearch {
         snippet = visible ? "" : HistorySearch.excerpt(body, matching: query)
         return
       }
-      // thread/search is body-only. The older list-and-scan fallback
-      // passes an empty body for metadata hits. A displayed excerpt can
-      // truncate a long query or collapse its whitespace.
-      bodyMatch = fromFullTextSearch || !body.isEmpty
-      snippet = HistorySearch.excerpt(body, matching: query, fromFullTextSearch: fromFullTextSearch)
+      // A verified local match can pass its already-cropped excerpt.
+      // thread/search is body-only, even when its snippet has no text.
+      bodyMatch = matchedSnippet != nil || fromFullTextSearch || !body.isEmpty
+      snippet = matchedSnippet ?? HistorySearch.excerpt(body, matching: query, fromFullTextSearch: fromFullTextSearch)
     }
   }
 
-  // Slice before normalizing whitespace, so a match deep in a long paragraph
-  // survives truncation. Swift indices keep emoji and combining marks intact.
+  private static func matchRange(in source: String, query: String) -> Range<String.Index>? {
+    source.range(of: query, options: .caseInsensitive, locale: .current)
+  }
+
+  static func matchingExcerpt(_ source: String, query: String) -> String? {
+    guard let match = matchRange(in: source, query: query) else { return nil }
+    return excerpt(source, matching: query, fromFullTextSearch: false, knownMatch: match)
+  }
+
   static func excerpt(_ source: String, matching query: String, fromFullTextSearch: Bool = false) -> String {
+    excerpt(source, matching: query, fromFullTextSearch: fromFullTextSearch, knownMatch: nil)
+  }
+
+  // Slice before normalizing whitespace, so a match deep in a long paragraph
+  // survives truncation. A local scan can reuse indices into the same string.
+  private static func excerpt(_ source: String, matching query: String, fromFullTextSearch: Bool,
+    knownMatch: Range<String.Index>?) -> String {
     guard !query.isEmpty, !source.isEmpty else { return "" }
     func collapsed(_ text: Substring) -> String {
       text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
@@ -259,10 +273,10 @@ enum HistorySearch {
     func locate(_ term: String) -> Range<String.Index>? {
       if fromFullTextSearch,
         let hit = source.range(of: term, options: [.literal, .caseInsensitive], locale: .current) { return hit }
-      return source.range(of: term, options: .caseInsensitive, locale: .current)
+      return matchRange(in: source, query: term)
     }
     var term = query
-    var match = locate(term)
+    var match = knownMatch ?? locate(term)
     if match == nil {
       // The CLI can return an already flattened snippet. Prefer a literal
       // match when the same words also appear with different indentation.

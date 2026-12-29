@@ -893,9 +893,9 @@ struct LoadedMessages: Sendable {
     for line in lines.reversed() {
       try Task.checkCancellation()
       guard line.kind == .user || line.kind == .agent, completion.title(of: line) == nil,
-        line.text.localizedCaseInsensitiveContains(term) else { continue }
+        let snippet = HistorySearch.matchingExcerpt(line.text, query: term) else { continue }
       return HistorySearch.Hit(thread: ["id": thread, "name": title, "cwd": cwd],
-        body: line.text, query: term, archived: false, loaded: .init(tab: tab, revision: revision))
+        query: term, archived: false, loaded: .init(tab: tab, revision: revision), matchedSnippet: snippet)
     }
     return nil
   }
@@ -1396,7 +1396,7 @@ struct LoadedMessages: Sendable {
           } while match == nil && !before.isEmpty
         }
         if title || match != nil, let hit = HistorySearch.Hit(
-          thread: thread, body: match ?? "", query: query.text, archived: archived)
+          thread: thread, query: query.text, archived: archived, matchedSnippet: match)
         {
           displayed.insert(id)
           result.hits.append(hit)
@@ -1412,8 +1412,9 @@ struct LoadedMessages: Sendable {
   nonisolated private static func match(_ lines: [Line], query: String) async -> String? {
     for line in lines.reversed() {
       if Task.isCancelled { return nil }
-      if (line.kind == .user || line.kind == .agent), line.text.localizedCaseInsensitiveContains(query) {
-        return HistorySearch.excerpt(line.text, matching: query)
+      if (line.kind == .user || line.kind == .agent),
+        let snippet = HistorySearch.matchingExcerpt(line.text, query: query) {
+        return snippet
       }
     }
     return nil

@@ -139,6 +139,26 @@ import Foundation
     check(indented, in: indented, showing: "开始 结束")
     print("PASS complete long keywords, collapsed CLI snippets and literal whitespace priority")
   }
+  static func checkMatchedExcerpts() {
+    let before = String(repeating: "上一段 aBc 🧑🏽‍💻\n", count: 8_000)
+    let after = String(repeating: "后", count: 140)
+    let query = "命中位置 CAFÉ 🧑🏽‍💻"
+    let displayed = "命中位置 Cafe\u{301} 🧑🏽‍💻"
+    let source = before + displayed + "\t继续\n" + after + query
+    let snippet = HistorySearch.matchingExcerpt(source, query: query)!
+    let hit = HistorySearch.Hit(thread: ["id": "local"], query: query,
+      archived: false, loaded: .init(tab: UUID(), revision: 1), matchedSnippet: snippet)!
+    precondition(hit.bodyMatch && hit.snippet.range(of: displayed + " 继续", options: .literal) != nil)
+    precondition(hit.snippet == HistorySearch.excerpt(source, matching: query))
+    precondition(HistorySearch.matchingExcerpt(source, query: "没有命中") == nil)
+
+    let long = "首" + String(repeating: "🧑🏽‍💻中", count: 80) + "尾"
+    let archivedBody = before + long + after
+    let archived = HistorySearch.Hit(thread: ["id": "archived"], query: long,
+      archived: true, matchedSnippet: HistorySearch.matchingExcerpt(archivedBody, query: long))!
+    precondition(archived.archived && archived.bodyMatch && archived.snippet == "…" + long.prefix(112) + "…")
+    print("PASS reused source match offsets, deep mixed Unicode hits and single clipping for legacy archive search")
+  }
   static func checkLoadedHits() throws {
     let query = "是否要复测"
     let source = HistorySearch.Loaded(tab: UUID(), revision: 7)
@@ -264,6 +284,7 @@ import Foundation
     checkConversationHistory()
     checkTabOrder()
     checkExcerpts()
+    checkMatchedExcerpts()
     try checkSearchSpelling()
     try checkLoadedHits()
     try checkArchivePagination()
