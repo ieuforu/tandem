@@ -3,6 +3,14 @@ import SwiftUI
 
 // Compare the incremental timeline with a fresh projection of the same chat.
 @main struct ToolStreamTest {
+  @MainActor private static func present(_ window: NSWindow) {
+    if CommandLine.arguments.contains("--headless") {
+      precondition(!window.isVisible && !window.isKeyWindow)
+    } else {
+      window.orderFront(nil)
+    }
+  }
+
   @MainActor static func checkTimes() {
     func page(_ ms: Int?, completedAt: Int? = nil) -> HistoryPage {
       let items: [JSON] = [
@@ -23,7 +31,7 @@ import SwiftUI
       styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = feed
     window.alphaValue = 0
-    window.orderFront(nil)
+    present(window)
     defer { window.orderOut(nil); chat.close() }
     let state = Timeline(chat: chat, pending: nil, arriving: nil, phase: .done,
       jump: 0, footer: 86, follow: .constant(true))
@@ -223,7 +231,7 @@ import SwiftUI
       styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = feed
     window.alphaValue = 0
-    window.orderFront(nil)
+    present(window)
     defer { window.orderOut(nil); chat.close() }
     func event(_ method: String, _ body: JSON) {
       var params = body
@@ -299,7 +307,7 @@ import SwiftUI
         styleMask: .borderless, backing: .buffered, defer: false)
       window.contentView = feed
       window.alphaValue = 0
-      window.orderFront(nil)
+      present(window)
       defer { window.orderOut(nil); chat.close() }
       func event(_ method: String, _ fields: JSON) {
         var p = fields
@@ -416,7 +424,7 @@ import SwiftUI
       styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = feed
     window.alphaValue = 0
-    window.orderFront(nil)
+    present(window)
     defer { window.orderOut(nil); chat.close() }
     func item(_ text: String, final: Bool = false) {
       chat.event(final ? "item/completed" : "item/started", [
@@ -473,7 +481,7 @@ import SwiftUI
       styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = feed
     window.alphaValue = 0
-    window.orderFront(nil)
+    present(window)
     defer { window.orderOut(nil); chat.close() }
     func show(_ jump: Int = 0, allowDeferred: Bool = false) {
       let state = Timeline(chat: chat, pending: nil, arriving: nil, phase: .working,
@@ -552,7 +560,7 @@ import SwiftUI
       styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = feed
     window.alphaValue = 0
-    window.orderFront(nil)
+    present(window)
     defer { window.orderOut(nil); chat.close() }
     func start(_ id: String) {
       chat.event("item/started", ["threadId": "fixture", "turnId": "t",
@@ -700,7 +708,7 @@ import SwiftUI
       styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = feed
     window.alphaValue = 0
-    window.orderFront(nil)
+    present(window)
     feed.update(state) { _ in }
     func compare(_ fast: Bool, line: Int = #line) {
       let count = feed.toolUpdates
