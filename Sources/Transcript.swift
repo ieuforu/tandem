@@ -15,35 +15,53 @@ private struct StreamInk: TextRenderer, Animatable {
     set { visible = newValue }
   }
   func draw(layout: Text.Layout, in context: inout GraphicsContext) {
-    var remaining = layout.reduce(0) { sum, line in sum + line.reduce(0) { $0 + $1.count } }
     let tail = min(14, max(0, length - visible))
+    guard tail > 0 else {
+      for line in layout { context.draw(line) }
+      return
+    }
+    var remaining = layout.reduce(0) { sum, line in sum + line.reduce(0) { $0 + $1.count } }
+    let fading = Int(ceil(tail))
     for line in layout {
       for run in line {
-        if Double(remaining - run.count) >= tail {
+        let solid = min(run.count, max(0, remaining - fading))
+        if solid == run.count {
           context.draw(run)
-          remaining -= run.count
         } else {
-          for glyph in run {
+          // Keep the settled prefix in one draw even in a long, unstyled run.
+          if solid > 0 { context.draw(run[..<solid]) }
+          for i in solid..<run.count {
             var layer = context
-            layer.opacity *= max(0.32, min(1, 1 - (tail - Double(remaining - 1)) * 0.34))
-            layer.draw(glyph)
-            remaining -= 1
+            layer.opacity *= max(0.32, 1 - (tail - Double(remaining - i - 1)) * 0.34)
+            layer.draw(run[i])
           }
         }
+        remaining -= run.count
       }
     }
   }
 }
-private struct StreamLine: View {
-  let rendered: Text
+struct StreamLine: View {
+  private let rendered: Text
   let length: Int
-  let active: Bool
   @Environment(\.accessibilityReduceMotion) private var reduce
+
+  init(_ text: String) {
+    var parsed = RichReply.parsedInline(text)
+    // Markdown delimiters never appear, so don't dim older text for them.
+    length = parsed.characters.count
+    for run in parsed.runs where run.inlinePresentationIntent?.contains(.code) == true {
+      parsed[run.range].font = Font(ReadingPreferences.shared.style.mono(inline: true))
+    }
+    rendered = Text(ReadingPreferences.shared.style.spaced(parsed))
+  }
+
   var body: some View {
-    if #available(macOS 15, *), active && !reduce {
+    if #available(macOS 15, *), !reduce {
       rendered.textRenderer(StreamInk(visible: Double(length), length: Double(length)))
         .animation(.easeOut(duration: 0.16), value: length)
-        .transition(.opacity.animation(.easeOut(duration: 0.14)))
+        // Hand off immediately when the same text moves to TextKit.
+        .transition(.identity)
     } else {
       rendered
     }
@@ -251,13 +269,6 @@ struct RichReply: View {
   private static let sectionsMemo = RenderMemo<[String]>(count: 400, bytes: 4 << 20)
   static func parsedInline(_ text: String) -> AttributedString {
     inlineMemo.value(text) { ReplyMarkdown.inline(text) }
-  }
-  private func inline(_ text: String) -> Text {
-    var rendered = Self.parsedInline(text)
-    for run in rendered.runs where run.inlinePresentationIntent?.contains(.code) == true {
-      rendered[run.range].font = Font(ReadingPreferences.shared.style.mono(inline: true))
-    }
-    return Text(ReadingPreferences.shared.style.spaced(rendered))
   }
   private static func parse(_ text: String) -> [Part] {
     partsMemo.value(text) { ReplyMarkdown.parse(text) }
@@ -566,7 +577,7 @@ struct RichReply: View {
                   // screenful of glyphs per delta stalls long single paragraphs.
                   let live = streaming && i == parts.count - 1 && j == lines.count - 1
                   if live && line.utf8.count < 1024 && !Formula.possible(line) && !line.contains("](") {
-                    StreamLine(rendered: inline(line), length: line.count, active: true)
+                    StreamLine(line)
                   } else {
                     SelectableRun(value: ReplyTypography.prose(line, live: live, width: proseWidth),
                       project: project, appending: live,
@@ -865,12 +876,13 @@ struct OutgoingBubble: View {
   var body: some View {
     let moving = arriving && !landed && !reduceMotion
     Bubble(tail: tail, row: row, width: width)
-      .scaleEffect(moving ? 0.88 : 1, anchor: .bottomTrailing)
-      .offset(x: moving ? -12 : 0, y: moving ? 44 : 0)
-      .opacity(moving ? 0.12 : 1)
+      // Scaling about the tail moves the first line of a tall message by
+      // a fraction of its entire height. Keep text and photos at native size.
+      .offset(y: moving ? 10 : 0)
+      .opacity(moving ? 0.64 : 1)
       .onAppear {
-        guard moving else { return }
-        withAnimation(.spring(duration: 0.34, bounce: 0.12)) { landed = true }
+        guard arriving, !landed else { return }
+        withAnimation(moving ? .smooth(duration: 0.22) : nil) { landed = true }
       }
   }
 }
