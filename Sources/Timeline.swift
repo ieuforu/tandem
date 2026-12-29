@@ -313,6 +313,7 @@ private final class PageCanvas: NSView {
     var row: TimelineRow
     var index = -1
     var retainedPass = 0
+    var reflow: ReadingLine?
     let view: NSHostingView<RowContent>
     var width: CGFloat
     init(_ row: TimelineRow, _ view: NSHostingView<RowContent>, width: CGFloat) {
@@ -1369,7 +1370,8 @@ private final class PageCanvas: NSView {
     defer {
       // AppKit can finish resizing a hidden window without another layout
       // on reveal. Content or measurements may already have caught up.
-      if latestState != nil, !rows.isEmpty, ready.isEmpty || viewport != contentView.bounds.size {
+      if latestState != nil, !rows.isEmpty, ready.isEmpty || viewport != contentView.bounds.size
+        || readingStyle != ReadingPreferences.shared.style {
         submit(.viewport)
       }
       prepareNearby()
@@ -3284,6 +3286,7 @@ private final class PageCanvas: NSView {
     let host: NSHostingView<RowContent>
     if let existing {
       host = existing.view
+      existing.reflow = nil
       existing.row = row
       existing.width = width
       host.rootView = content
@@ -3323,6 +3326,62 @@ private final class PageCanvas: NSView {
     super.layout()
     if viewport != contentView.bounds.size { submit(.viewport) }
   }
+
+  // A row can be a single paragraph many screens tall. Holding a point
+  // offset through a width or font change can move the text entirely out
+  // of view. Keep the same character across a sequence of live resizes:
+  // taking the new line's first glyph each time would creep backwards.
+  private struct ReadingLine {
+    let section: Int, line: Int, character: Int
+    let inset: CGFloat
+    var offset: CGFloat
+  }
+  private func prose<T>(in node: NSView, _ match: (SelectionView, ReplyPosition, NSLayoutManager) -> T?) -> T? {
+    if let text = node as? SelectionView {
+      guard let position = text.position, let layout = text.layoutManager else { return nil }
+      return match(text, position, layout)
+    }
+    for child in node.subviews where !child.isHidden {
+      if let result = prose(in: child, match) { return result }
+    }
+    return nil
+  }
+  private func readingLine(_ mark: Anchor?) -> ReadingLine? {
+    guard !pinned, memoryPreview == nil, restorePosition == nil, saved == nil,
+      let mark, mark.owner == chat.id, mark.offset > 0, let i = mark.indexHint,
+      rows.indices.contains(i), rows[i].id == mark.id, let entry = mounted[mark.id],
+      case .reply = entry.row.content, entry.row.matches(rows[i]) else { return nil }
+    if let line = entry.reflow, abs(line.offset - mark.offset) < 1 { return line }
+    let top = entry.view.frame.minY + mark.offset
+    return prose(in: entry.view) { text, position, layout in
+      let bounds = text.convert(text.bounds, to: canvas)
+      guard top >= bounds.minY, top < bounds.maxY, let container = text.textContainer else { return nil }
+      let y = top - text.convert(text.textContainerOrigin, to: canvas).y
+      let glyph = layout.glyphIndex(for: NSPoint(x: 0, y: y), in: container)
+      guard glyph < layout.numberOfGlyphs else { return nil }
+      var range = NSRange()
+      let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+      guard y >= rect.minY, y < rect.maxY, range.length > 0 else { return nil }
+      return ReadingLine(section: position.section, line: position.line,
+        character: layout.characterIndexForGlyph(at: range.location), inset: y - rect.minY, offset: mark.offset)
+    }
+  }
+  private func reflowOffset(_ line: ReadingLine, in entry: Mounted) -> CGFloat? {
+    guard let height = heights[entry.row.id] else { return nil }
+    let host = entry.view
+    host.setFrameSize(NSSize(width: width, height: height))
+    host.layoutSubtreeIfNeeded()
+    return prose(in: host) { text, pos, layout in
+      guard pos.section == line.section, pos.line == line.line,
+        let storage = text.textStorage, line.character < storage.length else { return nil }
+      let glyph = layout.glyphIndexForCharacter(at: line.character)
+      guard glyph < layout.numberOfGlyphs else { return nil }
+      let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+      let top = text.convert(text.textContainerOrigin, to: canvas).y - host.frame.minY
+      return top + rect.minY + min(line.inset, max(0, rect.height - 1))
+    }
+  }
+
   private func layoutRows(anchor initial: Anchor?, ahead: Int? = nil) {
     guard !layingOut, !presentationHidden, contentView.bounds.width > 50,
       contentView.bounds.height > 1
@@ -3338,6 +3397,7 @@ private final class PageCanvas: NSView {
     let next = ReadingPreferences.shared.style
     let column = min(next.column, floor(contentView.bounds.width - 48))
     let restyle = readingStyle != next
+    let line = width != column || restyle ? readingLine(initial) : nil
     if restyle {
       readingStyle = next
       for entry in mounted.values { entry.width = -1 }
@@ -3379,7 +3439,7 @@ private final class PageCanvas: NSView {
     }
     let target = match?.index
     #if !LEGACY_CORE && !LEGACY_BOOKMARKS
-      let replaced = match?.neighbor == nil ? nil : anchor
+      let movedMark = match?.neighbor != nil || line != nil ? anchor : nil
     #endif
     if let neighbor = match?.neighbor {
       let offset = StreamViewport.neighborOffset(neighbor.offset, height: viewH, footer: footer)
@@ -3439,10 +3499,17 @@ private final class PageCanvas: NSView {
       // A resized or restored row may be shorter than its saved offset.
       // Measure the anchor itself first, even if the estimate skips past it.
       if !pinned, let target, mount(target) { updateOffsets() }
+      var offset = anchor?.offset ?? 0
+      if var line, let target, let entry = mounted[rows[target].id],
+        let adjusted = reflowOffset(line, in: entry) {
+        offset = adjusted
+        line.offset = adjusted
+        entry.reflow = line
+      }
       while true {
         let position = target.map { i in
           let height = heights[rows[i].id] ?? rows[i].estimate
-          return offsets[i] + min(anchor?.offset ?? 0, max(0, height - 1))
+          return offsets[i] + min(offset, max(0, height - 1))
         }
         top = pinned ? maximum : min(maximum, max(0, position ?? y))
         first = index(at: top)
@@ -3540,11 +3607,11 @@ private final class PageCanvas: NSView {
       notify()
     }
     #if !LEGACY_CORE && !LEGACY_BOOKMARKS
-      // Replacement can move the viewport without a scroll event. Retire
+      // Replacement or reflow can move the viewport without a scroll event. Retire
       // only the exact bookmark we just repaired, never a cleared or newer
       // one. Save the actual top after layout, not the fallback's offset.
-      if let replaced, !pinned, chat.historyReady, restorePosition == nil,
-        canRepair(replaced) {
+      if let movedMark, !pinned, chat.historyReady, restorePosition == nil,
+        canRepair(movedMark) {
         persistReading()
       }
     #endif

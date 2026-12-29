@@ -291,6 +291,9 @@ import SwiftUI
   }
 
   @MainActor static func checkInteraction(_ root: URL) async throws {
+    #if SCROLL_TEST
+      try await checkReflow(root)
+    #endif
     try await checkOverflow()
     try await ReadingStoreChecks.run(root)
     try await checkReading(root)
@@ -733,6 +736,91 @@ import SwiftUI
   }
 
   #if SCROLL_TEST
+    // Keep an actual glyph in view, not just the ID and pixel offset of
+    // its containing row. The heading and the paragraph share one host.
+    @MainActor static func checkReflow(_ root: URL) async throws {
+      let chat = Chat(.codex, Session(id: "reflow", title: "fixture", cwd: root.path), root.path)
+      chat.ready = true
+      chat.opened = true
+      chat.historyReady = true
+      let store = ReadingStore(root.appendingPathComponent("reflow.plist"))
+      store.clear()
+      chat.readingStore = store
+      let body = (0..<450).map { "测试\($0)🙂 plus " }.joined()
+      chat.lines = [Line(id: "t/a", kind: .agent, text: "### 标题\n" + body)]
+      let feed = FeedScroll(chat, saved: nil)
+      let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 760, height: 600),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      window.contentView = feed
+      window.alphaValue = 0
+      window.orderFront(nil)
+      let preferences = ReadingPreferences.shared
+      let original = preferences.style
+      defer { window.orderOut(nil); chat.close(); preferences.set(original) }
+      let control = ReturnControl()
+      feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .idle,
+        jump: 0, footer: 88, follow: .constant(true), returnControl: control)) { _ in }
+      func draw() {
+        feed.layoutSubtreeIfNeeded()
+        feed.displayIfNeeded()
+        feed.verifyOffsets()
+      }
+      func paragraph(_ view: NSView) -> SelectionView? {
+        if let text = view as? SelectionView, text.string == body { return text }
+        for child in view.subviews { if let run = paragraph(child) { return run } }
+        return nil
+      }
+      let id = "a/t/a/0"
+      func line(at index: Int) throws -> (first: Int, y: CGFloat) {
+        guard let host = feed.visibleHost(id), let text = paragraph(host), let layout = text.layoutManager
+        else { throw Issue("Missing reflow paragraph") }
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        var range = NSRange()
+        let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+        let frame = text.convert(rect.offsetBy(dx: 0, dy: text.textContainerOrigin.y), to: feed.contentView)
+        return (layout.characterIndexForGlyph(at: range.location), frame.minY)
+      }
+      draw()
+      var drift: CGFloat = 0
+      for token in ["测试210", "测试130"] {
+        let start = try line(at: (body as NSString).range(of: token).location)
+        feed.contentView.scroll(to: NSPoint(x: 0, y: start.y + 4))
+        feed.reflectScrolledClipView(feed.contentView)
+        draw()
+        func check() throws {
+          draw()
+          drift = max(drift, abs(try line(at: start.first).y - feed.y + 4))
+          guard drift < 1, let mark = feed.reading, mark.id == id,
+            store.position("Codex/reflow")?.offset == mark.offset
+          else { throw Issue("Reading line moved by \(drift) pt or bookmark lost after reflow") }
+        }
+        for width: CGFloat in [520, 470, 420, 455, 510, 640, 760] {
+          window.setContentSize(NSSize(width: width, height: 600))
+          try check()
+        }
+        feed.isHidden = true
+        var enlarged = original
+        enlarged.bodySize = 21
+        enlarged.density = .relaxed
+        preferences.set(enlarged)
+        await withCheckedContinuation { resume in DispatchQueue.main.async { resume.resume() } }
+        feed.isHidden = false
+        feed.resumeDisplay()
+        try check()
+        let column = min(enlarged.column, feed.contentView.bounds.width - 48)
+        guard feed.visibleHost(id)?.frame.width == column else { throw Issue("Hidden style change was lost") }
+        preferences.set(original)
+        await withCheckedContinuation { resume in DispatchQueue.main.async { resume.resume() } }
+        try check()
+      }
+      guard feed.returnToLatest() else { throw Issue("Failed to return after reflow") }
+      window.setContentSize(NSSize(width: 420, height: 600))
+      draw()
+      guard feed.reading == nil, abs(feed.y - feed.maximum) < 1, store.position("Codex/reflow") == nil
+      else { throw Issue("Reflow overrode explicit return") }
+      print("PASS long paragraph, repeated reflow, hidden style, new scroll, bookmark and return, drift pt", drift)
+    }
+
     // A bookmark can be several pages away while the visible preview is
     // still pinned. Test the shelf's real key routing without a live RPC.
     @MainActor static func checkPendingReturn(_ root: URL) async throws {
