@@ -633,6 +633,139 @@ private struct PreviewControl: ButtonStyle {
   }
 }
 
+// Keep the document at its fitted size. AppKit then magnifies around the
+// pointer and handles two-axis wheel scrolling without resizing the sheet.
+private struct PreviewImage: NSViewRepresentable {
+  let image: NSImage
+  let size: CGSize
+  let rotation: Int
+  let minimum: CGFloat
+  let maximum: CGFloat
+  @Binding var zoom: CGFloat
+
+  final class Clip: NSClipView {
+    override func constrainBoundsRect(_ proposed: NSRect) -> NSRect {
+      var rect = super.constrainBoundsRect(proposed)
+      guard let frame = documentView?.frame else { return rect }
+      if rect.width > frame.width { rect.origin.x = frame.midX - rect.width / 2 }
+      if rect.height > frame.height { rect.origin.y = frame.midY - rect.height / 2 }
+      return rect
+    }
+  }
+
+  final class Scroll: NSScrollView {
+    var zoomChanged: ((CGFloat) -> Void)?
+    private var anchor: (point: NSPoint, location: NSPoint)?
+
+    func place(_ point: NSPoint, at location: NSPoint) {
+      let current = contentView.convert(location, from: nil)
+      let proposed = contentView.bounds.offsetBy(dx: point.x - current.x, dy: point.y - current.y)
+      contentView.scroll(to: contentView.constrainBoundsRect(proposed).origin)
+      reflectScrolledClipView(contentView)
+    }
+
+    func zoom(to value: CGFloat, around point: NSPoint, at target: NSPoint? = nil) {
+      let location = target ?? contentView.convert(point, to: nil)
+      setMagnification(min(maxMagnification, max(minMagnification, value)), centeredAt: point)
+      // When scroll bars occupy layout space, appearing or disappearing
+      // also shifts the clip view's origin relative to the pointer.
+      layoutSubtreeIfNeeded()
+      place(point, at: location)
+      if let documentView { window?.invalidateCursorRects(for: documentView) }
+    }
+
+    override func magnify(with event: NSEvent) {
+      if event.phase == .began || anchor == nil {
+        // An axis may be centered until it fills the viewport. Keep
+        // the original focus even as that boundary is crossed.
+        anchor = (contentView.convert(event.locationInWindow, from: nil), event.locationInWindow)
+      }
+      if let anchor, event.magnification != 0 {
+        zoom(to: magnification * (1 + event.magnification), around: anchor.point, at: anchor.location)
+        zoomChanged?(magnification)
+      }
+      if event.phase == .ended || event.phase == .cancelled || event.phase.isEmpty { anchor = nil }
+    }
+  }
+
+  final class Canvas: NSView {
+    var image: NSImage?
+    var rotation = 0
+    private var drag: NSPoint?
+
+    override func draw(_ dirtyRect: NSRect) {
+      guard let image else { return }
+      NSGraphicsContext.saveGraphicsState()
+      defer { NSGraphicsContext.restoreGraphicsState() }
+      let transform = NSAffineTransform()
+      transform.translateX(by: bounds.midX, yBy: bounds.midY)
+      transform.rotate(byDegrees: -CGFloat(rotation) * 90)
+      transform.concat()
+      let width = rotation.isMultiple(of: 2) ? bounds.width : bounds.height
+      let height = rotation.isMultiple(of: 2) ? bounds.height : bounds.width
+      image.draw(in: NSRect(x: -width / 2, y: -height / 2, width: width, height: height))
+    }
+
+    override func resetCursorRects() {
+      if !visibleRect.contains(bounds) {
+        addCursorRect(visibleRect, cursor: drag == nil ? .openHand : .closedHand)
+      }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+      guard let scroll = enclosingScrollView as? Scroll else { return }
+      let point = scroll.contentView.convert(event.locationInWindow, from: nil)
+      if event.clickCount == 2 {
+        scroll.zoom(to: scroll.magnification == 1 ? 2 : 1, around: point)
+        scroll.zoomChanged?(scroll.magnification)
+      } else {
+        drag = point
+        window?.invalidateCursorRects(for: self)
+      }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+      guard let drag, let scroll = enclosingScrollView as? Scroll else { return }
+      scroll.place(drag, at: event.locationInWindow)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+      drag = nil
+      window?.invalidateCursorRects(for: self)
+    }
+  }
+
+  func makeNSView(context: Context) -> Scroll {
+    let scroll = Scroll()
+    scroll.contentView = Clip()
+    scroll.drawsBackground = false
+    scroll.automaticallyAdjustsContentInsets = false
+    scroll.usesPredominantAxisScrolling = false
+    scroll.autohidesScrollers = true
+    scroll.hasHorizontalScroller = true
+    scroll.hasVerticalScroller = true
+    scroll.documentView = Canvas()
+    return scroll
+  }
+
+  func updateNSView(_ scroll: Scroll, context: Context) {
+    guard let canvas = scroll.documentView as? Canvas else { return }
+    scroll.zoomChanged = { [binding = $zoom] in binding.wrappedValue = $0 }
+    if canvas.image !== image || canvas.rotation != rotation || canvas.frame.size != size {
+      canvas.image = image
+      canvas.rotation = rotation
+      canvas.setFrameSize(size)
+      canvas.needsDisplay = true
+    }
+    scroll.minMagnification = minimum
+    scroll.maxMagnification = maximum
+    if zoom != scroll.magnification {
+      let visible = scroll.contentView.bounds
+      scroll.zoom(to: zoom, around: NSPoint(x: visible.midX, y: visible.midY))
+    }
+  }
+}
+
 struct ImagePreview: View {
   private var glass = GlassMode()
   let image: NSImage?
@@ -646,7 +779,6 @@ struct ImagePreview: View {
   @Environment(\.displayScale) private var displayScale
   @State private var zoom: CGFloat = 1
   @State private var rotation = 0
-  @GestureState private var pinch: CGFloat = 1
   @State private var saveError: String?
 
   // Size from the presenting window, never from the image or the sheet itself.
@@ -706,7 +838,6 @@ struct ImagePreview: View {
     let pixels = image?.representations.first?.pixelsWide ?? 0
     let actual = pixels > 0 ? CGFloat(pixels) / max(1, source.width) / displayScale / fit : 1
     let minimum = min(0.25, actual), maximum = max(5, actual)
-    let scale = fit * min(maximum, max(minimum, zoom * pinch))
     VStack(spacing: 0) {
       ZStack {
         Text(verbatim: title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
@@ -723,19 +854,9 @@ struct ImagePreview: View {
         }.padding(.horizontal, 14)
       }.frame(height: 56)
       if let image {
-        ScrollView([.horizontal, .vertical]) {
-          Image(nsImage: image).resizable()
-            .frame(width: source.width * scale, height: source.height * scale)
-            .rotationEffect(.degrees(Double(rotation) * 90))
-            .frame(width: bounds.width * scale, height: bounds.height * scale)
-            .frame(minWidth: area.width, minHeight: area.height)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
-        }.defaultScrollAnchor(.center)
+        PreviewImage(image: image, size: CGSize(width: bounds.width * fit, height: bounds.height * fit),
+          rotation: rotation, minimum: minimum, maximum: maximum, zoom: $zoom)
           .frame(width: area.width, height: area.height)
-          .simultaneousGesture(MagnifyGesture()
-            .updating($pinch) { value, factor, _ in factor = value.magnification }
-            .onEnded { value in zoom = min(maximum, max(minimum, zoom * value.magnification)) })
       } else {
         Group {
           if loading { ProgressView().controlSize(.small) }
