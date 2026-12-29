@@ -19,6 +19,11 @@ private struct SidebarRowID: Hashable {
   let pinned: Bool
 }
 
+private struct SidebarDirectoryID: Hashable {
+  let anchor: SidebarRowID
+  let directory: Data
+}
+
 private extension View {
   func sessionStatus(_ value: String) -> some View {
     accessibilityLabel(value).preference(key: SessionStatusHelp.self, value: value)
@@ -182,7 +187,7 @@ private struct RowHitArea: NSViewRepresentable {
     if entry == nil, let tab, tab.codex, !id.isEmpty, !tab.running, tab.id != selected, !tab.hasDraft,
       tab.requests.isEmpty, !store.isUnread(id, tab: tab, alerts: alerts) { return false }
     guard mode.includes(entry, tab, unread: store.isUnread(id, tab: tab, alerts: alerts)) else { return false }
-    return term.matches(entry?.title ?? tab?.title ?? "", tab?.cwd ?? entry?.cwd ?? "")
+    return term.matches(entry?.title ?? tab?.title ?? "", tab?.projectDirectory ?? entry?.cwd ?? "")
   }
 }
 struct RecentRow: View, Equatable {
@@ -198,20 +203,23 @@ struct RecentRow: View, Equatable {
   let sessions: Sessions
   let model: Model
   var filter = SessionScope.all
+  var attached = false
+  var grouped = false
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.query == rhs.query && lhs.filter == rhs.filter && lhs.generation == rhs.generation && lhs.item == rhs.item
+    lhs.attached == rhs.attached && lhs.grouped == rhs.grouped && lhs.query == rhs.query && lhs.filter == rhs.filter
+      && lhs.generation == rhs.generation && lhs.item == rhs.item
       && lhs.chat === rhs.chat && lhs.selected == rhs.selected
       && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.isSearchResult == rhs.isSearchResult
   }
   var engine: Engine { chat?.engine ?? .codex }
   var canManage: Bool { !item.id.isEmpty }
-  // A restored tab owns its working directory and its draft. The same
-  // thread can have a newer directory on disk, used after the tab closes.
+  // A local tab owns its draft directory. Shared tabs follow the attached
+  // server, even if the recent list still has an older path.
   static func displayed(_ item: RecentEntry, in chat: Chat?) -> RecentEntry {
     guard let chat else { return item }
     var row = item
-    row.cwd = chat.cwd
+    row.cwd = chat.projectDirectory
     return row
   }
   static func validDirectory(_ path: String) -> Bool {
@@ -280,8 +288,15 @@ struct RecentRow: View, Equatable {
     let showPin = canManage && engine == .codex && (hover || pinned)
     let showArchive = canManage && hover
     HStack(spacing: 2) {
+      if attached {
+        Image(systemName: engine.icon)
+          .font(.system(size: 14, weight: .medium))
+          .foregroundStyle(engine == .codex ? Color.secondary : Color.indigo)
+          .frame(width: 18).padding(.trailing, 5)
+          .accessibilityLabel(engine.rawValue)
+      }
       if query.isEmpty {
-        Text(verbatim: item.id.isEmpty && !item.cwd.isEmpty && item.cwd != NSHomeDirectory()
+        Text(verbatim: !grouped && item.id.isEmpty && !item.cwd.isEmpty && item.cwd != NSHomeDirectory()
           ? item.title + " · " + URL(fileURLWithPath: item.cwd).lastPathComponent : item.title)
           .font(.system(size: 14)).lineLimit(1).truncationMode(.tail)
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -330,8 +345,9 @@ struct RecentRow: View, Equatable {
       }.frame(width: 15)
     }.padding(.horizontal, 9).frame(height: query.isEmpty ? 32 : 48)
       .background(
-        selected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(hover ? 0.045 : 0),
-        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        selected ? (attached ? Color.primary.opacity(0.12) : Color.accentColor.opacity(0.12))
+          : Color.primary.opacity(hover ? 0.045 : 0),
+        in: RoundedRectangle(cornerRadius: attached ? 8 : 10, style: .continuous)
       )
       .contentShape(Rectangle())
       // Put the tooltip on the actual click target, above the status symbol.
@@ -400,13 +416,14 @@ struct RecentRow: View, Equatable {
 private struct SidebarToggle: View {
   let hidden: Bool
   let action: () -> Void
+  var circular = false
   @State private var hovered = false
   var body: some View {
     Button(action: action) {
       Image(systemName: "sidebar.left").font(.system(size: 14, weight: .medium))
         .foregroundStyle(hovered ? Color.primary : Color.secondary)
         .frame(width: hidden ? 36 : 28, height: hidden ? 36 : 28)
-        .background(Color.primary.opacity(hovered ? 0.065 : 0), in: RoundedRectangle(cornerRadius: hidden ? 18 : 7))
+        .background(Color.primary.opacity(hovered ? 0.065 : 0), in: RoundedRectangle(cornerRadius: hidden || circular ? 18 : 7))
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -820,6 +837,50 @@ private struct WorkspaceStatus: View {
   }
 }
 
+// Group only the already-filtered entries. Keep byte-distinct directories
+// separate even when their names have the same Unicode representation.
+struct SidebarProject: Identifiable {
+  struct Item: Identifiable {
+    let entry: RecentEntry
+    let tab: Chat?
+    let id: HistorySearch.Row
+  }
+  let id: Data
+  let path: String
+  var title: String
+  var items: [Item] = []
+
+  @MainActor static func groups(local: [Chat], recents: [RecentEntry], opened: [String: Chat]) -> [Self] {
+    var groups: [Self] = []
+    var indices: [Data: Int] = [:]
+    var names: [String: Int] = [:]
+    let home = NSHomeDirectory()
+    func add(_ item: Item) {
+      let path = item.entry.cwd
+      let key = Data(path.utf8)
+      if let index = indices[key] {
+        groups[index].items.append(item)
+        return
+      }
+      let title = path.isEmpty ? "其他会话" : path == home ? "~" : (path as NSString).lastPathComponent
+      indices[key] = groups.count
+      names[title, default: 0] += 1
+      groups.append(Self(id: key, path: path, title: title, items: [item]))
+    }
+    for tab in local {
+      let entry = RecentEntry(Session(id: tab.sessionID, title: tab.title, cwd: tab.projectDirectory))
+      add(Item(entry: entry, tab: tab, id: .local(tab.id)))
+    }
+    for entry in recents {
+      add(Item(entry: entry, tab: opened[entry.id], id: .recent(entry.id)))
+    }
+    for i in groups.indices where names[groups[i].title, default: 0] > 1 && !groups[i].path.isEmpty {
+      groups[i].title = (groups[i].path as NSString).abbreviatingWithTildeInPath
+    }
+    return groups
+  }
+}
+
 private struct Recents: View {
   private var glass = GlassMode()
   let model: Model
@@ -834,6 +895,10 @@ private struct Recents: View {
   let willSearch: () -> Void
   let collapse: () -> Void
   let compact: Bool
+  @Binding var style: SidebarStyle
+  private var attached: Bool { style == .attached }
+  private var grouped: Bool { attached && !showSearch && filter == .all }
+  @State private var folded: Set<Data> = []
   @State private var searching = false
   @State private var selectRequest = 0
   @State private var choice: (query: String, row: HistorySearch.Row)?
@@ -977,7 +1042,7 @@ private struct Recents: View {
       guard let c = model.tabs.first(where: { $0.id == id }), !c.ended else { return }
       let recent = c.codex ? store.rows.first(where: { $0.id == c.sessionID }) : nil
       guard results.matches(recent, c) else { return }
-      store.choose(recent ?? RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+      store.choose(recent ?? RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.projectDirectory)), tab: c)
       guard model.chat === c else { return }
     case .recent(let id):
       guard let r = store.rows.first(where: { $0.id == id }),
@@ -1027,6 +1092,7 @@ private struct Recents: View {
         // Reveal a selection only when its identity changes. A refresh,
         // live status or manual scroll must not recenter the sidebar.
         .onChange(of: reveal, initial: true) { _, next in if let next { proxy.scrollTo(next) } }
+        .onChange(of: grouped) { _, _ in if let reveal { proxy.scrollTo(reveal) } }
     }
   }
   func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?,
@@ -1036,9 +1102,139 @@ private struct Recents: View {
       selected: highlight == nil && selected != nil && c?.id == selected,
       pinned: pinned,
       unread: store.isUnread(entry.id, tab: c, alerts: alerts),
-      store: store, sessions: sessions, model: model, filter: filter
-    ).equatable().searchRow(id, highlight: highlight, pinned: pinned)
+      store: store, sessions: sessions, model: model, filter: filter, attached: attached, grouped: grouped
+    ).equatable()
+      // Rebuild the AppKit hit target and its tooltip after a directory move.
+      // Keep the outer scroll anchor stable for keyboard navigation.
+      .id(SidebarDirectoryID(anchor: SidebarRowID(row: id, pinned: pinned), directory: Data(entry.cwd.utf8)))
+      .searchRow(id, highlight: highlight, pinned: pinned)
   }
+  @ViewBuilder private func searchField(_ target: @escaping (Int) -> HistorySearch.Row?, generation: Int?) -> some View {
+    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+    SessionSearchField(
+      prompt: fullText && filter == .all ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径",
+      // Dismantling the field can deliver a final editing notification
+      // after Escape, a conversation switch, or an account change.
+      text: Binding(get: { store.query }, set: { value in
+        if showSearch, generation == store.searchGeneration { store.query = value }
+      }), focused: $searching,
+      move: { step in choice = target(step).map { (store.query, $0) } },
+      submit: { submit(target(0)) },
+      cancel: { closeSearch() }, selectRequest: selectRequest
+    ).frame(maxWidth: .infinity).help("用 ↑ ↓ 选择会话，回车打开，Esc 关闭搜索")
+    Button { closeSearch() } label: {
+      Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28).contentShape(Rectangle())
+    }.help("关闭搜索  Esc").accessibilityLabel("关闭搜索")
+  }
+
+  private var filterMenu: some View {
+    Menu {
+      Picker("筛选会话", selection: $filter) {
+        ForEach(SessionScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+      }.pickerStyle(.inline)
+    } label: {
+      Image(systemName: filter == .all ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+        .foregroundStyle(filter == .all ? Color.secondary : Color.blue).frame(width: 26, height: 28)
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("筛选会话 · " + filter.rawValue)
+      .accessibilityLabel("筛选会话").accessibilityValue(filter.rawValue)
+  }
+
+  private var folderButton: some View {
+    Button(action: chooseFolder) {
+      Image(systemName: "folder.badge.plus").foregroundStyle(.secondary)
+        .frame(width: 32, height: 32).contentShape(Rectangle())
+    }.help("选择文件夹新建对话  ⇧⌘N").accessibilityLabel("选择文件夹新建对话")
+  }
+
+  private var createButton: some View {
+    Button(action: newChat) {
+      if attached {
+        Image(systemName: "plus").font(.system(size: 16, weight: .medium))
+          .frame(width: 30, height: 30).contentShape(Circle())
+          .background { ChromeSurface(Circle(), interactive: true) }
+      } else {
+        HStack(spacing: 10) {
+          Image(systemName: "square.and.pencil").frame(width: 17)
+          Text("新对话")
+          Spacer()
+          Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+        }.padding(.leading, 9).frame(height: 32).contentShape(Rectangle())
+      }
+    }.help("在主目录新建对话  ⌘N").accessibilityLabel("新对话")
+      .contextMenu {
+        Toggle("用 Codex 自动命名新对话", isOn: $automaticTitles)
+        Text("首轮完成后会额外使用一次模型额度")
+      }
+  }
+
+  @ViewBuilder private func header(target: @escaping (Int) -> HistorySearch.Row?, generation: Int?) -> some View {
+    if attached {
+      HStack(spacing: 8) {
+        Spacer(minLength: 86)
+        createButton
+        SidebarToggle(hidden: false, action: collapse, circular: true)
+          .frame(width: 30, height: 30)
+          .background { ChromeSurface(Circle(), interactive: true) }
+      }.padding(.trailing, 5).frame(height: 46).buttonStyle(.plain)
+    }
+    HStack(spacing: 4) {
+      if showSearch {
+        searchField(target, generation: generation)
+      } else if attached {
+        Button(action: beginSearch) {
+          HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+            Text("搜索会话").lineLimit(1)
+            Spacer(minLength: 0)
+            if !compact { Text("⌘K").font(.caption) }
+          }.font(.system(size: 13)).foregroundStyle(.secondary)
+            .padding(.horizontal, 10).frame(height: 29)
+            .background(.primary.opacity(0.055), in: Capsule()).contentShape(Capsule())
+        }.help("搜索会话  ⌘K").accessibilityLabel("搜索会话")
+        filterMenu
+        folderButton
+      } else {
+        Image(systemName: "square.3.layers.3d").symbolVariant(.fill).symbolRenderingMode(.monochrome)
+          .font(.system(size: 20, weight: .semibold)).foregroundStyle(.blue)
+          .accessibilityHidden(true).padding(.trailing, 4)
+        if !compact {
+          Text("Tandem").font(.system(size: 20, weight: .bold))
+            .foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.80)
+        }
+        Spacer()
+        filterMenu
+        Button(action: beginSearch) {
+          Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 26, height: 28).contentShape(
+            Rectangle())
+        }.help("搜索会话  ⌘K").accessibilityLabel("搜索会话")
+      }
+      if !attached { SidebarToggle(hidden: false, action: collapse) }
+    }.buttonStyle(.plain).font(.system(size: 14)).padding(.horizontal, attached ? 2 : 9).frame(height: 32)
+    if !attached {
+      HStack(spacing: 4) {
+        createButton
+        folderButton
+      }.buttonStyle(.plain).font(.system(size: 15))
+    }
+  }
+
+  private func projectHeader(_ group: SidebarProject) -> some View {
+    let closed = folded.contains(group.id)
+    return Button {
+      if closed { folded.remove(group.id) } else { folded.insert(group.id) }
+    } label: {
+      HStack(spacing: 6) {
+        Text(verbatim: group.title).lineLimit(1).truncationMode(.middle)
+        Spacer(minLength: 4)
+        if closed { Text(group.items.count.formatted()).monospacedDigit() }
+        Image(systemName: closed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold))
+      }.font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+        .padding(.horizontal, 9).frame(height: 26).contentShape(Rectangle())
+    }.buttonStyle(.plain).padding(.top, 8)
+      .accessibilityAddTraits(.isHeader).accessibilityValue(closed ? "已折叠" : "已展开")
+      .help(group.path.isEmpty ? group.title : group.path)
+  }
+
   private func matchingRows(_ tabs: [Chat], selected: UUID?, alerts: [UUID: String]) -> (
     local: [Chat], pinned: [RecentEntry], recents: [RecentEntry], opened: [String: Chat],
     results: HistorySearch.Navigation?
@@ -1092,70 +1288,15 @@ private struct Recents: View {
         matchingRows(model.tabs, selected: model.chat?.id, alerts: model.alerts).results
       return options?.target(preferred, step: step)
     }
-    let anchor = reveal().map { target in
-      SidebarRowID(row: target, pinned: pinned.contains { titleID($0.id) == target })
+    let groups = grouped ? SidebarProject.groups(local: local, recents: recents, opened: opened) : []
+    let project = grouped ? tabs.first(where: { $0.id == selected }).map { Data($0.projectDirectory.utf8) } : nil
+    let anchor = reveal().flatMap { target -> SidebarRowID? in
+      let isPin = pinned.contains { titleID($0.id) == target }
+      if !isPin, let project, folded.contains(project) { return nil }
+      return SidebarRowID(row: target, pinned: isPin)
     }
     return VStack(spacing: 5) {
-      HStack(spacing: 4) {
-        if showSearch {
-          Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-          SessionSearchField(
-            prompt: fullText && filter == .all ? (compact ? "搜索会话" : "搜索标题、路径和正文") : "搜索标题或路径",
-            // Dismantling the field can deliver a final editing notification
-            // after Escape, a conversation switch, or an account change.
-            text: Binding(get: { store.query }, set: { value in
-              if showSearch, generation == store.searchGeneration { store.query = value }
-            }), focused: $searching,
-            move: { step in choice = target(step: step).map { (store.query, $0) } },
-            submit: { submit(target(step: 0)) },
-            cancel: { closeSearch() }, selectRequest: selectRequest
-          ).frame(maxWidth: .infinity).help("用 ↑ ↓ 选择会话，回车打开，Esc 关闭搜索")
-          Button { closeSearch() } label: {
-            Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28).contentShape(Rectangle())
-          }.help("关闭搜索  Esc").accessibilityLabel("关闭搜索")
-        } else {
-          Image(systemName: "square.3.layers.3d").symbolVariant(.fill).symbolRenderingMode(.monochrome)
-            .font(.system(size: 20, weight: .semibold)).foregroundStyle(.blue)
-            .accessibilityHidden(true).padding(.trailing, 4)
-          if !compact {
-            Text("Tandem").font(.system(size: 20, weight: .bold))
-              .foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.80)
-          }
-          Spacer()
-          Menu {
-            Picker("筛选会话", selection: $filter) {
-              ForEach(SessionScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.inline)
-          } label: {
-            Image(systemName: filter == .all ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
-              .foregroundStyle(filter == .all ? Color.secondary : Color.blue).frame(width: 26, height: 28)
-          }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("筛选会话 · " + filter.rawValue)
-            .accessibilityLabel("筛选会话").accessibilityValue(filter.rawValue)
-          Button(action: beginSearch) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 26, height: 28).contentShape(
-              Rectangle())
-          }.help("搜索会话  ⌘K").accessibilityLabel("搜索会话")
-        }
-        SidebarToggle(hidden: false, action: collapse)
-      }.buttonStyle(.plain).font(.system(size: 14)).padding(.horizontal, 9).frame(height: 32)
-      HStack(spacing: 4) {
-        Button(action: newChat) {
-          HStack(spacing: 10) {
-            Image(systemName: "square.and.pencil").frame(width: 17)
-            Text("新对话")
-            Spacer()
-            Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-          }.padding(.leading, 9).frame(height: 32).contentShape(Rectangle())
-        }.help("在主目录新建对话  ⌘N")
-          .contextMenu {
-            Toggle("用 Codex 自动命名新对话", isOn: $automaticTitles)
-            Text("首轮完成后会额外使用一次模型额度")
-          }
-        Button(action: chooseFolder) {
-          Image(systemName: "folder.badge.plus").foregroundStyle(.secondary)
-            .frame(width: 32, height: 32).contentShape(Rectangle())
-        }.help("选择文件夹新建对话  ⇧⌘N").accessibilityLabel("选择文件夹新建对话")
-      }.buttonStyle(.plain).font(.system(size: 15, weight: .regular))
+      header(target: target, generation: generation)
       if filter != .all {
         HStack(spacing: 6) {
           Label(filter.rawValue, systemImage: "line.3.horizontal.decrease.circle.fill")
@@ -1169,10 +1310,10 @@ private struct Recents: View {
       }
       sessionList(reveal: anchor) {
         LazyVStack(spacing: 1) {
-          if !local.isEmpty {
+          if !grouped && !local.isEmpty {
             label("工作中")
             ForEach(local) { c in
-              row(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), c,
+              row(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.projectDirectory)), c,
                 id: .local(c.id), highlight: highlight)
             }
           }
@@ -1182,12 +1323,24 @@ private struct Recents: View {
               row(r, opened[r.id], id: titleID(r.id), highlight: highlight, pinned: true)
             }
           }
-          if store.query.isEmpty {
-            if filter == .all || !recents.isEmpty { label("最近活跃") }
-          } else if !recents.isEmpty {
-            label("匹配的最近会话 · \(recents.count)")
+          if grouped {
+            ForEach(groups) { group in
+              Section {
+                if !folded.contains(group.id) {
+                  ForEach(group.items) { item in
+                    row(item.entry, item.tab, id: item.id, highlight: nil)
+                  }
+                }
+              } header: { projectHeader(group) }
+            }
+          } else {
+            if store.query.isEmpty {
+              if filter == .all || !recents.isEmpty { label("最近活跃") }
+            } else if !recents.isEmpty {
+              label("匹配的最近会话 · \(recents.count)")
+            }
+            ForEach(recents) { r in row(r, opened[r.id], id: titleID(r.id), highlight: highlight) }
           }
-          ForEach(recents) { r in row(r, opened[r.id], id: titleID(r.id), highlight: highlight) }
           if let request {
             // thread/search only covers message text. Keep metadata pages
             // accessible for renamed sessions and older project paths.
@@ -1255,12 +1408,22 @@ private struct Recents: View {
           Image(systemName: "gearshape").frame(width: 26, height: 26)
         }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
           .contextMenu {
+            Picker("侧栏样式", selection: $style) {
+              ForEach(SidebarStyle.allCases, id: \.self) { layout in Text(layout.title).tag(layout) }
+            }.pickerStyle(.inline)
             if #available(macOS 26, *) {
               Toggle("磨砂效果", isOn: glass.frosted)
             }
           }
       }.padding(.trailing, 6)
-    }.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 12)
+    }.padding(.horizontal, 10).padding(.top, attached ? 0 : 14).padding(.bottom, 12)
+      .onChange(of: selected) { _, _ in
+        if let project { folded.remove(project) }
+      }
+      .onChange(of: grouped) { _, showing in
+        if showing, let project { folded.remove(project) }
+      }
+      .onChange(of: generation) { _, _ in folded.removeAll() }
       .onChange(of: store.query) { _, query in if choice?.query != query { choice = nil } }
       .onReceive(store.cancelSearch) { _ in
         if showSearch { closeSearch(restoreFocus: false) }
@@ -1439,7 +1602,7 @@ private extension Model {
   @discardableResult func select(_ c: Chat, model: Model, store: RecentStore) -> Bool {
     guard !c.ended, !c.codex || c.sessionID != store.archivingID else { return false }
     model.finishComposition()
-    store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+    store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.projectDirectory)), tab: c)
     guard model.chat === c else { return false }
     store.endSearch()
     model.focusComposer()
@@ -1455,6 +1618,7 @@ struct Desk: View {
     self.model = model
     _store = StateObject(wrappedValue: index ?? RecentStore())
   }
+  @AppStorage(SidebarStyle.key) private var sidebarStyle = SidebarStyle.attached
   @AppStorage("Tandem.recents.width") private var width = 290.0
   @AppStorage("Tandem.recents.visibility") private var visibility = 0
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1563,7 +1727,7 @@ struct Desk: View {
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.canCreateDirectories = true
-    if let cwd = model.chat?.cwd, cwd.hasPrefix("/") {
+    if let cwd = model.chat?.projectDirectory, cwd.hasPrefix("/") {
       panel.directoryURL = URL(fileURLWithPath: cwd, isDirectory: true)
     }
     if panel.runModal() == .OK, let url = panel.url {
@@ -1659,17 +1823,28 @@ struct Desk: View {
     GeometryReader { geo in
       let hidden = visibility == 0 ? geo.size.width < 940 : visibility < 0
       let side = min(width, max(216, geo.size.width - 540))
+      let attached = sidebarStyle == .attached
       HStack(spacing: 0) {
         if !hidden {
           Recents(
             model: model, sessions: sessions, store: store, selected: model.chat?.id,
             tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat, chooseFolder: chooseFolder,
-            willSearch: dismissFind, collapse: { visibility = -1 }, compact: side < 254
+            willSearch: dismissFind, collapse: { visibility = -1 }, compact: side < 254, style: $sidebarStyle
           )
-          .frame(width: side - 20)
-          .foregroundStyle(Color(nsColor: .labelColor).opacity(0.88))
-          .chrome(24)
-          .padding(.horizontal, 10).padding(.top, 38).padding(.bottom, 10)
+          .frame(width: attached ? side : side - 20)
+          .frame(maxHeight: .infinity)
+          .foregroundStyle(Color(nsColor: .labelColor).opacity(attached ? 1 : 0.88))
+          .background {
+            if attached {
+              SidebarBackground()
+            } else {
+              ChromeSurface(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            }
+          }
+          .overlay(alignment: .trailing) {
+            if attached { Color.primary.opacity(0.12).frame(width: 0.5).allowsHitTesting(false) }
+          }
+          .padding(.horizontal, attached ? 0 : 10).padding(.top, attached ? 0 : 38).padding(.bottom, attached ? 0 : 10)
           .overlay(alignment: .trailing) {
             Color.clear.frame(width: 8).contentShape(Rectangle())
               .onHover { inside in
@@ -1744,12 +1919,14 @@ struct Desk: View {
         // A continuous window canvas avoids a vertical edge behind the floating panel.
         ZStack {
           Color(nsColor: .textBackgroundColor)
-          RadialGradient(colors: [.blue.opacity(hidden ? 0.08 : 0.22), .clear],
-            center: .topLeading, startRadius: 0, endRadius: 470)
-          RadialGradient(colors: [.cyan.opacity(hidden ? 0.04 : 0.13), .clear],
-            center: .bottomLeading, startRadius: 0, endRadius: 430)
-          RadialGradient(colors: [.indigo.opacity(0.10), .clear],
-            center: .topTrailing, startRadius: 0, endRadius: 340)
+          if !attached || hidden {
+            RadialGradient(colors: [.blue.opacity(hidden ? 0.08 : 0.22), .clear],
+              center: .topLeading, startRadius: 0, endRadius: 470)
+            RadialGradient(colors: [.cyan.opacity(hidden ? 0.04 : 0.13), .clear],
+              center: .bottomLeading, startRadius: 0, endRadius: 430)
+            RadialGradient(colors: [.indigo.opacity(0.10), .clear],
+              center: .topTrailing, startRadius: 0, endRadius: 340)
+          }
         }.allowsHitTesting(false)
       }.overlay(alignment: .topLeading) {
         ZStack {
@@ -1814,7 +1991,7 @@ struct Desk: View {
             case .newProjectChat:
               guard let chat = model.chat, !chat.ended else { return }
               dismissFind()
-              model.beginConversation(in: chat.cwd, store: store)
+              model.beginConversation(in: chat.projectDirectory, store: store)
             case .adjacentTab(let forward):
               guard let tab = model.adjacentTab?(forward) else { return }
               navigation.select(tab, model: model, store: store)

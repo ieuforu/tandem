@@ -82,7 +82,26 @@ import SwiftUI
     model.register(chat)
     model.chat = chat
     let progress = chat.lines
+    func visibleRow(_ view: NSView, _ id: UUID) -> NSView? {
+      guard !view.isHiddenOrHasHiddenAncestor else { return nil }
+      if view.identifier?.rawValue == "Tandem.Tab.\(id)", view.visibleRect.height > 20 { return view }
+      for child in view.subviews { if let row = visibleRow(child, id) { return row } }
+      return nil
+    }
+    let sibling = RecentEntry(Session(id: "other", title: "另一目录", cwd: "/Demo/Other/Tandem"))
+    let projects = SidebarProject.groups(local: [], recents: [RecentEntry(rows[0]), sibling, RecentEntry(rows[1])],
+      opened: [rows[0].id: chat])
+    guard projects.count == 2, projects[0].title != projects[1].title,
+      projects[0].items.map({ $0.entry.id }) == [rows[0].id, rows[1].id], projects[0].items.first?.tab === chat
+    else { throw Issue("Sidebar grouped distinct paths or lost recency") }
     try await capture("chat")
+    try await wait("attached project row") { visibleRow(host, chat.id) != nil }
+    for hidden in [true, false] {
+      press(window, at: NSPoint(x: 64, y: host.bounds.height - 109))
+      try await wait("toggle project") { (visibleRow(host, chat.id) == nil) == hidden }
+      guard model.chat === chat else { throw Issue("Folding a project switched chats") }
+    }
+    print("PASS attached project grouping and collapse")
     window.appearance = NSAppearance(named: .darkAqua)
     try await capture("dark")
     if #available(macOS 26, *) {
@@ -101,18 +120,72 @@ import SwiftUI
         chat.draft = draft
       }
       try await checkGlass(PreferencesPane(page: .appearance, updates: TandemUpdater(), sampler: SessionSampler(),
-        model: model, startSample: {}), in: panel, defaults: defaults) { liquid in
+        model: model, startSample: {}), in: panel, defaults: defaults) { liquid, style in
         guard window.firstResponder === editor, editor.hasMarkedText(), editor.string == draft + "切换材质",
           chat.draft == markedDraft, model.chat === chat else {
           throw Issue("Material switch reset the composer")
         }
-        if !liquid {
+        if style == .floating {
+          try await capture(liquid ? "floating" : "floating-frosted")
+        } else if !liquid {
           try await capture("frosted-dark")
           window.appearance = NSAppearance(named: .aqua)
           try await capture("frosted")
           window.appearance = NSAppearance(named: .darkAqua)
         }
       }
+    }
+    func checkSidebarScroll() async throws {
+      // Select from outside the sidebar, first off the bottom of the
+      // recent list and then back to a local draft above the viewport.
+      guard let local = model.chat else { throw Issue("missing local project tab") }
+      let distant = (0..<90).map { i in
+        Session(id: "long-list-\(i)", title: "会话 \(i)", cwd: root.path)
+      }
+      store.rows = distant.map { RecentEntry($0) }
+      let far = Chat(.codex, distant.last!, root.path)
+      far.opened = true
+      far.ready = true
+      model.register(far)
+      try await wait("initial project row") { visibleRow(host, local.id) != nil }
+      model.chat = far
+      try await wait("distant selected row") { visibleRow(host, far.id) != nil }
+      // Deliver input to the fixture only. Mutating the clip bounds directly
+      // can be overwritten by a pending SwiftUI scrollTo even without a refresh.
+      guard let scroll = visibleRow(host, far.id)?.enclosingScrollView else { throw Issue("Missing sidebar scroll view") }
+      for i in 0...8 {
+        let delta: Int32 = i == 8 ? 0 : 480
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+          wheel1: delta, wheel2: 0, wheel3: 0) else { throw Issue("Missing wheel event") }
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: i == 0 ? 1 : i == 8 ? 4 : 2)
+        guard let wheel = NSEvent(cgEvent: event) else { throw Issue("Invalid wheel event") }
+        scroll.scrollWheel(with: wheel)
+        try await Task.sleep(for: .milliseconds(16))
+      }
+      try await wait("manual sidebar scroll") { visibleRow(host, local.id) != nil }
+      store.rows[0].title = "后台更新"
+      try await Task.sleep(for: .milliseconds(150))
+      guard visibleRow(host, local.id) != nil else { throw Issue("refresh reset manual sidebar scroll") }
+      model.chat = local
+      try await wait("local project row") { visibleRow(host, local.id) != nil }
+      print("PASS sidebar follows tab changes across a long list and respects manual scroll")
+      for (term, target) in [("glass", PreferencesPane.Page.appearance), ("贴边", .appearance),
+                             ("悬浮", .appearance), ("磨砂", .appearance), ("字号", .appearance), ("归档", .reading),
+                             ("采样", .display), ("压缩", .display), ("上下文", .display), ("GitHub", .updates)] {
+        guard PreferencesPane.Page.allCases.filter({ $0.matches(term) }) == [target] else {
+          throw Issue("Wrong settings search result for " + term)
+        }
+      }
+    }
+    if CommandLine.arguments.contains("--sidebar") {
+      let local = Chat(.codex, nil, root.path)
+      local.opened = true
+      local.ready = true
+      model.register(local)
+      model.chat = local
+      try await checkSidebarScroll()
+      return
     }
     window.setContentSize(NSSize(width: 780, height: 636))
     chat.running = true
@@ -558,43 +631,7 @@ import SwiftUI
     try await WindowTest.run(delegate, chat: other, feed: second, root: root)
     guard oldBlank.sessionID.isEmpty, oldBlank.lines.isEmpty, !oldBlank.hasDraft, model.chat !== oldBlank
     else { throw Issue("new project action reused a previous account's connection") }
-    // Select from outside the sidebar, first off the bottom of the
-    // recent list and then back to a local draft above the viewport.
-    guard let local = model.chat else { throw Issue("missing local project tab") }
-    let distant = (0..<90).map { i in
-      Session(id: "long-list-\(i)", title: "会话 \(i)", cwd: root.path)
-    }
-    store.rows = distant.map { RecentEntry($0) }
-    let far = Chat(.codex, distant.last!, root.path)
-    far.opened = true
-    far.ready = true
-    model.register(far)
-    func visibleRow(_ view: NSView, _ id: UUID) -> NSView? {
-      guard !view.isHiddenOrHasHiddenAncestor else { return nil }
-      if view.identifier?.rawValue == "Tandem.Tab.\(id)", view.visibleRect.height > 20 { return view }
-      for child in view.subviews { if let row = visibleRow(child, id) { return row } }
-      return nil
-    }
-    try await wait("initial project row") { visibleRow(host, local.id) != nil }
-    model.chat = far
-    try await wait("distant selected row") { visibleRow(host, far.id) != nil }
-    if let scroll = visibleRow(host, far.id)?.enclosingScrollView {
-      scroll.contentView.scroll(to: .zero)
-      scroll.reflectScrolledClipView(scroll.contentView)
-      try await wait("manual sidebar scroll") { visibleRow(host, local.id) != nil }
-      store.rows[0].title = "后台更新"
-      try await Task.sleep(for: .milliseconds(150))
-      guard visibleRow(host, local.id) != nil else { throw Issue("refresh reset manual sidebar scroll") }
-    }
-    model.chat = local
-    try await wait("local project row") { visibleRow(host, local.id) != nil }
-    print("PASS sidebar follows tab changes across a long list and respects manual scroll")
-    for (term, target) in [("glass", PreferencesPane.Page.appearance), ("磨砂", .appearance), ("字号", .appearance), ("归档", .reading),
-                           ("采样", .display), ("压缩", .display), ("上下文", .display), ("GitHub", .updates)] {
-      guard PreferencesPane.Page.allCases.filter({ $0.matches(term) }) == [target] else {
-        throw Issue("Wrong settings search result for " + term)
-      }
-    }
+    try await checkSidebarScroll()
     let settingsWindow = Delegate.makePreferencesWindow()
     settingsWindow.alphaValue = 0
     settingsWindow.ignoresMouseEvents = true
@@ -617,26 +654,37 @@ import SwiftUI
     try await checkPhotos(window, root: root)
   }
 
+  @MainActor static func press(_ window: NSWindow, at point: NSPoint) {
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+    }
+  }
+
   // Use a private preference domain. Press the switch in the actual settings
   // window, including when SwiftUI renders it without an NSSwitch subview.
   @MainActor static func checkGlass(_ settings: PreferencesPane, in window: NSWindow, defaults: UserDefaults,
-    verify: (Bool) async throws -> Void) async throws {
+    verify: (Bool, SidebarStyle) async throws -> Void) async throws {
     let host = NSHostingView(rootView: settings.defaultAppStorage(defaults))
     window.contentView = host
     try await Task.sleep(for: .milliseconds(350))
     host.layoutSubtreeIfNeeded()
     let point = NSPoint(x: host.bounds.width - 46, y: host.bounds.height - 146)
     for expected in [false, true] {
-      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-          context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
-      }
+      press(window, at: point)
       try await Task.sleep(for: .milliseconds(300))
       guard defaults.object(forKey: GlassMode.key) as? Bool == expected else { throw Issue("Glass preference lost") }
-      try await verify(expected)
+      for style in [SidebarStyle.floating, .attached] {
+        let inset: CGFloat = style == .floating ? 66 : 126
+        press(window, at: NSPoint(x: host.bounds.width - inset, y: host.bounds.height - 232))
+        try await Task.sleep(for: .milliseconds(300))
+        guard defaults.string(forKey: SidebarStyle.key) == style.rawValue,
+          defaults.bool(forKey: GlassMode.key) == expected else { throw Issue("Sidebar and material preferences") }
+        try await verify(expected, style)
+      }
     }
-    print("PASS native glass preference on and off")
+    print("PASS native glass and sidebar settings with marked text")
   }
 
   @MainActor static func checkPhotoUndo(_ editor: MessageView, chat: Chat, sender: ComposerSender,

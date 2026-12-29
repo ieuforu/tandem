@@ -48,7 +48,7 @@ touch "$run/project-check" "$run/image-import-queue"
 touch "$run/suggestions" "$run/questions" "$run/collaboration" "$run/numbered-tabs" "$run/cli-discovery"
 touch "$run/external-tools" "$run/question-progress" "$run/web-search" "$run/turn-diff" "$run/turn-plan" "$run/history-restore"
 touch "$run/review" "$run/included-ids"
-touch "$run/account-month" "$run/system-settings" "$run/reading-style" "$run/shared-codex" "$run/shared-cwd" "$run/frosted-glass" "$run/context-compaction"
+touch "$run/account-month" "$run/system-settings" "$run/reading-style" "$run/shared-codex" "$run/shared-cwd" "$run/frosted-glass" "$run/sidebar-style" "$run/context-compaction"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"
 swiftc -swift-version 6 -DLIVE -parse-as-library "$run/Build.swift"  -I "$run" -L "$run" -lTandemCore "$PWD/Sources/Tandem.swift" "$PWD/Sources/Glass.swift" "$PWD/Sources/Settings.swift" "$PWD/Sources/ContextCompaction.swift" "$PWD/Sources/Typography.swift" "$PWD/Sources/DisplaySampling.swift" "$PWD/Sources/Updates.swift" "$PWD/Dev/Live.swift" -o "$app/Contents/MacOS/Tandem"

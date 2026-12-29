@@ -1,5 +1,12 @@
 import SwiftUI
 
+enum SidebarStyle: String, CaseIterable {
+  static let key = "Tandem.sidebarStyle"
+  case attached, floating
+
+  var title: String { self == .attached ? "贴边" : "悬浮" }
+}
+
 // Preserve explicit choices from the original "enhanced glass" toggle.
 struct GlassMode: DynamicProperty {
   static let key = "Tandem.enhancedGlass"
@@ -16,6 +23,33 @@ struct GlassMode: DynamicProperty {
   var active: Bool {
     if #available(macOS 26, *) { return liquid && !needsSolidBackground }
     return false
+  }
+}
+
+private struct SidebarMaterial: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSVisualEffectView {
+    let sidebar = NSVisualEffectView()
+    sidebar.material = .sidebar
+    sidebar.blendingMode = .behindWindow
+    return sidebar
+  }
+  func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+
+// Keep the full-height sidebar neutral even over a strongly colored desktop.
+// The floating panel and toolbar controls retain their own glass preference.
+struct SidebarBackground: View {
+  @Environment(\.colorScheme) private var scheme
+  private var glass = GlassMode()
+
+  var body: some View {
+    let tint = scheme == .dark
+      ? Color(red: 0.155, green: 0.155, blue: 0.165)
+      : Color(red: 0.922, green: 0.925, blue: 0.93)
+    ZStack {
+      if !glass.needsSolidBackground { SidebarMaterial() }
+      tint.opacity(glass.needsSolidBackground ? 1 : 0.82)
+    }.allowsHitTesting(false)
   }
 }
 

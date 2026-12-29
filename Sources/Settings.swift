@@ -13,16 +13,6 @@ enum TandemAppearance {
   }
 }
 
-private struct SettingsSidebar: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSVisualEffectView {
-    let sidebar = NSVisualEffectView()
-    sidebar.material = .sidebar
-    sidebar.blendingMode = .behindWindow
-    return sidebar
-  }
-  func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-}
-
 struct PreferencesPane: View {
   enum Page: String, CaseIterable {
     case general = "通用", appearance = "外观", reading = "阅读与搜索", display = "性能", updates = "关于与更新"
@@ -59,7 +49,7 @@ struct PreferencesPane: View {
       case .general:
         keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知 Codex 与 iPhone 共用 Codex 后台服务 共享服务 接力 iPhone Remote daemon"
       case .appearance:
-        keywords = "磨砂效果 增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
+        keywords = "侧栏样式 贴边 悬浮 项目分组 磨砂效果 增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
       case .reading:
         keywords = "显示代码行号 恢复阅读位置 清除 历史会话正文 全文搜索 已归档 本机存储 草稿 附件 工作区 访达"
       case .display:
@@ -77,6 +67,7 @@ struct PreferencesPane: View {
   var startSample: () -> Void
   private var glass = GlassMode()
   @AppStorage("Tandem.appearance") private var appearance = "system"
+  @AppStorage(SidebarStyle.key) private var sidebarStyle = SidebarStyle.attached
   @AppStorage("Tandem.recents.visibility") private var sidebar = 0
   @AppStorage("Tandem.commandReturn") private var commandReturn = false
   @AppStorage("Tandem.systemNotifications") private var system = true
@@ -177,15 +168,7 @@ struct PreferencesPane: View {
         }.padding(.horizontal, 10)
       }
     }.frame(width: 218)
-      .background {
-        if glass.needsSolidBackground {
-          Color(nsColor: .windowBackgroundColor)
-        } else if glass.active {
-          ChromeSurface(Rectangle())
-        } else {
-          SettingsSidebar()
-        }
-      }
+      .background { SidebarBackground() }
   }
 
   private func tile(_ symbol: String, _ tint: Color, size: CGFloat = 20) -> some View {
@@ -293,6 +276,15 @@ struct PreferencesPane: View {
             .font(.caption).foregroundStyle(.secondary)
         }
       }
+      LabeledContent {
+        Picker("侧栏样式", selection: $sidebarStyle) {
+          ForEach(SidebarStyle.allCases, id: \.self) { style in
+            Text(style.title).tag(style)
+          }
+        }.labelsHidden().pickerStyle(.segmented).frame(width: 120)
+          .accessibilityIdentifier("settings.sidebarStyle")
+          .help("贴边时按项目分组，悬浮时按最近活跃排序")
+      } label: { setting("侧栏样式", "sidebar.left", .blue) }
     }
     ReadingSettings()
   }
