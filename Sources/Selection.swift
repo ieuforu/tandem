@@ -754,7 +754,7 @@ private extension NSAttributedString {
   // Only swap ownership under the lock. Neither TextKit layout nor view
   // creation runs under it. The worker never touches a document after take().
   private let slot = OSAllocatedUnfairLock(uncheckedState: Optional<Document>.none)
-  #if MARKDOWN_TEST || STREAM_TEST
+  #if MARKDOWN_TEST || STREAM_TEST || SCROLL_TEST
     var preparedLength: Int { slot.withLockUnchecked { $0?.source.length ?? 0 } }
   #endif
 

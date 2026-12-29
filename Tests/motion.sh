@@ -70,6 +70,7 @@ fi
 "$d/test" "$d" --burst
 "$d/test" "$d" --burst --jump --capture
 "$d/test" "$d" --burst --jump --flush
+"$d/test" "$d" --burst --jump --resize --split --flush
 "$d/test" "$d" --burst --fling
 "$d/test" "$d" --idle --fling --climb
 "$d/test" "$d" --burst --fling --climb

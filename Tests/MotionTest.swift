@@ -645,6 +645,24 @@ private final class ProbeWindow: NSWindow {
     let click = CommandLine.arguments.contains("--jump")
     let split = CommandLine.arguments.contains("--split")
     let flush = CommandLine.arguments.contains("--flush")
+    let resize = CommandLine.arguments.contains("--resize")
+    if resize {
+      guard burst, let mark = f.reading else { throw Issue("--resize needs --burst while reading history") }
+      // Finish resizing after the writer has stopped. No later delta can
+      // rescue a buffer discarded when the original column went away.
+      for width: CGFloat in [670, 620, 565, 520] {
+        window.setContentSize(NSSize(width: width, height: 740))
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+      }
+      try await wait("paragraph prepared at the final width") {
+        f.preparedParagraphLength == expected.utf16.count
+      }
+      try checkInput()
+      guard f.bounds.width == 520, f.reading?.id == mark.id, f.deferredThrough == chat.revision,
+        f.stamp == stamp, f.incrementalUpdates == updates else { throw Issue("resize lost the reader or forced catch-up") }
+      print("PASS paused stream prepared after resize, width", f.bounds.width)
+    }
     print("return context alpha", window.alphaValue, "visible", window.occlusionState.contains(.visible),
       "emoji", marker == "🙂", "force flush", flush)
     let afterJump = WaitTrace()
@@ -750,6 +768,7 @@ private final class ProbeWindow: NSWindow {
         throw Issue("last glyph not visible above composer")
       }
       print("tail visible", text.string.utf8.count, "prepared", text.usedPreparedStorage, "clicked", click)
+      if resize && !text.usedPreparedStorage { throw Issue("missed resized paragraph on return") }
       if text.usedPreparedStorage {
         let draw = text.firstDrawMS.map { String(format: "%.3f", $0) } ?? "not observed"
         print("return paragraph UTF16 prepared", text.preparedLength, "final", expected.utf16.count,
