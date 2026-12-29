@@ -3,6 +3,7 @@ import Foundation
 #else
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 #endif
 
 #if LIVE
@@ -914,6 +915,171 @@ struct ImagePreview: View {
     .alert("无法存储图片", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
       Button("好", role: .cancel) {}
     } message: { Text(saveError ?? "") }
+  }
+}
+
+// Load only document text, never a file URL or a base directory. The report
+// can style itself and display embedded screenshots without file read access.
+struct OfflineReport: NSViewRepresentable {
+  let html: String
+  @Binding var failed: Bool
+
+  private static let policy = """
+    <!doctype html><meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="x-dns-prefetch-control" content="off">
+    <style>img, a { -webkit-user-drag: none !important; }</style>
+    """
+
+  // Navigation policy doesn't cover subresources. Install the filter before
+  // loading any document bytes, including during WebKit's speculative parsing.
+  private static let rules = Task { @MainActor in
+    try await WKContentRuleListStore.default().compileContentRuleList(
+      forIdentifier: "TandemOfflineReport-v1", encodedContentRuleList: """
+        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^data:image/"},"action":{"type":"ignore-previous-rules"}},
+         {"trigger":{"url-filter":"^about:blank"},"action":{"type":"ignore-previous-rules"}}]
+        """)
+  }
+
+  final class Page: WKWebView, WKNavigationDelegate {
+    var onFailure: (() -> Void)?
+    var pendingLoad: Task<Void, Never>?
+    private var initial = true
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+      guard action.targetFrame?.isMainFrame == true, !action.shouldPerformDownload,
+        let target = action.request.url?.absoluteString else { return .cancel }
+      if initial, action.navigationType == .other, target == "about:blank" {
+        initial = false
+        return .allow
+      }
+      return action.navigationType == .linkActivated && target.hasPrefix("about:blank#") ? .allow : .cancel
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+      withError error: Error) { onFailure?() }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+      withError error: Error) { onFailure?() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onFailure?() }
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) { menu.removeAllItems() }
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation { [] }
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool { false }
+  }
+
+  func makeNSView(context: Context) -> Page {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    config.defaultWebpagePreferences.allowsContentJavaScript = false
+    config.preferences.javaScriptCanOpenWindowsAutomatically = false
+    let page = Page(frame: .zero, configuration: config)
+    page.navigationDelegate = page
+    page.allowsLinkPreview = false
+    page.allowsMagnification = true
+    page.onFailure = { failed = true }
+    page.pendingLoad = Task { @MainActor [weak page, html] in
+      guard let rules = try? await Self.rules.value else { page?.onFailure?(); return }
+      guard let page, !Task.isCancelled else { return }
+      page.configuration.userContentController.add(rules)
+      page.loadHTMLString(Self.policy + html, baseURL: nil)
+    }
+    return page
+  }
+
+  func updateNSView(_ view: Page, context: Context) {}
+  static func dismantleNSView(_ view: Page, coordinator: ()) {
+    view.pendingLoad?.cancel()
+    view.onFailure = nil
+    view.navigationDelegate = nil
+    view.stopLoading()
+  }
+}
+
+struct DocumentPreview: View {
+  let document: ReplyDocument
+  @Environment(\.dismiss) private var dismiss
+  @State private var source: String?
+  @State private var pieces = [String]()
+  @State private var failure: String?
+  @State private var failedHTML = false
+  @State private var size: CGSize = {
+    let owner = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow
+    let available = owner?.contentLayoutRect.size ?? CGSize(width: 960, height: 720)
+    return CGSize(width: min(1040, max(340, available.width - 64)),
+      height: min(880, max(300, available.height - 82)))
+  }()
+
+  @ViewBuilder private func content(_ text: String) -> some View {
+    switch document.format {
+    case .html:
+      OfflineReport(html: text, failed: $failedHTML)
+    case .patch:
+      DiffText(value: text, wrap: true).padding(16)
+    case .markdown:
+      let width = min(ReadingPreferences.shared.style.column, size.width - 48)
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: ReadingPreferences.shared.style.blockGap) {
+          ForEach(pieces.indices, id: \.self) { i in
+            RichReply(text: pieces[i], project: document.file.deletingLastPathComponent().path,
+              columnWidth: width)
+          }
+        }.frame(width: width, alignment: .leading).padding(.vertical, 24)
+      }
+    case .text:
+      ScrollView {
+        Text(verbatim: text).font(Font(ReadingPreferences.shared.style.mono()))
+          .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(20)
+      }
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 6) {
+        Button("关闭预览", systemImage: "xmark") { dismiss() }
+          .buttonStyle(PreviewControl(circular: true)).keyboardShortcut(.cancelAction).help("关闭预览  Esc")
+        Text(verbatim: document.file.lastPathComponent)
+          .font(.headline).lineLimit(1).truncationMode(.middle).help(document.file.path)
+        Spacer(minLength: 0)
+        if let source, !source.isEmpty {
+          ClipboardButton(title: "复制原文") { MessageClipboard.copy(source, to: .general) }
+        }
+        Button("在访达中显示", systemImage: "folder") {
+          guard ProjectReader.canBrowse(document.file, root: document.root) else {
+            failure = "文件已移动或不再可用"
+            return
+          }
+          NSWorkspace.shared.activateFileViewerSelecting([document.file])
+        }.help("在访达中显示")
+      }.padding(.horizontal, 14).frame(height: 54).buttonStyle(PreviewControl())
+        .background(Color(nsColor: .windowBackgroundColor))
+      Divider()
+      Group {
+        if let failure {
+          Label(failure, systemImage: "doc.badge.ellipsis").foregroundStyle(.secondary)
+        } else if failedHTML {
+          Text("无法加载网页预览，可复制原文或在访达中查看文件").foregroundStyle(.secondary)
+        } else if let source {
+          if source.isEmpty { Text("空文件").foregroundStyle(.secondary) }
+          else { content(source) }
+        } else {
+          ProgressView().controlSize(.small)
+        }
+      }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(nsColor: .textBackgroundColor))
+    }
+    .frame(width: size.width, height: size.height)
+    .task {
+      do {
+        let loaded = try await readProject { [document] in
+          let text = try ProjectReader.document(document.file, root: document.root)
+          var slices = ReplySlices()
+          return (text, document.format == .markdown ? slices.render(text) : [])
+        }
+        (source, pieces) = loaded
+      } catch {
+        if !Task.isCancelled { failure = (error as? Issue)?.message ?? "无法读取文件" }
+      }
+    }
   }
 }
 

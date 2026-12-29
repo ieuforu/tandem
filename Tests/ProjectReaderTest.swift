@@ -19,6 +19,7 @@ import Glibc
     let tmp = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
     try await checkListing(tmp.appendingPathComponent("listing"))
     try await PictureReadChecks.run(tmp)
+    try await checkDocuments(tmp)
     let root = tmp.appendingPathComponent("repo")
     let child = root.appendingPathComponent("小 目录")
     try fs.createDirectory(at: child, withIntermediateDirectories: true)
@@ -47,6 +48,7 @@ import Glibc
       precondition(ProjectReader.local("image.png", root: project) != nil)
       precondition(ProjectReader.local("../cafe\u{301}/image.png", root: project) == nil)
       precondition(ProjectReader.local(sibling.appendingPathComponent("image.png").path, root: project) == nil)
+      rejects { try ProjectReader.document(sibling.appendingPathComponent("image.png"), root: project) }
       // Invalid bytes must never select the file with a literal U+FFFD.
       let bytes = Array((root.path + "/bad").utf8CString.dropLast()) + [-1, 0]
       let fd = open(bytes, O_WRONLY | O_CREAT | O_EXCL, 0o600)
@@ -139,6 +141,80 @@ import Glibc
     try checkExactPatches(tmp.appendingPathComponent("replacements"))
     try checkConflicts(tmp.appendingPathComponent("conflicts"))
     try checkSubmodule(tmp.appendingPathComponent("parent"))
+  }
+
+  static func checkDocuments(_ tmp: URL) async throws {
+    let fs = FileManager.default
+    let root = tmp.appendingPathComponent("documents", isDirectory: true)
+    let nested = root.appendingPathComponent("报告", isDirectory: true)
+    let sibling = tmp.appendingPathComponent("documents-sibling", isDirectory: true)
+    for folder in [nested, sibling] {
+      try fs.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    let page = nested.appendingPathComponent("实验 #1.HTML")
+    let html = "<img src=\"data:image/png;base64," + String(repeating: "A", count: 489_213) + "\">\n<p>完</p>"
+    try Data(html.utf8).write(to: page)
+    let resolved = ProjectReader.local("报告/实验 #1.HTML", root: root)!
+    let complete = try ProjectReader.document(resolved, root: root)
+    let clipped = try ProjectReader.text(resolved)
+    precondition(complete == html && clipped.hasSuffix("\n… 已截取前 256 KB"))
+
+    for (ext, limit) in [("txt", 1024 * 1024), ("htm", 8 * 1024 * 1024)] {
+      let file = root.appendingPathComponent("limit." + ext)
+      try Data(repeating: UInt8(ascii: "a"), count: limit).write(to: file)
+      let exact = try ProjectReader.document(file, root: root)
+      precondition(exact.utf8.count == limit)
+      let append = try FileHandle(forWritingTo: file)
+      _ = try append.seekToEnd()
+      try append.write(contentsOf: Data("a".utf8))
+      try append.close()
+      rejects { try ProjectReader.document(file, root: root) }
+    }
+
+    let text = root.appendingPathComponent("encoding.txt")
+    for (bytes, expected) in [
+      (Data(), ""), (Data([0xef, 0xbb, 0xbf]) + Data("中文".utf8), "中文"),
+      ("中文".data(using: .utf16)!, "中文"), (Data([0xfe, 0xff, 0x4e, 0x2d]), "中"),
+    ] {
+      try bytes.write(to: text)
+      let result = try ProjectReader.document(text, root: root)
+      precondition(result == expected)
+    }
+    for bytes: [UInt8] in [[0x89, 0x50, 0x4e, 0x47], [97, 0, 98],
+      [0xff, 0xfe, 97, 0, 98], [0xff, 0xfe, 97, 0, 0, 0]]
+    {
+      try Data(bytes).write(to: text)
+      rejects { try ProjectReader.document(text, root: root) }
+    }
+
+    let external = sibling.appendingPathComponent("outside.txt")
+    try Data("outside".utf8).write(to: external)
+    rejects { try ProjectReader.document(external, root: root) }
+    let escape = URL(fileURLWithPath: root.path + "/../documents-sibling/outside.txt")
+    rejects { try ProjectReader.document(escape, root: root) }
+    let fifo = root.appendingPathComponent("fifo")
+    precondition(mkfifo(fifo.path, 0o600) == 0)
+    rejects { try ProjectReader.document(fifo, root: root) }
+    rejects { try ProjectReader.document(nested, root: root) }
+    rejects { try ProjectReader.document(root, root: root) }
+
+    let cancelled = Task.detached {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try ProjectReader.document(resolved, root: root)
+    }
+    do {
+      _ = try await cancelled.value
+      preconditionFailure("cancelled document read completed")
+    } catch is CancellationError {}
+
+    try fs.removeItem(at: page)
+    try fs.createSymbolicLink(at: page, withDestinationURL: external)
+    rejects { try ProjectReader.document(resolved, root: root) }
+    try fs.removeItem(at: nested)
+    try fs.createSymbolicLink(at: nested, withDestinationURL: sibling)
+    try Data("outside".utf8).write(to: sibling.appendingPathComponent(page.lastPathComponent))
+    rejects { try ProjectReader.document(resolved, root: root) }
+    print("PASS complete HTML and bounded text documents, encodings, cancellation, and stale or outside paths")
   }
 
   static func snapshot(_ root: URL) throws {

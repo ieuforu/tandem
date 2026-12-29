@@ -402,18 +402,20 @@ enum ProjectReader {
     let file = URL(
       fileURLWithPath: path, relativeTo: base.appendingPathComponent("", isDirectory: true)
     ).standardizedFileURL.resolvingSymlinksInPath()
+    return isDescendant(file.path, of: base.path) ? file : nil
+  }
+  private static func isDescendant(_ path: String, of root: String) -> Bool {
     // A combining mark can join the slash into one Character, and two
     // distinct directory names can compare equal as Swift strings.
-    let prefix = base.path == "/" ? "/" : base.path + "/"
-    guard file.path.utf8.starts(with: prefix.utf8) else { return nil }
-    return file
+    guard root.utf8.first == UInt8(ascii: "/") else { return false }
+    let prefix = root == "/" ? "/" : root + "/"
+    return path.utf8.starts(with: prefix.utf8)
   }
   // The browser starts at a resolved root. A listed item or its parent
   // may have become a symlink since the last directory refresh.
   static func canBrowse(_ url: URL, root: URL) -> Bool {
     let path = url.path
-    let prefix = root.path == "/" ? "/" : root.path + "/"
-    guard url.isFileURL, path.utf8.elementsEqual(root.path.utf8) || path.utf8.starts(with: prefix.utf8),
+    guard url.isFileURL, path.utf8.elementsEqual(root.path.utf8) || isDescendant(path, of: root.path),
       url.resolvingSymlinksInPath().path.utf8.elementsEqual(path.utf8) else { return false }
     return FileManager.default.fileExists(atPath: path)
   }
@@ -459,6 +461,31 @@ enum ProjectReader {
   static func text(_ file: URL) throws -> String {
     guard file.isFileURL else { throw Issue("无法预览这个文件") }
     return try preview(file.path, addition: false)
+  }
+  // The click resolved both URLs before presenting the sheet. Open the saved
+  // path directly so a symlink added since then cannot redirect the read.
+  static func document(_ url: URL, root: URL) throws -> String {
+    try Task.checkCancellation()
+    let path = url.path
+    guard url.isFileURL, url.host() == nil, root.isFileURL, root.host() == nil,
+      isDescendant(path, of: root.path) else { throw Issue("文件不在当前目录内") }
+    let maximumMiB = ["html", "htm"].contains(url.pathExtension.lowercased()) ? 8 : 1
+    let limit = maximumMiB * 1024 * 1024
+    let tooLarge = Issue("文件过大，最多可预览 \(maximumMiB) MB")
+    return try withFile(path) { handle, info in
+      guard info.st_size <= limit else { throw tooLarge }
+      var data = Data()
+      while data.count <= limit {
+        try Task.checkCancellation()
+        let amount = min(256 * 1024, limit + 1 - data.count)
+        guard let chunk = try handle.read(upToCount: amount), !chunk.isEmpty else { break }
+        data.append(chunk)
+      }
+      guard data.count <= limit else { throw tooLarge }
+      let text = try decodePreview(data)
+      try Task.checkCancellation()
+      return text
+    }
   }
   // The project root was resolved when selected. Open each component
   // relative to the last checked directory, even if a listing is stale.
@@ -558,19 +585,7 @@ enum ProjectReader {
   private static func preview(_ handle: FileHandle, addition: Bool) throws -> String {
     let limit = 256 * 1024
     let data = try handle.read(upToCount: limit + 1) ?? Data()
-    let little = data.starts(with: [0xff, 0xfe])
-    let utf16 = little || data.starts(with: [0xfe, 0xff])
-    var end = min(data.count, limit)
-    if data.count > limit {
-      // Do not cut a UTF-8 scalar or a UTF-16 surrogate pair in half.
-      if utf16 {
-        if (0xd8...0xdb).contains(data[end - (little ? 1 : 2)]) { end -= 2 }
-      } else {
-        while end > limit - 3 && data[end] & 0xc0 == 0x80 { end -= 1 }
-      }
-    }
-    guard var text = String(data: data.prefix(end), encoding: utf16 ? .utf16 : .utf8),
-      !text.utf8.contains(0) else { throw Issue("二进制文件或不支持的文本编码，无法预览") }
+    var text = try decodePreview(data, truncatedAt: limit)
     if addition {
       if data.isEmpty { return "空文件" }
       var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
@@ -578,6 +593,25 @@ enum ProjectReader {
       text = lines.map { "+" + $0 }.joined(separator: "\n")
     }
     return text + (data.count > limit ? "\n… 已截取前 256 KB" : "")
+  }
+  private static func decodePreview(_ data: Data, truncatedAt limit: Int? = nil) throws -> String {
+    let little = data.starts(with: [0xff, 0xfe])
+    let utf16 = little || data.starts(with: [0xfe, 0xff])
+    var end = data.count
+    if let limit, end > limit {
+      end = limit
+      // Do not cut a UTF-8 scalar or a UTF-16 surrogate pair in half.
+      if utf16 {
+        if (0xd8...0xdb).contains(data[end - (little ? 1 : 2)]) { end -= 2 }
+      } else {
+        while end > limit - 3 && data[end] & 0xc0 == 0x80 { end -= 1 }
+      }
+    }
+    let start = data.starts(with: [0xef, 0xbb, 0xbf]) ? 3 : 0
+    guard !utf16 || end.isMultiple(of: 2),
+      let text = String(data: data.prefix(end).dropFirst(start), encoding: utf16 ? .utf16 : .utf8),
+      !text.utf8.contains(0) else { throw Issue("二进制文件或不支持的文本编码，无法预览") }
+    return text
   }
   static func git(_ root: URL, _ args: [String]) throws -> String {
     var data = Data()

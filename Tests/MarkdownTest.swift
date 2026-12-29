@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 
 @main struct MarkdownTest {
   private static let functional = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"] == "functional"
@@ -16,6 +17,12 @@ import SwiftUI
     checkSpacing()
     checkCodeSelection()
     checkInterruptedCode()
+    try await checkDocumentPreviews(in: dir)
+    if CommandLine.arguments.contains("--headless") {
+      precondition(app.windows.allSatisfy { !$0.isVisible })
+      print("PASS Markdown checks without ordering any windows")
+      return
+    }
     let source = """
       ## 标题
       你好，**世界** [链接](https://example.org)
@@ -209,6 +216,76 @@ import SwiftUI
     preferences.set(style)
     precondition(tracking(ReplyTypography.prose("正文"), 0) < 0)
     print("PASS mixed-script glyph advances, exact copy, Unicode, code, tables, headings, width and tracking")
+  }
+
+  @MainActor static func checkDocumentPreviews(in dir: URL) async throws {
+    let root = dir.resolvingSymlinksInPath()
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a2kAAAAASUVORK5CYII="
+    let html = """
+      <!doctype html><h1>Report</h1><script>document.title='script ran'</script>
+      <img src="data:image/png;base64,\(image)">
+      <!--\(String(repeating: "a", count: 300_000))--><p id="end">Complete</p>
+      """
+    let samples: [(String, ReplyDocument.Format, String)] = [
+      ("PR report.HTML", .html, html), ("记录.md", .markdown, "# Result\n\n**ok**"),
+      ("code.patch", .patch, "@@ -1 +1 @@\n-old\n+new"), ("build.log", .text, "ok\n"),
+    ]
+    let view = SelectableRun.makeTextView()
+    var result: ReplyLink.Preview?
+    view.openReplyURL = ReplyLink.action(project: root.path) { result = $0 }
+    for (name, format, body) in samples {
+      let file = root.appendingPathComponent(name)
+      try Data(body.utf8).write(to: file)
+      let text = ReplyTypography.prose("[预览](\(file.absoluteString))")
+      let index = (text.string as NSString).range(of: "预览").location
+      let url = text.attribute(.link, at: index, effectiveRange: nil) as! URL
+      let doc = ReplyDocument(file: file, root: root, format: format)
+      precondition(ReplyLink(url, project: root.path) == .document(doc))
+      view.textStorage?.setAttributedString(text)
+      result = nil
+      view.clicked(onLink: url, at: index)
+      precondition(result == .document(doc))
+      if format == .html { try await checkOfflineReport(doc) }
+    }
+    let missing = root.appendingPathComponent("removed.md")
+    view.clicked(onLink: missing, at: 0)
+    precondition(result == .unavailable)
+    for ext in ["html", "HTM", "md", "markdown", "txt", "log", "diff", "patch"] {
+      precondition(ReplyDocument.Format(root.appendingPathComponent("a." + ext)) != nil)
+    }
+    for ext in ["app", "command", "sh", "swift", "dylib"] {
+      precondition(ReplyDocument.Format(root.appendingPathComponent("a." + ext)) == nil)
+    }
+    print("PASS document link clicks, formats and missing file feedback")
+  }
+
+  @MainActor static func checkOfflineReport(_ document: ReplyDocument) async throws {
+    let host = NSHostingView(rootView: DocumentPreview(document: document))
+    host.setFrameSize(host.fittingSize)
+    let window = NSWindow(contentRect: host.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    window.contentView = host
+    defer { window.contentView = nil }
+    func find(_ node: NSView) -> WKWebView? {
+      if let web = node as? WKWebView { return web }
+      for child in node.subviews { if let web = find(child) { return web } }
+      return nil
+    }
+    for _ in 0..<200 {
+      try await Task.sleep(for: .milliseconds(50))
+      host.layoutSubtreeIfNeeded()
+      guard let web = find(host), web.url != nil, !web.isLoading else { continue }
+      precondition(!window.isVisible && !web.configuration.websiteDataStore.isPersistent)
+      precondition(!web.configuration.defaultWebpagePreferences.allowsContentJavaScript)
+      // Query the fixture from the test process. The report's script must never run.
+      let complete = try await web.evaluateJavaScript("""
+        document.title !== 'script ran' && document.getElementById('end')?.innerText === 'Complete'
+          && document.images[0]?.naturalWidth === 1
+        """)
+      precondition(complete as? Bool == true)
+      print("PASS static WebKit preview, embedded image, disabled scripts and untruncated report")
+      return
+    }
+    throw Issue("Offline report did not load")
   }
 
   @MainActor static func checkLinkedPictures(in dir: URL) async throws {

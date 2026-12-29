@@ -62,11 +62,55 @@ private struct CommentPill: View {
   }
 }
 
+struct ReplyDocument: Hashable {
+  enum Format: Hashable {
+    case html, markdown, patch, text
+
+    init?(_ url: URL) {
+      switch url.pathExtension.lowercased() {
+      case "html", "htm": self = .html
+      case "md", "markdown": self = .markdown
+      case "patch", "diff": self = .patch
+      case "txt", "log": self = .text
+      default: return nil
+      }
+    }
+
+    var icon: String {
+      switch self {
+      case .html: "macwindow"
+      case .markdown, .text: "doc.text"
+      case .patch: "plus.forwardslash.minus"
+      }
+    }
+  }
+
+  let file: URL
+  let root: URL
+  let format: Format
+}
+
 // SwiftUI and TextKit share one link policy. Never launch a local file.
 enum ReplyLink: Equatable {
   case external(URL)
   case reveal(URL)
   case image(URL)
+  case document(ReplyDocument)
+
+  enum Preview: Hashable, Identifiable {
+    case image(URL)
+    case document(ReplyDocument)
+    case unavailable
+    var id: Self { self }
+  }
+
+  var previewFile: URL? {
+    switch self {
+    case .image(let file): file
+    case .document(let document): document.file
+    default: nil
+    }
+  }
 
   private static func droppingLocation(_ path: String) -> String? {
     guard path.contains(":"),
@@ -91,7 +135,7 @@ enum ReplyLink: Equatable {
     } else {
       path = url.path
     }
-    let root = URL(fileURLWithPath: project, isDirectory: true)
+    let root = URL(fileURLWithPath: project, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
     func existing(_ name: String) -> URL? {
       guard !name.isEmpty, !name.contains("\0"), let file = ProjectReader.local(name, root: root),
         FileManager.default.fileExists(atPath: file.path) else { return nil }
@@ -99,28 +143,32 @@ enum ReplyLink: Equatable {
     }
     // A real filename may end with a colon and digits. Give it priority.
     guard let file = existing(path) ?? Self.droppingLocation(path).flatMap(existing) else { return nil }
-    self = !file.hasDirectoryPath && Picture.extensions.contains(file.pathExtension.lowercased())
-      ? .image(file) : .reveal(file)
+    if !file.hasDirectoryPath, Picture.extensions.contains(file.pathExtension.lowercased()) {
+      self = .image(file)
+    } else if !file.hasDirectoryPath, let format = ReplyDocument.Format(file) {
+      self = .document(ReplyDocument(file: file, root: root, format: format))
+    } else {
+      self = .reveal(file)
+    }
   }
 
-  @MainActor static func open(_ url: URL, project: String?, preview: (URL?) -> Void) -> Bool {
-    switch Self(url, project: project) {
-    case .image(let file):
-      preview(file)
-      return true
-    case .external(let link):
-      if NSWorkspace.shared.open(link) { return true }
-    case .reveal(let file):
-      NSWorkspace.shared.activateFileViewerSelecting([file])
-      return true
-    case nil:
-      if (url.scheme == nil || url.isFileURL), Picture.extensions.contains(url.pathExtension.lowercased()) {
-        preview(nil)
-        return true
+  @MainActor static func action(project: String?, preview: @escaping (Preview) -> Void) -> OpenURLAction {
+    OpenURLAction { url in
+      switch Self(url, project: project) {
+      case .image(let file): preview(.image(file))
+      case .document(let document): preview(.document(document))
+      case .external(let link):
+        guard NSWorkspace.shared.open(link) else { NSSound.beep(); return .discarded }
+      case .reveal(let file):
+        NSWorkspace.shared.activateFileViewerSelecting([file])
+      case nil:
+        guard (url.scheme == nil || url.isFileURL),
+          Picture.extensions.contains(url.pathExtension.lowercased()) || ReplyDocument.Format(url) != nil
+        else { NSSound.beep(); return .discarded }
+        preview(.unavailable)
       }
+      return .handled
     }
-    NSSound.beep()
-    return false
   }
 }
 
@@ -510,11 +558,13 @@ struct ReplyPosition {
     guard glyph < manager.numberOfGlyphs,
       manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(point),
       let url = storage.attribute(.link, at: manager.characterIndexForGlyph(at: glyph),
-        effectiveRange: nil) as? URL, case .image = ReplyLink(url, project: project)
+        effectiveRange: nil) as? URL, let link = ReplyLink(url, project: project), link.previewFile != nil
     else { return super.menu(for: event) }
     let menu = NSMenu()
-    for (name, action) in [("预览图片", #selector(previewLinkedImage(_:))),
-      ("在访达中显示", #selector(revealLinkedImage(_:)))] {
+    let title: String
+    if case .image = link { title = "预览图片" } else { title = "预览文件" }
+    for (name, action) in [(title, #selector(previewLinkedFile(_:))),
+      ("在访达中显示", #selector(revealLinkedFile(_:)))] {
       let item = menu.addItem(withTitle: name, action: action, keyEquivalent: "")
       item.target = self
       item.representedObject = url
@@ -522,13 +572,13 @@ struct ReplyPosition {
     return menu
   }
 
-  @objc private func previewLinkedImage(_ item: NSMenuItem) {
+  @objc private func previewLinkedFile(_ item: NSMenuItem) {
     if let url = item.representedObject as? URL { openReplyURL?(url) }
   }
 
-  @objc private func revealLinkedImage(_ item: NSMenuItem) {
+  @objc private func revealLinkedFile(_ item: NSMenuItem) {
     guard let url = item.representedObject as? URL,
-      case .image(let file) = ReplyLink(url, project: project) else { NSSound.beep(); return }
+      let file = ReplyLink(url, project: project)?.previewFile else { NSSound.beep(); return }
     NSWorkspace.shared.activateFileViewerSelecting([file])
   }
   fileprivate func selectionBounds(_ range: NSRange, in container: FeedContainer) -> NSRect {
@@ -1334,13 +1384,14 @@ struct CodeDocument: NSViewRepresentable {
         attrs[.link] = link
         attrs[.foregroundColor] = NSColor.linkColor
         let ext = link.pathExtension.lowercased()
+        let document = link.scheme == nil || link.isFileURL ? ReplyDocument.Format(link) : nil
         if link != lastLink,
-          [
+          document != nil || [
             "swift", "cpp", "h", "hpp", "c", "go", "py", "js", "jsx", "ts", "tsx", "rs", "java",
             "json", "md", "css", "html",
           ].contains(ext)
         {
-          let name = ext == "swift" ? "swift" : "chevron.left.forwardslash.chevron.right"
+          let name = document?.icon ?? (ext == "swift" ? "swift" : "chevron.left.forwardslash.chevron.right")
           if let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))?
             .withSymbolConfiguration(.init(paletteColors: [.linkColor]))

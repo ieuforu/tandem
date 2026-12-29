@@ -252,11 +252,7 @@ struct ReplyFooter: View {
 }
 
 struct RichReply: View {
-  private struct LinkedImage: Identifiable {
-    let id = UUID()
-    let url: URL?
-  }
-  @State private var linkedImage: LinkedImage?
+  @State private var preview: ReplyLink.Preview?
   private typealias Part = ReplyMarkdown.Part
   let text: String
   var project: String? = nil
@@ -591,17 +587,18 @@ struct RichReply: View {
         }
       }
     }.font(Font(style.font())).lineSpacing(lineGap).textSelection(.enabled)
-      .environment(\.openURL, OpenURLAction { [project, $linkedImage] url in
-        let handled = ReplyLink.open(url, project: project) { file in
-          $linkedImage.wrappedValue = LinkedImage(url: file)
-        }
-        return handled ? .handled : .discarded
-      })
-      .sheet(item: $linkedImage) { link in
-        if let file = link.url {
+      .environment(\.openURL, ReplyLink.action(project: project) { [$preview] in $preview.wrappedValue = $0 })
+      .sheet(item: $preview) { item in
+        switch item {
+        case .image(let file):
           Picture(url: file, alt: file.lastPathComponent, previewOnly: true)
-        } else {
-          ImagePreview(image: nil, title: "无法预览图片", failure: "图片不存在或不在当前项目内")
+        case .document(let document):
+          DocumentPreview(document: document)
+        case .unavailable:
+          VStack(spacing: 16) {
+            Text("文件不存在或不在当前工作目录内").foregroundStyle(.secondary)
+            Button("关闭") { preview = nil }.keyboardShortcut(.cancelAction)
+          }.padding(32)
         }
       }
   }
