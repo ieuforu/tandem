@@ -459,7 +459,7 @@ extension Model {
     (inputWindow?.firstResponder as? MessageView)?.finishComposition()
   }
 
-  func focusComposer(when allowed: @escaping @MainActor () -> Bool = { true }) {
+  func focusComposer(automatic: Bool = false, when allowed: @escaping @MainActor () -> Bool = { true }) {
     guard let chat else { return }
     let owner = inputWindow
     // Let the search field resign first. A different window, sheet or new
@@ -472,6 +472,7 @@ extension Model {
           NSApp.keyWindow == nil || NSApp.keyWindow === window,
           (window.firstResponder as? NSTextView)?.hasMarkedText() != true,
           let root = window.contentView else { continue }
+        if automatic, !Timeline.canResumeFocus(chat, in: window) { continue }
         if MessageView.focus(chat, in: root) { break }
       }
     }
@@ -569,7 +570,7 @@ extension Model {
     store.choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.projectDirectory)), tab: c)
     guard model.chat === c else { return false }
     store.endSearch()
-    model.focusComposer()
+    model.focusComposer(automatic: true)
     return true
   }
 }

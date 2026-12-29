@@ -521,6 +521,40 @@ struct ReplyPosition {
   fileprivate weak var participant: ReplyDrag?
   var hasExtendedSelection: Bool { drag?.extended == true }
   var participatesInDrag: Bool { participant != nil }
+
+  // AppKit resigns a hidden page's first responder. Keep the ranges without
+  // retaining the view, TextKit storage or a second copy of the reply.
+  struct Bookmark {
+    fileprivate let ranges: [NSValue]
+    fileprivate let affinity: NSSelectionAffinity
+    fileprivate let signature: Int
+  }
+  private func signature(of ranges: [NSValue]) -> Int? {
+    guard let storage = textStorage else { return nil }
+    var hash = Hasher()
+    hash.combine(isCode)
+    hash.combine(isTable)
+    for value in ranges {
+      let range = value.rangeValue
+      guard range.location != NSNotFound, NSMaxRange(range) <= storage.length else { return nil }
+      // Hash the literal bytes. Canonical equivalence can change UTF-16 offsets.
+      var text = quotedText(in: range)
+      text.withUTF8 { hash.combine(bytes: UnsafeRawBufferPointer($0)) }
+    }
+    return hash.finalize()
+  }
+  func bookmark() -> Bookmark? {
+    guard !selecting, !hasExtendedSelection, selectedRange().length > 0,
+      let signature = signature(of: selectedRanges) else { return nil }
+    return Bookmark(ranges: selectedRanges, affinity: selectionAffinity, signature: signature)
+  }
+  func restore(_ bookmark: Bookmark) -> Bool {
+    guard !isHiddenOrHasHiddenAncestor, signature(of: bookmark.ranges) == bookmark.signature,
+      let window, window.makeFirstResponder(self) else { return false }
+    setSelectedRanges(bookmark.ranges, affinity: bookmark.affinity, stillSelecting: false)
+    return true
+  }
+
   fileprivate func insertion(at point: NSPoint) -> Int {
     let local = convert(point, from: nil)
     if local.y < bounds.minY { return 0 }

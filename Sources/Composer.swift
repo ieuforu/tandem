@@ -1033,8 +1033,8 @@ final class MessageView: NSTextView {
         return event
       }
       DispatchQueue.main.async { [weak self, weak window] in
-        guard let self, let window, self.window === window, self.acceptsInput,
-          Self.automaticFocusAllowed(in: window)
+        guard let self, let window, self.window === window, !self.isHiddenOrHasHiddenAncestor,
+          let chat = self.chat, Timeline.canResumeFocus(chat, in: window)
         else { return }
         window.makeFirstResponder(self)
       }

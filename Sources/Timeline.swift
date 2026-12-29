@@ -608,6 +608,35 @@ private final class PageCanvas: NSView {
     cancelSeek()
     failed?()
   }
+  // A message may contain identical code fences. Use the exact row and
+  // rendered run, even after a cached page was evicted and rebuilt.
+  fileprivate struct ReplySelection {
+    let row: String
+    let run: Int
+    let bookmark: SelectionView.Bookmark
+  }
+  private func selectionRuns(in host: NSView) -> [SelectionView] {
+    var runs = [SelectionView]()
+    func visit(_ node: NSView) {
+      if let text = node as? SelectionView { runs.append(text); return }
+      for child in node.subviews where !child.isHidden { visit(child) }
+    }
+    visit(host)
+    return runs
+  }
+  fileprivate func captureSelection(_ view: SelectionView) -> ReplySelection? {
+    guard let entry = mounted.values.first(where: { view.isDescendant(of: $0.view) }),
+      case .reply = entry.row.content, let bookmark = view.bookmark(),
+      let run = selectionRuns(in: entry.view).firstIndex(of: view) else { return nil }
+    return ReplySelection(row: entry.row.id, run: run, bookmark: bookmark)
+  }
+  fileprivate func restoreSelection(_ saved: ReplySelection) -> Bool {
+    guard !presentationHidden, let entry = mounted[saved.row],
+      SourceText.identical(entry.row.id, saved.row), case .reply = entry.row.content,
+      entry.view.frame.intersects(contentView.bounds) else { return false }
+    let runs = selectionRuns(in: entry.view)
+    return runs.indices.contains(saved.run) && runs[saved.run].restore(saved.bookmark)
+  }
   fileprivate func findSelection(_ view: SelectionView) -> TranscriptMatches.Selection? {
     let range = view.selectedRange()
     // Non-clipping AppKit views can inherit the viewport as visibleRect
@@ -629,18 +658,9 @@ private final class PageCanvas: NSView {
     } else if literal.location != NSNotFound, view.isCode, let start = fencedStart(view.string, in: piece) {
       offset = start + literal.location
     } else if literal.location != NSNotFound, piece.utf8.count <= 131_072 {
-      var selected: Int?, runs = [String]()
-      func visit(_ node: NSView) {
-        if let text = node as? SelectionView {
-          if text === view { selected = runs.count }
-          runs.append(text.string)
-          return
-        }
-        for child in node.subviews where !child.isHidden { visit(child) }
-      }
-      visit(entry.view)
-      if let selected {
-        offset = TranscriptMatches.sourceRange(literal, row: selected, source: piece, runs: runs)?.location
+      let runs = selectionRuns(in: entry.view)
+      if let selected = runs.firstIndex(of: view) {
+        offset = TranscriptMatches.sourceRange(literal, row: selected, source: piece, runs: runs.map(\.string))?.location
       }
     }
     if let parts = slices[line.id]?.pieces, let i = entry.row.id.split(separator: "/").last.flatMap({ Int($0) }),
@@ -3716,6 +3736,14 @@ struct Timeline: NSViewRepresentable {
     return next
   }
   private static var positions = [UUID: FeedScroll.Anchor]()
+  fileprivate static var selections = [UUID: FeedScroll.ReplySelection]()
+  // Mount, navigation and page activation can all queue a focus change in
+  // the same pass. A pending reply selection or newer text responder wins.
+  static func canResumeFocus(_ chat: Chat, in window: NSWindow) -> Bool {
+    chat.acceptsComposerInput && selections[chat.id] == nil && !(window.firstResponder is NSTextView)
+      && window.attachedSheet == nil && NSApp.modalWindow == nil
+      && (NSApp.keyWindow == nil || NSApp.keyWindow === window)
+  }
   static func remember(_ view: FeedScroll) {
     // A delayed detach can come after trim has already dropped this tab.
     if view.chat.ended { states[view.chat.id] = nil }
@@ -3724,6 +3752,7 @@ struct Timeline: NSViewRepresentable {
   static func trim(_ ids: Set<UUID>) {
     states = states.filter { ids.contains($0.key) }
     positions = positions.filter { ids.contains($0.key) }
+    selections = selections.filter { ids.contains($0.key) }
     pendingFind = pendingFind.filter { ids.contains($0.key) }
   }
   func makeNSView(context: Context) -> FeedContainer {
@@ -3782,6 +3811,7 @@ struct ConversationShelf: NSViewRepresentable {
     private weak var retiring: Page?
     private var pending: ConversationShelf?
     private weak var currentModel: Model?
+    private var activation = 0
 
     // Route only to the active page. The other hosting views keep their own
     // scroll state and can still be alive when the selection changes.
@@ -3821,7 +3851,14 @@ struct ConversationShelf: NSViewRepresentable {
       retiring = nil
       let chat = state.selected
       let changed = pages.last?.rootView.chat !== chat
-      if changed { pages.last?.isHidden = true }
+      if changed {
+        activation &+= 1
+        if let old = pages.last, !old.rootView.chat.ended, let text = window?.firstResponder as? SelectionView,
+          let saved = old.feed?.captureSelection(text) {
+          Timeline.selections[old.rootView.chat.id] = saved
+        }
+        pages.last?.isHidden = true
+      }
       for page in pages where page.rootView.chat.ended { page.removeFromSuperview() }
       pages.removeAll { $0.rootView.chat.ended }
       let page: Page
@@ -3854,14 +3891,17 @@ struct ConversationShelf: NSViewRepresentable {
         // An ancestor hiding a hosting view does not always deliver
         // viewDidUnhide to the nested AppKit scroll view.
         page.resume()
-        DispatchQueue.main.async { [weak self, weak page] in
-          guard let self, let page, self.pages.last === page, self.currentModel?.chat === chat,
+        DispatchQueue.main.async { [weak self, weak page, activation] in
+          guard let self, self.activation == activation, let page,
+            self.pages.last === page, self.currentModel?.chat === chat,
             !chat.ended, !page.isHiddenOrHasHiddenAncestor, let w = page.window else { return }
+          let selection = Timeline.selections.removeValue(forKey: chat.id)
           if let input = w.firstResponder as? NSTextView, input.hasMarkedText() { return }
           ProjectMode.restore(chat)
-          if MessageView.automaticFocusAllowed(in: w) {
-            _ = MessageView.focus(chat, in: page)
-          }
+          // A field, explicit ⌘L or fresh selection can win before this block.
+          guard !page.rootView.finding, Timeline.canResumeFocus(chat, in: w) else { return }
+          if let selection, page.feed?.restoreSelection(selection) == true { return }
+          _ = MessageView.focus(chat, in: page)
         }
       }
     }
