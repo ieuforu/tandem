@@ -48,7 +48,7 @@ touch "$run/project-check" "$run/image-import-queue"
 touch "$run/suggestions" "$run/questions" "$run/collaboration" "$run/numbered-tabs" "$run/cli-discovery"
 touch "$run/external-tools" "$run/question-progress" "$run/web-search" "$run/turn-diff" "$run/turn-plan" "$run/history-restore"
 touch "$run/review" "$run/included-ids" "$run/reply-time"
-touch "$run/message-queue"
+touch "$run/project-message-queue"
 touch "$run/account-month" "$run/system-settings" "$run/reading-style" "$run/shared-codex" "$run/shared-cwd" "$run/frosted-glass" "$run/sidebar-style" "$run/context-compaction"
 bash Dev/ui.sh "$run" 1
 printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"

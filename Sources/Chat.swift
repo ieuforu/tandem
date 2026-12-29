@@ -341,6 +341,35 @@ enum CodexMode: String, CaseIterable, Identifiable {
     return ["sandboxPolicy": policy, "approvalPolicy": approval]
   }
 }
+
+// Bind saved permissions to the resolved folder, including its identity
+// on disk. Both ordinary sends and delayed sends consult the same policy.
+@MainActor enum ProjectMode {
+  static func key(_ path: String) -> String? {
+    guard path.hasPrefix("/"), !path.utf8.contains(0), let resolved = realpath(path, nil) else { return nil }
+    defer { free(resolved) }
+    // Foundation turns /private/tmp back into the /tmp symlink. Look up
+    // the target first, then keep the existing spelling of preference keys.
+    guard let target = String(validatingCString: resolved),
+      let attrs = try? FileManager.default.attributesOfItem(atPath: target),
+      attrs[.type] as? FileAttributeType == .typeDirectory,
+      let device = attrs[.systemNumber] as? NSNumber,
+      let inode = attrs[.systemFileNumber] as? NSNumber
+    else { return nil }
+    let dir = URL(fileURLWithPath: target, isDirectory: true).standardizedFileURL
+    return "Tandem.codex.mode.v1.\(device).\(inode)." + Data(dir.path.utf8).base64EncodedString()
+  }
+  static func saved(_ key: String, session: String, defaults: UserDefaults = .standard) -> CodexMode {
+    if !session.isEmpty, let value = defaults.string(forKey: key + "." + session) {
+      return CodexMode(rawValue: value) ?? .readOnly
+    }
+    if let value = defaults.object(forKey: key) as? String {
+      return CodexMode(rawValue: value) ?? .readOnly
+    }
+    return defaults.bool(forKey: key) ? .workspace : .readOnly
+  }
+}
+
 struct HistoryPage: Sendable {
   var lines = [Line]()
   var durations = [String: Int]()
@@ -946,7 +975,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var ready = false
   var opened = false
   var changed: ((String) -> Void)?
-  @Published var mode: CodexMode = .readOnly
+  @Published var mode: CodexMode = .readOnly {
+    didSet { if oldValue != mode { pauseQueue() } }
+  }
   @Published var contextUsed: Int?
   @Published var contextMax: Int?
   @Published var tokenTotal: Int?
@@ -1116,13 +1147,20 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   // Approvals and deltas may arrive immediately around the resume response,
   // before history preparation has finished. Drain them only on this connection.
-  private var joining: [(String, JSON, Any?, WireUserMessage?)]?
+  private typealias SharedEvent = (String, JSON, Any?, WireUserMessage?)
+  private var joining: [SharedEvent]?
+  private func replaySharedEvents(_ events: [SharedEvent]) {
+    for (method, params, key, prepared) in events {
+      event(method, params, key, prepared: prepared)
+    }
+  }
   private func adoptSharedTurn(_ id: String) {
     guard !id.isEmpty, !running, !ended, !requiresAccountConfirmation else { return }
     retiredTurns.remove(id)
     if uncertainTurn == id { uncertainTurn = nil }
     lastStatus = ""
     error = ""
+    turnProject = ProjectMode.key(cwd)
     running = true
     activeTurn = id
   }
@@ -1619,9 +1657,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
       if let queued = joining {
         joining = nil
         if let joiningTurn { adoptSharedTurn(joiningTurn) }
-        for (method, params, key, prepared) in queued {
-          event(method, params, key, prepared: prepared)
-        }
+        replaySharedEvents(queued)
       }
       if attached { scheduleWriterRelease() }
       lastChecked = Date()
@@ -1984,6 +2020,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     let text: String
     fileprivate let thread: String, source: ObjectIdentifier, account: Int?
     fileprivate let shared: Bool
+    fileprivate let project: String?
     fileprivate let mode: CodexMode, model: String, effort: String
   }
   static let queueLimit = 3
@@ -1991,6 +2028,10 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published private(set) var queuePaused = false
   @Published private(set) var checkingQueue = false
   private var pendingQueued: QueuedMessage?
+  private var turnProject: String?
+  // After a shared write, the next notification could belong to the
+  // phone. Only our turn/start reply identifies the owner of this text.
+  private var awaitingSharedStart: [SharedEvent]?
 
   private var queueAvailable: Bool {
     #if canImport(AppKit)
@@ -2009,15 +2050,22 @@ enum InspectorTab: String, CaseIterable, Sendable {
     canContinueQueue && queuedMessages.count < Self.queueLimit && !importingImages && photos.isEmpty
       && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
-  private func mayDispatch(_ message: QueuedMessage) -> Bool {
+  private func matchesQueue(_ message: QueuedMessage) -> Bool {
     queueAvailable && message.source == ObjectIdentifier(rpc) && message.shared == rpc.shared
       && SourceText.identical(message.thread, sessionID) && message.account == quotaAccount
       && message.mode == mode && message.model == selected && message.effort == effort
   }
+  // Keep disk and defaults reads out of SwiftUI's button state and typing.
+  private func mayDispatch(_ message: QueuedMessage) -> Bool {
+    guard matchesQueue(message), let key = message.project, ProjectMode.key(cwd) == key else { return false }
+    return ProjectMode.saved(key, session: message.thread) == message.mode
+  }
   func enqueueDraft(after turn: String) {
     guard canQueue, SourceText.identical(activeTurn, turn) else { return }
-    queuedMessages.append(QueuedMessage(text: draft, thread: sessionID, source: ObjectIdentifier(rpc),
-      account: quotaAccount, shared: rpc.shared, mode: mode, model: selected, effort: effort))
+    let message = QueuedMessage(text: draft, thread: sessionID, source: ObjectIdentifier(rpc),
+      account: quotaAccount, shared: rpc.shared, project: turnProject, mode: mode, model: selected, effort: effort)
+    queuedMessages.append(message)
+    if !mayDispatch(message) { pauseQueue() }
     draft = ""
     workspace?.scheduleSave()
   }
@@ -2036,7 +2084,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
 
   var canConfirmQueued: Bool {
     guard let next = queuedMessages.first else { return false }
-    return next.shared && !checkingQueue && !running && lastStatus == "completed" && mayDispatch(next)
+    return next.shared && !checkingQueue && !running && lastStatus == "completed" && matchesQueue(next)
   }
   func confirmQueued(_ id: UUID) async {
     guard canConfirmQueued, let next = queuedMessages.first, next.id == id else { return }
@@ -2048,7 +2096,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     guard queuedMessages.first?.id == id, !ended else { return }
     guard !Task.isCancelled, ticket == submission, !running, mayDispatch(next),
       let thread, SourceText.identical(thread.str("id"), next.thread),
-      thread.str("cwd").isEmpty || SourceText.identical(thread.str("cwd"), cwd),
+      SourceText.identical(thread.str("cwd"), cwd),
       thread.obj("status").str("type") == "idle" else {
       pauseQueue()
       return
@@ -2067,7 +2115,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
       snapshot.text = (queuedMessages.map(\.text) + [snapshot.text]).filter { !$0.isEmpty }
         .joined(separator: "\n")
     }
-    if running, !sent || (activeTurn.isEmpty && rpc.hasUnwrittenPrompt), let user = pendingUser {
+    if running, !sent || awaitingSharedStart != nil || (activeTurn.isEmpty && rpc.hasUnwrittenPrompt),
+      let user = pendingUser {
       snapshot.text = [pendingDraft, snapshot.text].filter { !$0.isEmpty }.joined(separator: "\n")
       snapshot.photos = user.photos + snapshot.photos
     }
@@ -2187,6 +2236,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
     sent = false
     pendingUser = nil
     pendingQueued = nil
+    awaitingSharedStart = nil
+    turnProject = nil
     pendingDraft = ""
     requests = []
     promptID = ""
@@ -2221,6 +2272,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     pendingUser = user
     pendingDraft = text
     pendingQueued = queued
+    turnProject = codex ? queued?.project ?? ProjectMode.key(cwd) : nil
     sent = false
     lastStatus = ""
     if queued == nil {
@@ -2235,7 +2287,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     Task { [self] in
       guard !ended, running, submission == ticket else { return }
       guard !requiresAccountConfirmation else { endUnsent(); return }
-      if let queued, !mayDispatch(queued) { endUnsent(); return }
+      if let queued, !matchesQueue(queued) { endUnsent(); return }
       let previousInterruption = uncertainTurn
       let previousReceipt = promptReceipt
       do {
@@ -2301,6 +2353,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
             if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
             uncertainTurn = nil
             sent = true
+            if queued?.shared == true { awaitingSharedStart = [] }
             workspace?.scheduleSave()
             promptID = user.id
             promptReceipt = PromptReceipt(local: user.id, index: lines.count, base: revision)
@@ -2314,9 +2367,20 @@ enum InspectorTab: String, CaseIterable, Sendable {
           if !ended, running, submission == ticket {
             let start = response.obj("turn")
             let id = start.str("id")
+            if awaitingSharedStart != nil, id.isEmpty || retiredTurns.contains(id) {
+              receive(.disconnected("未能确认排队消息的任务编号。"))
+              source.close()
+              return
+            }
             if !id.isEmpty {
               guard !retiredTurns.contains(id), activeTurn.isEmpty || activeTurn == id else { return }
               activeTurn = id
+            }
+            if let buffered = awaitingSharedStart {
+              awaitingSharedStart = nil
+              workspace?.scheduleSave()
+              replaySharedEvents(buffered)
+              guard !ended, running, submission == ticket else { return }
             }
             if ["failed", "completed", "interrupted"].contains(start.str("status")) {
               receive(.finished(.codex(start)), completedTurn: id)
@@ -2346,6 +2410,15 @@ enum InspectorTab: String, CaseIterable, Sendable {
           if codex && (timeout != nil || (sent && !activeTurn.isEmpty)) {
             receive(.disconnected(sent ? "未收到发送确认。" : "连接会话超时，消息未发送。"))
             rpc.close()
+            return
+          }
+          if queued != nil && !sent {
+            // Rejection leaves the original subscription intact. Restore
+            // our text before any phone turn can own the transcript.
+            let buffered = awaitingSharedStart
+            self.error = error.localizedDescription
+            endUnsent()
+            if let buffered, ready, attached { replaySharedEvents(buffered) }
             return
           }
           restorePrompt()
@@ -2458,6 +2531,10 @@ enum InspectorTab: String, CaseIterable, Sendable {
       }
       if method == "thread/settings/updated", requestID == nil, attached {
         syncSharedDirectory(p.obj("threadSettings").str("cwd"))
+        return
+      }
+      if awaitingSharedStart != nil {
+        awaitingSharedStart?.append((method, p, requestID, prepared))
         return
       }
       if method == "turn/started", ready, attached {

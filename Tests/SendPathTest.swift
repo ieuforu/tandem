@@ -210,7 +210,10 @@ import Foundation
     print("PASS queued prompts in order, duplicate completions, ownership, cancellation and failed writes")
   }
   @MainActor static func checkSharedQueue() async throws {
-    enum Scenario: CaseIterable { case idle, active, missing, mismatch, moved, raced, cancelled, withdrawn }
+    enum Scenario: CaseIterable {
+      case idle, active, missing, mismatch, moved, noDirectory, raced, cancelled, withdrawn
+      case accountChanged, directoryChanged, phoneCompleted
+    }
     for scenario in Scenario.allCases {
       let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
       let rpc = chat.rpc
@@ -225,7 +228,7 @@ import Foundation
           await withCheckedContinuation { read = $0 }
           if scenario == .missing { throw Issue("offline") }
           return ["thread": ["id": scenario == .mismatch ? "other" : "demo",
-            "cwd": scenario == .moved ? "/other" : "/tmp",
+            "cwd": scenario == .moved ? "/other" : scenario == .noDirectory ? "" : "/tmp",
             "status": ["type": scenario == .active ? "active" : "idle"]] as JSON]
         }
         precondition(method == "turn/start" && params.rows("input").first?.str("text") == "first")
@@ -249,6 +252,16 @@ import Foundation
       await chat.confirmQueued(id)
       if scenario == .cancelled { confirming.cancel() }
       if scenario == .withdrawn { chat.withdrawQueued(id) }
+      if scenario == .accountChanged { chat.event("account/updated", ["reason": "login"], nil) }
+      if scenario == .directoryChanged {
+        for path in ["/other", "/tmp"] {
+          chat.event("thread/settings/updated", ["threadId": "demo", "threadSettings": ["cwd": path]], nil)
+        }
+      }
+      if scenario == .phoneCompleted {
+        chat.event("turn/started", ["threadId": "demo", "turn": ["id": "next"]], nil)
+        chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "next", "status": "completed"]], nil)
+      }
       if scenario == .raced {
         rpc.duringPreparation = { [weak chat] in
           chat?.event("turn/started", ["threadId": "demo", "turn": ["id": "new-phone"]], nil)
@@ -269,6 +282,130 @@ import Foundation
       }
     }
     print("PASS shared queue requires confirmation per message and pauses on uncertain or changed remote state")
+  }
+  @MainActor static func checkQueueProject(_ root: String) async throws {
+    enum Scenario: CaseIterable {
+      case unchanged, beforeEnqueue, replaced, missing, downgraded, replacedBeforeWrite, downgradedBeforeWrite
+    }
+    let fs = FileManager.default, prefs = UserDefaults.standard
+    for shared in [false, true] {
+      for scenario in Scenario.allCases {
+        let path = root + "/project-" + UUID().uuidString
+        try fs.createDirectory(atPath: path, withIntermediateDirectories: true)
+        let chat = Chat(.codex, Session(id: "demo", title: "project", cwd: path), path)
+        let key = ProjectMode.key(path)!
+        var keys = [key, key + ".demo"]
+        defer {
+          chat.close()
+          for name in keys { prefs.removeObject(forKey: name) }
+        }
+        prefs.set(CodexMode.readOnly.rawValue, forKey: key)
+        prefs.set(CodexMode.fullAccess.rawValue, forKey: key + ".demo")
+        chat.mode = ProjectMode.saved(key, session: "demo")
+        precondition(chat.mode == .fullAccess)
+        func replaceDirectory() throws {
+          try fs.moveItem(atPath: path, toPath: path + "-old")
+          if scenario == .missing { return }
+          try fs.createDirectory(atPath: path, withIntermediateDirectories: true)
+          let replacement = ProjectMode.key(path)!
+          precondition(replacement != key)
+          // Even a replacement with equal permissions is a different target.
+          prefs.set(CodexMode.fullAccess.rawValue, forKey: replacement)
+          keys.append(replacement)
+        }
+        chat.ready = true
+        chat.attached = true
+        chat.rpc.shared = shared
+        var writes = [String]()
+        chat.rpc.read = { method, params in
+          if method == "thread/read" {
+            return ["thread": ["id": "demo", "cwd": path, "status": ["type": "idle"]] as JSON]
+          }
+          precondition(method == "turn/start" && params.obj("sandboxPolicy").str("type") == "dangerFullAccess")
+          writes.append(params.rows("input")[0].str("text"))
+          return ["turn": ["id": "t\(writes.count)", "status": "inProgress"]]
+        }
+        chat.draft = "initial"
+        chat.submit()
+        try await waitFor("project start") { chat.activeTurn == "t1" }
+        if scenario == .beforeEnqueue { try replaceDirectory() }
+        chat.draft = "queued"
+        chat.enqueueDraft(after: "t1")
+        precondition(chat.queuePaused == (scenario == .beforeEnqueue))
+        chat.draft = "later"
+        if scenario == .missing || scenario == .replaced { try replaceDirectory() }
+        if scenario == .downgraded { prefs.removeObject(forKey: key + ".demo") }
+        chat.rpc.duringPreparation = {
+          if scenario == .replacedBeforeWrite { try! replaceDirectory() }
+          if scenario == .downgradedBeforeWrite { prefs.removeObject(forKey: key + ".demo") }
+        }
+        chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "t1", "status": "completed"]], nil)
+        if shared && chat.canConfirmQueued { await chat.confirmQueued(chat.queuedMessages[0].id) }
+        try await waitFor("project checks") { chat.activeTurn == "t2" || !chat.running }
+        if scenario == .unchanged {
+          precondition(writes == ["initial", "queued"] && chat.workspaceDraft.text == "later")
+        } else {
+          precondition(writes == ["initial"] && chat.queuePaused && chat.workspaceDraft.text == "queued\nlater")
+        }
+      }
+    }
+    print("PASS private and shared queues recheck directory identity and effective access before writing")
+  }
+  @MainActor static func checkSharedQueueReceipt() async throws {
+    enum Scenario: CaseIterable { case accepted, rejected, completed, timeout, missingID, differentID, stop }
+    for scenario in Scenario.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      chat.ready = true
+      chat.attached = true
+      chat.rpc.shared = true
+      var start: CheckedContinuation<JSON, Error>?, interrupts = [String]()
+      chat.rpc.read = { method, params in
+        if method == "thread/read" {
+          return ["thread": ["id": "demo", "cwd": "/tmp", "status": ["type": "idle"]] as JSON]
+        }
+        if method == "turn/interrupt" { interrupts.append(params.str("turnId")); return [:] }
+        precondition(method == "turn/start")
+        return try await withCheckedThrowingContinuation { start = $0 }
+      }
+      func event(_ method: String, _ turn: String) {
+        chat.event(method, ["threadId": "demo", "turn": ["id": turn, "status": "completed"]], nil)
+      }
+      event("turn/started", "old")
+      chat.draft = "mac"
+      chat.enqueueDraft(after: "old")
+      chat.draft = "later"
+      event("turn/completed", "old")
+      await chat.confirmQueued(chat.queuedMessages[0].id)
+      try await waitFor("shared write") { start != nil }
+      let early = scenario == .accepted ? "local" : "phone"
+      event("turn/started", early)
+      chat.event("item/agentMessage/delta", ["threadId": "demo", "turnId": early,
+        "itemId": "reply", "delta": early], nil)
+      if scenario == .completed || scenario == .accepted { event("turn/completed", early) }
+      if scenario == .stop { chat.stop(); await Task.yield() }
+      precondition(chat.activeTurn.isEmpty && chat.workspaceDraft.text == "mac\nlater" && interrupts.isEmpty)
+      switch scenario {
+      case .rejected, .completed, .stop: start?.resume(throwing: Issue("occupied"))
+      case .timeout: start?.resume(throwing: RPCTimeout(method: "turn/start"))
+      default:
+        start?.resume(returning: ["turn": ["id": scenario == .missingID ? "" : "local", "status": "inProgress"]])
+      }
+      try await waitFor("settle shared start") { !chat.running || !chat.activeTurn.isEmpty }
+      switch scenario {
+      case .accepted, .differentID:
+        precondition(chat.workspaceDraft.text == "later" && chat.queuedMessages.isEmpty)
+        if scenario == .accepted { precondition(chat.lastStatus == "completed" && chat.lines.last?.text == "local") }
+        else { precondition(chat.activeTurn == "local" && chat.lines.count == 1) }
+      default:
+        precondition(chat.workspaceDraft.text == "mac\nlater" && chat.queuePaused)
+        precondition(!chat.lines.contains { $0.text == "mac" } && interrupts.isEmpty)
+        if scenario == .completed { precondition(chat.lastStatus == "completed" && chat.lines.last?.text == "phone") }
+        if scenario == .rejected || scenario == .stop { precondition(chat.activeTurn == "phone" && !chat.stopping) }
+        if scenario == .timeout || scenario == .missingID { precondition(chat.lastStatus == "unknown" && !chat.ready) }
+      }
+    }
+    print("PASS shared receipt owns queued text, early deltas, phone rejection, timeout and interrupt isolation")
   }
   @MainActor static func checkSupplements() async throws {
     func fixture() -> Chat {
@@ -1386,7 +1523,7 @@ import Foundation
     var starts = [String](), extras = [String]()
     chat.rpc.read = { method, params in
       if method == "thread/read" {
-        return ["thread": ["id": "demo", "status": ["type": "idle"]] as JSON]
+        return ["thread": ["id": "demo", "cwd": root, "status": ["type": "idle"]] as JSON]
       }
       let text = params.rows("input").first?.str("text") ?? ""
       if method == "turn/steer" {
@@ -1824,6 +1961,8 @@ import Foundation
   @MainActor static func run() async throws {
     try await checkMessageQueue()
     try await checkSharedQueue()
+    try await checkQueueProject(CommandLine.arguments[1])
+    try await checkSharedQueueReceipt()
     try await checkSupplements()
     try await checkSupplementDuringResume()
     #if canImport(AppKit)

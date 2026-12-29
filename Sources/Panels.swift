@@ -227,6 +227,8 @@ struct WeekPanel: View {
       }
   }
 }
+#if LEGACY_MESSAGE_QUEUE
+// Older live hosts predate the project permission lookup in TandemCore.
 @MainActor enum ProjectMode {
   static func key(_ path: String) -> String? {
     let dir = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
@@ -237,6 +239,9 @@ struct WeekPanel: View {
     else { return nil }
     return "Tandem.codex.mode.v1.\(device).\(inode)." + Data(dir.path.utf8).base64EncodedString()
   }
+}
+#endif
+extension ProjectMode {
   static func choose(_ value: CodexMode, for chat: Chat, defaults: UserDefaults = .standard) {
     guard chat.codex, !chat.running else { return }
     guard let key = key(chat.cwd) else {
@@ -252,6 +257,7 @@ struct WeekPanel: View {
     guard chat.codex, !chat.running else { return }
     var mode: CodexMode = .readOnly
     if let key = key(chat.cwd) {
+      #if LEGACY_MESSAGE_QUEUE
       if !chat.sessionID.isEmpty, let value = defaults.string(forKey: key + "." + chat.sessionID) {
         mode = CodexMode(rawValue: value) ?? .readOnly
       } else if let value = defaults.object(forKey: key) as? String {
@@ -259,6 +265,9 @@ struct WeekPanel: View {
       } else if defaults.bool(forKey: key) {
         mode = .workspace
       }
+      #else
+        mode = saved(key, session: chat.sessionID, defaults: defaults)
+      #endif
     }
     if chat.mode != mode { chat.mode = mode }
   }
