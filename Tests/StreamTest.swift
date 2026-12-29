@@ -27,6 +27,54 @@ import SwiftUI
     print("PASS stable deferral across stationary batches, threshold crossings and bottom follow")
   }
 
+  @MainActor static func checkStreamLine() {
+    let prefix = "稳定文字🙂"
+    for (markdown, visible) in [("**粗体**", "粗体"), ("`Swift`", "Swift"), ("👩‍💻", "👩‍💻")] {
+      precondition(StreamLine(prefix + markdown).length - StreamLine(prefix).length == visible.count)
+    }
+
+    // Exercise the same host on each side of the live text cutover.
+    let bounds = NSRect(x: 0, y: 0, width: 540, height: 400)
+    let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: RichReply(text: prefix, streaming: true, columnWidth: bounds.width))
+    host.sizingOptions = []
+    window.contentView = host
+    window.alphaValue = 0
+    window.orderFront(nil)
+    defer { window.orderOut(nil) }
+    func selectedText(_ view: NSView) -> SelectionView? {
+      if let text = view as? SelectionView { return text }
+      for child in view.subviews {
+        if let text = selectedText(child) { return text }
+      }
+      return nil
+    }
+    func show(_ text: String, live: Bool) -> SelectionView? {
+      host.rootView = RichReply(text: text, streaming: live, columnWidth: bounds.width)
+      host.layoutSubtreeIfNeeded()
+      return selectedText(host)
+    }
+    let start = String(repeating: "文", count: 341)
+    precondition(start.utf8.count == 1023 && show(start, live: true) == nil)
+    let full = start + "字"
+    guard let native = show(full, live: true) else { preconditionFailure("missing long paragraph") }
+    precondition(native.string == full && native.isSelectable)
+    let range = NSRange(location: 2, length: 3)
+    native.setSelectedRange(range)
+    let width = native.bounds.width
+    precondition(width > 0)
+    for live in [true, false] {
+      let text = full + "继续"
+      precondition(show(text, live: live) === native && native.string == text)
+      precondition(native.selectedRange() == range && native.bounds.width == width)
+      let font = native.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+      precondition(font?.pointSize == ReadingPreferences.shared.style.size)
+    }
+    precondition(show(prefix, live: true) == nil)
+    precondition(show(prefix, live: false)?.string == prefix)
+    print("PASS rendered Markdown length, short/long handoff and native selection")
+  }
+
   @MainActor static func checkPartialHandoff() async throws {
     // Even the short fixture must cross ParagraphBuffer.minimum.
     let text = "正在回复。" + (0..<(functional ? 384 : 1600)).map { "继续\($0)🙂 " }.joined()
@@ -117,6 +165,7 @@ import SwiftUI
     let app = NSApplication.shared
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
+    checkStreamLine()
     try await checkPartialHandoff()
     try await checkParagraphLimit()
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
