@@ -1599,7 +1599,9 @@ struct TitleExcerpt {
   }) {
     self.listThreads = listThreads
   }
-  private var lastSync = Date.distantPast
+  // Timestamp of an actual, successful recents refresh, never a cache read.
+  // This says nothing about whether another device is connected.
+  @Published private(set) var lastSync = Date.distantPast
   private var epoch = 0
   var searchGeneration: Int? { live ? epoch : nil }
   func searchIsCurrent(_ generation: Int) -> Bool {
@@ -1914,6 +1916,7 @@ struct TitleExcerpt {
     let current = signature("auth.json")
     stamp = current
     if (previous ?? "") != current {
+      lastSync = .distantPast
       resetRetry()
       loadedPages = 1
       #if !LEGACY_SUSPENSION
@@ -2332,6 +2335,9 @@ struct TitleExcerpt {
         c.$cwd.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
       #endif
       observeFlag(c.$requests, \.isEmpty)
+      #if !LEGACY_SESSION_WRITER
+        observeFlag(c.$requiresAccountConfirmation) { $0 }
+      #endif
       observeFlag(c.$draft, \.isEmpty)
       observeFlag(c.$photos, \.isEmpty)
       #if !LEGACY_IMAGE_IMPORT_QUEUE

@@ -881,6 +881,32 @@ struct SidebarProject: Identifiable {
   }
 }
 
+// Only navigate to actionable requests on open tabs. The server's recent
+// list can be stale or belong to a client that has already responded.
+@MainActor enum WaitingChats {
+  static func eligible(_ tab: Chat, archiving: String?) -> Bool {
+    guard !tab.ended, !tab.requests.isEmpty else { return false }
+    if tab.codex, let archiving, tab.sessionID == archiving { return false }
+    #if !LEGACY_SESSION_WRITER
+      if tab.requiresAccountConfirmation { return false }
+    #endif
+    return true
+  }
+
+  static func next(_ tabs: [Chat], selected: UUID?, archiving: String?) -> (id: UUID, count: Int)? {
+    var first: UUID?, after: UUID?, count = 0, seen = false
+    for tab in tabs {
+      if eligible(tab, archiving: archiving) {
+        count += 1
+        if first == nil { first = tab.id }
+        if seen && after == nil { after = tab.id }
+      }
+      if tab.id == selected { seen = true }
+    }
+    return (after ?? first).map { ($0, count) }
+  }
+}
+
 private struct Recents: View {
   private var glass = GlassMode()
   let model: Model
@@ -1297,6 +1323,26 @@ private struct Recents: View {
     }
     return VStack(spacing: 5) {
       header(target: target, generation: generation)
+      if !showSearch, let target = WaitingChats.next(tabs, selected: selected, archiving: store.archivingID) {
+        Button {
+          guard let tab = model.tabs.first(where: { $0.id == target.id }),
+            WaitingChats.eligible(tab, archiving: store.archivingID), store.openNotice(tab.id) else { return }
+          filter = .all
+          folded.remove(Data(tab.projectDirectory.utf8))
+        } label: {
+          HStack(spacing: 7) {
+            Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+            Text("待回应").fontWeight(.medium)
+            Text("\(target.count)").monospacedDigit().foregroundStyle(.secondary)
+            Spacer()
+            Text(target.count > 1 ? "下一条" : "查看").foregroundStyle(.secondary)
+            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+          }.padding(.horizontal, 10).frame(height: 30)
+            .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 9)).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).font(.callout).help("前往待审批或待回答的会话")
+        .accessibilityIdentifier("sessions.nextRequest")
+      }
       if filter != .all {
         HStack(spacing: 6) {
           Label(filter.rawValue, systemImage: "line.3.horizontal.decrease.circle.fill")
@@ -1863,6 +1909,7 @@ struct Desk: View {
         VStack(spacing: 0) {
           if let chat = model.chat {
             ConversationShelf(model: model, selected: chat, collapsed: hidden, finding: showingFind)
+              .environment(\.tandemListSync, store.lastSync == .distantPast ? nil : store.lastSync)
               .overlay(alignment: .topTrailing) {
                 #if !LEGACY_CHAT_FIND
                   if let finder, finder.chat === chat {

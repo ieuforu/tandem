@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 #if LIVE
@@ -1233,6 +1234,174 @@ private struct ComposerSurface: View {
   }
 }
 
+private struct ListSyncTimeKey: EnvironmentKey {
+  static let defaultValue: Date? = nil
+}
+extension EnvironmentValues {
+  var tandemListSync: Date? {
+    get { self[ListSyncTimeKey.self] }
+    set { self[ListSyncTimeKey.self] = newValue }
+  }
+}
+
+// Read just the end of the loaded transcript on demand. No second model
+// request, draft mutation, disk cache, or work in the streaming update path.
+struct ConversationRecap {
+  var question = ""
+  var answer = ""
+  var commands = 0
+  var failed = 0
+  var edits = 0
+  var clipped = false
+
+  static func excerpt(_ source: String, limit: Int) -> String {
+    let bytes = source.utf8.prefix(limit * 4)
+    let text = String(String(decoding: bytes, as: UTF8.self).prefix(limit))
+    let clipped = text.utf8.count < source.utf8.count
+    let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    return clean.isEmpty ? "" : clean + (clipped ? "…" : "")
+  }
+
+  init(_ lines: [Line], currentTurn: String? = nil) {
+    var turn = currentTurn.map { $0[...] }
+    var metadata = Line.BrowserCompletion()
+    for row in lines.suffix(512).reversed() {
+      if row.label == "contextCompaction" { continue }
+      if row.kind == .agent, metadata.title(of: row) != nil { continue }
+      if let turn, let other = row.activityTurn, !turn.utf8.elementsEqual(other.utf8) { return }
+      if turn == nil { turn = row.activityTurn }
+      switch row.kind {
+      case .user:
+        question = Self.excerpt(row.text, limit: 140)
+        if question.isEmpty && !row.photos.isEmpty { question = "图片 × \(row.photos.count)" }
+        return
+      case .agent:
+        if answer.isEmpty { answer = Self.excerpt(row.text, limit: 320) }
+      case .tool:
+        if row.activity?.kind == .shell { commands += 1 }
+        if row.activity?.kind == .edit { edits += 1 }
+        if row.activity?.state == .failed { failed += 1 }
+      }
+    }
+    clipped = lines.count > 512
+  }
+
+  @MainActor static func current(_ chat: Chat) -> Self {
+    #if !LEGACY_PROMPT
+      if chat.running && chat.codex {
+        if let user = chat.pendingUser, chat.activeTurn.isEmpty {
+          return Self([user])
+        }
+        if !chat.activeTurn.isEmpty {
+          var excerpt = Self(chat.lines, currentTurn: chat.activeTurn)
+          if excerpt.question.isEmpty, let user = chat.pendingUser {
+            excerpt.question = Self([user]).question
+          }
+          return excerpt
+        }
+      }
+    #endif
+    return Self(chat.lines)
+  }
+}
+
+private struct RecapPanel: View {
+  @ObservedObject var chat: Chat
+  let latest: () -> Void
+  @State private var snapshot: ConversationRecap?
+  @Environment(\.tandemListSync) private var synced
+  @Environment(\.dismiss) private var dismiss
+
+  @ViewBuilder private func section(_ heading: String, _ value: String, lines: Int) -> some View {
+    if !value.isEmpty {
+      VStack(alignment: .leading, spacing: 4) {
+        Text(verbatim: heading).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        Text(verbatim: value).lineLimit(lines).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+          .textSelection(.enabled)
+      }
+    }
+  }
+
+  private var connection: String {
+    #if !LEGACY_RUNTIME
+      if let label = chat.link.label { return label }
+    #endif
+    #if !LIVE || !LEGACY_CWD || LIVE_SHARED_CWD
+      if chat.rpc.shared {
+        return chat.rpc.connected && chat.ready ? "已连接共享服务" : "共享服务未连接"
+      }
+      if SharedCodexHost.enabled { return "共享服务未连接" }
+    #endif
+    return chat.rpc.connected ? "独立连接" : "未连接"
+  }
+
+  @ViewBuilder private var details: some View {
+    let recap = snapshot ?? ConversationRecap.current(chat)
+    let state = ReplyState.current(chat)
+    HStack {
+      Text("会话回顾").font(.headline)
+      Spacer()
+      if state != .idle { ReplyBadge(state: state) }
+    }
+    if chat.codex {
+      HStack(spacing: 5) {
+        Image(systemName: "desktopcomputer")
+        Text(verbatim: connection)
+        Spacer()
+        if let synced {
+          Text("列表同步 \(synced.formatted(ReplyFooter.clock))")
+            .monospacedDigit().help(synced.formatted(date: .long, time: .standard))
+        }
+      }.font(.caption).foregroundStyle(.secondary)
+        .help("此处显示本机与 Codex 服务的连接状态，无法判断 iPhone 是否在线。")
+    }
+    if !recap.question.isEmpty || !recap.answer.isEmpty {
+      Divider()
+      section("最近提问", recap.question, lines: 3)
+      section("最近回复", recap.answer, lines: 6)
+    }
+    #if !LEGACY_TURN_PLAN
+      if let plan = chat.turnPlan, let step = plan.steps.first(where: { $0.status == .inProgress })
+        ?? plan.steps.first(where: { $0.status == .pending }) {
+        section("任务计划 · \(plan.completed)/\(plan.steps.count)", step.text, lines: 2)
+      }
+    #endif
+    if recap.commands + recap.edits + recap.failed > 0 {
+      HStack(spacing: 12) {
+        if recap.commands > 0 { Label("\(recap.commands) 条命令", systemImage: "terminal") }
+        if recap.edits > 0 { Label("\(recap.edits) 次编辑", systemImage: "pencil") }
+        if recap.failed > 0 { Text("\(recap.failed) 次失败").foregroundStyle(.orange) }
+      }.foregroundStyle(.secondary).font(.callout)
+    }
+    Divider()
+    HStack {
+      Text(recap.clipped ? "最近 512 条记录的摘录" : "本机摘录").font(.caption).foregroundStyle(.secondary)
+      Spacer()
+      Button("回到最新消息") { dismiss(); latest() }
+        .accessibilityIdentifier("recap.latest")
+    }
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      #if !LEGACY_SESSION_WRITER
+        if chat.requiresAccountConfirmation { Text("请先确认会话所属账号。") }
+        else { details }
+      #else
+        details
+      #endif
+    }.padding(18).frame(width: 352, alignment: .leading)
+      #if !LEGACY_TRANSCRIPT && !LEGACY_COMMAND_OUTPUT
+        // Only the presented popover observes transcript activity. Do not
+        // hold the backing array or rescan it for every text fragment.
+        .onReceive(chat.transcript.$value.merge(with: chat.commandOutput.$value)
+          .throttle(for: .milliseconds(400), scheduler: RunLoop.main, latest: true)) { _ in
+            snapshot = ConversationRecap.current(chat)
+          }
+        .onChange(of: chat.running) { _, _ in snapshot = nil }
+      #endif
+  }
+}
+
 struct Conversation: View {
   @ObservedObject private var reading = ReadingPreferences.shared
   static let findSpace: CGFloat = 88
@@ -1324,6 +1493,7 @@ struct Conversation: View {
   @State private var footerHeight: CGFloat = 86
   @State private var branch = ""
   @State private var branchDirectory = ""
+  @State private var recapOpen = false
   private struct BranchRequest: Equatable {
     let path: String
     let running: Bool
@@ -1377,6 +1547,19 @@ struct Conversation: View {
       }
       if phase != .idle && phase != .done && available > 820 {
         WhileReadingHistory(follow: $follow) { ReplyBadge(state: phase) }
+      }
+      if !chat.lines.isEmpty {
+        Button { recapOpen.toggle() } label: {
+          Image(systemName: "clock.arrow.circlepath").font(.system(size: 14, weight: .medium))
+            .frame(width: 30, height: 30).contentShape(Circle())
+        }.buttonStyle(.plain).foregroundStyle(.secondary)
+          .background { ChromeSurface(Circle(), interactive: true) }
+          .accessibilityLabel("会话回顾").accessibilityIdentifier("conversation.recap")
+          .help("会话回顾与连接状态")
+          .popover(isPresented: $recapOpen, arrowEdge: .bottom) {
+            RecapPanel(chat: chat) { follow = true; jump &+= 1 }
+          }
+          .onDisappear { recapOpen = false }
       }
       InspectorButtons(selection: panel)
     }.frame(height: 52).padding(.leading, collapsed ? 140 : 16).padding(.trailing, 16)

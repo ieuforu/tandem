@@ -96,6 +96,62 @@ import SwiftUI
     else { throw Issue("Sidebar grouped distinct paths or lost recency") }
     try await capture("chat")
     try await wait("attached project row") { visibleRow(host, chat.id) != nil }
+    if CommandLine.arguments.contains("--catch-up") {
+      chat.lines = [
+        Line(id: "past/q", kind: .user, text: "上次提问"),
+        Line(id: "past/a", kind: .agent, text: "上次答复"),
+        Line(id: "now/q", kind: .user, text: "帮我看看滚动位置调整后的效果"),
+        Line(id: "now/tool", kind: .tool, text: "hidden command", label: "终端 · completed",
+          activity: ToolActivity(kind: .shell, state: .done)),
+        Line(id: "now/a", kind: .agent, text: "缩窄窗口后，之前读到的文字还在同一行。下一步检查连续调整字号时的位置。"),
+        Line(id: "now/browser", kind: .agent, text: "::browser-complete{title=\"Checked reading position\"}")
+      ]
+      chat.lastStatus = "completed"
+      let recap = ConversationRecap(chat.lines)
+      precondition(recap.question == chat.lines[2].text && recap.answer == chat.lines[4].text && recap.commands == 1)
+      precondition(ConversationRecap(chat.lines + [Line(id: "third/q", kind: .user, text: "新问题")]).answer.isEmpty)
+      precondition(ConversationRecap(chat.lines + [Line(id: "third/a", kind: .agent, text: "新回答")]).question.isEmpty)
+      precondition(ConversationRecap(chat.lines, currentTurn: "third").answer.isEmpty)
+      precondition(ConversationRecap.excerpt(String(repeating: "你好", count: 2000), limit: 12).count == 13)
+      chat.draft = "保留草稿"
+      let waiting = rows[1...2].map { session in
+        let tab = Chat(.codex, session, session.cwd)
+        tab.ready = true
+        tab.opened = true
+        tab.running = true
+        tab.requests = [Consent(key: 1, title: "等待确认", detail: "检查改动", yes: [:], no: [:])]
+        model.register(tab)
+        return tab
+      }
+      try await capture("requests")
+      let previous = NSApp.windows.filter(\.isVisible)
+      press(window, at: NSPoint(x: host.bounds.width - 192, y: host.bounds.height - 26))
+      func popover() -> NSWindow? {
+        NSApp.windows.first { $0.isVisible && !previous.contains($0) && $0.frame.width > 300 }
+      }
+      try await wait("recap popover") { popover() != nil }
+      try await Task.sleep(for: .milliseconds(350))
+      guard let panel = popover(), let card = panel.contentView else { throw Issue("Missing recap") }
+      card.layoutSubtreeIfNeeded()
+      let rep = card.bitmapImageRepForCachingDisplay(in: card.bounds)!
+      card.cacheDisplay(in: card.bounds, to: rep)
+      try rep.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("recap.png"))
+      press(panel, at: card.convert(NSPoint(x: card.bounds.maxX - 82,
+        y: card.isFlipped ? card.bounds.maxY - 43 : 43), to: nil))
+      try await wait("back to latest") { popover() == nil }
+      for target in [waiting[0], waiting[1], waiting[0]] {
+        try await Task.sleep(for: .milliseconds(150))
+        press(window, at: NSPoint(x: 68, y: host.bounds.height - 103))
+        try await wait("next unresolved request") { model.chat === target }
+      }
+      precondition(waiting.allSatisfy { $0.requests.count == 1 } && chat.draft == "保留草稿")
+      precondition(WaitingChats.next(waiting, selected: nil, archiving: waiting[0].sessionID)?.count == 1)
+      waiting[1].requests = []
+      waiting[0].ended = true
+      precondition(WaitingChats.next(waiting, selected: nil, archiving: nil) == nil)
+      print("PASS live recap, pending request navigation, wraparound, draft and approval isolation")
+      return
+    }
     for hidden in [true, false] {
       press(window, at: NSPoint(x: 64, y: host.bounds.height - 109))
       try await wait("toggle project") { (visibleRow(host, chat.id) == nil) == hidden }

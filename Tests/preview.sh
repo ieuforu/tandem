@@ -8,6 +8,12 @@ mkdir -p "$CODEX_HOME" "$d/shots"
 swiftc -D WINDOW_TEST -whole-module-optimization -swift-version 6 \
   Sources/{DisplaySampling,Settings,ContextCompaction,Updates,Features,Chat,Bridge,RPC,Attachment,Composer,Glass,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   Sources/Tandem.swift Tests/{PreviewTest,WindowTest}.swift -o "$d/test"
+if [[ ${1:-} == --catch-up ]]; then
+  mkdir -p build/previews
+  "$d/test" "$d/shots" --catch-up -Tandem.recents.visibility 0 -Tandem.recents.width 290
+  cp "$d/shots/"{requests,recap}.png build/previews/
+  exit 0
+fi
 if [[ ${1:-} == --sidebar ]]; then
   "$d/test" "$d/shots" --sidebar -Tandem.recents.visibility 0 -Tandem.recents.width 216
   exit 0
