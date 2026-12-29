@@ -929,16 +929,28 @@ private final class ParagraphViewport: NSView {
     guard window != nil, !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0,
       clip == nil || (clip?.bounds.height ?? 0) > 0 else { return }
     var region = bounds
-    if let clip, bounds.height > clip.bounds.height + 512, clip.bounds.height > 0 {
+    let step: CGFloat = 64
+    let inset = step / 2
+    let allowance = step * 3
+    if let clip, bounds.height > clip.bounds.height + allowance, clip.bounds.height > 0 {
       let visible = convert(clip.bounds, from: clip).intersection(bounds)
       guard !visible.isEmpty else { return }
-      // Extra ink above and below the viewport avoids redrawing the whole
-      // visible area on every wheel event. Snap to integral point boundaries.
-      let height = min(bounds.height, ceil(clip.bounds.height) + 512)
-      // Allow the clipped bottom margin to overshoot a growing document,
-      // so following the tail doesn't resize the backing on each new line.
-      let top = max(0, floor((visible.minY - 128) / 256) * 256)
-      region = NSRect(x: 0, y: top, width: bounds.width, height: height)
+      let current = text.frame
+      // Well inside a long paragraph, leave more room in the direction
+      // that ran out of backing. Returning to the tail stays compact.
+      let interior = visible.minY > step && visible.maxY < bounds.maxY - step
+      let extra: CGFloat = interior ? 160 : 0
+      // Keep the existing pixels across scroll events covered by either
+      // margin. A small snapped margin lets the tail grow several lines
+      // before another bitmap is needed.
+      if current.width == bounds.width, current.height <= ceil(clip.bounds.height) + allowance + extra,
+        current.minY <= visible.minY, current.maxY >= visible.maxY { return }
+      let movedUp = visible.minY < current.minY
+      let before = inset + (movedUp ? extra : 0)
+      let after = inset + (movedUp ? 0 : extra)
+      let top = max(0, floor((visible.minY - before) / step) * step)
+      let end = ceil((visible.maxY + after) / step) * step
+      region = NSRect(x: 0, y: top, width: bounds.width, height: end - top)
     }
     guard text.frame != region else { return }
     text.frame = region

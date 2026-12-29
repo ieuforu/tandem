@@ -184,6 +184,19 @@ private final class ProbeWindow: NSWindow {
   static func ms(_ end: UInt64, _ start: UInt64) -> Double {
     (Double(end) - Double(start)) / 1e6
   }
+  static func reportMemory(_ stage: String) {
+    guard CommandLine.arguments.contains("--memory") else { return }
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) { pointer in
+      pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+      }
+    }
+    guard result == KERN_SUCCESS else { return }
+    print("memory", stage, "resident", info.resident_size, "peak", info.resident_size_peak,
+      "footprint", info.phys_footprint)
+  }
   static func report(_ label: String, _ samples: [Double]) {
     let sorted = samples.sorted()
     let values = [0.5, 0.95, 0.99, 1].map {
@@ -299,6 +312,7 @@ private final class ProbeWindow: NSWindow {
     if !wheel { move(f.maximum - 4_000) }
     try await Task.sleep(for: .milliseconds(350))
     precondition(window.makeFirstResponder(editor))
+    reportMemory("before stream")
     editor.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
       replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
     func checkInput() throws {
@@ -622,6 +636,7 @@ private final class ProbeWindow: NSWindow {
       }
       precondition(streamingSteps > 0)
     }
+    reportMemory("after stream")
     _ = try check(frames, dy: 0)
     precondition(received.count == chunks.count && photos.count >= 3 && !wake.isEmpty)
     if climb {
@@ -689,6 +704,7 @@ private final class ProbeWindow: NSWindow {
     var layoutNS: UInt64 = 0, waitingNS: UInt64 = 0
     returning?.start(f)
     let returnStart = f.probeCursor
+    reportMemory("before return")
     let toBottom = now()
     if click {
       clickToBottom()
@@ -715,6 +731,7 @@ private final class ProbeWindow: NSWindow {
       stages = move(f.maximum)
     }
     let arrived = now()
+    reportMemory("before flush")
     if !click {
       layoutNS = stages.laidOut - stages.moved
       afterJump.spans.append((.move, toBottom..<stages.moved))
@@ -728,6 +745,7 @@ private final class ProbeWindow: NSWindow {
     if flush { CATransaction.flush() }
     let returned = now()
     let cpuAfterFlush = clock()
+    reportMemory("after flush")
     let returnEnd = f.probeCursor
     if flush { afterJump.spans.append((.flush, flushStart..<returned)) }
     precondition(f.stamp == chat.revision && f.incrementalUpdates == updates + (idle ? 0 : 1))
@@ -754,6 +772,7 @@ private final class ProbeWindow: NSWindow {
     let markedAtReturn = editor.hasMarkedText()
     if split {
       try await settle()
+      reportMemory("after settle")
       returning?.stop()
       window.trace = nil
       ScrollProbe.onSubmit = nil
@@ -781,6 +800,12 @@ private final class ProbeWindow: NSWindow {
         throw Issue("last glyph not visible above composer")
       }
       print("tail visible", text.string.utf8.count, "prepared", text.usedPreparedStorage, "clicked", click)
+      if CommandLine.arguments.contains("--memory"), let contents = text.layer?.contents,
+        CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
+        let image = contents as! CGImage
+        print("return layer pixels", image.width, image.height, "bytes", image.bytesPerRow * image.height,
+          "scale", window.backingScaleFactor)
+      }
       if resize && !text.usedPreparedStorage { throw Issue("missed resized paragraph on return") }
       if text.usedPreparedStorage {
         let draw = text.firstDrawMS.map { String(format: "%.3f", $0) } ?? "not observed"
@@ -855,6 +880,17 @@ private final class ProbeWindow: NSWindow {
       let pixels = NSBitmapImageRep(cgImage: contents as! CGImage)
       try pixels.representation(using: .png, properties: [:])!.write(
         to: URL(fileURLWithPath: root).appendingPathComponent("text-layer.png"))
+      let backingFrame = text.frame
+      guard backingFrame.height <= ceil(f.contentView.bounds.height) + 192 else {
+        throw Issue("return allocated more than the viewport and its margins")
+      }
+      for distance: CGFloat in [8, 16, 24, 8, 0] {
+        move(f.maximum - distance)
+        CATransaction.flush()
+        guard text.frame == backingFrame, text.layer?.contents as AnyObject? === contents as AnyObject else {
+          throw Issue("small scroll rebuilt the covered paragraph surface")
+        }
+      }
       let source = text.string as NSString
       let token = source.range(of: "继续1598")
       guard token.location != NSNotFound else { throw Issue("missing tail token") }
@@ -874,7 +910,7 @@ private final class ProbeWindow: NSWindow {
         let line = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
           .offsetBy(dx: origin.x, dy: origin.y).intersection(visible)
         guard line.width > 120, line.height > 5, text.selectedRange() == token,
-          text.bounds.height <= f.contentView.bounds.height + 513,
+          text.bounds.height <= ceil(f.contentView.bounds.height) + 352,
           f.visibleHost("a/t/live/0") === row, text.string == expected,
           let image = text.bitmapImageRepForCachingDisplay(in: line.integral)
         else { throw Issue("missing visible line or lost selection during scroll") }
@@ -901,6 +937,56 @@ private final class ProbeWindow: NSWindow {
         throw Issue("lost selected text after reversing direction")
       }
       print("PASS long paragraph ink, hit testing and selection across", origins.count, "backing regions")
+    }
+    if CommandLine.arguments.contains("--backing-trace") {
+      guard let row = f.visibleHost("a/t/live/0"), let text = find(SelectionView.self, in: row),
+        let paragraph = text.superview, let manager = text.layoutManager, let container = text.textContainer,
+        var previous = text.layer?.contents as AnyObject?
+      else { throw Issue("missing prepared paragraph for backing trace") }
+      let steps: [CGFloat] = [8, 16, 24, 32]
+      let count = 96
+      var distance: CGFloat = 0
+      var redraws = 0
+      var timings = [Double]()
+      for i in 0..<(2 * count) {
+        let step = steps[i < count ? i % steps.count : (2 * count - i - 1) % steps.count]
+        distance += i < count ? step : -step
+        let start = now()
+        move(f.maximum - distance)
+        CATransaction.flush()
+        timings.append(ms(now(), start))
+        let visible = paragraph.convert(f.contentView.bounds, from: f.contentView).intersection(paragraph.bounds)
+        let backing = paragraph.convert(text.bounds, from: text)
+        guard abs(f.maximum - f.y - distance) < 1, !visible.isEmpty, backing.contains(visible),
+          abs(text.textContainerOrigin.y + text.frame.minY) < 1,
+          let contents = text.layer?.contents as AnyObject?, CFGetTypeID(contents) == CGImage.typeID
+        else { throw Issue("paragraph surface did not cover the scroll position") }
+        if contents !== previous {
+          redraws += 1
+          previous = contents
+          let image = contents as! CGImage
+          let scale = window.backingScaleFactor
+          let index = manager.glyphIndex(for: NSPoint(x: 0, y: visible.midY), in: container)
+          let line = manager.lineFragmentUsedRect(forGlyphAt: index, effectiveRange: nil)
+            .offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
+          let sample = CGRect(x: line.minX * scale, y: line.minY * scale,
+            width: min(line.width, 120) * scale, height: line.height * scale).integral
+          guard let slice = image.cropping(to: sample) else { throw Issue("missing bitmap line") }
+          let pixels = NSBitmapImageRep(cgImage: slice)
+          let ink = stride(from: 0, to: pixels.pixelsHigh, by: 4).contains { y in
+            stride(from: 0, to: pixels.pixelsWide, by: 4).contains { x in
+              pixels.colorAt(x: x, y: y)?.alphaComponent ?? 0 > 0.4
+            }
+          }
+          guard ink else { throw Issue("missing ink in committed paragraph surface") }
+        }
+      }
+      guard distance == 0, abs(f.y - f.maximum) < 1, text.string == expected else {
+        throw Issue("round trip changed the paragraph or failed to return")
+      }
+      report("paragraph scroll and CA flush", timings)
+      print("PASS paragraph backing trace", timings.count, "steps", redraws, "redraws, total ms",
+        timings.reduce(0, +))
     }
     print("PASS", received.count, "deltas,", streamingSteps, "concurrent steps,", photos.count,
       "photo rows, max drift pt", worstDrift, idle ? "idle," : "single catch-up,", "Chinese composition committed")
