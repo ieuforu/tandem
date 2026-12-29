@@ -1,9 +1,15 @@
 import AppKit
+import CoreServices
 import Darwin
 
 let fm = FileManager.default
 let source = URL(fileURLWithPath: CommandLine.arguments[1])
 let dest = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Tandem.app")
+let identifier = "local.tandem.viewer"
+guard Bundle(url: source)?.bundleIdentifier == identifier else {
+  print("安装源不是 Tandem 主应用，已取消更新")
+  exit(1)
+}
 let lock = open(
   dest.deletingLastPathComponent().appendingPathComponent(".tandem-update.lock").path,
   O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
@@ -16,10 +22,10 @@ guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
   exit(1)
 }
 let exists = fm.fileExists(atPath: dest.path)
-if exists && Bundle(url: dest)?.bundleIdentifier != "local.tandem.viewer" {
+if exists && Bundle(url: dest)?.bundleIdentifier != identifier {
   fatalError("目标并非 Tandem")
 }
-let active = ["local.tandem.viewer", "local.tandem.development"].flatMap {
+let active = [identifier, "local.tandem.development"].flatMap {
   NSRunningApplication.runningApplications(withBundleIdentifier: $0)
 }
 let deferred = CommandLine.arguments.contains("--defer")
@@ -44,6 +50,18 @@ if exists {
   }
 } else {
   try fm.moveItem(at: source, to: dest)
+}
+// A deferred swap never calls open. Refresh the installed URL in both paths
+// so a notification brings forward the same bundle that received its click.
+let status = LSRegisterURL(dest as CFURL, true)
+if status != noErr {
+  print("Tandem 已写入磁盘，更新系统启动注册失败（\(status)）")
+} else if let resolved = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
+  if resolved.resolvingSymlinksInPath().path != dest.resolvingSymlinksInPath().path {
+    print("系统通知仍可能打开其他副本（\(resolved.path)）")
+  }
+} else {
+  print("未能确认系统通知打开的应用路径")
 }
 if deferred {
   print("Updated on disk")

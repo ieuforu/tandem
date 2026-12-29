@@ -9,7 +9,10 @@ if [[ ${1:-} == --check ]]; then
 fi
 mkdir -p .live
 run=$(mktemp -d "$PWD/.live/run.XXXXXX")
-app="$run/Tandem.app"
+# An update swaps Contents in place. Keep the outgoing build outside an
+# .app so Launch Services cannot use it to open a completion notification.
+app="$run/payload"
+if [[ ${1:-} == --stage || ${1:-} == --check ]]; then app="$run/Tandem.app"; fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Assets/Tandem.icns Assets/OpenAI-Blossom.svg "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
@@ -29,6 +32,10 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></array>
 </dict></plist>
 PLIST
+if [[ "$app" == *.app ]]; then
+  plutil -replace CFBundleIdentifier -string local.tandem.preview "$app/Contents/Info.plist"
+  plutil -remove CFBundleDocumentTypes "$app/Contents/Info.plist"
+fi
 echo "$run"
 if [[ ${#WIRE_LINK[@]} -gt 0 ]]; then
   # UI reloads already search -I "$run". Keep matching headers with this core.

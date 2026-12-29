@@ -334,7 +334,9 @@ Workspace.swift 包含 Activity、Files、Diff 和图片预览。旧版运行中
 
 日常只从 Dock 的 ~/Applications/Tandem.app 打开。界面源码保存时自动编译并在原窗口更新。开发菜单显示结果。只在受信任的工作区中使用。不要清理 .live，当前安装依赖其中的模块。
 
-改动核心代码后运行 ./build.sh 或 ./dev.sh。构建签名通过才会正常退出旧版并原位交换，旧版移入新构建的 .live/run.*/Tandem.app。若有草稿或正在运行的任务，可取消退出。./build.sh 指定输出目录则只生成独立包，不更新 Dock。
+改动核心代码后运行 ./build.sh 或 ./dev.sh。构建签名通过才会正常退出旧版并原位交换，旧版内容保留在新构建的 `.live/run.*/payload/Contents`。若有草稿或正在运行的任务，可取消退出。./build.sh 指定输出目录则只生成独立包，不更新 Dock。
+
+`./dev.sh --stage` 和 `--check` 生成使用 `local.tandem.preview` 的测试包，不接收主应用的通知。正常安装和 `--defer` 都会刷新 `~/Applications/Tandem.app` 的系统注册。若系统通知唤起旧窗口，先核对 `NSWorkspace.shared.urlForApplication(withBundleIdentifier: "local.tandem.viewer")` 的返回路径。其他目录下的同标识独立包也可能被 macOS 选中。
 
 热更新范围包括 Sources/Desk.swift、Transcript.swift、Composer.swift 和 Dev/Factory.swift。开发版监听源码与所在目录的文件系统事件，连续保存会合并检查，编译期间有新改动时会跳过过期界面。滚动位置和选区可能重置。用 `bash Tests/live-sources.sh` 检查原位写入、原子替换、空闲和连续保存，用 `./dev.sh --check` 在临时副本中验证窗口热更新。
 
