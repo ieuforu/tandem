@@ -335,6 +335,92 @@ struct ChatControls: View {
     }
   }
 }
+
+// Keep the two hit targets independent without adding another toolbar row.
+private struct ComposerMenu<Items: View>: View {
+  let title: String
+  let label: String
+  let help: String
+  @ViewBuilder let items: () -> Items
+  @State private var hovered = false
+  @Environment(\.isEnabled) private var enabled
+
+  var body: some View {
+    Menu {
+      Section { items() } header: { Text(title) }
+    } label: {
+      Text(verbatim: label).font(.system(size: 13, weight: .medium))
+        .lineLimit(1).truncationMode(.middle)
+        .padding(.horizontal, 6).frame(minHeight: 28).contentShape(Rectangle())
+    }
+    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+    .fixedSize(horizontal: false, vertical: true)
+    .background(.primary.opacity(hovered && enabled ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 9))
+    .onHover { hovered = $0 }
+    .help(help)
+    .accessibilityLabel(title).accessibilityValue(label)
+  }
+}
+
+struct ModelControl: View {
+  @ObservedObject var chat: Chat
+  var onSelection: () -> Void = {}
+  private var name: String {
+    chat.choice?.name
+      ?? (chat.selected.isEmpty
+        ? (chat.ready ? chat.engine.rawValue : "模型加载中") : chat.selected)
+  }
+  private var canChange: Bool {
+    #if !LEGACY_SESSION_WRITER
+      guard !chat.archiving, !chat.requiresAccountConfirmation else { return false }
+    #endif
+    return chat.ready && !chat.running && !chat.choices.isEmpty && chat.acceptsComposerInput
+  }
+
+  func modelBinding(_ id: String) -> Binding<Bool> {
+    let original = chat.selected
+    return Binding(get: { chat.selected == id }, set: { selected in
+      guard selected, canChange, chat.selected == original, id != original,
+        let next = chat.choices.first(where: { $0.id == id }) else { return }
+      let compatible = chat.codex && next.levels.contains(chat.effort)
+      chat.select(id, preferred: compatible ? chat.effort : "")
+      onSelection()
+    })
+  }
+
+  func effortBinding(_ level: String) -> Binding<Bool> {
+    let model = chat.selected
+    return Binding(get: { chat.effort == level }, set: { selected in
+      guard selected, canChange, chat.codex, chat.selected == model, level != chat.effort,
+        chat.choice?.levels.contains(level) == true else { return }
+      chat.setEffort(level)
+      onSelection()
+    })
+  }
+
+  var body: some View {
+    HStack(spacing: 2) {
+      ComposerMenu(title: "模型", label: name, help: "\(name)\n切换模型") {
+        ForEach(chat.choices) { choice in
+          Toggle(isOn: modelBinding(choice.id)) { Text(verbatim: choice.name) }
+        }
+      }
+      .accessibilityIdentifier("composer.model")
+      if chat.codex, let levels = chat.choice?.levels, !levels.isEmpty {
+        Rectangle().fill(.primary.opacity(0.15)).frame(width: 1, height: 12).accessibilityHidden(true)
+        ComposerMenu(title: "推理强度", label: chat.effort.isEmpty ? "强度" : chat.effort,
+          help: "\(chat.effortLabel)\n调整推理强度") {
+          ForEach(levels, id: \.self) { level in
+            Toggle(isOn: effortBinding(level)) { Text(verbatim: level) }
+          }
+        }
+        .accessibilityIdentifier("composer.effort")
+        .layoutPriority(1)
+      }
+    }.disabled(!chat.ready || chat.running || chat.choices.isEmpty)
+  }
+}
+
 struct UsageStrip: View {
   @ObservedObject var chat: Chat
   @ObservedObject var meter: Meter

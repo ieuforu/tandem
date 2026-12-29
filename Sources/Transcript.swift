@@ -1900,9 +1900,9 @@ struct Conversation: View {
                 .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
               }
             }
-          HStack(spacing: 11) {
+          HStack(spacing: 5) {
             ChatControls(chat: chat)
-            ModelControl(chat: chat)
+            ModelControl(chat: chat) { sender.resumeTyping(in: chat) }
             if chat.running {
               #if LEGACY_MESSAGE_QUEUE
               if chat.codex && !chat.draft.isEmpty {
@@ -2067,56 +2067,6 @@ private struct ComposerHint: ViewModifier {
   }
 }
 
-private struct ModelControl: View {
-  @ObservedObject var chat: Chat
-  private var name: String {
-    chat.choice?.name
-      ?? (chat.selected.isEmpty
-        ? (chat.ready ? chat.engine.rawValue : "模型加载中") : chat.selected)
-  }
-  private var caption: String {
-    let label = name.count > 24 ? String(name.prefix(13)) + "…" + String(name.suffix(8)) : name
-    let level = !chat.ready && chat.effort.isEmpty ? "读取中" : chat.effortLabel
-    return chat.codex ? label + " " + level : label
-  }
-  var body: some View {
-    Menu {
-      if chat.codex, let levels = chat.choice?.levels, !levels.isEmpty {
-        Section("推理强度") {
-          ForEach(levels, id: \.self) { level in
-            Button {
-              chat.setEffort(level)
-            } label: {
-              if level == chat.effort {
-                Label(level, systemImage: "checkmark")
-              } else {
-                Text(level)
-              }
-            }
-          }
-        }
-      }
-      Section("模型") {
-        ForEach(chat.choices) { choice in
-          Button {
-            chat.select(choice.id)
-          } label: {
-            if choice.id == chat.selected {
-              Label(choice.name, systemImage: "checkmark")
-            } else {
-              Text(choice.name)
-            }
-          }
-        }
-      }
-    } label: {
-      Text(verbatim: caption).font(.system(size: 13, weight: .medium))
-        .lineLimit(1).truncationMode(.middle)
-    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true)
-      .disabled(!chat.ready || chat.running || chat.choices.isEmpty)
-      .help(chat.codex ? "\(chat.selected) · \(chat.effortLabel)\n切换模型或推理强度" : name)
-  }
-}
 struct NativeHover: ViewModifier {
   @State private var inside = false
   func body(content: Content) -> some View {
