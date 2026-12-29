@@ -150,9 +150,6 @@ private struct TimelineRow {
     }
     return true
   }
-  var copyMargin: CGFloat {
-    isUserMessage ? MessageTools.gutter : 0
-  }
   enum Reuse { case prose, table, code }
   var reuse: Reuse? {
     // Live responses, image previews and expandable tools own interactive
@@ -193,6 +190,7 @@ private struct TimelineRow {
 private struct RowContent: View {
   let row: TimelineRow
   let chat: Chat
+  let hover: MessageHover
   let width: CGFloat
   let style: ReadingStyle
   var paragraphBuffer: ParagraphBuffer?
@@ -217,22 +215,24 @@ private struct RowContent: View {
       #endif
     case .group(let group, let durationTurn, let arriving):
       if let first = group.rows.first, first.kind == .user {
-        OutgoingBubble(tail: !row.joinedToNext, row: first, arriving: arriving, width: width)
+        OutgoingBubble(tail: !row.joinedToNext, row: first, arriving: arriving, width: width, hover: hover)
           .modifier(MessageTools(row: first, questionID: nil, chat: chat))
       } else {
         WorkSummary(
           group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id))
       }
     case .reply(let line, let question, let text, _, let streaming):
-      VStack(alignment: .leading, spacing: 0) {
-        RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
-          paragraphBuffer: paragraphBuffer)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .modifier(MessageTools(row: line, questionID: question, chat: chat))
-        if row.showsReplyFooter {
-          ReplyFooter(chat: chat, messageID: line.id, turn: line.activityTurn.map(String.init) ?? line.id)
+      RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
+        paragraphBuffer: paragraphBuffer)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(MessageTools(row: line, questionID: question, chat: chat))
+        .padding(.bottom, row.showsReplyFooter ? 32 : 0)
+        .overlay {
+          let target = line.activityTurn.map(MessageHover.Target.turn) ?? .unscoped(question)
+          MessageActions(hover: hover, target: target, alignment: .bottomLeading, hasFooter: row.showsReplyFooter) {
+            ReplyFooter(chat: chat, messageID: line.id, turn: line.activityTurn.map(String.init) ?? line.id)
+          }
         }
-      }
     case .generated(let source, let embedded):
       let project = (source.path as NSString).deletingLastPathComponent
       ViewedImage(source: source, project: project, outputWidth: min(width, 480), embedded: embedded)
@@ -251,7 +251,7 @@ private struct RowContent: View {
   }
   var body: some View {
     bodyContent.id(style).font(Font(style.font()))
-      .frame(width: width + row.copyMargin, alignment: .leading)
+      .frame(width: width, alignment: .leading)
       .fixedSize(horizontal: false, vertical: true)
       .onGeometryChange(for: CGFloat.self) {
         ceil($0.size.height)
@@ -403,6 +403,8 @@ private final class PageCanvas: NSView {
   }
 
   private let canvas = PageCanvas()
+  private let messageHover = MessageHover()
+  private var hoverFocus: AnyCancellable?
   private var rows = [TimelineRow]()
   private var revealingTail = false
   private var tail: (index: Int, part: Int)?
@@ -1290,6 +1292,7 @@ private final class PageCanvas: NSView {
     spares.updateValue(host, forKey: kind)?.removeFromSuperview()
   }
   private func releasePresentation(preservingFind: Bool = false) {
+    messageHover.clear()
     findRevision &+= 1
     queuedOlder = nil
     returnMomentum = ReturnMomentum()
@@ -1365,6 +1368,10 @@ private final class PageCanvas: NSView {
   }
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    hoverFocus = window.map { window in
+      NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification, object: window)
+        .sink { [weak self] _ in self?.messageHover.clear() }
+    }
     if window != nil && !presentationHidden {
       bindClock()
       startSeek()
@@ -2933,10 +2940,11 @@ private final class PageCanvas: NSView {
     }
   }
   private func gap(_ row: TimelineRow) -> CGFloat {
+    if row.showsReplyFooter { return 8 }
     if case .reply(_, _, _, false, _) = row.content { return readingStyle.blockGap }
     if case .group(let group, _, _) = row.content {
       if row.joinedToNext { return group.rows.first?.text.isEmpty == true ? 6 : 0 }
-      if let first = group.rows.first, first.kind == .user, !first.text.isEmpty { return 15 }
+      if group.rows.first?.kind == .user { return 8 }
       return group.rows.first?.kind == .tool ? 17 : 21
     }
     return 20
@@ -3307,7 +3315,8 @@ private final class PageCanvas: NSView {
       buffer = pending
       paragraphBuffer = nil
     }
-    let content = RowContent(row: row, chat: chat, width: width, style: readingStyle, paragraphBuffer: buffer,
+    let content = RowContent(row: row, chat: chat, hover: messageHover, width: width,
+      style: readingStyle, paragraphBuffer: buffer,
       toggleWork: { [weak self] in self?.toggleWork(id) }) { [weak self] h in
       self?.sizeChanged(id, h)
     }
@@ -3575,7 +3584,7 @@ private final class PageCanvas: NSView {
       kept += 1
       let f = NSRect(
         x: floor((size.width - width) / 2),
-        y: offsets[i], width: width + entry.row.copyMargin,
+        y: offsets[i], width: width,
         height: h)
       // An estimate above the viewport moved every row equally. A translation
       // doesn't need to invalidate each hosted SwiftUI view's layout.

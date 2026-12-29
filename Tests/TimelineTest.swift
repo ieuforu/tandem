@@ -8,6 +8,63 @@ private final class TimelineWindow: NSWindow {
 
 @main struct TimelineTest {
   #if !BASELINE
+    @MainActor static func checkMessageHover() {
+      let hover = MessageHover()
+      let user = hover.tracking(.user("turn/q"), owner: UUID())
+      let first = hover.tracking(.turn("turn"), owner: UUID())
+      let last = hover.tracking(.turn("turn"), owner: UUID())
+      precondition(hover.active == nil)
+      user.wrappedValue = true
+      precondition(hover.active == .user("turn/q"))
+      first.wrappedValue = true
+      user.wrappedValue = false
+      precondition(hover.active == .turn("turn") && !user.wrappedValue)
+      last.wrappedValue = true
+      first.wrappedValue = false
+      precondition(hover.active == .turn("turn") && last.wrappedValue)
+      last.wrappedValue = false
+      precondition(hover.active == nil)
+      user.wrappedValue = true
+      hover.clear()
+      precondition(hover.active == nil && !user.wrappedValue)
+      let composed = hover.tracking(.turn("é"), owner: UUID())
+      let decomposed = hover.tracking(.turn("e\u{301}"), owner: UUID())
+      composed.wrappedValue = true
+      precondition(hover.active == .turn("é") && hover.active != .turn("e\u{301}"))
+      decomposed.wrappedValue = true
+      composed.wrappedValue = false
+      precondition(hover.active == .turn("e\u{301}") && hover.active != .turn("é"))
+      precondition(MessageHover.Target.user("é") != .user("e\u{301}"))
+      precondition(MessageHover.Target.unscoped("é") != .unscoped("e\u{301}"))
+      precondition(MessageHover.Target.unscoped(nil) == .unscoped(nil))
+      print("PASS exclusive hover, late exits across reply slices and clearing on focus loss")
+
+      // The landing row keeps its hosting view when a local prompt gets a
+      // server ID. Exercise the same SwiftUI state without a tracking window.
+      func prompt(_ id: String) -> some View {
+        MessageActions(hover: hover, target: .user(id), alignment: .bottomTrailing) { EmptyView() }
+          .frame(width: 140, height: 60)
+      }
+      func region(_ view: NSView) -> HoverRegion.Region? {
+        if let match = view as? HoverRegion.Region { return match }
+        for child in view.subviews { if let match = region(child) { return match } }
+        return nil
+      }
+      let host = NSHostingView(rootView: prompt("local"))
+      host.frame = NSRect(x: 0, y: 0, width: 140, height: 60)
+      host.layoutSubtreeIfNeeded()
+      guard let local = region(host) else { preconditionFailure("missing local prompt") }
+      local.change?(true)
+      precondition(hover.active == .user("local"))
+      host.rootView = prompt("turn/posted")
+      host.layoutSubtreeIfNeeded()
+      guard let posted = region(host) else { preconditionFailure("missing posted prompt") }
+      posted.change?(true)
+      local.change?(false)
+      precondition(hover.active == .user("turn/posted"))
+      print("PASS hover retargets a reused prompt and ignores its earlier exit")
+    }
+
     @MainActor static func checkMessageCopy() {
       let chat = Chat(.codex, Session(id: "copy", title: "复制", cwd: "/tmp"), "/tmp")
       let board = NSPasteboard.withUniqueName()
@@ -144,6 +201,7 @@ private final class TimelineWindow: NSWindow {
     }
     #if !BASELINE
       checkMessageCopy()
+      checkMessageHover()
       @MainActor func active(_ view: NSView) -> FeedScroll? {
         if view.isHidden { return nil }
         if let feed = view as? FeedScroll { return feed }
@@ -189,7 +247,7 @@ private final class TimelineWindow: NSWindow {
       let position = region.convert(region.bounds, to: host)
       precondition(region.hitTest(NSPoint(x: region.frame.midX, y: region.frame.midY)) == nil)
       let area = region.trackingAreas.filter { $0.options.contains(.inVisibleRect) }
-      precondition(area.count == 1)
+      precondition(area.count == 1 && region.bounds.insetBy(dx: -1, dy: -1).contains(region.visibleRect))
       let before = feed.y
       var hovered: Data?
       for entering in [true, false] {

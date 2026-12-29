@@ -247,7 +247,76 @@ struct ReplyFooter: View {
           .accessibilityValue(Text(completedAt, style: .time))
       }
     }
-    .padding(.top, 8)
+  }
+}
+
+// Markdown slices live in separate hosting views. Share just the current
+// target within one transcript, never the chat or its rendered content.
+@MainActor @Observable final class MessageHover {
+  enum Target: Equatable {
+    case user(String)
+    case turn(Substring)
+    case unscoped(String?)
+
+    // Match the byte boundaries used by belongsToReply and copyReply.
+    // Canonically equivalent IDs can still refer to different turns.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+      switch (lhs, rhs) {
+      case (.turn(let a), .turn(let b)): a.utf8.elementsEqual(b.utf8)
+      case (.user(let a), .user(let b)), (.unscoped(let a?), .unscoped(let b?)): SourceText.identical(a, b)
+      case (.unscoped(nil), .unscoped(nil)): true
+      default: false
+      }
+    }
+  }
+  private(set) var active: Target?
+  @ObservationIgnored private var owner: UUID?
+
+  func clear() {
+    owner = nil
+    if active != nil { active = nil }
+  }
+
+  func tracking(_ target: Target, owner token: UUID) -> Binding<Bool> {
+    Binding(get: { self.owner == token }, set: { inside in
+      // AppKit can deliver the old slice's exit after the new one's enter.
+      guard inside || self.owner == token else { return }
+      self.owner = inside ? token : nil
+      let next = inside ? target : nil
+      if self.active != next { self.active = next }
+    })
+  }
+}
+
+// Reserve the same 24 pt hit target on both sides. Keep the tracking area
+// continuous from the message through the gap to its button.
+struct MessageActions<Footer: View>: View {
+  let hover: MessageHover
+  let target: MessageHover.Target
+  let alignment: Alignment
+  var hasFooter = true
+  @ViewBuilder let footer: () -> Footer
+  @State private var token = UUID()
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+
+  var body: some View {
+    let inside = hover.tracking(target, owner: token)
+    let visible = hasFooter && (voiceOver || hover.active == target)
+    HoverRegion(inside: inside, message: true)
+      .id(token)
+      .overlay(alignment: alignment) {
+        if visible { footer().transition(.opacity) }
+      }
+      .animation(reduce ? nil : .easeOut(duration: 0.12), value: visible)
+      .onChange(of: target) {
+        // A posted prompt can keep its landing host but acquire a new ID.
+        // Recheck the pointer in the new bounds, just as on first mount.
+        guard inside.wrappedValue else { return }
+        inside.wrappedValue = false
+        token = UUID()
+      }
+      .onDisappear { inside.wrappedValue = false }
   }
 }
 
@@ -714,6 +783,7 @@ struct Bubble: View {
   var tail = true
   let row: Line
   var width: CGFloat?
+  var hover: MessageHover?
   @Environment(\.colorSchemeContrast) private var contrast
   var body: some View {
     switch row.kind {
@@ -739,7 +809,21 @@ struct Bubble: View {
                   : Color(red: 0.16, green: 0.63, blue: 1))
               }
           }
-        }.frame(maxWidth: 580, alignment: .trailing)
+        }
+        .padding(.bottom, hover == nil ? 0 : (row.text.isEmpty ? 32 : 26))
+        .overlay {
+          if let hover {
+            MessageActions(hover: hover, target: .user(row.id), alignment: .bottomTrailing) {
+              ClipboardButton(title: "复制消息", iconSize: 16) {
+                MessageClipboard.copy(row, to: .general)
+              }
+              .id(row.id)
+              .buttonStyle(CopyIconStyle(side: 24))
+              .accessibilityIdentifier("user.copy")
+            }
+          }
+        }
+        .frame(maxWidth: 580, alignment: .trailing)
       }
     case .agent: RichReply(text: row.text).frame(maxWidth: .infinity, alignment: .leading)
     case .tool:
@@ -949,11 +1033,12 @@ struct OutgoingBubble: View {
   let row: Line
   let arriving: Bool
   var width: CGFloat?
+  let hover: MessageHover
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var landed = false
   var body: some View {
     let moving = arriving && !landed && !reduceMotion
-    Bubble(tail: tail, row: row, width: width)
+    Bubble(tail: tail, row: row, width: width, hover: hover)
       // Scaling about the tail moves the first line of a tall message by
       // a fraction of its entire height. Keep text and photos at native size.
       .offset(y: moving ? 10 : 0)
@@ -968,7 +1053,6 @@ struct OutgoingBubble: View {
   let row: Line
   let questionID: String?
   let chat: Chat
-  nonisolated static let gutter: CGFloat = 24
 
   static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat, window: NSWindow? = nil) {
     guard chat.acceptsComposerInput else { return }
@@ -1067,38 +1151,8 @@ struct OutgoingBubble: View {
   }
   func body(content: Content) -> some View {
     content
-      .padding(.trailing, row.kind == .user ? Self.gutter : 0)
-      .overlay {
-        if row.kind == .user {
-          SideCopy(id: row.id) { copy(to: .general) }
-        }
-      }
       .contentShape(Rectangle())
       .contextMenu { buttons }
-  }
-
-  // Track only actionable rows. Keep hover updates local so they don't
-  // re-render the Markdown or move the reading anchor.
-  private struct SideCopy: View {
-    let id: String
-    let write: () -> Bool
-    @State private var hover = false
-    @Environment(\.accessibilityReduceMotion) private var reduce
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-
-    var body: some View {
-      HoverRegion(inside: $hover.animation(reduce ? nil : .easeOut(duration: 0.12)), message: true)
-        .overlay(alignment: .bottomTrailing) {
-          if hover || voiceOver {
-            ClipboardButton(title: "复制消息", write: write)
-              .id(id)
-              .buttonStyle(CopyIconStyle())
-              .accessibilityIdentifier("user.copy")
-              .transition(.opacity)
-          }
-        }
-        .onChange(of: id) { _, _ in hover = false }
-    }
   }
 }
 #if LEGACY_SUPPLEMENT
@@ -2088,6 +2142,9 @@ struct HoverRegion: NSViewRepresentable {
       // AppKit keeps an inVisibleRect area up to date as the clip changes.
       var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .inVisibleRect]
       if message {
+        // A non-clipping AppKit view can inherit the entire scroll clip as
+        // its visibleRect. Keep the tracking area inside this message.
+        clipsToBounds = true
         options.insert(.activeInKeyWindow)
       } else {
         options.formUnion([.activeAlways, .mouseMoved, .enabledDuringMouseDrag])
@@ -2108,7 +2165,8 @@ struct HoverRegion: NSViewRepresentable {
     }
     func syncPointer() {
       guard let window, !message || window.isKeyWindow else { return }
-      change?(visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)))
+      let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+      change?(!isHiddenOrHasHiddenAncestor && bounds.contains(point) && visibleRect.contains(point))
     }
     override func mouseEntered(with event: NSEvent) { change?(true) }
     override func mouseMoved(with event: NSEvent) { change?(true) }
