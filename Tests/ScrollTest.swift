@@ -26,6 +26,13 @@ import SwiftUI
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
+    #if SCROLL_TEST
+      if CommandLine.arguments.contains("--resources") {
+        try await checkResources(root)
+        precondition(app.windows.allSatisfy { !$0.isVisible })
+        return
+      }
+    #endif
     let suite = ProcessInfo.processInfo.environment["TANDEM_CI_SUITE"]
     if suite == "functional" {
       try await checkInteraction(root)
@@ -290,8 +297,65 @@ import SwiftUI
     print("PASS scroll coverage, stable rows, direction changes, stream while reading")
   }
 
+  #if SCROLL_TEST
+    @MainActor static func checkResources(_ root: URL) async throws {
+      let chat = Chat(.codex, Session(id: "drag", title: "drag", cwd: root.path), root.path)
+      chat.opened = true
+      chat.ready = true
+      chat.historyReady = true
+      chat.lines = (0..<2_000).map { Line(id: "t/\($0)", kind: .agent, text: "行 \($0)") }
+      let mark = FeedScroll.Anchor(id: "a/t/500/0", offset: 3, owner: chat.id)
+      let feed = FeedScroll(chat, saved: mark)
+      func draw(_ width: CGFloat, footer: CGFloat = 88) {
+        feed.frame = CGRect(x: 0, y: 0, width: width, height: 400)
+        feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .idle,
+          jump: 0, footer: footer, follow: .constant(false))) { _ in }
+        feed.layoutSubtreeIfNeeded()
+        feed.verifyOffsets()
+        guard let reading = feed.reading else { preconditionFailure("Lost drag anchor") }
+        precondition(reading.id == mark.id && abs(reading.offset - mark.offset) < 2)
+      }
+      draw(640)
+      let initial = feed.fullOffsetPasses
+      feed.viewWillStartLiveResize()
+      for i in 0..<10 { draw(620 - CGFloat(10 * i), footer: 88 + CGFloat(i)) }
+      precondition(feed.fullOffsetPasses == initial + 1)
+      chat.lines[1] = Line(id: "t/1", kind: .user, text: "改变行距")
+      draw(500)
+      let revised = feed.fullOffsetPasses
+      draw(510)
+      precondition(feed.fullOffsetPasses == revised)
+      feed.viewDidEndLiveResize()
+      draw(520)
+      precondition(feed.fullOffsetPasses == revised + 1)
+
+      func finish() async throws {
+        for _ in 0..<500 {
+          if !RichReply.workerBusy { return }
+          try await Task.sleep(for: .milliseconds(2))
+        }
+        precondition(!RichReply.workerBusy)
+      }
+      let old = FeedScroll(chat, saved: nil)
+      let cancelled = ["离开页面后取消", "离开页面后清队列"]
+      RichReply.prefetch(cancelled, owner: old)
+      old.detach()
+      try await finish()
+      for text in cancelled { precondition(!RichReply.warmed(text, inline: text)) }
+      let shared = "切换页面时复用同一解析"
+      RichReply.prefetch([shared], owner: old)
+      RichReply.prefetch([shared], owner: feed)
+      old.detach()
+      try await finish()
+      precondition(RichReply.warmed(shared, inline: shared))
+      feed.detach()
+      print("PASS 10 live widths / one estimate pass, reader position, reprojection, prefetch cancellation and handoff")
+    }
+  #endif
+
   @MainActor static func checkInteraction(_ root: URL) async throws {
     #if SCROLL_TEST
+      try await checkResources(root)
       try await checkReflow(root)
     #endif
     try await checkOverflow()
@@ -743,12 +807,13 @@ import SwiftUI
       chat.ready = true
       chat.opened = true
       chat.historyReady = true
-      let store = ReadingStore(root.appendingPathComponent("reflow.plist"))
+      let workspace = root.appendingPathComponent("reflow.plist")
+      let store = ReadingStore(workspace)
       store.clear()
       chat.readingStore = store
       let body = (0..<450).map { "测试\($0)🙂 plus " }.joined()
       chat.lines = [Line(id: "t/a", kind: .agent, text: "### 标题\n" + body)]
-      let feed = FeedScroll(chat, saved: nil)
+      var feed = FeedScroll(chat, saved: nil)
       let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 760, height: 600),
         styleMask: .borderless, backing: .buffered, defer: false)
       window.contentView = feed
@@ -813,12 +878,63 @@ import SwiftUI
         await withCheckedContinuation { resume in DispatchQueue.main.async { resume.resume() } }
         try check()
       }
+      // Drop the actual feed before the delayed save. The next mount
+      // must work from Timeline's numeric position without a disk store.
+      let start = try line(at: (body as NSString).range(of: "测试275").location)
+      feed.contentView.scroll(to: NSPoint(x: 0, y: start.y + 4))
+      feed.reflectScrolledClipView(feed.contentView)
+      draw()
+      feed.isHidden = true
+      window.contentView = nil
+      store.flush()
+      let disk = ReadingStore(workspace)
+      guard disk.position("Codex/reflow")?.line?.character == start.first else {
+        throw Issue("Eviction lost the reading glyph before checkpoint")
+      }
+      func remount(_ owner: Chat, width: CGFloat) async throws {
+        window.setContentSize(NSSize(width: width, height: 600))
+        let host = NSHostingView(rootView: Timeline(chat: owner, pending: nil, arriving: nil, phase: .idle,
+          jump: 0, footer: 88, follow: .constant(true), returnControl: control))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        guard let next = control.scroll, next !== feed, next.chat === owner else {
+          throw Issue("Reading fixture failed to rebuild the feed")
+        }
+        feed = next
+        draw()
+        drift = max(drift, abs(try line(at: start.first).y - feed.y + 4))
+        guard drift < 1, feed.reading?.id == id else { throw Issue("Restored glyph moved by \(drift) pt") }
+      }
+      chat.readingStore = nil
+      try await remount(chat, width: 475)
+      window.contentView = nil
+
+      // A fresh chat ID cannot consult the previous tab's in-memory mark.
+      let reopened = Chat(.codex, Session(id: "reflow", title: "fixture", cwd: root.path), root.path)
+      defer { reopened.close() }
+      reopened.ready = true
+      reopened.opened = true
+      reopened.historyReady = true
+      reopened.readingStore = disk
+      reopened.lines = chat.lines
+      var enlarged = original
+      enlarged.bodySize = 21
+      enlarged.density = .relaxed
+      preferences.set(enlarged)
+      try await remount(reopened, width: 540)
+      disk.flush()
+      guard ReadingStore(workspace).position("Codex/reflow")?.line?.character == start.first else {
+        throw Issue("Saving after reflow shifted the original glyph")
+      }
       guard feed.returnToLatest() else { throw Issue("Failed to return after reflow") }
       window.setContentSize(NSSize(width: 420, height: 600))
       draw()
-      guard feed.reading == nil, abs(feed.y - feed.maximum) < 1, store.position("Codex/reflow") == nil
+      disk.flush()
+      guard feed.reading == nil, abs(feed.y - feed.maximum) < 1,
+        ReadingStore(workspace).position("Codex/reflow") == nil
       else { throw Issue("Reflow overrode explicit return") }
-      print("PASS long paragraph, repeated reflow, hidden style, new scroll, bookmark and return, drift pt", drift)
+      print("PASS long paragraph, reflow, eviction, restart, changed typography and return, drift pt", drift)
     }
 
     // A bookmark can be several pages away while the visible preview is

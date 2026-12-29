@@ -27,6 +27,7 @@ if [[ ! -f "$1/supplement" ]]; then flags+=(-DLEGACY_SUPPLEMENT); fi
 if [[ ! -f "$1/supplement-images" ]]; then flags+=(-DLEGACY_SUPPLEMENT_IMAGES); fi
 if [[ ! -f "$1/workspace-suspension" ]]; then flags+=(-DLEGACY_SUSPENSION); fi
 if [[ ! -f "$1/workspace-commands" ]]; then flags+=(-DLEGACY_WORKSPACE); fi
+if [[ ! -f "$1/reading-line" ]]; then flags+=(-DLEGACY_READING_LINE); fi
 if [[ ! -f "$1/bookmarks" ]]; then flags+=(-DLEGACY_BOOKMARKS); fi
 if [[ ! -f "$1/scoped-search" ]]; then flags+=(-DLEGACY_SEARCH); fi
 if [[ ! -f "$1/included-ids" ]]; then flags+=(-DLEGACY_INCLUDED_IDS); fi

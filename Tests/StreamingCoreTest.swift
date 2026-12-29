@@ -2,6 +2,36 @@ import Foundation
 
 // No AppKit, account or server. Exercise the same slices used for live rows and history.
 @main struct StreamingCoreTest {
+  static func checkHistoryPrefetch() {
+    var paging = HistoryPrefetch()
+    func distance(_ step: CGFloat, _ time: Double, height: CGFloat = 800) -> CGFloat {
+      paging.distance(up: step, height: height, at: time)
+    }
+    precondition(distance(40, 1) == 260)
+    let fast = distance(40, 1.02)
+    precondition(fast > 400 && fast < 800)
+    paging.recordLoad(0.40)
+    let delayed = distance(40, 1.04)
+    precondition(delayed > fast)
+    paging.recordLoad(0.06)
+    precondition(distance(40, 1.06) < delayed)
+    // A reversal, a seek, a long pause or a cancelled presentation breaks
+    // the velocity estimate. Ordinary reading keeps the old trigger.
+    precondition(distance(-20, 1.08) == 260 && distance(40, 1.10) == 260)
+    precondition(distance(600, 1.12) == 260 && distance(40, 1.14) == 260)
+    precondition(distance(40, 1.16) > 260 && distance(40, 2) == 260)
+    paging.stop()
+    precondition(distance(40, 2.02) == 260)
+    for i in 1...10 {
+      paging.recordLoad(30)
+      precondition(distance(4, 2.02 + Double(i) * 0.01) == 260)
+    }
+    precondition(distance(4, 2.1201) == 260)
+    precondition(distance(300, 2.13) == 1_200)
+    precondition(distance(300, 2.14, height: 2_000) == 1_800)
+    print("PASS bounded history prefetch by upward speed and recent page latency")
+  }
+
   static func checkHistoryContext() {
     for gap in ["  ", "\t", "\n", "\r\n", "\n  "] {
       let term = "alpha\(gap)beta"
@@ -330,6 +360,7 @@ import Foundation
       == [.bounce, .bounce, .bounce, .bounce, .move])
     precondition(actions([500, 512], maximum: 500, canResume: true) == [.move])
     print("PASS elastic scrolling, short preview, top paging and deliberate return")
+    checkHistoryPrefetch()
 
     for old: CGFloat in [0, 88, 180] {
       for new: CGFloat in [0, 88, 180] {

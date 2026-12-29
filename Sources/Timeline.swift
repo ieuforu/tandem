@@ -321,12 +321,13 @@ private final class PageCanvas: NSView {
     var wasTool = false
     var promptID: String? = nil
     var neighbors: [Neighbor] = []
+    fileprivate var line: ReadingLine?
   }
   private final class Mounted {
     var row: TimelineRow
     var index = -1
     var retainedPass = 0
-    var reflow: ReadingLine?
+    var reflow: (line: ReadingLine, offset: CGFloat)?
     let view: NSHostingView<RowContent>
     var width: CGFloat
     init(_ row: TimelineRow, _ view: NSHostingView<RowContent>, width: CGFloat) {
@@ -478,6 +479,10 @@ private final class PageCanvas: NSView {
   #endif
   private var heights = [String: CGFloat]()
   private var offsets = [CGFloat]()
+  // Only the estimated geometry is width-independent. Keep one numeric
+  // snapshot during a live drag, before measuring the visible rows.
+  private var resizingWindow = false
+  private var resizeEstimates: (offsets: [CGFloat], end: CGFloat)?
   private var mounted = [String: Mounted]()
   private var layoutPass = 0
   // One inactive host per reply kind, scoped to this feed. Prefetch is the
@@ -553,14 +558,21 @@ private final class PageCanvas: NSView {
   private var previewLookup: (id: String, owner: UUID?, index: Int?, matches: [Anchor.Match])?
   fileprivate var remembered: Anchor? {
     if let mark = restorePosition { return mark.owner == chat.id ? mark : nil }
-    return memoryPreview ?? preservingVisibleRows(reading, footer: footer)
+    if let memoryPreview { return memoryPreview }
+    guard var mark = reading else { return nil }
+    #if !LEGACY_BOOKMARKS && !LEGACY_READING_LINE
+      if let key = storageKey { chat.readingStore?.resolveLine(key) }
+    #endif
+    if mark.line == nil { mark.line = readingLine(mark) }
+    return preservingVisibleRows(mark, footer: footer)
   }
   private var restorePosition: Anchor? {
     didSet {
       if oldValue != nil && restorePosition == nil { latestState?.returnControl?.refreshPending() }
     }
   }
-  private var queuedOlder: (session: String, cursor: String)?
+  private var historyPrefetch = HistoryPrefetch()
+  private var queuedOlder: (session: String, cursor: String, distance: CGFloat)?
   private var seek: Task<Void, Never>?
   private var locateRequest: Timeline.FindRequest?
   fileprivate var findRevision = 0
@@ -572,6 +584,16 @@ private final class PageCanvas: NSView {
     chat.codex && !chat.sessionID.isEmpty ? chat.engine.rawValue + "/" + chat.sessionID : nil
   }
 
+  #if !LEGACY_BOOKMARKS && !LEGACY_READING_LINE
+    // Share one weak provider across a scroll burst. Never walk the view
+    // tree, compare a reply's contents or query TextKit on a wheel tick.
+    private lazy var captureLine: ReadingStore.Capture = { [weak self] position in
+      guard let self, let current = self.reading, position.offset == current.offset,
+        SourceText.identical(current.id, position.row) else { return nil }
+      return self.readingLine(current)
+    }
+  #endif
+
   private func persistReading() {
     #if !LEGACY_BOOKMARKS
       guard let store = chat.readingStore, !chat.ended, let key = storageKey else { return }
@@ -580,6 +602,12 @@ private final class PageCanvas: NSView {
         if let mark, let user = mark.promptID {
           let local = !user.contains("/") || chat.promptReceipt?.surrogate == user
           store.set(.init(row: "m/" + user, offset: mark.offset), for: key, provisional: local)
+          return
+        }
+      #endif
+      #if !LEGACY_READING_LINE
+        if let mark, mark.offset > 0, mark.id.hasPrefix("a/") {
+          store.set(.init(row: mark.id, offset: mark.offset), for: key, capture: captureLine)
           return
         }
       #endif
@@ -598,17 +626,24 @@ private final class PageCanvas: NSView {
         let row = mark.promptID.map { "m/" + $0 } ?? mark.id
       #endif
       guard let old, old.offset == mark.offset else { return false }
+      #if !LEGACY_READING_LINE
+        if let line = mark.line, old.line != line { return false }
+      #endif
       return SourceText.identical(old.row, row)
     }
     private func currentBookmark(_ mark: Anchor) -> Bool {
       guard let key = storageKey, mark.bookmarkKey == key, let stored = chat.readingStore?.position(key)
       else { return false }
+      #if !LEGACY_READING_LINE
+        guard stored.line == mark.line else { return false }
+      #endif
       return stored.offset == mark.offset && SourceText.identical(stored.row, mark.id)
     }
   #endif
 
   private func cancelSeek() {
     queuedOlder = nil
+    historyPrefetch.stop()
     seek?.cancel()
     seek = nil
     scannedPages.removeAll()
@@ -1233,11 +1268,13 @@ private final class PageCanvas: NSView {
       .sink { [weak self] _ in self?.submit(.viewport) }
     #if !LEGACY_BOOKMARKS
       if self.saved == nil, let key = storageKey, let position = chat.readingStore?.position(key) {
-        if let saved, saved.owner == chat.id, saved.bookmarkKey == key,
-          saved.offset == position.offset, SourceText.identical(saved.id, position.row) {
+        if let saved, saved.owner == chat.id, currentBookmark(saved) {
           restorePosition = saved
         } else {
           restorePosition = Anchor(id: position.row, offset: position.offset, bookmarkKey: key)
+          #if !LEGACY_READING_LINE
+            restorePosition?.line = position.line
+          #endif
         }
       }
     #endif
@@ -1309,6 +1346,7 @@ private final class PageCanvas: NSView {
     messageHover.clear()
     findRevision &+= 1
     queuedOlder = nil
+    historyPrefetch.stop()
     returnMomentum = ReturnMomentum()
     seek?.cancel()
     seek = nil
@@ -1320,6 +1358,9 @@ private final class PageCanvas: NSView {
     }
     discardParagraph()
     discardSpares()
+    resizingWindow = false
+    resizeEstimates = nil
+    RichReply.cancelPrefetch(for: self)
     #if !LEGACY_FRAME
       chat.clearStreamingView(self)
     #endif
@@ -1740,6 +1781,9 @@ private final class PageCanvas: NSView {
         return
       }
     #endif
+    // Every projection, even a same-count edit, can change estimates or
+    // row gaps. A footer-only change above leaves the saved end intact.
+    resizeEstimates = nil
     deferredThrough = nil
     // Incremental completion can settle via several fast paths. Fold once
     // after the final splice, without scanning or rebuilding older turns.
@@ -3448,6 +3492,16 @@ private final class PageCanvas: NSView {
     }
     return measure(measured, at: i)
   }
+  override func viewWillStartLiveResize() {
+    super.viewWillStartLiveResize()
+    resizingWindow = true
+  }
+  override func viewDidEndLiveResize() {
+    super.viewDidEndLiveResize()
+    resizingWindow = false
+    resizeEstimates = nil
+    prepareNearby()
+  }
   override func layout() {
     super.layout()
     if viewport != contentView.bounds.size { submit(.viewport) }
@@ -3457,11 +3511,14 @@ private final class PageCanvas: NSView {
   // offset through a width or font change can move the text entirely out
   // of view. Keep the same character across a sequence of live resizes:
   // taking the new line's first glyph each time would creep backwards.
-  private struct ReadingLine {
-    let section: Int, line: Int, character: Int
-    let inset: CGFloat
-    var offset: CGFloat
-  }
+  #if LEGACY_READING_LINE || LEGACY_BOOKMARKS
+    fileprivate struct ReadingLine {
+      let section: Int, line: Int, character: Int, length: Int
+      let inset: Double
+    }
+  #else
+    fileprivate typealias ReadingLine = ReadingStore.Line
+  #endif
   private func prose<T>(in node: NSView, _ match: (SelectionView, ReplyPosition, NSLayoutManager) -> T?) -> T? {
     if let text = node as? SelectionView {
       guard let position = text.position, let layout = text.layoutManager else { return nil }
@@ -3477,9 +3534,9 @@ private final class PageCanvas: NSView {
       let mark, mark.owner == chat.id, mark.offset > 0, let i = mark.indexHint,
       rows.indices.contains(i), rows[i].id == mark.id, let entry = mounted[mark.id],
       case .reply = entry.row.content, entry.row.matches(rows[i]) else { return nil }
-    if let line = entry.reflow, abs(line.offset - mark.offset) < 1 { return line }
+    if let cached = entry.reflow, abs(cached.offset - mark.offset) < 1 { return cached.line }
     let top = entry.view.frame.minY + mark.offset
-    return prose(in: entry.view) { text, position, layout in
+    let line: ReadingLine? = prose(in: entry.view) { text, position, layout in
       let bounds = text.convert(text.bounds, to: canvas)
       guard top >= bounds.minY, top < bounds.maxY, let container = text.textContainer else { return nil }
       let y = top - text.convert(text.textContainerOrigin, to: canvas).y
@@ -3487,10 +3544,16 @@ private final class PageCanvas: NSView {
       guard glyph < layout.numberOfGlyphs else { return nil }
       var range = NSRange()
       let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
-      guard y >= rect.minY, y < rect.maxY, range.length > 0 else { return nil }
+      guard y >= rect.minY, y < rect.maxY, range.length > 0,
+        let length = text.textStorage?.length else { return nil }
+      let character = layout.characterIndexForGlyph(at: range.location)
+      // The very first line already starts at the row origin.
+      guard position.section != 0 || position.line != 0 || character > 0 else { return nil }
       return ReadingLine(section: position.section, line: position.line,
-        character: layout.characterIndexForGlyph(at: range.location), inset: y - rect.minY, offset: mark.offset)
+        character: character, length: length, inset: y - rect.minY)
     }
+    if let line { entry.reflow = (line, mark.offset) }
+    return line
   }
   private func reflowOffset(_ line: ReadingLine, in entry: Mounted) -> CGFloat? {
     guard let height = heights[entry.row.id] else { return nil }
@@ -3499,7 +3562,8 @@ private final class PageCanvas: NSView {
     host.layoutSubtreeIfNeeded()
     return prose(in: host) { text, pos, layout in
       guard pos.section == line.section, pos.line == line.line,
-        let storage = text.textStorage, line.character < storage.length else { return nil }
+        let storage = text.textStorage, storage.length == line.length,
+        line.character >= 0, line.character < storage.length else { return nil }
       let glyph = layout.glyphIndexForCharacter(at: line.character)
       guard glyph < layout.numberOfGlyphs else { return nil }
       let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
@@ -3523,7 +3587,7 @@ private final class PageCanvas: NSView {
     let next = ReadingPreferences.shared.style
     let column = min(next.column, floor(contentView.bounds.width - 48))
     let restyle = readingStyle != next
-    let line = width != column || restyle ? readingLine(initial) : nil
+    let liveLine = width != column || restyle ? readingLine(initial) : nil
     if restyle {
       readingStyle = next
       for entry in mounted.values { entry.width = -1 }
@@ -3538,7 +3602,14 @@ private final class PageCanvas: NSView {
       let measured = !heights.isEmpty
       heights.removeAll()
       pendingSizes.removeAll()
-      if restyle || measured || rows.isEmpty || offsets.count != rows.count { rebuildOffsets() }
+      if restyle { resizeEstimates = nil }
+      if let saved = resizeEstimates, saved.offsets.count == rows.count {
+        offsets = saved.offsets
+        total = saved.end + footer
+      } else {
+        if restyle || measured || rows.isEmpty || offsets.count != rows.count { rebuildOffsets() }
+        if resizingWindow { resizeEstimates = (offsets, total - footer) }
+      }
     }
     var anchor = memoryPreview ?? initial
     var previewMark: Anchor?
@@ -3564,6 +3635,9 @@ private final class PageCanvas: NSView {
       locateAnchor($0, preview: $0.sourceID != nil || $0.bookmarkKey != nil || memoryPreview != nil || saved != nil)
     }
     let target = match?.index
+    // A replacement or surviving neighbor owns different text. Only the
+    // original row may use a UTF-16 position from before remounting.
+    let line = match?.neighbor == nil ? (anchor?.line ?? liveLine) : nil
     #if !LEGACY_CORE && !LEGACY_BOOKMARKS
       let movedMark = match?.neighbor != nil || line != nil ? anchor : nil
     #endif
@@ -3626,11 +3700,10 @@ private final class PageCanvas: NSView {
       // Measure the anchor itself first, even if the estimate skips past it.
       if !pinned, let target, mount(target) { updateOffsets() }
       var offset = anchor?.offset ?? 0
-      if var line, let target, let entry = mounted[rows[target].id],
-        let adjusted = reflowOffset(line, in: entry) {
+      if let line, let target, let id = anchor?.id, SourceText.identical(id, rows[target].id),
+        let entry = mounted[id], let adjusted = reflowOffset(line, in: entry) {
         offset = adjusted
-        line.offset = adjusted
-        entry.reflow = line
+        entry.reflow = (line, adjusted)
       }
       while true {
         let position = target.map { i in
@@ -3712,7 +3785,7 @@ private final class PageCanvas: NSView {
         if chat.codex && !chat.historyReady {
           if let saved, saved.owner == chat.id { memoryPreview = saved }
           if var previewMark, let target,
-            maximum == 0 || abs(y - offsets[target] - previewMark.offset) > 0.5 {
+            previewMark.line != nil || maximum == 0 || abs(y - offsets[target] - previewMark.offset) > 0.5 {
             // Only a verified preview can lend row identities to a disk
             // bookmark. Capture the requested origin, not the clamped y.
             if previewMark.neighbors.isEmpty {
@@ -3785,12 +3858,12 @@ private final class PageCanvas: NSView {
       guard rows.indices.contains(i), texts.count < 5 else { break }
       if case .reply(_, _, let text, _, false) = rows[i].content { texts.append(text) }
     }
-    if !texts.isEmpty { RichReply.prefetch(texts) }
+    if !texts.isEmpty { RichReply.prefetch(texts, owner: self) }
   }
 
   private func prepareNearby() {
     guard preparing == nil || waitingForIdle, !ready.isEmpty, window != nil,
-      !presentationHidden, candidate(moving: false) != nil
+      !presentationHidden, !resizingWindow || inMotion, candidate(moving: false) != nil
     else { return }
     let moving = inMotion
     let wait = moving && candidate(moving: true) == nil
@@ -3810,7 +3883,7 @@ private final class PageCanvas: NSView {
       } catch { return }
       guard !Task.isCancelled, let self else { return }
       self.preparing = nil
-      guard self.window != nil, !self.presentationHidden else { return }
+      guard self.window != nil, !self.presentationHidden, !self.resizingWindow || self.inMotion else { return }
       if self.candidate(moving: self.inMotion) != nil {
         self.submit(.prefetch)
       } else if self.inMotion {
@@ -3911,24 +3984,34 @@ private final class PageCanvas: NSView {
       invalidate(anchor: mark)
     }
     #if !LEGACY_CORE
-      if pinned || y >= 260 { queuedOlder = nil }
-      else if towardsTop { queueOlder() }
+      let distance = historyPrefetch.distance(up: towardsTop && !pinned ? scrollStep : 0,
+        height: viewport.height, at: lastScroll)
+      if pinned || !towardsTop || y >= distance { queuedOlder = nil }
+      else { queueOlder(within: distance) }
     #endif
   }
 
   #if !LEGACY_CORE
-    private func queueOlder() {
+    private func queueOlder(within distance: CGFloat = HistoryPrefetch.edge) {
       guard locateRequest == nil, restorePosition == nil, memoryPreview == nil,
         !chat.earlier.isEmpty, chat.olderError.isEmpty, !chat.loadingOlder, chat.ready, chat.historyReady
       else { return }
       // A scroll burst may enqueue several callbacks before the first
       // page starts. Keep just the most recent intent for this feed.
       let scheduled = queuedOlder != nil
-      queuedOlder = (chat.sessionID, chat.earlier)
+      queuedOlder = (chat.sessionID, chat.earlier, distance)
       if !scheduled {
         Task { [weak self] in
           guard let owner = self?.takeOlderRequest() else { return }
-          _ = await owner.older()
+          let start = CACurrentMediaTime()
+          #if LEGACY_REPLY_BATCH
+            let cursor = owner.earlier
+            _ = await owner.older()
+            guard owner.olderError.isEmpty, !SourceText.identical(cursor, owner.earlier) else { return }
+          #else
+            guard await owner.older() else { return }
+          #endif
+          self?.historyPrefetch.recordLoad(CACurrentMediaTime() - start)
         }
       }
     }
@@ -3939,8 +4022,8 @@ private final class PageCanvas: NSView {
       guard let request = queuedOlder else { return nil }
       queuedOlder = nil
       guard window != nil, !presentationHidden, latestState != nil,
-        (!pinned || maximum == 0), y < 260, locateRequest == nil, restorePosition == nil,
-        chat.olderError.isEmpty, !chat.loadingOlder,
+        (!pinned || maximum == 0), y < request.distance, locateRequest == nil, restorePosition == nil,
+        memoryPreview == nil, chat.ready, chat.historyReady, chat.olderError.isEmpty, !chat.loadingOlder,
         SourceText.identical(request.session, chat.sessionID),
         SourceText.identical(request.cursor, chat.earlier) else { return nil }
       return chat

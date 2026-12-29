@@ -52,6 +52,38 @@ enum StreamViewport {
   }
 }
 
+// Each feed learns the time to fetch one page. Only consecutive upward
+// steps predict a fling. A jump can still trigger paging at the usual edge.
+struct HistoryPrefetch {
+  static let edge: CGFloat = 260
+  private var lastUp: TimeInterval?
+  private var speed: CGFloat = 0
+  private var latency: TimeInterval = 0.20
+
+  mutating func recordLoad(_ seconds: TimeInterval) {
+    latency = (latency + min(0.45, max(0.06, seconds))) / 2
+  }
+
+  mutating func stop() {
+    lastUp = nil
+    speed = 0
+  }
+
+  mutating func distance(up step: CGFloat, height: CGFloat, at now: TimeInterval) -> CGFloat {
+    guard step > 0, step <= height * 0.5 else { stop(); return Self.edge }
+    defer { lastUp = now }
+    guard let lastUp, now > lastUp, now - lastUp <= 0.10 else {
+      speed = 0
+      return Self.edge
+    }
+    // AppKit can deliver several bounds changes in the same frame.
+    let sample = step / max(now - lastUp, 1.0 / 120)
+    speed = speed == 0 ? sample : (speed + sample) / 2
+    // Leave a little time for layout after the page arrives.
+    return max(Self.edge, min(height * 1.5, 1_800, speed * (latency + 0.05)))
+  }
+}
+
 // Lifting a finger finishes the touch phase before momentum begins. Keep
 // the jump in effect across that boundary, but never across a new gesture.
 struct ReturnMomentum {

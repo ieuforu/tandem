@@ -12,6 +12,9 @@ swiftc -O -whole-module-optimization -swift-version 6 -D SCROLL_TEST \
   Tests/{ScrollTest,ScrollProbe,ReadingStoreChecks}.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/test"
 # Keep the sidebar and reading preference changes local to this run.
 export HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg"
+if [[ ${1:-} == --resources ]]; then
+  exec "$d/test" "$d" --resources
+fi
 if [[ ${TANDEM_CI_SUITE:-} == functional ]]; then
   exec "$d/test" "$d"
 fi

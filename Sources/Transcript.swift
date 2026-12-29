@@ -329,7 +329,17 @@ struct RichReply: View {
     var syntax = [String: AttributedString]()
   }
   private static var active: (text: String, task: Task<Prepared?, Never>)?
-  @MainActor static func prefetch(_ texts: [String]) {
+  // A retiring feed may detach after the next tab has started warming.
+  // Transfer ownership even when the two windows share the active parse.
+  private static weak var prefetchOwner: FeedScroll?
+  @MainActor static func cancelPrefetch(for owner: FeedScroll) {
+    guard prefetchOwner === owner else { return }
+    prefetchOwner = nil
+    pending.removeAll()
+    active?.task.cancel()
+  }
+  @MainActor static func prefetch(_ texts: [String], owner: FeedScroll? = nil) {
+    prefetchOwner = owner
     var seen = Set<String>()
     pending = texts.prefix(6).filter {
       !$0.isEmpty && $0.utf8.count <= 16384 && seen.insert($0).inserted && sectionsMemo[$0] == nil
@@ -375,7 +385,7 @@ struct RichReply: View {
       return
     }
   }
-  #if MARKDOWN_TEST
+  #if MARKDOWN_TEST || SCROLL_TEST
     static func warmed(_ text: String, inline: String) -> Bool {
       sectionsMemo[text] != nil && partsMemo[text] != nil && inlineMemo[inline] != nil
     }

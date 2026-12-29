@@ -261,12 +261,25 @@ struct WorkspaceRecoveryHint {
 
 // Bookmarks are independent of the open-tab list. A Codex conversation can
 // leave the workspace and be reopened later from the sidebar. Keep only
-// stable IDs and an offset in points. Never serialize lines or preview text.
+// stable IDs and numeric coordinates. Never serialize message or preview text.
 @MainActor final class ReadingStore {
+  struct Line: Codable, Equatable {
+    let section: Int, line: Int, character: Int, length: Int
+    let inset: Double
+
+    var valid: Bool {
+      section >= 0 && line >= 0 && character >= 0 && character < length
+        && inset.isFinite && (0...512).contains(inset)
+    }
+    var record: [String: Any] {
+      ["section": section, "line": line, "character": character, "length": length, "inset": inset]
+    }
+  }
   struct Position: Codable {
     let row: String
     let offset: Double
     var touched = Date()
+    var line: Line?
     // A return to the latest message has no readable row. Keep its time
     // for the next merge, in a form older readers already ignore.
     var removed: Bool { row.isEmpty && offset == 0 }
@@ -279,6 +292,10 @@ struct WorkspaceRecoveryHint {
   }
   let file: URL
   private var entries = [String: Position]()
+  // Resolve the last scroll in a burst once, before saving or detaching
+  // the feed. Providers hold a weak view and never enter the plist.
+  typealias Capture = @MainActor (Position) -> Line?
+  private var pendingLines = [String: Capture]()
   // A user may scroll within a pending prompt while the server assigns
   // its ID. Keep this intent separate from the durable bookmark file.
   private var provisional = [String: Position]()
@@ -361,7 +378,14 @@ struct WorkspaceRecoveryHint {
     return entries[key]
   }
 
-  func set(_ mark: Position?, for key: String, provisional isLocal: Bool = false) {
+  func resolveLine(_ key: String) {
+    guard let capture = pendingLines.removeValue(forKey: key), let mark = entries[key],
+      let line = capture(mark), line.valid else { return }
+    entries[key]?.line = line
+  }
+
+  func set(_ mark: Position?, for key: String, provisional isLocal: Bool = false,
+    capture: Capture? = nil) {
     guard enabled, !key.isEmpty, key.utf8.count <= 512, mark?.valid != false else { return }
     load()
     if isLocal {
@@ -372,12 +396,16 @@ struct WorkspaceRecoveryHint {
     } else if !provisional.isEmpty { provisional[key] = nil }
     let position = isLocal ? nil : mark
     let old = entries[key]
-    guard old?.offset != position?.offset
+    // A deferred capture doesn't replace a resolved glyph at the same
+    // position. Remounting alone must not supersede a peer's newer read.
+    guard old?.offset != position?.offset || (capture == nil && old?.line != position?.line)
       || !(old?.row ?? "").utf8.elementsEqual((position?.row ?? "").utf8) else { return }
     entries[key] = position
+    if capture != nil || !pendingLines.isEmpty { pendingLines[key] = position == nil ? nil : capture }
     dirty[key] = Date()
     if entries.count > Self.limit, let oldest = entries.min(by: { $0.value.touched < $1.value.touched }) {
       entries[oldest.key] = nil
+      pendingLines[oldest.key] = nil
       dirty[oldest.key] = nil
     }
     retried = false
@@ -404,6 +432,7 @@ struct WorkspaceRecoveryHint {
     guard !dirty.isEmpty, enabled else { return }
     writer?.cancel()
     writer = nil
+    for key in pendingLines.keys { resolveLine(key) }
     do {
       try locked { _, cleared in
         // Merge per conversation. A stale process must not undo a reset
@@ -430,7 +459,9 @@ struct WorkspaceRecoveryHint {
           }
           // PropertyListEncoder can coalesce canonically equal row strings.
           let records = merged.mapValues {
-            ["row": $0.row, "offset": $0.offset, "touched": $0.touched] as [String: Any]
+            var fields: [String: Any] = ["row": $0.row, "offset": $0.offset, "touched": $0.touched]
+            fields["line"] = $0.line?.record
+            return fields
           }
           let bytes = try PropertyListSerialization.data(fromPropertyList: records, format: .binary, options: 0)
           try bytes.write(to: file, options: .atomic)
@@ -469,8 +500,24 @@ struct WorkspaceRecoveryHint {
     writer = nil
     loaded = true
     entries.removeAll()
+    pendingLines.removeAll()
     provisional.removeAll()
     dirty.removeAll()
     return true
+  }
+}
+
+// A missing or malformed optional glyph hint must not invalidate the
+// original row offset or the other conversations in a legacy file.
+extension ReadingStore.Position {
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    row = try fields.decode(String.self, forKey: .row)
+    offset = try fields.decode(Double.self, forKey: .offset)
+    touched = try fields.decode(Date.self, forKey: .touched)
+    if offset > 0, row.hasPrefix("a/"),
+      let hint = try? fields.decode(ReadingStore.Line.self, forKey: .line), hint.valid {
+      line = hint
+    }
   }
 }

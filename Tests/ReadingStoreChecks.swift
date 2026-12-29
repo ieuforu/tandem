@@ -76,6 +76,7 @@ import Glibc
     precondition(damaged.clear() && damaged.clear() && damaged.position("Codex/pending") == nil)
     print("PASS bookmark reset preserves directories, symbolic links and pending edits on failure")
     try checkRowIDs(root)
+    try checkLineHints(root)
     try await checkReturnToLatest(root)
     try await checkPeers(root)
     try checkBackupNotice(root)
@@ -109,6 +110,60 @@ import Glibc
     precondition(fresh.position(a)?.row.utf8.elementsEqual(decomposed.row.utf8) == true)
     precondition(fresh.position(b)?.row.utf8.elementsEqual(mark.row.utf8) == true && fresh.position(b)?.offset == -1.25)
     print("PASS exact bookmark rows at equal offsets across peers and legacy plists")
+  }
+
+  private static func checkLineHints(_ root: URL) throws {
+    let url = root.appendingPathComponent("reading-lines.plist")
+    let store = ReadingStore(url)
+    let key = "Codex/long", row = "a/t/reply/0"
+    let hint = ReadingStore.Line(section: 2, line: 4, character: 1700, length: 3256, inset: 4.25)
+    var captures = 0
+    for offset in 1...200 {
+      store.set(.init(row: row, offset: Double(offset)), for: key) { mark in
+        precondition(mark.offset == 200)
+        captures += 1
+        return hint
+      }
+    }
+    precondition(captures == 0)
+    store.resolveLine(key) // Eviction precedes the delayed writer.
+    precondition(captures == 1 && store.position(key)?.line == hint)
+    store.set(.init(row: row, offset: 201), for: "Codex/other") { _ in
+      captures += 1
+      return hint
+    }
+    store.flush()
+    precondition(captures == 2)
+    let copy = ReadingStore(url)
+    precondition(copy.position(key)?.line == hint && copy.position("Codex/other")?.line == hint)
+    let originalTime = copy.position(key)?.touched
+    copy.set(.init(row: row, offset: 200), for: key) { _ in preconditionFailure("Recaptured an unchanged bookmark") }
+    copy.flush()
+    precondition(copy.position(key)?.touched == originalTime && copy.position(key)?.line == hint)
+    let bytes = try Data(contentsOf: store.file)
+    struct Legacy: Decodable { let row: String, offset: Double, touched: Date }
+    let old = try PropertyListDecoder().decode([String: Legacy].self, from: bytes)
+    precondition(old[key]?.row == row && old[key]?.offset == 200)
+    var records = try PropertyListSerialization.propertyList(from: bytes, format: nil) as! [String: [String: Any]]
+    let fields = records[key]!["line"] as! [String: Any]
+    precondition(Set(fields.keys) == ["section", "line", "character", "length", "inset"])
+    precondition(fields.values.allSatisfy { $0 is NSNumber })
+    for broken: Any in ["bad", ["character": -1], fields.merging(["character": -1]) { $1 },
+      fields.merging(["inset": Double.infinity]) { $1 }, fields.merging(["length": 1]) { $1 }] {
+      records[key]?["line"] = broken
+      try PropertyListSerialization.data(fromPropertyList: records, format: .binary, options: 0).write(to: store.file)
+      let recovered = ReadingStore(url)
+      precondition(recovered.position(key)?.line == nil && recovered.position(key)?.offset == 200)
+      precondition(recovered.position("Codex/other")?.line == hint)
+    }
+    store.set(.init(row: row, offset: 202), for: key) { _ in preconditionFailure("Captured after return") }
+    store.set(nil, for: key)
+    store.flush()
+    precondition(ReadingStore(url).position(key) == nil)
+    store.set(.init(row: row, offset: 203), for: key) { _ in preconditionFailure("Captured after clear") }
+    precondition(store.clear())
+    store.resolveLine(key)
+    print("PASS deferred numeric glyph bookmarks, legacy read, malformed hints, eviction, return and reset")
   }
 
   private static func checkBackupNotice(_ root: URL) throws {
