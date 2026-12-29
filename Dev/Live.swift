@@ -30,7 +30,7 @@ import AppKit
         "Typography", "ActivityRows", "TimelinePolicy", "Timeline",
       ].map {
         base.appendingPathComponent("Sources/" + $0 + ".swift")
-      } + [base.appendingPathComponent("Dev/Factory.swift")]
+      } + [base.appendingPathComponent("Dev/Factory.swift"), base.appendingPathComponent("Assets/OpenAI-Blossom.svg")]
     Task {
       let inputs = LiveSources(files)
       reload: for await _ in inputs.events {

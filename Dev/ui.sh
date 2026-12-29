@@ -64,4 +64,4 @@ if [[ ! -f "$1/context-compaction" && -f "$1/account-month" ]]; then
   if [[ ! -f "$1/shared-codex" ]]; then flags+=(-DLEGACY_SHARED_CODEX); fi
   flags+=(-DLEGACY_SETTINGS Sources/{Settings,ContextCompaction,DisplaySampling,Updates}.swift)
 fi
-swiftc -swift-version 6 "${flags[@]}" -emit-library -module-name "UI$2" -I "$1" -L "$1" -lTandemCore Sources/{Glass,Desk,Sessions,HistorySearch,ReplyMarkdown,Formula,Transcript,Composer,Panels,Workspace,Selection,Typography,ActivityRows,TimelinePolicy,Timeline}.swift Dev/Factory.swift -o "$1/UI$2.dylib"
+swiftc -swift-version 6 "${flags[@]}" -emit-library -module-name "UI$2" -I "$1" -L "$1" -lTandemCore "$PWD/Sources/Panels.swift" Sources/{Glass,Desk,Sessions,HistorySearch,ReplyMarkdown,Formula,Transcript,Composer,Workspace,Selection,Typography,ActivityRows,TimelinePolicy,Timeline}.swift Dev/Factory.swift -o "$1/UI$2.dylib"

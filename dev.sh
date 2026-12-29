@@ -11,7 +11,7 @@ mkdir -p .live
 run=$(mktemp -d "$PWD/.live/run.XXXXXX")
 app="$run/Tandem.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp Assets/Tandem.icns "$app/Contents/Resources/"
+cp Assets/Tandem.icns Assets/OpenAI-Blossom.svg "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Tandem</string>

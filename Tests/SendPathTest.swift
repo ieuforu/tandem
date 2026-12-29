@@ -2296,6 +2296,86 @@ import Foundation
   #endif
 
   #if canImport(AppKit)
+  @MainActor static func checkModelMenus(_ root: String) async throws {
+    precondition(ModelControl.gptName("gpt-6") == "6")
+    precondition(ModelControl.gptName("gpt-6.3-astra") == "6.3 Astra")
+    precondition(ModelControl.gptName("gpt-6.1-luna") == "6.1 Luna")
+    precondition(ModelControl.gptName("claude-sonnet") == nil && ModelControl.gptName("gpt-oss") == nil)
+
+    let chat = Chat(.codex, nil, root)
+    defer { chat.close() }
+    chat.ready = true
+    chat.draft = "保留草稿"
+    chat.selected = "gpt-6.3-astra"
+    chat.effort = "max"
+    chat.choices = [Choice(id: chat.selected, name: chat.selected, levels: ["high", "max"])]
+    precondition(ModelControl.blossom?.isTemplate == true)
+    let label = NSHostingView(rootView: ModelControl(chat: chat))
+    precondition((1...32).contains(label.fittingSize.height))
+    let levels = ["low", "medium", "high", "xhigh", "max", "ultra", "high", ""]
+    let models = ["A", "B", "C", "D", "E", "F"].map { Choice(id: $0, name: $0, levels: levels) }
+    chat.choices = Array(models.prefix(4))
+    chat.selected = "D"
+    chat.effort = "low"
+    let control = ModelControl(chat: chat)
+    let flat = control.models(recent: ["B", "A"])
+    precondition(flat.primary.map(\.id) == ["A", "B", "C", "D"] && flat.more.isEmpty)
+    let flatEffort = ComposerChoices(["unknown", "low", "high"], id: \.self, preferred: ["high"])
+    precondition(flatEffort.primary == ["unknown", "low", "high"] && flatEffort.more.isEmpty)
+
+    chat.choices = models + [Choice(id: "B", name: "Duplicate"), Choice(id: "", name: "Empty")]
+    let grouped = control.models(recent: ["B", "E", "F"])
+    precondition(grouped.primary.map(\.name) == ["B", "D", "E"])
+    precondition(grouped.more.map(\.id) == ["A", "C", "F"])
+    precondition(control.efforts.primary == ["low", "medium", "high", "max"])
+    precondition(control.efforts.more == ["xhigh", "ultra"])
+    precondition(control.models(recent: ["D", "missing"]).primary.map(\.id) == ["A", "B", "D"])
+
+    if #available(macOS 14.4, *) {
+      func choose(_ name: String, in menu: NSMenu) throws {
+        menu.update()
+        guard let index = menu.items.firstIndex(where: {
+          $0.title == name && $0.isEnabled && $0.submenu == nil
+        }) else { throw Issue("unreachable menu item: \(name)") }
+        menu.performActionForItem(at: index)
+      }
+      let modelMenu = NSHostingMenu(rootView: grouped.menu("更多模型", rows: control.modelItems))
+      let effortMenu = NSHostingMenu(rootView: control.efforts.menu("更多强度", rows: control.effortItems))
+      try await waitFor("native model and effort menu contents") {
+        modelMenu.update()
+        effortMenu.update()
+        return modelMenu.items.first(where: { $0.title == "D" })?.state == .on
+          && effortMenu.items.first(where: { $0.title == "low" })?.state == .on
+      }
+      guard let moreModels = modelMenu.items.first(where: { $0.title == "更多模型" })?.submenu,
+        let moreEfforts = effortMenu.items.first(where: { $0.title == "更多强度" })?.submenu
+      else { throw Issue("missing model and effort submenus") }
+      try choose("ultra", in: moreEfforts)
+      try await waitFor("effort menu action") { chat.effort == "ultra" }
+      try choose("F", in: moreModels)
+      try await waitFor("model menu action") { chat.selected == "F" }
+      precondition(chat.effort == "ultra" && chat.draft == "保留草稿")
+
+      let nextModels = control.models(recent: ["D", "B"])
+      let nextEfforts = control.efforts
+      let nextModelMenu = NSHostingMenu(rootView: nextModels.menu("更多模型", rows: control.modelItems))
+      let nextEffortMenu = NSHostingMenu(rootView: nextEfforts.menu("更多强度", rows: control.effortItems))
+      try await waitFor("selected overflow items move to primary menus") {
+        nextModelMenu.update()
+        nextEffortMenu.update()
+        return nextModelMenu.items.first(where: { $0.title == "F" })?.state == .on
+          && nextEffortMenu.items.first(where: { $0.title == "ultra" })?.state == .on
+      }
+      try choose("max", in: nextEffortMenu)
+      try await waitFor("primary effort menu action") { chat.effort == "max" }
+      try choose("D", in: nextModelMenu)
+      try await waitFor("recent model menu action") { chat.selected == "D" }
+      precondition(chat.effort == "max" && chat.draft == "保留草稿")
+      print("PASS offscreen native model and effort menu actions and checkmarks")
+    }
+    print("PASS model names, flat and grouped choices, recents, and duplicate filtering")
+  }
+
   @MainActor static func checkComposerChoices(_ root: String) async throws {
     let chat = Chat(.codex, nil, root)
     let prefs = UserDefaults.standard
@@ -2375,6 +2455,7 @@ import Foundation
     #if canImport(AppKit)
       let root = CommandLine.arguments[1]
       let headless = CommandLine.arguments.contains("--headless")
+      try await checkModelMenus(root)
       try await checkComposerChoices(root)
       if !headless { try await checkQueueEditor(root) }
       try await checkAutomaticTitles(root)

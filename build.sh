@@ -6,7 +6,7 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 source Dev/rust.sh
 out="${1:-build}/Tandem.app"
 mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
-cp Assets/Tandem.icns "$out/Contents/Resources/"
+cp Assets/Tandem.icns Assets/OpenAI-Blossom.svg "$out/Contents/Resources/"
 swiftc -target "$(uname -m)-apple-macos${MACOSX_DEPLOYMENT_TARGET}" -swift-version 6 -parse-as-library -O ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
   Sources/*.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$out/Contents/MacOS/Tandem"
 cat > "$out/Contents/Info.plist" <<'PLIST'

@@ -596,22 +596,73 @@ struct ChatControls: View {
   }
 }
 
+// Pick a short first level without reordering either group or inventing options
+// the current server doesn't support.
+struct ComposerChoices<Item> {
+  let primary: [Item]
+  let more: [Item]
+
+  init(_ items: [Item], id: KeyPath<Item, String>, preferred: [String]) {
+    var available = Set<String>()
+    let unique = items.filter {
+      let key = $0[keyPath: id]
+      return !key.isEmpty && available.insert(key).inserted
+    }
+    guard unique.count > 4 else {
+      primary = unique
+      more = []
+      return
+    }
+    var quick = Set(preferred.filter(available.contains))
+    for item in unique {
+      guard quick.count < 3 else { break }
+      quick.insert(item[keyPath: id])
+    }
+    primary = unique.filter { quick.contains($0[keyPath: id]) }
+    more = unique.filter { !quick.contains($0[keyPath: id]) }
+  }
+
+  @MainActor @ViewBuilder
+  func menu(_ moreTitle: String, @ViewBuilder rows: @escaping ([Item]) -> some View) -> some View {
+    rows(primary)
+    if !more.isEmpty {
+      Divider()
+      Menu(moreTitle) { rows(more) }
+    }
+  }
+}
+
 // Keep the two hit targets independent without adding another toolbar row.
 private struct ComposerMenu<Items: View>: View {
   let title: String
   let label: String
   let help: String
+  var gptName: String?
   @ViewBuilder let items: () -> Items
   @State private var hovered = false
   @Environment(\.isEnabled) private var enabled
 
   var body: some View {
+    if let gptName {
+      ViewThatFits(in: .horizontal) {
+        button(gptName, icon: ModelControl.blossom).fixedSize()
+        button(gptName)
+      }
+    } else {
+      button(label)
+    }
+  }
+
+  private func button(_ text: String, icon: NSImage? = nil) -> some View {
     Menu {
       Section { items() } header: { Text(title) }
     } label: {
-      Text(verbatim: label).font(.system(size: 13, weight: .medium))
-        .lineLimit(1).truncationMode(.middle)
-        .padding(.horizontal, 6).frame(minHeight: 28).contentShape(Rectangle())
+      HStack(spacing: 0) {
+        if let icon { Image(nsImage: icon).accessibilityHidden(true) }
+        Text(verbatim: text).padding(.leading, icon == nil ? 6 : 0)
+      }.font(.system(size: 13, weight: .medium))
+        .lineLimit(1).truncationMode(.middle).padding(.trailing, 6)
+        .frame(minHeight: 28).contentShape(Rectangle())
     }
     .menuStyle(.borderlessButton).menuIndicator(.hidden)
     .fixedSize(horizontal: false, vertical: true)
@@ -625,6 +676,35 @@ private struct ComposerMenu<Items: View>: View {
 struct ModelControl: View {
   @ObservedObject var chat: Chat
   var onSelection: () -> Void = {}
+  @State private var recentModels = [String]()
+
+  static let blossom: NSImage? = {
+    let asset = "OpenAI-Blossom"
+    var url = Bundle.main.url(forResource: asset, withExtension: "svg")
+    #if LIVE || SWIFT_PACKAGE
+      // A live host can predate the bundled asset. Never search the user's cwd.
+      if #filePath.hasPrefix("/") {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = root.appendingPathComponent("Assets/\(asset).svg")
+        if FileManager.default.fileExists(atPath: source.path) { url = source }
+      }
+    #endif
+    guard let url, let icon = NSImage(contentsOf: url) else { return nil }
+    // AppKit sizes a native menu label from NSImage, ignoring SwiftUI's frame.
+    icon.size = NSSize(width: 28, height: 28)
+    icon.isTemplate = true
+    return icon
+  }()
+
+  static func gptName(_ name: String) -> String? {
+    guard name.hasPrefix("gpt-"), name.dropFirst(4).first?.isNumber == true else { return nil }
+    let suffix = name.dropFirst(4)
+    guard let split = suffix.firstIndex(of: "-") else { return String(suffix) }
+    let variant = suffix[suffix.index(after: split)...]
+    guard let first = variant.first else { return nil }
+    return "\(suffix[..<split]) \(first.uppercased())\(variant.dropFirst())"
+  }
+
   private var name: String {
     chat.choice?.name
       ?? (chat.selected.isEmpty
@@ -658,26 +738,50 @@ struct ModelControl: View {
     })
   }
 
+  func models(recent: [String]) -> ComposerChoices<Choice> {
+    ComposerChoices(chat.choices, id: \.id, preferred: [chat.selected] + recent.prefix(2))
+  }
+
+  var efforts: ComposerChoices<String> {
+    ComposerChoices(chat.choice?.levels ?? [], id: \.self, preferred: [chat.effort, "medium", "high", "max"])
+  }
+
+  func modelItems(_ choices: [Choice]) -> some View {
+    ForEach(choices) { choice in
+      Toggle(isOn: modelBinding(choice.id)) { Text(verbatim: choice.name) }
+    }
+  }
+
+  func effortItems(_ levels: [String]) -> some View {
+    ForEach(levels, id: \.self) { level in
+      Toggle(isOn: effortBinding(level)) { Text(verbatim: level) }
+    }
+  }
+
   var body: some View {
+    let choices = models(recent: recentModels)
+    let levels = efforts
     HStack(spacing: 2) {
-      ComposerMenu(title: "模型", label: name, help: "\(name)\n切换模型") {
-        ForEach(chat.choices) { choice in
-          Toggle(isOn: modelBinding(choice.id)) { Text(verbatim: choice.name) }
-        }
+      ComposerMenu(title: "模型", label: name, help: "\(name)\n切换模型",
+        gptName: chat.codex ? Self.gptName(name) : nil) {
+        choices.menu("更多模型", rows: modelItems)
       }
       .accessibilityIdentifier("composer.model")
-      if chat.codex, let levels = chat.choice?.levels, !levels.isEmpty {
+      if chat.codex, !levels.primary.isEmpty {
         Rectangle().fill(.primary.opacity(0.15)).frame(width: 1, height: 12).accessibilityHidden(true)
         ComposerMenu(title: "推理强度", label: chat.effort.isEmpty ? "强度" : chat.effort,
           help: "\(chat.effortLabel)\n调整推理强度") {
-          ForEach(levels, id: \.self) { level in
-            Toggle(isOn: effortBinding(level)) { Text(verbatim: level) }
-          }
+          levels.menu("更多强度", rows: effortItems)
         }
         .accessibilityIdentifier("composer.effort")
         .layoutPriority(1)
       }
-    }.disabled(!chat.ready || chat.running || chat.choices.isEmpty)
+    }.disabled(!canChange)
+      .onChange(of: chat.selected) { old, current in
+        let last = [old] + recentModels.filter { $0 != old }
+        recentModels = Array(last.filter { !$0.isEmpty && $0 != current }.prefix(2))
+      }
+      .onChange(of: chat.id) { _, _ in recentModels = [] }
   }
 }
 
