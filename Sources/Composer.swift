@@ -40,7 +40,6 @@ enum DraftRecovery {
 // Check the source before asking an image decoder for a full bitmap.
 // A highly compressible screenshot may still need hundreds of MiB.
 enum DraftPNG {
-  enum Input: Equatable { case png(Data), other }
   static let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
   static let byteLimit = 128 * 1024 * 1024
   static func fits(width: Int, height: Int) -> Bool {
@@ -94,31 +93,107 @@ enum DraftPNG {
       }
     #endif
   }
-  static func read(_ file: URL, matching selected: Version? = nil) -> Input? {
+  static func read(_ file: URL, matching selected: Version? = nil) -> Data? {
     guard file.isFileURL, !file.path.utf8.contains(0), selected != .unavailable else { return nil }
     let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { return nil }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { try? handle.close() }
     var info = stat()
-    // Use the file contents even if Finder supplied a different extension.
-    // pread leaves the descriptor at the start for the bounded PNG read.
-    var header = [UInt8](repeating: 0, count: signature.count)
+    // Use one bounded snapshot for both ImageIO and AppKit, even when
+    // Finder supplies a misleading extension or the path is later reused.
     guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-      selected == nil || selected == Version(info),
-      pread(fd, &header, signature.count, 0) == signature.count else { return nil }
-    guard header == signature else { return .other }
-    let before = Version(info)
-    guard info.st_size <= byteLimit,
-      let data = try? handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size,
-      fstat(fd, &info) == 0, Version(info) == before
+      selected == nil || selected == Version(info), info.st_size > 0, info.st_size <= byteLimit
     else { return nil }
-    return .png(data)
+    let before = Version(info)
+    guard let data = try? handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size,
+      fstat(fd, &info) == 0, Version(info) == before else { return nil }
+    return data
   }
 }
 
 #if canImport(AppKit)
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+
+extension DraftPNG {
+  enum Input: Sendable {
+    case file(URL)
+    case clipboard(Data, png: Bool)
+  }
+  enum Prepared: Sendable {
+    case png(Data)
+    case other(Data)
+  }
+  static func prepare(_ input: Input, matching selected: Version? = nil) -> Prepared? {
+    autoreleasepool {
+      switch input {
+      case .file(let url):
+        guard let data = read(url, matching: selected) else { return nil }
+        return decode(data)
+      case .clipboard(let data, let png):
+        guard !png || data.starts(with: signature) else { return nil }
+        return decode(data)
+      }
+    }
+  }
+
+  private static let formats = Set([UTType.png, .jpeg, .heic, .heif, .tiff].map(\.identifier))
+  private static func decode(_ data: Data) -> Prepared? {
+    guard !data.isEmpty, data.count <= byteLimit else { return nil }
+    // ImageIO can return partial pixels and report success for a truncated stream.
+    let png = data.starts(with: signature)
+    if png && !data.suffix(12).elementsEqual([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]) { return nil }
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+      let type = CGImageSourceGetType(source) as String?, formats.contains(type)
+    else { return png ? nil : .other(data) }
+    guard CGImageSourceGetStatus(source) == .statusComplete,
+      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
+      fits(width: width, height: height) else { return nil }
+    guard CGImageSourceGetCount(source) == 1 else { return .other(data) }
+    if type == UTType.jpeg.identifier {
+      // Accept trailing padding, but not an end marker belonging only to
+      // an embedded preview before the main image's start-of-scan marker.
+      guard let end = data.range(of: Data([0xff, 0xd9]), options: .backwards),
+        data.range(of: Data([0xff, 0xda]), in: end.upperBound..<data.endIndex) == nil else { return nil }
+    }
+
+    let orientation = info[kCGImagePropertyOrientation] as? Int ?? 1
+    guard (1...8).contains(orientation) else { return .other(data) }
+    let swap = orientation >= 5
+    let decoded: CGImage?
+    if orientation == 1 {
+      let options = [kCGImageSourceShouldCache: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+      decoded = CGImageSourceCreateImageAtIndex(source, 0, options)
+    } else {
+      // Apply rotation and mirroring at full resolution. Never use an
+      // embedded preview or leave an orientation tag for the recipient.
+      let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+        kCGImageSourceShouldCacheImmediately: true,
+      ]
+      decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+    guard let image = decoded, CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+      image.width == (swap ? height : width), image.height == (swap ? width : height),
+      let bytes = CFDataCreateMutable(nil, 0),
+      let target = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil)
+    else { return nil }
+    // Encode pixels with their color space and resolution, never source metadata.
+    let x = kCGImagePropertyDPIWidth, y = kCGImagePropertyDPIHeight
+    var resolution: [CFString: Any] = [:]
+    for (key, from) in [(x, swap ? y : x), (y, swap ? x : y)] {
+      if let dpi = info[from] as? Double, dpi.isFinite, dpi > 0 { resolution[key] = dpi }
+    }
+    CGImageDestinationAddImage(target, image, resolution as CFDictionary)
+    guard CGImageDestinationFinalize(target) else { return nil }
+    return .png(bytes as Data)
+  }
+}
 
 @MainActor enum DraftHeight {
   static func measure(_ draft: String, width: CGFloat, font: NSFont) -> CGFloat {
@@ -147,9 +222,7 @@ import AppKit
 
 #if canImport(AppKit) && !DRAFT_TEST
 import Combine
-import ImageIO
 import SwiftUI
-import UniformTypeIdentifiers
 
 #if LIVE
   @testable import TandemCore
@@ -219,21 +292,16 @@ extension Chat {
 
   // Snapshot pasteboard bytes during paste/drop. Only immutable byte
   // buffers and file locations cross the boundary to the decoder.
-  private enum Input: Sendable {
-    case file(URL)
-    case clipboard(Data, png: Bool)
-  }
-  private enum Prepared: Sendable {
-    case png(Data)
-    case other(Data)
-    case otherFile(URL)
-  }
+  private typealias Input = DraftPNG.Input
+  private typealias Prepared = DraftPNG.Prepared
   private func inputs() -> [Input]? {
     switch self {
     case .selection(let files): return files.urls.map(Input.file)
     case .clipboard(let board, let change):
       guard board.changeCount == change, let items = board.pasteboardItems, !items.isEmpty else { return nil }
-      let types = [.png] + NSImage.readableTypes(for: board)
+      // Prefer encoded photos to a TIFF the provider may have to render on demand.
+      let types = [UTType.png, .heic, .heif, .jpeg].map { NSPasteboard.PasteboardType($0.identifier) }
+        + NSImage.readableTypes(for: board)
       var inputs = [Input]()
       for item in items {
         let available = item.types
@@ -244,57 +312,13 @@ extension Chat {
       return board.changeCount == change ? inputs : nil
     }
   }
-  nonisolated private static func prepare(_ input: Input, matching selected: DraftPNG.Version? = nil) -> Prepared? {
-    autoreleasepool {
-      switch input {
-      case .file(let url):
-        switch DraftPNG.read(url, matching: selected) {
-        case .png(let data): return screenshot(data)
-        case .other: return .otherFile(url)
-        case nil: return nil
-        }
-      case .clipboard(let data, let png):
-        if png || data.starts(with: DraftPNG.signature) { return screenshot(data) }
-        return .other(data)
-      }
-    }
-  }
 
-  // Static screenshots can skip the full-size TIFF round trip. Encode
-  // pixels with their color space and resolution, never source metadata.
-  nonisolated private static func screenshot(_ data: Data) -> Prepared? {
-    guard data.count <= DraftPNG.byteLimit, data.starts(with: DraftPNG.signature),
-      data.suffix(12).elementsEqual([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]),
-      let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-      CGImageSourceGetStatus(source) == .statusComplete,
-      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-      let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
-      DraftPNG.fits(width: width, height: height) else { return nil }
-    guard CGImageSourceGetCount(source) == 1, (info[kCGImagePropertyOrientation] as? Int ?? 1) == 1
-    else { return .other(data) }
-    let options = [kCGImageSourceShouldCache: true, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-    guard let image = CGImageSourceCreateImageAtIndex(source, 0, options),
-      CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
-      image.width == width, image.height == height, let bytes = CFDataCreateMutable(nil, 0),
-      let target = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil)
-    else { return nil }
-    var resolution: [CFString: Any] = [:]
-    for key in [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight] {
-      if let dpi = info[key] as? Double, dpi.isFinite, dpi > 0 { resolution[key] = dpi }
-    }
-    CGImageDestinationAddImage(target, image, resolution as CFDictionary)
-    guard CGImageDestinationFinalize(target) else { return nil }
-    return .png(bytes as Data)
-  }
-
-  // Leave special formats, including rotated and animated images, to
-  // AppKit. No NSImage or pasteboard item is shared between threads.
+  // Leave special formats and multi-frame images to AppKit.
   private static func attachment(_ prepared: Prepared?, from input: Input, in chat: Chat) -> Attachment? {
     let png: Data? = autoreleasepool {
       switch prepared {
       case .png(let data): return data
       case .other(let data): return converted(NSImage(data: data))
-      case .otherFile(let url): return converted(NSImage(contentsOf: url))
       case nil: return nil
       }
     }
@@ -331,7 +355,7 @@ extension Chat {
     #if LEGACY_IMAGE_IMPORT_QUEUE
       var batch = [Attachment]()
       for input in inputs {
-        guard let photo = Self.attachment(Self.prepare(input), from: input, in: chat) else { return false }
+        guard let photo = Self.attachment(DraftPNG.prepare(input), from: input, in: chat) else { return false }
         batch.append(photo)
       }
       Self.publish(batch, to: chat, via: editor)
@@ -348,18 +372,11 @@ extension Chat {
           let selected = versions?[index]
           let prepared: Prepared? = await withCheckedContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async {
-              done.resume(returning: Self.prepare(input, matching: selected))
+              done.resume(returning: DraftPNG.prepare(input, matching: selected))
             }
           }
           guard !Task.isCancelled, let chat, !chat.ended,
             let photo = Self.attachment(prepared, from: input, in: chat) else { return }
-          // NSImage reopens non-PNG paths. Recheck after conversion before
-          // allowing those bytes into a draft, even in a hidden tab.
-          if case .otherFile(let url) = prepared, let selected {
-            let current = await Task.detached(priority: .userInitiated) { DraftPNG.Version(url) }.value
-            guard !Task.isCancelled, !chat.ended else { return }
-            guard current == selected else { Self.failed(input, in: chat); return }
-          }
           batch.append(photo)
         }
         guard !Task.isCancelled, let chat, !chat.ended else { return }
@@ -584,25 +601,140 @@ final class MessageView: NSTextView {
   var send: (() -> Void)?
   weak var presses: PassthroughSubject<Void, Never>?
   override func mouseDown(with event: NSEvent) {
+    pendingPosition = nil
     if event.clickCount == 1, acceptsInput { presses?.send(()) }
     super.mouseDown(with: event)
   }
   private var acceptsInput: Bool {
     chat?.acceptsComposerInput == true && !isHiddenOrHasHiddenAncestor && window?.attachedSheet == nil
   }
-  // Cached conversation pages share one NSWindow. Keep typing undo local
-  // to the editor so it can't change a hidden conversation's draft.
-  private lazy var edits: UndoManager = {
-    let manager = UndoManager()
-    for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
-      NotificationCenter.default.addObserver(self, selector: #selector(historyChanged(_:)),
-        name: name, object: manager)
+  // AppKit's text undo targets the text storage. A detached storage and
+  // manager can travel together without keeping the old view hierarchy.
+  @MainActor private final class History {
+    weak var editor: MessageView?
+    let edits = UndoManager()
+    init(_ editor: MessageView) {
+      self.editor = editor
+      for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+        NotificationCenter.default.addObserver(self, selector: #selector(changed),
+          name: name, object: edits)
+      }
     }
-    return manager
-  }()
+    @objc private func changed() { editor?.historyChanged() }
+  }
+  private lazy var history = History(self)
+  private var edits: UndoManager { history.edits }
+
+  @MainActor private final class Position {
+    weak var chat: Chat?
+    let ranges: [NSValue]
+    let affinity: NSSelectionAffinity
+    let offset: CGFloat
+    var undo: (History, NSTextStorage)?
+    var watch: AnyCancellable?
+    init(_ view: MessageView, _ chat: Chat) {
+      self.chat = chat
+      ranges = view.selectedRanges
+      affinity = view.selectionAffinity
+      offset = view.pendingPosition?.offset ?? view.enclosingScrollView?.contentView.bounds.minY ?? 0
+      // An edit followed by a reset to the very same bytes is a new
+      // draft too. Never replay a submitted draft's undo history.
+      watch = chat.$draft.removeDuplicates(by: SourceText.identical).dropFirst().sink { [weak self] _ in
+        MessageView.saved.removeAll { $0 === self }
+      }
+    }
+  }
+  private static var saved = [Position]()
+  static func trim(_ ids: Set<UUID>) {
+    saved.removeAll { position in
+      guard let chat = position.chat else { return true }
+      return chat.ended || !ids.contains(chat.id)
+    }
+  }
+  private weak var detached: Chat?
+  private var pendingPosition: Position?
+  fileprivate var restoringPosition: Bool { pendingPosition != nil }
+  fileprivate func cancelRestoration() { pendingPosition = nil }
+
+  // Dismantling the representable may lag behind a same-turn remount.
+  // Save at window removal, before AppKit tears down the clip geometry.
+  func detachDraft() {
+    guard let chat else { return }
+    if !chat.ended { finishComposition() }
+    else if hasMarkedText() { unmarkText() }
+    self.chat = nil
+    breakUndoCoalescing()
+    Self.saved.removeAll { $0.chat?.ended != false || $0.chat === chat }
+    if !chat.ended, !hasMarkedText(), SourceText.identical(chat.draft, string),
+      !chat.draft.isEmpty || edits.canUndo || edits.canRedo {
+      let position = Position(self, chat)
+      if allowsUndo, edits.canUndo || edits.canRedo,
+        let storage = textStorage, storage.length <= 512 * 1024, let manager = layoutManager {
+        position.undo = (history, storage)
+        history.editor = nil
+        history = History(self)
+        manager.replaceTextStorage(NSTextStorage())
+      } else { edits.removeAllActions() }
+      Self.saved.append(position)
+      // Keep lightweight selections for every live chat. Limit detached
+      // TextKit stores and undo stacks to the six most recent evictions.
+      if Self.saved.count > 6 { Self.saved[Self.saved.count - 7].undo = nil }
+    } else { edits.removeAllActions() }
+    pendingPosition = nil
+    if !string.isEmpty { string = "" }
+    setSelectedRange(NSRange(location: 0, length: 0))
+    submittedPhoto = nil
+    lastText = ""
+  }
+
+  func bindDraft(_ next: Chat) {
+    guard chat !== next else { syncDraft(next.draft); return }
+    detachDraft()
+    detached = nil
+    chat = next
+    Self.saved.removeAll { $0.chat?.ended != false }
+    guard let index = Self.saved.firstIndex(where: { $0.chat === next }) else {
+      syncDraft(next.draft)
+      return
+    }
+    let position = Self.saved.remove(at: index)
+    position.watch = nil
+    if let (prior, storage) = position.undo, let manager = layoutManager,
+      SourceText.identical(storage.string, next.draft) {
+      history = prior
+      history.editor = self
+      manager.replaceTextStorage(storage)
+    }
+    position.undo = nil
+    syncDraft(next.draft)
+    setSelectedRanges(position.ranges, affinity: position.affinity, stillSelecting: false)
+    pendingPosition = position
+    DispatchQueue.main.async { [weak self, weak position] in
+      guard let self, pendingPosition === position else { return }
+      restorePosition()
+    }
+  }
+
+  // SwiftUI creates the scroll view at zero size. Wait for the clip and
+  // the initial first-responder change before restoring its scroll offset.
+  fileprivate func restorePosition() {
+    guard let position = pendingPosition, let scroll = enclosingScrollView,
+      scroll.contentView.bounds.height > 0, scroll.contentView.bounds.width > 0 else { return }
+    pendingPosition = nil
+    guard let chat, chat === position.chat, !hasMarkedText(), selectedRanges == position.ranges,
+      SourceText.identical(chat.draft, lastText) else { return }
+    let clip = scroll.contentView
+    if let textContainer {
+      layoutManager?.ensureLayout(forBoundingRect: NSRect(x: 0, y: position.offset,
+        width: clip.bounds.width, height: clip.bounds.height), in: textContainer)
+    }
+    let y = min(position.offset, max(0, bounds.height - clip.bounds.height))
+    clip.scroll(to: NSPoint(x: 0, y: max(0, y)))
+    scroll.reflectScrolledClipView(clip)
+  }
   // An undo group can restore the backing store without going through the
   // normal typing path. Publish only after the entire group has been applied.
-  @objc private func historyChanged(_ note: Notification) {
+  private func historyChanged() {
     if !SourceText.identical(string, lastText) { publishDraft() }
   }
   // While the IME owns the marked range we cannot replace the NSTextView.
@@ -643,8 +775,8 @@ final class MessageView: NSTextView {
         let pending = expected.isEmpty ? chat.pendingPhotoIDs : []
       #endif
       let inverse = range.lowerBound..<(range.lowerBound + added.count)
-      edits.registerUndo(withTarget: self) { [weak chat] input in
-        guard let chat, !chat.ended, input.chat === chat,
+      edits.registerUndo(withTarget: history) { [weak chat] history in
+        guard let chat, !chat.ended, let input = history.editor, input.chat === chat,
           let range = DraftRecovery.photoRange(inverse, expected: expected, current: chat.photos.map(\.id),
             inserting: removed.map(\.id), pending: pending) else { return }
         input.replacePhotos(range, with: removed, in: chat)
@@ -688,6 +820,7 @@ final class MessageView: NSTextView {
     lastText = draft
     let old = string
     guard !SourceText.identical(old, draft) else { return }
+    pendingPosition = nil
     let range = selectedRange()
     breakUndoCoalescing()
     string = draft
@@ -699,6 +832,7 @@ final class MessageView: NSTextView {
     }
   }
   override func didChangeText() {
+    pendingPosition = nil
     super.didChangeText()
     commands?.edited()
     publishDraft()
@@ -851,10 +985,18 @@ final class MessageView: NSTextView {
     finishComposition()
     window.makeFirstResponder(nil)
   }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil, window != nil {
+      detached = chat
+      detachDraft()
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     if let outsideClick { NSEvent.removeMonitor(outsideClick); self.outsideClick = nil }
     if let window {
+      if let detached { bindDraft(detached) }
       outsideClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
         [weak self] event in
         if let self, event.window === self.window { self.releaseFocus(at: event.locationInWindow) }
@@ -906,7 +1048,7 @@ struct Composer: NSViewRepresentable {
   }
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     guard let view = scroll.documentView as? MessageView else { return }
-    view.chat = chat
+    view.bindDraft(chat)
     view.send = send
     sender.bind(view, firstPhoto: firstPhoto)
     let help = commandReturn ? "按 Command 和回车发送，按回车换行。"
@@ -915,21 +1057,33 @@ struct Composer: NSViewRepresentable {
     if !view.hasMarkedText(), view.font != reading.style.font() {
       view.font = reading.style.font()
     }
-    view.syncDraft(draft)
+  }
+  static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
+    (scroll.documentView as? MessageView)?.detachDraft()
   }
 }
 
 final class HoverEditorScroll: NSScrollView {
   private var tracking: NSTrackingArea?
 
+  override func scrollWheel(with event: NSEvent) {
+    (documentView as? MessageView)?.cancelRestoration()
+    super.scrollWheel(with: event)
+  }
   override func setFrameSize(_ newSize: NSSize) {
     let follow = frame.width != newSize.width && documentVisibleRect.maxY >= (documentView?.bounds.maxY ?? 0) - 1
     super.setFrameSize(newSize)
     // Rewrapping changes the document height after the clip view has resized.
     // Follow the last insertion point only if the user was already there.
-    guard follow, let editor = documentView as? MessageView, window?.firstResponder === editor else { return }
-    DispatchQueue.main.async { [weak editor] in
-      guard let editor, editor.window?.firstResponder === editor, !editor.hasMarkedText(),
+    guard let editor = documentView as? MessageView else { return }
+    if editor.restoringPosition {
+      DispatchQueue.main.async { [weak editor] in editor?.restorePosition() }
+      return
+    }
+    guard follow, window?.firstResponder === editor else { return }
+    DispatchQueue.main.async { [weak editor, weak chat = editor.chat] in
+      guard let editor, let chat, editor.chat === chat, !editor.restoringPosition,
+        editor.window?.firstResponder === editor, !editor.hasMarkedText(),
         editor.selectedRange() == NSRange(location: editor.string.utf16.count, length: 0) else { return }
       guard let scroll = editor.enclosingScrollView else { return }
       let clip = scroll.contentView

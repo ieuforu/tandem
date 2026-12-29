@@ -101,6 +101,95 @@ import Foundation
 
 @main struct SendPathTest {
   #if canImport(AppKit)
+  @MainActor static func checkEditorEviction() async throws {
+    let a = Chat(.codex, nil, "/tmp"), b = Chat(.codex, nil, "/tmp")
+    defer { a.close(); b.close() }
+    let body = String(repeating: "中文 👩🏾‍💻 e\u{301} 草稿\n", count: 750)
+    a.draft = body
+    b.draft = body
+    let frame = NSRect(x: 0, y: 0, width: 320, height: 95)
+    func mount(_ chat: Chat, zeroSize: Bool = false) -> HoverEditorScroll {
+      let scroll = HoverEditorScroll(frame: zeroSize ? .zero : frame)
+      let view = MessageView(frame: scroll.contentView.bounds)
+      view.isRichText = false
+      view.allowsUndo = true
+      view.font = .systemFont(ofSize: 15)
+      view.isVerticallyResizable = true
+      view.autoresizingMask = [.width]
+      view.textContainer?.widthTracksTextView = true
+      scroll.documentView = view
+      view.bindDraft(chat)
+      return scroll
+    }
+    let range = NSRange(location: 95, length: 4)
+    weak var old: MessageView?
+    var y: CGFloat = 0
+    let attachment = Attachment(data: Data([7]))
+    do {
+      let scroll = mount(a)
+      let view = scroll.documentView as! MessageView
+      old = view
+      view.appendToDraft("末尾", photos: [attachment], in: a)
+      try await waitFor("undo group") { view.undoManager?.groupingLevel == 0 }
+      view.setSelectedRange(range)
+      scroll.contentView.scroll(to: NSPoint(x: 0, y: 940))
+      y = scroll.contentView.bounds.minY
+      precondition(y > 0)
+      Composer.dismantleNSView(scroll, coordinator: ())
+    }
+    try await waitFor("evicted editor released") { old == nil }
+    let otherScroll = mount(b)
+    let other = otherScroll.documentView as! MessageView
+    precondition(!other.undoManager!.canUndo && other.selectedRange() != range)
+    let scroll = mount(a, zeroSize: true)
+    let view = scroll.documentView as! MessageView
+    try await Task.sleep(for: .milliseconds(10))
+    scroll.setFrameSize(frame.size)
+    try await waitFor("long draft scroll") { abs(scroll.contentView.bounds.minY - y) < 1 }
+    precondition(view.selectedRange() == range && view.string == body + "末尾")
+    view.undoManager!.undo()
+    precondition(view.string == body && a.draft == body && a.photos.isEmpty && b.draft == body)
+    view.undoManager!.redo()
+    precondition(a.draft == body + "末尾" && a.photos.first?.id == attachment.id)
+    other.setMarkedText("周末", selectedRange: NSRange(location: 2, length: 0),
+      replacementRange: NSRange(location: 0, length: 0))
+    other.bindDraft(b)
+    precondition(other.hasMarkedText())
+    other.detachDraft()
+    precondition(b.draft == "周末" + body)
+    let caret = NSRange(location: 31, length: 0)
+    view.setSelectedRange(caret)
+    view.bindDraft(b)
+    precondition(!view.hasMarkedText() && view.string == b.draft)
+    view.bindDraft(a)
+    precondition(view.selectedRange() == caret && view.undoManager!.canUndo)
+    view.detachDraft()
+    let previous = a.draft
+    a.draft = ""
+    a.draft = previous
+    view.bindDraft(a)
+    precondition(!view.undoManager!.canUndo && view.selectedRange() != caret)
+    weak var released: Chat?
+    weak var detachedUndo: UndoManager?
+    do {
+      let transient = Chat(.codex, nil, "/tmp")
+      released = transient
+      transient.draft = body
+      view.bindDraft(transient)
+      view.appendToDraft("临时", photos: [attachment], in: transient)
+      try await waitFor("temporary undo group") { view.undoManager?.groupingLevel == 0 }
+      detachedUndo = view.undoManager
+      view.detachDraft()
+      MessageView.trim([a.id, b.id, transient.id])
+      precondition(detachedUndo?.canUndo == true)
+      transient.close()
+      MessageView.trim([a.id, b.id])
+    }
+    try await waitFor("closed chat and undo released") { released == nil && detachedUndo == nil }
+    print("PASS eviction releases the view and restores scroll, selection, caret and grouped text/photo undo")
+    print("PASS marked text stays with its chat, replaced drafts discard history even after a reset")
+  }
+
   @MainActor static func checkComposerCommands() {
     let chat = Chat(.codex, nil, "/tmp")
     defer { chat.close() }
@@ -2608,6 +2697,10 @@ import Foundation
   #endif
 
   @MainActor static func run() async throws {
+    #if canImport(AppKit)
+      try await checkEditorEviction()
+      if CommandLine.arguments.contains("--editor") { return }
+    #endif
     try await checkFastMode()
     #if canImport(AppKit)
       checkComposerCommands()
@@ -2711,7 +2804,8 @@ import Foundation
     // Keyboard navigation can leave the composer without an outside mouse event.
     precondition(MessageView.focus(chat, in: host) && window.firstResponder === editor)
     let undo = editor.undoManager!
-    precondition(undo !== window.undoManager && undo !== MessageView().undoManager)
+    let secondEditor = MessageView()
+    precondition(undo !== window.undoManager && undo !== secondEditor.undoManager)
     type("undo fixture")
     editor.breakUndoCoalescing()
     try await wait("close typing group") { undo.groupingLevel == 0 }

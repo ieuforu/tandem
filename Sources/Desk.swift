@@ -2496,7 +2496,9 @@ struct Desk: View {
         }
       #endif
       .onChange(of: model.tabs.map(\.id)) { _, ids in
-        Timeline.trim(Set(ids))
+        let live = Set(ids)
+        Timeline.trim(live)
+        MessageView.trim(live)
         store.observe(model.tabs)
       }
       .alert("会话操作", isPresented: Binding(

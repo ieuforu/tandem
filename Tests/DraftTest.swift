@@ -1,10 +1,82 @@
 import Foundation
 #if canImport(AppKit)
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 #endif
 
 @main struct DraftTest {
   #if canImport(AppKit)
+  static func checkPhotos() throws {
+    precondition(!Thread.isMainThread)
+    let space = CGColorSpace(name: CGColorSpace.displayP3)!
+    let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let canvas = CGContext(data: nil, width: 128, height: 80, bitsPerComponent: 8,
+      bytesPerRow: 0, space: space, bitmapInfo: format)!
+    // Each corner has a distinct color. Both mirroring and a rotation
+    // in the wrong direction would move the wrong one to the top left.
+    for y in 0...1 {
+      for x in 0...1 {
+        canvas.setFillColor(red: CGFloat(x), green: CGFloat(y), blue: 0, alpha: 1)
+        canvas.fill(CGRect(x: x * 64, y: y * 40, width: 64, height: 40))
+      }
+    }
+    let image = canvas.makeImage()!
+    let marker = "PRIVATE.tandem.test"
+    func fixture(_ type: UTType, _ orientation: Int, count: Int = 1) -> Data {
+      let bytes = CFDataCreateMutable(nil, 0)!
+      let dest = CGImageDestinationCreateWithData(bytes, type.identifier as CFString, count, nil)!
+      let properties: [CFString: Any] = [
+        kCGImagePropertyOrientation: orientation, kCGImagePropertyDPIWidth: 144, kCGImagePropertyDPIHeight: 72,
+        kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFArtist: marker],
+      ]
+      for _ in 0..<count { CGImageDestinationAddImage(dest, image, properties as CFDictionary) }
+      precondition(CGImageDestinationFinalize(dest))
+      return bytes as Data
+    }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+    defer { try? FileManager.default.removeItem(at: url) }
+    for type in [UTType.jpeg, .tiff, .heic, .png] {
+      for orientation in type == .jpeg ? Array(1...8) : [1, 6] {
+        let data = fixture(type, orientation)
+        try data.write(to: url, options: .atomic)
+        let selected = DraftPNG.Version(url)
+        guard case .png(let png) = DraftPNG.prepare(.clipboard(data, png: type == .png)),
+          case .png(let fromFile) = DraftPNG.prepare(.file(url), matching: selected),
+          let source = CGImageSourceCreateWithData(png as CFData, nil),
+          let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let result = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { preconditionFailure("Failed to convert \(type) orientation \(orientation)") }
+        precondition(png == fromFile && png.starts(with: DraftPNG.signature))
+        precondition(png.range(of: Data(marker.utf8)) == nil && (info[kCGImagePropertyOrientation] as? Int ?? 1) == 1)
+        precondition(result.colorSpace?.name == CGColorSpace.displayP3)
+        let swap = orientation >= 5
+        precondition(result.width == (swap ? 80 : 128) && result.height == (swap ? 128 : 80))
+        precondition(abs((info[kCGImagePropertyDPIWidth] as? Double ?? 0) - (swap ? 72 : 144)) < 0.1)
+        precondition(abs((info[kCGImagePropertyDPIHeight] as? Double ?? 0) - (swap ? 144 : 72)) < 0.1)
+        let pixel = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+          bytesPerRow: 4, space: space, bitmapInfo: format)!
+        pixel.draw(result.cropping(to: CGRect(x: 8, y: 8, width: 1, height: 1))!,
+          in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let rgb = pixel.data!.assumingMemoryBound(to: UInt8.self)
+        precondition((rgb[0] > 128) == [2, 3, 7, 8].contains(orientation))
+        precondition((rgb[1] > 128) == [1, 2, 5, 8].contains(orientation))
+        if type == .jpeg || type == .png {
+          precondition(DraftPNG.prepare(.clipboard(data.dropLast(), png: false)) == nil)
+        }
+        try png.write(to: url, options: .atomic)
+        precondition(DraftPNG.prepare(.file(url), matching: selected) == nil)
+      }
+    }
+    let padded = fixture(.jpeg, 1) + Data([0, 0])
+    guard case .png = DraftPNG.prepare(.clipboard(padded, png: false)) else { preconditionFailure("JPEG padding") }
+    precondition(DraftPNG.prepare(.clipboard(padded, png: true)) == nil)
+    let pages = fixture(.tiff, 1, count: 2)
+    guard case .other(let original) = DraftPNG.prepare(.clipboard(pages, png: false)), original == pages
+    else { preconditionFailure("Flattened a multi-page TIFF") }
+    print("PASS background JPEG/HEIC/TIFF/PNG, EXIF transforms, P3, DPI, metadata, versions and multi-page fallback")
+  }
+
   @MainActor static func checkHeight() {
     let samples = ["", "单行", "行尾\n", "行尾\r\n", "第一行\u{2028}", "a\nb\nc\nd\ne\nf",
       String(repeating: "中文输入👩🏾‍💻 e\u{301}\t第二段 \n", count: 200),
@@ -31,6 +103,7 @@ import AppKit
   #endif
   static func main() async throws {
     #if canImport(AppKit)
+    try await Task.detached { try checkPhotos() }.value
     checkHeight()
     #endif
     // Some input methods publish intermediate candidates before the
@@ -103,17 +176,17 @@ import AppKit
     defer { try? FileManager.default.removeItem(at: file) }
     let data = Data([137, 80, 78, 71, 13, 10, 26, 10]) + Data(repeating: 7, count: 1_048_577)
     try data.write(to: file)
-    precondition(DraftPNG.read(file) == .png(data))
+    precondition(DraftPNG.read(file) == data)
     let handle = try FileHandle(forWritingTo: file)
     try handle.truncate(atOffset: UInt64(DraftPNG.byteLimit + 1))
     precondition(DraftPNG.read(file) == nil)
     try handle.seek(toOffset: 0)
     try handle.write(contentsOf: Data([0xff, 0xd8, 0xff, 0xe0]))
-    precondition(DraftPNG.read(file) == .other)
+    precondition(DraftPNG.read(file) == nil)
     try handle.truncate(atOffset: 0)
     try handle.close()
     precondition(DraftPNG.read(file) == nil && DraftPNG.read(file.deletingLastPathComponent()) == nil)
-    print("PASS screenshot byte and pixel limits, empty files and folders")
+    print("PASS image byte and pixel limits, empty files and folders")
 
     #if !LEGACY_IMAGE_IMPORT_QUEUE
       let fs = FileManager.default
@@ -125,7 +198,7 @@ import AppKit
       let selected = DraftPNG.Selection([file, link, other])
       let versions = await selected.versions()
       precondition(versions.count == 3 && versions[0] == versions[1] && versions[2] == .unavailable)
-      precondition(DraftPNG.read(link, matching: versions[1]) == .png(data))
+      precondition(DraftPNG.read(link, matching: versions[1]) == data)
       var changed = data
       changed[changed.count - 1] = 0
       try changed.write(to: other)
@@ -146,7 +219,7 @@ import AppKit
       try writer.close()
       try fs.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
       precondition(DraftPNG.read(file, matching: before) == nil)
-      precondition(DraftPNG.read(file, matching: DraftPNG.Version(file)) == .png(data))
+      precondition(DraftPNG.read(file, matching: DraftPNG.Version(file)) == data)
       print("PASS queued selection, missing file, renamed export, retargeted link and same-size overwrite")
     #endif
   }
