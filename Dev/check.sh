@@ -12,7 +12,7 @@ for script in build.sh dev.sh Dev/*.sh Tests/*.sh; do bash -n "$script"; done
 source Dev/rust.sh
 flags+=(${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"})
 "$compiler" "${flags[@]}" -parse Sources/*.swift
-"$compiler" "${flags[@]}" -D LIVE -parse Sources/*.swift Dev/Factory.swift Dev/Live.swift
+"$compiler" "${flags[@]}" -D LIVE -parse Sources/*.swift Dev/{Factory,LiveSources,Live}.swift
 for test in Tests/*.swift; do "$compiler" "${flags[@]}" -parse "$test"; done
 echo "脚本及 Swift 语法检查通过"
 "$compiler" "${flags[@]}" -typecheck Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift

@@ -334,7 +334,7 @@ Workspace.swift 包含 Activity、Files、Diff 和图片预览。旧版运行中
 
 改动核心代码后运行 ./build.sh 或 ./dev.sh。构建签名通过才会正常退出旧版并原位交换，旧版移入新构建的 .live/run.*/Tandem.app。若有草稿或正在运行的任务，可取消退出。./build.sh 指定输出目录则只生成独立包，不更新 Dock。
 
-热更新范围包括 Sources/Desk.swift、Transcript.swift、Composer.swift 和 Dev/Factory.swift。滚动位置和选区可能重置。./dev.sh --check 仅供临时副本的模拟测试。
+热更新范围包括 Sources/Desk.swift、Transcript.swift、Composer.swift 和 Dev/Factory.swift。开发版监听源码与所在目录的文件系统事件，连续保存会合并检查，编译期间有新改动时会跳过过期界面。滚动位置和选区可能重置。用 `bash Tests/live-sources.sh` 检查原位写入、原子替换、空闲和连续保存，用 `./dev.sh --check` 在临时副本中验证窗口热更新。
 
 在 Tandem 自身执行核心升级时使用 ./dev.sh --defer，保留当前进程，下次重新打开生效。新增的 Panels.swift 也支持热更新。草稿和会话索引保存在 ~/Library/Application Support/Tandem/workspace.plist，图片与文本均为本地明文，文件权限 0600。关闭会话会清除对应记录。Codex 权限模式按工作目录记忆，首次默认为只读。切回只读会撤销该目录后续回合的自动模式。
 

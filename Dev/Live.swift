@@ -32,11 +32,9 @@ import AppKit
         base.appendingPathComponent("Sources/" + $0 + ".swift")
       } + [base.appendingPathComponent("Dev/Factory.swift")]
     Task {
-      var previous = [Data]()
-      while true {
-        let next = files.map { (try? Data(contentsOf: $0)) ?? Data() }
-        if next != previous {
-          previous = next
+      let inputs = LiveSources(files)
+      reload: for await _ in inputs.events {
+        if await inputs.changed() {
           generation += 1
           let n = generation
           status.title = "正在编译界面 #\(n)"
@@ -57,8 +55,13 @@ import AppKit
               while process.isRunning { try await Task.sleep(for: .milliseconds(100)) }
               guard process.terminationStatus == 0 else { throw Issue("编译失败，保留上次界面") }
             }
-            if let editor = window.firstResponder as? NSTextView {
-              while editor.hasMarkedText() { try await Task.sleep(for: .milliseconds(150)) }
+            // The background read can suspend. Recheck the actual first
+            // responder on the main actor immediately before swapping views.
+            while true {
+              guard await inputs.stillCurrent() else { continue reload }
+              guard (window.firstResponder as? NSTextView)?.hasMarkedText() == true else { break }
+              repeat { try await Task.sleep(for: .milliseconds(150)) }
+              while (window.firstResponder as? NSTextView)?.hasMarkedText() == true
             }
             guard let handle = dlopen(url.path, RTLD_NOW | RTLD_LOCAL),
               let symbol = dlsym(handle, "tandem_create_view")
@@ -96,7 +99,6 @@ import AppKit
             if checking { exit(8) }
           }
         }
-        try? await Task.sleep(for: .milliseconds(450))
       }
     }
   }

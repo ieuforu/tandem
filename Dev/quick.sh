@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 for script in ./*.sh ./*.command Dev/*.sh Tests/*.sh; do bash -n "$script"; done
 # Batch the library sources. Installer and package manifest have top-level code.
 swiftc -frontend -parse -swift-version 6 Sources/*.swift Tests/*.swift
-swiftc -frontend -parse -swift-version 6 -D LIVE -D TANDEM_RUST Sources/*.swift Dev/{Factory,Live}.swift
+swiftc -frontend -parse -swift-version 6 -D LIVE -D TANDEM_RUST Sources/*.swift Dev/{Factory,LiveSources,Live}.swift
 for script in Package.swift Dev/Install.swift; do swiftc -frontend -parse -swift-version 6 "$script"; done
 echo "PASS shell and Swift syntax"
 python3 -B Tests/ci_plan_test.py
