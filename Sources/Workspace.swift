@@ -1651,7 +1651,7 @@ struct InspectorPane: View {
   func close() { selection = nil }
   @State private var revision = 0
   var body: some View {
-    let root = URL(fileURLWithPath: chat.cwd, isDirectory: true).resolvingSymlinksInPath()
+    let root = URL(fileURLWithPath: chat.projectDirectory, isDirectory: true).resolvingSymlinksInPath()
     VStack(alignment: .leading, spacing: 14) {
       HStack {
         if tab == .activity {

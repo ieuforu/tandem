@@ -1224,22 +1224,31 @@ struct Conversation: View {
   }
   @State private var footerHeight: CGFloat = 86
   @State private var branch = ""
+  @State private var branchDirectory = ""
+  private struct BranchRequest: Equatable {
+    let path: String
+    let running: Bool
+  }
   private var header: some View {
-    HStack(spacing: 9) {
+    let directory = chat.projectDirectory
+    return HStack(spacing: 9) {
       VStack(alignment: .leading, spacing: 2) {
         Text(chat.title).font(.system(size: 14, weight: .bold)).lineLimit(1)
         HStack(spacing: 5) {
           Image(systemName: branch.isEmpty ? "folder" : "arrow.triangle.branch")
             .font(.system(size: 10))
-          let folder = chat.cwd == NSHomeDirectory() ? "~" : URL(fileURLWithPath: chat.cwd).lastPathComponent
+          let folder = directory == NSHomeDirectory() ? "~" : URL(fileURLWithPath: directory).lastPathComponent
           Text(verbatim: branch.isEmpty ? folder : folder + " · " + branch)
             .font(.system(size: 11, design: .monospaced))
         }.foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
       }.contentShape(Rectangle())
-        .help("\(chat.title)\n\(chat.cwd)")
-        .task(id: chat.running) {
-          guard !chat.running || branch.isEmpty else { return }
-          let root = URL(fileURLWithPath: chat.cwd, isDirectory: true)
+        .help("\(chat.title)\n\(directory)")
+        .task(id: BranchRequest(path: directory, running: chat.running)) {
+          if branchDirectory != directory {
+            branchDirectory = directory
+            branch = ""
+          } else if chat.running && !branch.isEmpty { return }
+          let root = URL(fileURLWithPath: directory, isDirectory: true)
           let result = await Task.detached(priority: .utility) {
             (try? ProjectReader.git(root, ["branch", "--show-current"]))?
               .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

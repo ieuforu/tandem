@@ -3,6 +3,8 @@ set -eu
 cd "$(dirname "$0")/.."
 flags=(-DLIVE)
 if [[ ! -f "$1/context-compaction" ]]; then flags+=(-DLEGACY_COMPACTION); fi
+if [[ ! -f "$1/shared-cwd" ]]; then flags+=(-DLEGACY_CWD); fi
+if [[ -f "$1/shared-codex" && ! -f "$1/shared-cwd" ]]; then flags+=(-DLIVE_SHARED_CWD); fi
 if [[ ! -f "$1/session-writer" ]]; then flags+=(-DLEGACY_SESSION_WRITER); fi
 if [[ ! -f "$1/workspace-recovery" ]]; then flags+=(-DLEGACY_WORKSPACE_RECOVERY); fi
 if [[ ! -f "$1/chat-find" ]]; then flags+=(-DLEGACY_CHAT_FIND); fi

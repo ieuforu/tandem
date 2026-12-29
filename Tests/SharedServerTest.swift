@@ -41,13 +41,15 @@ import Foundation
     let loaded = try await observer.call("thread/loaded/list", [:])
     precondition((loaded["data"] as? [String])?.contains(a.sessionID) == true)
     observer.close()
-    let b = Chat(.codex, session, cwd)
+    let b = Chat(.codex, session, cwd + "/stale")
     defer { b.close() }
     b.draft = "保留草稿"
     await b.open()
     guard b.running, b.ready, b.activeTurn == a.activeTurn, !b.activeTurn.isEmpty else {
       throw Issue("join B: \(b.error), status=\(b.lastStatus)")
     }
+    precondition(b.cwd == cwd && b.draft == "保留草稿")
+    print("PASS shared resume corrects a restored folder without discarding the draft")
     try await until(b, "resume prefix") { b.lines.last?.text == "第一段" }
     try gate("middle")
     for peer in [a,b] {
@@ -70,6 +72,15 @@ import Foundation
     defer { c.close() }
     await c.open()
     guard c.ready, !c.running else { throw Issue("idle join C: " + c.error) }
+    let next = cwd + "/app-server-control"
+    _ = try await c.rpc.call("thread/settings/update", ["threadId": session.id, "cwd": next])
+    try await until(b, "shared directory") { b.cwd == next && c.cwd == next }
+    b.event("thread/settings/updated", ["threadId": "other", "threadSettings": ["cwd": cwd]], nil)
+    b.event("thread/settings/updated", ["threadId": session.id, "threadSettings": ["cwd": "../bad"]], nil)
+    precondition(b.cwd == next && b.draft == "保留草稿")
+    _ = try await c.rpc.call("thread/settings/update", ["threadId": session.id, "cwd": cwd])
+    try await until(b, "restore directory") { b.cwd == cwd && c.cwd == cwd }
+    print("PASS directory follows shared settings and ignores foreign or invalid paths")
     c.draft = "Second turn"
     c.submit()
     try await until(b, "remote start") { b.running && b.lines.last?.text == "interrupt me" }

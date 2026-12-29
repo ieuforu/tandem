@@ -221,7 +221,7 @@ private struct RowContent: View {
           group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id))
       }
     case .reply(let line, let question, let text, _, let streaming):
-      RichReply(text: text, project: chat.cwd, streaming: streaming, columnWidth: width,
+      RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
         paragraphBuffer: paragraphBuffer)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(MessageTools(row: line, questionID: question, chat: chat, sideCopy: row.showsReplyCopy))

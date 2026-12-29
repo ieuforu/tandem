@@ -305,6 +305,10 @@ struct ChatControls: View {
           ? "完全访问 · 可读写项目外文件和联网" : chat.mode == .workspace ? "自动 · 项目内可写" : "只读 · 按需审批"
       )
       .onAppear { ProjectMode.restore(chat) }
+      .onChange(of: chat.cwd) { _, _ in
+        pending = nil
+        ProjectMode.restore(chat)
+      }
       .onChange(of: chat.running) { _, running in if !running { ProjectMode.restore(chat) } }
       .alert(item: $pending) { mode in
         let scope =

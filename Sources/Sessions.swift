@@ -15,6 +15,27 @@ import SwiftUI
   @testable import TandemCore
 #endif
 
+extension Chat {
+  #if LIVE_SHARED_CWD
+    // Older live hosts have an immutable cwd. Keep only a view projection
+    // from the shared server until the next core launch.
+    private static let livePaths = NSMapTable<Chat, NSString>(
+      keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+    func showSharedDirectory(_ path: String) {
+      guard rpc.shared, !requiresAccountConfirmation, !ended, !sessionID.isEmpty,
+        path.hasPrefix("/"), !path.utf8.contains(0), !SourceText.identical(path, projectDirectory) else { return }
+      objectWillChange.send()
+      Self.livePaths.setObject(path as NSString, forKey: self)
+    }
+  #endif
+  var projectDirectory: String {
+    #if LIVE_SHARED_CWD
+      if !requiresAccountConfirmation, let path = Self.livePaths.object(forKey: self) { return path as String }
+    #endif
+    return cwd
+  }
+}
+
 extension Model {
   func newHomeChat() {
     newChat(in: NSHomeDirectory())
@@ -1313,7 +1334,7 @@ struct LoadedMessages: Sendable {
       let confirmed = Set(reply.rows("data").map { $0.str("id") })
       for tab in batch where confirmed.contains(tab.sessionID) && !tab.ended {
         let snapshot = LoadedMessages(tab: tab.id, thread: tab.sessionID, title: tab.title,
-          cwd: tab.cwd, revision: tab.revision, lines: tab.lines)
+          cwd: tab.projectDirectory, revision: tab.revision, lines: tab.lines)
         let hit = try? await snapshot.hit(request.text)
         guard !Task.isCancelled, source === rpc else { return }
         if let hit { extra.append(hit) }
@@ -1546,7 +1567,7 @@ struct TitleExcerpt {
       model.clearAlert(c)
     } else {
       (workspaceWindow?.firstResponder as? MessageView)?.finishComposition()
-      choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.cwd)), tab: c)
+      choose(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.projectDirectory)), tab: c)
     }
     guard model.chat === c else { return false }
     endSearch()
@@ -1568,7 +1589,13 @@ struct TitleExcerpt {
   private var retryAt: ContinuousClock.Instant?
   private var retryDelay = 5
   init(listThreads: @escaping @MainActor (RPC, JSON, Int) async throws -> JSON = {
-    try await $0.call("thread/list", $1, timeout: $2)
+    // A rollout scan can report the original session directory even after
+    // thread/settings/update. The shared server index tracks the live cwd.
+    var params = $1
+    #if !LEGACY_CWD || LIVE_SHARED_CWD
+      if $0.shared { params["useStateDbOnly"] = true }
+    #endif
+    return try await $0.call("thread/list", params, timeout: $2)
   }) {
     self.listThreads = listThreads
   }
@@ -1956,7 +1983,7 @@ struct TitleExcerpt {
         if shouldShow { self.unread.insert(id) } else { self.unread.remove(id) }
       }
       if [
-        "thread/started", "thread/name/updated", "thread/archived", "thread/unarchived",
+        "thread/started", "thread/name/updated", "thread/settings/updated", "thread/archived", "thread/unarchived",
         "turn/completed",
       ].contains(method) {
         self.schedule(pages: method == "thread/archived" || method == "thread/unarchived")
@@ -2112,6 +2139,15 @@ struct TitleExcerpt {
           restart()
           return
         }
+        #if LIVE_SHARED_CWD
+          if source.shared, identified, let model {
+            for tab in model.tabs where tab.codex && !tab.sessionID.isEmpty {
+              if let entry = listing.rows.first(where: { $0.id == tab.sessionID }) {
+                tab.showSharedDirectory(entry.cwd)
+              }
+            }
+          }
+        #endif
         merge(listing.rows, more: more)
         // A prior cache write can supply a pin beyond the loaded range.
         // Only IDs actually returned on this connection authorize actions.
@@ -2262,7 +2298,7 @@ struct TitleExcerpt {
         _ = try await source.call("thread/name/set", ["threadId": id, "name": name], timeout: 8)
         guard current() else { return }
         chat.title = name
-        self.didChange(.rename, row: Session(id: id, title: name, cwd: chat.cwd))
+        self.didChange(.rename, row: Session(id: id, title: name, cwd: chat.projectDirectory))
         if let i = self.model?.snapshots[.codex]?.sessions?.firstIndex(where: { $0.id == id }) {
           self.model?.snapshots[.codex]?.sessions?[i].title = name
         }
@@ -2288,6 +2324,13 @@ struct TitleExcerpt {
           self?.objectWillChange.send()
         }.store(in: &bag)
       }
+      #if LIVE_SHARED_CWD
+        c.$ready.removeDuplicates().dropFirst().sink { [weak self, weak c] ready in
+          if ready, c?.rpc.shared == true { self?.schedule() }
+        }.store(in: &bag)
+      #elseif !LEGACY_CWD
+        c.$cwd.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+      #endif
       observeFlag(c.$requests, \.isEmpty)
       observeFlag(c.$draft, \.isEmpty)
       observeFlag(c.$photos, \.isEmpty)

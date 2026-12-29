@@ -923,7 +923,7 @@ struct WorkSummary: View {
   let group: RunGroup
   let durationTurn: String?
   let chat: Chat
-  private var project: String { chat.cwd }
+  private var project: String { chat.projectDirectory }
   @State private var expanded = false
   @State private var showImages = true
   var body: some View {

@@ -471,7 +471,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   private(set) var rpc = RPC()
   let engine: Engine
-  let cwd: String
+  @Published private(set) var cwd: String
   // Keep only the open tab. The inspector owns the transient file data.
   @Published var inspector: InspectorTab?
   @Published var title: String
@@ -1032,7 +1032,19 @@ enum InspectorTab: String, CaseIterable, Sendable {
     effort = value
     manualEffort = true
   }
+  // A restored tab may predate a directory change made by another client.
+  // Only the attached server can move it, never a cached sidebar entry.
+  private func syncSharedDirectory(_ path: String) {
+    guard rpc.shared, !ended, !requiresAccountConfirmation, !sessionID.isEmpty,
+      path.hasPrefix("/"), !path.utf8.contains(0), !SourceText.identical(path, cwd) else { return }
+    inspector = nil
+    cwd = path
+    workspace?.scheduleSave()
+  }
   func readSettings(_ thread: JSON, reply: JSON = [:]) {
+    if thread.str("id") == sessionID {
+      syncSharedDirectory(reply["cwd"] as? String ?? thread.str("cwd"))
+    }
     let name = reply.str("model").isEmpty ? thread.str("model") : reply.str("model")
     let level =
       reply.str("reasoningEffort").isEmpty
@@ -2306,6 +2318,10 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if rpc.shared, !ended, !sessionID.isEmpty, p.str("threadId") == sessionID {
       if joining != nil {
         joining?.append((method, p, requestID, prepared))
+        return
+      }
+      if method == "thread/settings/updated", requestID == nil, attached {
+        syncSharedDirectory(p.obj("threadSettings").str("cwd"))
         return
       }
       if method == "turn/started", ready, attached, !running {
