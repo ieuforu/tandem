@@ -36,6 +36,9 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 if [[ ${1:-} == --self-test ]]; then
+  swiftc -swift-version 6 -target "$arch-apple-macos14.0" -whole-module-optimization \
+    Sources/DisplaySampling.swift Tests/DisplaySamplingTest.swift -o "$d/sampling"
+  HOME="$d/home" CFFIXED_USER_HOME="$d/home" CODEX_HOME="$d/home/.codex" "$d/sampling"
   HOME="$d/home" CFFIXED_USER_HOME="$d/home" CODEX_HOME="$d/home/.codex" "$bin" --self-test
 fi
 ditto -c -k --keepParent "$app" "$d/DisplayCheck.zip"

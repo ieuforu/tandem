@@ -48,6 +48,7 @@ import QuartzCore
   private var interrupted = false
   private let start = NSButton(title: "开始采样", target: nil, action: nil)
   private let hint = NSTextField(labelWithString: "双指向上翻阅，快速滑动后松手，等惯性停止，再反向滚动。")
+  private var baseline: SamplingSnapshot?
   private var deadline = 0.0
   private var remaining = 0
 
@@ -141,20 +142,16 @@ import QuartzCore
     return nil
   }
 
-  private var screenID: CGDirectDisplayID? {
-    (window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-  }
-  private var visible: Bool {
-    window.isKeyWindow && window.occlusionState.contains(.visible) && window.isOnActiveSpace &&
-      screenID == display && CGDisplayIsActive(display) != 0 && CGDisplayIsAsleep(display) == 0
-  }
   @objc private func invalidateSample(_ note: Notification) { interrupted = true }
   @objc private func begin() {
-    guard source == nil, let feed, let screen = window.screen, let id = screenID else { return }
-    display = id
+    guard source == nil, let feed, let screen = window.screen else { return }
     hz = screen.maximumFramesPerSecond
-    guard visible, hz > 0 else { hint.stringValue = "请点亮屏幕并保持窗口可见后重试。"; return }
-    samples = ScrollSamples()
+    guard let id = ScrollSamples.visibleDisplay(window), hz > 0 else {
+      hint.stringValue = "请点亮屏幕并保持窗口可见后重试。"
+      return
+    }
+    display = id
+    samples = ScrollSamples(capacity: min(120, hz) * 20)
     interrupted = false
     for name in [NSWindow.didChangeScreenNotification, NSWindow.didChangeOcclusionStateNotification,
                  NSWindow.didResignKeyNotification] {
@@ -175,7 +172,9 @@ import QuartzCore
     link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, target), maximum: target, preferred: target)
     source = link
     start.isEnabled = false
-    deadline = CACurrentMediaTime() + 20
+    let snapshot = SamplingSnapshot.capture()
+    baseline = snapshot
+    deadline = snapshot.time + 20
     remaining = 0
     link.add(to: .main, forMode: .common)
     Task { @MainActor in
@@ -195,6 +194,9 @@ import QuartzCore
   }
 
   private func finish() {
+    guard let baseline else { return }
+    let end = SamplingSnapshot.capture()
+    self.baseline = nil
     source?.invalidate()
     source = nil
     window.wheel = nil
@@ -203,11 +205,9 @@ import QuartzCore
       NotificationCenter.default.removeObserver(self, name: name, object: window)
     }
     NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidSleepNotification, object: nil)
-    var vm: Int32 = 0
-    var n = MemoryLayout.size(ofValue: vm)
-    let knownVM = sysctlbyname("kern.hv_vmm_present", &vm, &n, nil, 0) == 0 && vm != 0
-    let report = samples.report(maxHz: hz, interrupted: interrupted || !visible,
-      simulated: knownVM || ProcessInfo.processInfo.environment["CI"] == "true")
+    let invalid = interrupted || ScrollSamples.visibleDisplay(window) != display
+    let report = samples.report(maxHz: hz, interrupted: invalid, from: baseline, to: end)
+    samples = ScrollSamples()
     print(report)
     hint.stringValue = "采样已结束，可重新采样或关闭窗口。"
     start.isEnabled = true
@@ -239,8 +239,8 @@ import QuartzCore
       mock.tick(t, budget: 1.0 / 120, y: CGFloat(i))
     }
     mock.wheel([], .ended, dy: 0, at: 1.01)
-    precondition(mock.gaps.count == 120 && mock.late == 0 && mock.reversals == 1 &&
-      mock.momentum == 91 && mock.flings == 1 && mock.endings == 1)
+    precondition(mock.intervals.count == 120 && mock.intervals.allSatisfy { $0.gap <= 1.5 * $0.budget } &&
+      mock.reversals == 1 && mock.momentum == 91 && mock.flings == 1 && mock.endings == 1)
     let output = mock.report(maxHz: 120, interrupted: false, simulated: true)
     precondition(output.contains("虚拟") && output.contains("8.33") && !output.contains("不足"))
     print("PASS offline Conversation and FeedScroll, synthetic sampling math only. LIVE UNVERIFIED")

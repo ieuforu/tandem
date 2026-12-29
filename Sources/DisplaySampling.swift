@@ -1,18 +1,90 @@
 import AppKit
 import QuartzCore
 
+// Read only our own process, at the two endpoints. Nothing here runs per frame.
+struct SamplingSnapshot {
+  let time: Double
+  let cpu: Double?
+  let footprint: Double?, peakRSS: Double?
+  let wakeups: UInt64?
+
+  static func capture() -> Self {
+    let time = CACurrentMediaTime()
+    var usage = rusage(), info = rusage_info_v0()
+    let hasUsage = getrusage(RUSAGE_SELF, &usage) == 0
+    let hasInfo = withUnsafeMutablePointer(to: &info) { p in
+      p.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+        proc_pid_rusage(getpid(), RUSAGE_INFO_V0, $0) == 0
+      }
+    }
+    func seconds(_ t: timeval) -> Double { Double(t.tv_sec) + Double(t.tv_usec) / 1e6 }
+    return Self(time: time, cpu: hasUsage ? seconds(usage.ru_utime) + seconds(usage.ru_stime) : nil,
+      footprint: hasInfo ? Double(info.ri_phys_footprint) / 1_048_576 : nil,
+      peakRSS: hasUsage ? Double(usage.ru_maxrss) / 1_048_576 : nil,
+      wakeups: hasInfo ? info.ri_interrupt_wkups : nil)
+  }
+
+  func report(since start: Self) -> String {
+    let duration = time - start.time
+    var work = String(format: "采样 %.1f 秒", duration)
+    if let cpu, let initial = start.cpu, cpu >= initial {
+      work += String(format: " · 进程 CPU %.2f 秒", cpu - initial)
+    } else { work += " · 进程 CPU 未知" }
+    if let wakeups, let initial = start.wakeups, wakeups >= initial {
+      work += " · 中断唤醒 \(wakeups - initial) 次"
+    }
+    var memory = "进程内存占用未知"
+    if let footprint, let initial = start.footprint {
+      memory = String(format: "内存占用 %.1f → %.1f MiB（%+.1f）", initial, footprint, footprint - initial)
+    }
+    if let peakRSS { memory += String(format: " · 启动以来峰值 RSS %.0f MiB", peakRSS) }
+    return work + "\n" + memory
+  }
+}
+
 struct ScrollSamples {
+  struct Interval {
+    let gap: Double, budget: Double
+    let moved: Bool
+    let changeGap: Double?
+  }
   var touches = 0, momentum = 0, flings = 0, endings = 0, reversals = 0
   var direction = 0
-  var lastEvent: Double?
-  var previous: Double?, priorBudget: Double?
-  var gaps = [Double](), budgets = [Double]()
-  var moved = 0, late = 0
-  var lastY: CGFloat?
+  private var momentumStarted = false, completedFling = false
+  private var lastEvent: Double?, lastChange: Double?
+  private var previous: (time: Double, budget: Double, y: CGFloat)?
+  private(set) var intervals = [Interval]()
+
+  init(capacity: Int = 0) {
+    intervals.reserveCapacity(capacity)
+  }
+
+  // Check at the endpoints only. Notifications invalidate changes in between.
+  @MainActor static func visibleDisplay(_ window: NSWindow?) -> CGDirectDisplayID? {
+    guard let window, window.isKeyWindow, window.isVisible, window.isOnActiveSpace,
+      window.alphaValue > 0, window.occlusionState.contains(.visible),
+      let id = (window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+      CGDisplayIsActive(id) != 0, CGDisplayIsAsleep(id) == 0 else { return nil }
+    return id
+  }
 
   mutating func wheel(_ phase: NSEvent.Phase, _ inertia: NSEvent.Phase, dy: CGFloat, at now: Double) {
-    if inertia.contains(.ended) { endings += 1 }
-    if inertia.contains(.began) { flings += 1 }
+    if phase.contains(.began) || inertia.contains(.cancelled) { momentumStarted = false }
+    if inertia.contains(.began) {
+      flings += 1
+      momentumStarted = touches > 0
+    }
+    if inertia.contains(.ended) {
+      endings += 1
+      if momentumStarted { completedFling = true }
+      momentumStarted = false
+    }
+    if !phase.intersection([.began, .ended, .cancelled]).isEmpty ||
+      !inertia.intersection([.ended, .cancelled]).isEmpty {
+      previous = nil
+      lastEvent = nil
+      lastChange = nil
+    }
     guard dy != 0 else { return }
     if !inertia.intersection([.began, .changed]).isEmpty {
       momentum += 1
@@ -25,42 +97,67 @@ struct ScrollSamples {
     lastEvent = now
   }
 
-  // Include the first callback after a stall. Exclude idle time between gestures.
+  // Anchor the interval at an active callback. A new event cannot retroactively
+  // activate an idle callback. Keep a delayed next callback, even after 120 ms.
   mutating func tick(_ now: Double, budget: Double, y: CGFloat) {
-    defer { previous = now; priorBudget = budget; lastY = y }
-    guard let previous, let lastEvent, previous - lastEvent <= 0.12,
-      let priorBudget, now > previous, priorBudget > 0 else { return }
-    let gap = now - previous
-    gaps.append(gap * 1000)
-    budgets.append(priorBudget * 1000)
-    if gap > 1.5 * priorBudget { late += 1 }
-    if y != lastY { moved += 1 }
+    guard now.isFinite, y.isFinite else { return }
+    if let previous {
+      guard now > previous.time else { return }
+      let moved = y != previous.y
+      intervals.append(Interval(gap: (now - previous.time) * 1000, budget: previous.budget * 1000,
+        moved: moved, changeGap: moved ? lastChange.map { (now - $0) * 1000 } : nil))
+      if moved { lastChange = now }
+    }
+    guard let lastEvent, now >= lastEvent, now - lastEvent <= 0.12,
+      budget.isFinite, budget > 0 else {
+      previous = nil
+      lastChange = nil
+      return
+    }
+    previous = (now, budget, y)
+  }
+
+  func report(maxHz: Int, interrupted: Bool, from start: SamplingSnapshot, to end: SamplingSnapshot) -> String {
+    var vm: Int32 = 0, size = MemoryLayout<Int32>.size
+    let simulated = (sysctlbyname("kern.hv_vmm_present", &vm, &size, nil, 0) == 0 && vm != 0)
+      || ProcessInfo.processInfo.environment["CI"] == "true"
+    return report(maxHz: maxHz, interrupted: interrupted || end.time - start.time < 19.9, simulated: simulated)
+      + "\n" + end.report(since: start) + "\n进程统计包含空闲时段和采样开销，未测量实际能耗。"
   }
 
   func report(maxHz: Int, interrupted: Bool, simulated: Bool) -> String {
     var lines = [String]()
     if simulated { lines.append("自测或虚拟环境，不作为真机验收。") }
-    if interrupted { lines.append("窗口失焦、遮挡、换屏或休眠，本次采样无效。") }
+    if interrupted { lines.append("窗口失焦、遮挡、换屏、休眠或提前结束，本次采样无效。") }
     lines.append("屏幕上限 \(maxHz) Hz · 触摸滚动事件 \(touches) 次 · 方向变化 \(reversals) 次")
     lines.append("惯性事件 \(momentum) 次 · 开始 \(flings) 次 · 结束 \(endings) 次")
-    if touches == 0 || flings == 0 || momentum == 0 || endings == 0 {
+    if !completedFling || momentum == 0 {
       lines.append("未采到完整惯性过程，请快速滑动后松手，等滚动停止。")
     }
-    if gaps.count >= 30 && moved >= 10 {
-      let g = gaps.sorted(), b = budgets.sorted()
-      func p(_ x: Double) -> Double { g[Int(ceil(x * Double(g.count))) - 1] }
-      lines.append(String(format: "滚动段 %d 个回调间隔 · 目标间隔中位数 %.2f ms", g.count, b[b.count / 2]))
-      lines.append(String(format: "回调间隔 P50 %.2f · P95 %.2f · 最大 %.2f ms", p(0.5), p(0.95), p(1)))
+    let moved = intervals.filter(\.moved).count
+    let duration = intervals.reduce(0.0) { $0 + $1.gap } / 1000
+    lines.append(String(format: "滚动段 %.2f 秒 · %d 个回调间隔 · 位置变化 %d 次", duration, intervals.count, moved))
+    if intervals.count >= 30 && moved >= 10 {
+      let g = intervals.map(\.gap).sorted(), b = intervals.map(\.budget).sorted()
+      func p(_ sorted: [Double], _ x: Double) -> Double { sorted[Int(ceil(x * Double(sorted.count))) - 1] }
+      lines.append(String(format: "目标间隔中位数 %.2f ms · 回调 P50 %.2f · P95 %.2f · 最大 %.2f ms",
+        p(b, 0.5), p(g, 0.5), p(g, 0.95), p(g, 1)))
+      let late = intervals.filter { $0.gap > 1.5 * $0.budget }.count
       lines.append("超过当次目标间隔 1.5 倍 \(late) 次 · 超过 16.67 ms \(g.filter { $0 > 16.67 }.count) 次")
-      let high = gaps.indices.filter { (8.1...8.5).contains(budgets[$0]) }.map { gaps[$0] }.sorted()
-      if maxHz < 120 || high.count < 30 {
-        lines.append("120 Hz 目标回调样本不足，请检查显示器刷新率和低电量模式。")
+      let changes = intervals.compactMap(\.changeGap).sorted()
+      if changes.count >= 10 {
+        lines.append(String(format: "相邻位置变化 %d 个间隔 · P95 %.2f ms", changes.count, p(changes, 0.95)))
+      }
+      let high = intervals.filter { (8.1...8.5).contains($0.budget) }
+      let highMoved = high.filter(\.moved).count
+      if maxHz < 120 || high.count < 30 || highMoved < 10 {
+        lines.append("120 Hz 目标回调样本不足（\(high.count) 个间隔，位置变化 \(highMoved) 次）。请检查刷新率和低电量模式。")
       } else {
-        let p95 = high[Int(ceil(Double(high.count) * 0.95)) - 1]
-        lines.append(String(format: "120 Hz 目标段 %d 个间隔 · P95 %.2f ms", high.count, p95))
+        lines.append(String(format: "120 Hz 目标段 %d 个间隔 · 位置变化 %d 次 · 回调 P95 %.2f ms",
+          high.count, highMoved, p(high.map(\.gap).sorted(), 0.95)))
       }
     } else { lines.append("有效滚动样本不足，请在消息区连续上下滚动。") }
-    lines.append("仅记录本窗口的滚动阶段和显示回调，无法确认输入设备或实际上屏帧率。")
+    lines.append("显示回调和位置变化无法确认输入设备或实际上屏帧率。")
     return lines.joined(separator: "\n")
   }
 }
@@ -70,7 +167,7 @@ struct ScrollSamples {
 final class TandemWindow: NSWindow {
   weak var recorder: SessionSampler?
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .scrollWheel && event.hasPreciseScrollingDeltas { recorder?.record(event) }
+    if event.type == .scrollWheel, let recorder, event.hasPreciseScrollingDeltas { recorder.record(event) }
     super.sendEvent(event)
   }
 }
@@ -85,8 +182,8 @@ final class TandemWindow: NSWindow {
   private weak var scroll: NSScrollView?
   private var link: CADisplayLink?
   private var samples = ScrollSamples()
-  private var hz = 0, cpuStart: clock_t = 0
-  private var started = 0.0
+  private var hz = 0
+  private var baseline: SamplingSnapshot?
   private var invalid = false
   private var sourceScreen: NSScreen?
   private var finishTask: Task<Void, Never>?
@@ -111,8 +208,8 @@ final class TandemWindow: NSWindow {
     scroll = view
     sourceScreen = screen
     hz = screen.maximumFramesPerSecond
-    samples = ScrollSamples()
-    invalid = false
+    samples = ScrollSamples(capacity: min(120, hz) * 20)
+    invalid = ScrollSamples.visibleDisplay(window) == nil
     active = true
     report = "采样中，请在消息区上下滚动，快速滑动后松手，等待惯性停止。"
     #if LEGACY_SETTINGS
@@ -133,8 +230,7 @@ final class TandemWindow: NSWindow {
     let display = view.displayLink(target: self, selector: #selector(tick(_:)))
     let fps = Float(min(120, hz))
     display.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
-    started = CACurrentMediaTime()
-    cpuStart = clock()
+    baseline = .capture()
     link = display
     display.add(to: .main, forMode: .common)
     finishTask = Task { @MainActor [weak self] in
@@ -157,9 +253,9 @@ final class TandemWindow: NSWindow {
     samples.wheel(event.phase, event.momentumPhase, dy: event.scrollingDeltaY, at: CACurrentMediaTime())
   }
   func stop() {
-    guard active else { return }
-    let duration = CACurrentMediaTime() - started
-    let seconds = Double(clock() - cpuStart) / Double(CLOCKS_PER_SEC)
+    guard active, let baseline else { return }
+    let end = SamplingSnapshot.capture()
+    self.baseline = nil
     link?.invalidate()
     link = nil
     finishTask?.cancel()
@@ -173,12 +269,8 @@ final class TandemWindow: NSWindow {
     active = false
     NotificationCenter.default.removeObserver(self)
     NSWorkspace.shared.notificationCenter.removeObserver(self)
-    var vm: Int32 = 0, size = MemoryLayout<Int32>.size
-    let simulated = sysctlbyname("kern.hv_vmm_present", &vm, &size, nil, 0) == 0 && vm != 0
-    var usage = rusage()
-    getrusage(RUSAGE_SELF, &usage)
-    report = samples.report(maxHz: hz, interrupted: invalid || duration < 19.9, simulated: simulated)
-      + String(format: "\n采样 %.1f 秒 · 进程 CPU %.2f 秒 · 启动以来峰值内存 %.0f MiB",
-        duration, seconds, Double(usage.ru_maxrss) / 1_048_576)
+    let interrupted = invalid || window?.screen !== sourceScreen || ScrollSamples.visibleDisplay(window) == nil
+    report = samples.report(maxHz: hz, interrupted: interrupted, from: baseline, to: end)
+    samples = ScrollSamples()
   }
 }
