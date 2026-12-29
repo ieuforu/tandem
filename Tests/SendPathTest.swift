@@ -6,7 +6,7 @@ import Foundation
 
 // In-memory double. Sending is impossible outside this process, even on a failed assertion.
 @MainActor final class RPC {
-  let shared = false
+  var shared = false
   var experimentalSearch = false
   let supportsIncludedThreadIDs = true
   var images = false
@@ -110,6 +110,165 @@ import Foundation
   @MainActor static func waitFor(_ note: String, _ ready: () -> Bool) async throws {
     for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
     guard ready() else { throw Issue("timeout: " + note) }
+  }
+  @MainActor static func checkMessageQueue() async throws {
+    enum Scenario: CaseIterable {
+      case success, failed, stopped, lost, unscoped, login, thread, shared, newMode
+      case rejected, lostReceipt, cancelPreparation, switchDuringPreparation
+    }
+    for scenario in Scenario.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+      let rpc = chat.rpc
+      defer { chat.close() }
+      chat.ready = true
+      chat.attached = true
+      var writes = [String]()
+      rpc.read = { method, params in
+        if method == "turn/interrupt" { return [:] }
+        precondition(method == "turn/start" && params.str("threadId") == "demo")
+        let payload = params.rows("input")
+        precondition(payload.count == 1 && payload[0].str("type") == "text")
+        writes.append(payload[0].str("text"))
+        if writes.count == 2 {
+          if scenario == .rejected { throw Issue("rejected") }
+          if scenario == .lostReceipt { throw RPCTimeout(method: "turn/start") }
+        }
+        return ["turn": ["id": "t\(writes.count)", "status": "inProgress"]]
+      }
+      func finish(_ id: String, status: String = "completed") {
+        chat.event("turn/completed", ["threadId": "demo", "turn": ["id": id, "status": status]], nil)
+      }
+      chat.draft = "initial"
+      chat.submit()
+      try await waitFor("queue initial") { chat.activeTurn == "t1" }
+      let first = "\t检查 e\u{301}\r\n", next = "继续", later = "不要发送"
+      chat.draft = first
+      chat.automaticCompaction = true
+      precondition(!chat.canQueue)
+      chat.automaticCompaction = false
+      chat.enqueueDraft(after: "old")
+      precondition(chat.canQueue && chat.queuedMessages.isEmpty)
+      chat.enqueueDraft(after: "t1")
+      precondition(chat.hasDraft && chat.draft.isEmpty)
+      for _ in 1..<Chat.queueLimit {
+        chat.draft = next
+        chat.enqueueDraft(after: "t1")
+      }
+      chat.draft = later
+      chat.enqueueDraft(after: "t1")
+      precondition(chat.queuedMessages.count == Chat.queueLimit && chat.draft == later)
+      for item in chat.queuedMessages.dropFirst(2) {
+        precondition(chat.withdrawQueued(item.id) == next && chat.withdrawQueued(item.id) == nil)
+      }
+      let photo = Attachment(data: Data([5]))
+      chat.photos = [photo]
+      precondition(!chat.canQueue)
+      let snapshot = first + "\n" + next + "\n" + later
+      precondition(chat.workspaceDraft.text.utf8.elementsEqual(snapshot.utf8))
+      finish("wrong")
+      precondition(chat.running && writes == ["initial"])
+      switch scenario {
+      case .failed: finish("t1", status: "failed")
+      case .lost: rpc.onLoss?("offline")
+      case .unscoped: finish("")
+      case .stopped: chat.stop(); finish("t1")
+      case .login: chat.invalidateLogin(); finish("t1")
+      case .thread: chat.sessionID = "other"; chat.sessionID = "demo"; finish("t1")
+      case .shared: rpc.shared = true; finish("t1")
+      case .newMode: chat.mode = .fullAccess; finish("t1")
+      case .cancelPreparation, .switchDuringPreparation:
+        rpc.duringPreparation = { [weak chat] in
+          if scenario == .cancelPreparation { chat?.stop() }
+          else { chat?.pauseQueue() }
+        }
+        finish("t1")
+      case .rejected, .lostReceipt: finish("t1")
+      case .success:
+        finish("t1")
+        finish("t1")
+        precondition(chat.workspaceDraft.text.utf8.elementsEqual(snapshot.utf8))
+        try await waitFor("first queued prompt") { chat.activeTurn == "t2" }
+        finish("t1")
+        precondition(chat.activeTurn == "t2" && writes.count == 2)
+        finish("t2")
+        try await waitFor("second queued prompt") { chat.activeTurn == "t3" }
+        finish("t3")
+      }
+      try await waitFor("queue settled \(scenario)") { !chat.running }
+      precondition(chat.draft == later && chat.photos.first?.id == photo.id)
+      let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+      if scenario == .success {
+        precondition(writes == ["initial", trimmed, next] && chat.queuedMessages.isEmpty)
+        precondition(chat.workspaceDraft.text == later && !chat.queuePaused)
+      } else {
+        precondition(chat.queuePaused && chat.queuedMessages.count == 2, "\(scenario)")
+        precondition(chat.workspaceDraft.text.utf8.elementsEqual(snapshot.utf8))
+        precondition(writes == ([.rejected, .lostReceipt].contains(scenario)
+          ? ["initial", trimmed] : ["initial"]), "\(scenario)")
+      }
+    }
+    print("PASS queued prompts in order, duplicate completions, ownership, cancellation and failed writes")
+  }
+  @MainActor static func checkSharedQueue() async throws {
+    enum Scenario: CaseIterable { case idle, active, missing, mismatch, moved, raced, cancelled, withdrawn }
+    for scenario in Scenario.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
+      let rpc = chat.rpc
+      defer { chat.close() }
+      chat.ready = true
+      chat.attached = true
+      rpc.shared = true
+      var writes = 0, read: CheckedContinuation<Void, Never>?
+      rpc.read = { method, params in
+        precondition(params.str("threadId") == "demo")
+        if method == "thread/read" {
+          await withCheckedContinuation { read = $0 }
+          if scenario == .missing { throw Issue("offline") }
+          return ["thread": ["id": scenario == .mismatch ? "other" : "demo",
+            "cwd": scenario == .moved ? "/other" : "/tmp",
+            "status": ["type": scenario == .active ? "active" : "idle"]] as JSON]
+        }
+        precondition(method == "turn/start" && params.rows("input").first?.str("text") == "first")
+        writes += 1
+        return ["turn": ["id": "local", "status": "inProgress"]]
+      }
+      chat.event("turn/started", ["threadId": "demo", "turn": ["id": "phone"]], nil)
+      for text in ["first", "second"] {
+        chat.draft = text
+        chat.enqueueDraft(after: "phone")
+      }
+      let id = chat.queuedMessages[0].id
+      precondition(!chat.canConfirmQueued)
+      chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "phone", "status": "completed"]], nil)
+      await Task.yield()
+      precondition(writes == 0 && chat.canConfirmQueued && read == nil)
+      let confirming = Task { await chat.confirmQueued(id) }
+      try await waitFor("read shared state") { read != nil }
+      // Another click during the read must not issue a second request.
+      precondition(!chat.canConfirmQueued)
+      await chat.confirmQueued(id)
+      if scenario == .cancelled { confirming.cancel() }
+      if scenario == .withdrawn { chat.withdrawQueued(id) }
+      if scenario == .raced {
+        rpc.duringPreparation = { [weak chat] in
+          chat?.event("turn/started", ["threadId": "demo", "turn": ["id": "new-phone"]], nil)
+        }
+      }
+      read?.resume()
+      await confirming.value
+      if scenario == .idle {
+        try await waitFor("one manual send") { chat.activeTurn == "local" }
+        chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "local", "status": "completed"]], nil)
+        await Task.yield()
+        precondition(writes == 1 && chat.canConfirmQueued && chat.workspaceDraft.text == "second")
+      } else if scenario == .withdrawn {
+        precondition(writes == 0 && chat.canConfirmQueued && chat.workspaceDraft.text == "second")
+      } else {
+        if scenario == .raced { try await waitFor("remote handoff") { chat.activeTurn == "new-phone" } }
+        precondition(writes == 0 && chat.queuePaused && chat.workspaceDraft.text == "first\nsecond")
+      }
+    }
+    print("PASS shared queue requires confirmation per message and pauses on uncertain or changed remote state")
   }
   @MainActor static func checkSupplements() async throws {
     func fixture() -> Chat {
@@ -1215,6 +1374,159 @@ import Foundation
     print("PASS idle CLI cleanup, occupied threads, in-flight pages, timeouts and read-only reconnect")
   }
   #if canImport(AppKit)
+  @MainActor static func checkQueueEditor(_ root: String) async throws {
+    let model = Model()
+    model.storage = URL(fileURLWithPath: root).appendingPathComponent("queued.plist")
+    let chat = Chat(.codex, Session(id: "demo", title: "排队测试", cwd: root), root)
+    model.register(chat)
+    model.chat = chat
+    chat.changed = nil
+    chat.ready = true
+    chat.attached = true
+    var starts = [String](), extras = [String]()
+    chat.rpc.read = { method, params in
+      if method == "thread/read" {
+        return ["thread": ["id": "demo", "status": ["type": "idle"]] as JSON]
+      }
+      let text = params.rows("input").first?.str("text") ?? ""
+      if method == "turn/steer" {
+        extras.append(text)
+        return ["turnId": params.str("expectedTurnId")]
+      }
+      precondition(method == "turn/start")
+      starts.append(text)
+      return ["turn": ["id": "t\(starts.count)", "status": "inProgress"]]
+    }
+    chat.draft = "检查改动"
+    chat.submit()
+    try await waitFor("initial turn") { chat.activeTurn == "t1" }
+    let host = NSHostingView(rootView: Conversation(chat: chat, collapsed: false, meter: model.meter)
+      .background(Color(nsColor: .textBackgroundColor)))
+    let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 640, height: 480),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    window.contentView = host
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.orderFront(nil)
+    defer { window.orderOut(nil); chat.close(); model.pendingSave?.cancel() }
+    func editor(in view: NSView) -> MessageView? {
+      if let input = view as? MessageView { return input }
+      for child in view.subviews { if let input = editor(in: child) { return input } }
+      return nil
+    }
+    func press(_ label: String) async throws {
+      for _ in 0..<10 {
+        host.layoutSubtreeIfNeeded()
+        var pending: [Any] = [host]
+        var seen = Set<ObjectIdentifier>()
+        while let node = pending.popLast() {
+          guard let element = node as? any NSAccessibilityProtocol,
+            seen.insert(ObjectIdentifier(element)).inserted else { continue }
+          if element.accessibilityRole() == .button,
+            element.accessibilityLabel() == label || element.accessibilityTitle() == label,
+            element.accessibilityPerformPress() { return }
+          pending += element.accessibilityChildren() ?? []
+          if let view = node as? NSView { pending += view.subviews }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      // Offscreen SwiftUI hosts don't always expose the accessibility
+      // tree. The fixture uses one line, one queued message and no panel.
+      let right = host.bounds.width
+      let point: CGPoint = switch label {
+      case "补充当前任务": .init(x: right - 200, y: 55)
+      case "本轮结束后发送", "本轮后确认发送": .init(x: right - 88, y: 55)
+      case "编辑排队消息": .init(x: right - 79, y: 130)
+      case "撤回排队消息": .init(x: right - 47, y: 130)
+      case "发送排队消息": .init(x: right - 112, y: 104)
+      default: throw Issue("cannot press \(label)")
+      }
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+      }
+    }
+    func capture(_ name: String) async throws {
+      try await Task.sleep(for: .milliseconds(380))
+      host.layoutSubtreeIfNeeded()
+      guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw Issue(name) }
+      host.cacheDisplay(in: host.bounds, to: image)
+      try image.representation(using: .png, properties: [:])?.write(
+        to: URL(fileURLWithPath: root).appendingPathComponent(name + ".png"))
+    }
+    try await waitFor("queue editor") { editor(in: host)?.send != nil }
+    let input = editor(in: host)!
+    func type(_ text: String) {
+      precondition(window.makeFirstResponder(input))
+      input.insertText(text, replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+    }
+    type("只检查关键路径")
+    try await capture("queue-actions")
+    try await press("补充当前任务")
+    try await waitFor("steer") { !chat.awaitingSupplement && extras == ["只检查关键路径"] }
+    type("补充测试")
+    try await press("本轮结束后发送")
+    try await waitFor("queue") { input.string.isEmpty && chat.queuedMessages.count == 1 }
+    precondition(input.undoManager?.canUndo != true)
+    type("原有草稿")
+    try await capture("queue")
+    try await press("编辑排队消息")
+    try await waitFor("edit") { input.string == "原有草稿\n补充测试" && chat.queuedMessages.isEmpty }
+    type("稍后发送")
+    try await press("本轮结束后发送")
+    try await waitFor("requeue") { chat.queuedMessages.count == 1 }
+    type("保留这一段")
+    try await press("撤回排队消息")
+    try await waitFor("withdraw") { chat.queuedMessages.isEmpty }
+    precondition(input.string == "保留这一段" && chat.draft == input.string)
+    try await press("本轮结束后发送")
+    try await waitFor("final queue") { chat.queuedMessages.count == 1 }
+    type("还在")
+    input.setMarkedText("xie", selectedRange: NSRange(location: 3, length: 0),
+      replacementRange: NSRange(location: 2, length: 0))
+    chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "t1", "status": "completed"]], nil)
+    try await waitFor("next turn") { chat.activeTurn == "t2" }
+    precondition(starts == ["检查改动", "保留这一段"] && input.hasMarkedText() && input.string == "还在xie")
+    input.setMarkedText("写", selectedRange: NSRange(location: 1, length: 0),
+      replacementRange: input.markedRange())
+    input.finishComposition()
+    precondition(chat.draft == "还在写")
+    try await press("本轮结束后发送")
+    try await waitFor("queue confirmed text") { chat.queuedMessages.first?.text == "还在写" }
+    type("这条也保留")
+    model.chat = nil
+    precondition(chat.queuePaused && model.save())
+    var file = WorkspaceFile(model.storage)
+    precondition(file.read().first?.restoredDraft == "还在写\n这条也保留")
+    let restored = Model()
+    restored.storage = model.storage
+    restored.restore()
+    precondition(restored.tabs.first?.draft == "还在写\n这条也保留" && restored.tabs.first?.queuedMessages.isEmpty == true)
+    restored.tabs.first?.close()
+    restored.pendingSave?.cancel()
+    model.chat = chat
+    window.setContentSize(NSSize(width: 395, height: 480))
+    try await capture("queue-paused")
+    chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "t2", "status": "completed"]], nil)
+    precondition(!chat.running && starts.count == 2 && chat.queuePaused)
+    print("PASS native supplement, queue, edit, withdraw, IME, tab switch and workspace recovery")
+    chat.withdrawQueued(chat.queuedMessages[0].id)
+    window.setContentSize(NSSize(width: 640, height: 480))
+    chat.rpc.shared = true
+    chat.event("turn/started", ["threadId": "demo", "turn": ["id": "phone"]], nil)
+    type("接力后手动发送")
+    try await press("本轮后确认发送")
+    try await waitFor("queue shared message") { chat.queuedMessages.count == 1 && input.string.isEmpty }
+    chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "phone", "status": "completed"]], nil)
+    try await capture("queue-shared")
+    precondition(chat.canConfirmQueued && starts.count == 2)
+    try await press("发送排队消息")
+    try await waitFor("confirm shared queue") { chat.activeTurn == "t3" }
+    precondition(starts == ["检查改动", "保留这一段", "接力后手动发送"])
+    print("PASS native shared queue and explicit confirmation after phone completion")
+  }
+
   @MainActor static func checkSupplementSave(_ root: String) async throws {
     let model = Model()
     model.storage = URL(fileURLWithPath: root).appendingPathComponent("pending-supplement.plist")
@@ -1510,10 +1822,13 @@ import Foundation
   #endif
 
   @MainActor static func run() async throws {
+    try await checkMessageQueue()
+    try await checkSharedQueue()
     try await checkSupplements()
     try await checkSupplementDuringResume()
     #if canImport(AppKit)
       let root = CommandLine.arguments[1]
+      try await checkQueueEditor(root)
       try await checkAutomaticTitles(root)
       try await checkSupplementSave(root)
       try await checkWriterSave(root)

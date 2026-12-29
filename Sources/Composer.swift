@@ -366,6 +366,21 @@ extension Chat {
     guard let editor, editor.chat === chat, !editor.isHiddenOrHasHiddenAncestor else { return }
     editor.submitVisibleDraft()
   }
+  #if !LEGACY_MESSAGE_QUEUE
+    func enqueue(_ chat: Chat, after turn: String) {
+      guard let editor = boundEditor(for: chat) else { return }
+      editor.submitVisibleDraft { chat.enqueueDraft(after: turn) }
+      resumeTyping(in: chat)
+    }
+    func editQueued(_ id: UUID, in chat: Chat) {
+      guard chat.acceptsComposerInput, let editor = boundEditor(for: chat),
+        !editor.isHiddenOrHasHiddenAncestor, editor.window?.attachedSheet == nil,
+        let text = chat.withdrawQueued(id) else { return }
+      editor.finishComposition()
+      editor.appendToDraft(chat.draft.isEmpty ? text : "\n" + text, photos: [], in: chat)
+      resumeTyping(in: chat)
+    }
+  #endif
   // The click outside the editor commits its marked text and releases
   // focus. Return to that draft only after the preview sheet has closed.
   func resumeTyping(in chat: Chat) {
@@ -508,7 +523,7 @@ final class MessageView: NSTextView {
   // A failed send restores the same attachments ahead of any new ones.
   // Newly pasted photos have fresh IDs and needn't wait for a render.
   fileprivate var submittedPhoto: UUID?
-  fileprivate func submitVisibleDraft() {
+  fileprivate func submitVisibleDraft(action: (() -> Void)? = nil) {
     guard let chat, acceptsInput else { return }
     #if !LEGACY_IMAGE_IMPORT_QUEUE
       guard !chat.importingImages else { return }
@@ -517,7 +532,7 @@ final class MessageView: NSTextView {
     finishComposition()
     let first = chat.photos.first?.id
     if !restored && (first == nil || first != submittedPhoto) {
-      send?()
+      (action ?? send)?()
       if let first, chat.photos.isEmpty {
         submittedPhoto = first
         // A photo-only submission leaves the editor string unchanged.

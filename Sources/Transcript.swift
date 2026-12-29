@@ -1214,6 +1214,91 @@ private struct ComposerActionStyle: ButtonStyle {
   }
 }
 
+#if !LEGACY_MESSAGE_QUEUE
+private struct QueuedMessages: View {
+  @ObservedObject var chat: Chat
+  let sender: ComposerSender
+
+  var body: some View {
+    if !chat.queuedMessages.isEmpty {
+      VStack(alignment: .leading, spacing: 2) {
+        if chat.queuePaused {
+          Label("排队已暂停，点编辑移回草稿", systemImage: "pause.circle")
+            .font(.callout).foregroundStyle(.orange)
+        } else if chat.rpc.shared {
+          Text(chat.running ? "手机接力中，本轮结束后请手动发送" : "手机接力中，等待你确认发送")
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        ForEach(chat.queuedMessages) { message in
+          HStack(spacing: 8) {
+            Image(systemName: "clock").foregroundStyle(.secondary).accessibilityLabel("待发送")
+            Text(verbatim: String(message.text.prefix(160)))
+              .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            if chat.rpc.shared && !chat.running && !chat.queuePaused && chat.queuedMessages.first?.id == message.id {
+              if chat.checkingQueue {
+                ProgressView().controlSize(.small)
+              } else {
+                Button("发送") { Task { await chat.confirmQueued(message.id) } }
+                  .buttonStyle(.borderless).disabled(!chat.canConfirmQueued)
+                  .foregroundStyle(Color.accentColor)
+                  .help("确认共享会话空闲后发送这一条").accessibilityLabel("发送排队消息")
+              }
+            }
+            Button { sender.editQueued(message.id, in: chat) } label: {
+              Image(systemName: "pencil").frame(width: 24, height: 24).contentShape(Rectangle())
+            }.help("移回输入框编辑，保留已有草稿").accessibilityLabel("编辑排队消息")
+            Button {
+              if chat.acceptsComposerInput { chat.withdrawQueued(message.id) }
+            } label: {
+              Image(systemName: "xmark").frame(width: 24, height: 24).contentShape(Rectangle())
+            }.help("撤回并删除这条排队消息").accessibilityLabel("撤回排队消息")
+          }
+        }
+      }.buttonStyle(.plain).font(.callout).padding(.horizontal, 11).padding(.vertical, 2)
+        .modifier(ComposerHint())
+    }
+  }
+}
+
+private struct RunningActions: View {
+  @ObservedObject var chat: Chat
+  let sender: ComposerSender
+  let commandReturn: Bool
+  private var queueHelp: String {
+    if chat.queuePaused { return "请先处理已暂停的消息" }
+    if chat.queuedMessages.count >= Chat.queueLimit { return "最多排队 \(Chat.queueLimit) 条" }
+    if !chat.photos.isEmpty { return "只支持排队文字消息" }
+    if chat.awaitingSupplement { return "请等待补充消息确认" }
+    if chat.rpc.shared { return "手机接力模式下只排队，本轮结束后请手动确认发送" }
+    return "本轮成功后按顺序发送，切换会话或停止会暂停排队"
+  }
+  var body: some View {
+    let turn = chat.activeTurn
+    let queueTitle = chat.rpc.shared ? "本轮后确认发送" : "本轮结束后发送"
+    HStack(spacing: 16) {
+      Spacer(minLength: 0)
+      Button {
+        guard chat.running, chat.activeTurn == turn else { return }
+        sender.submit(chat)
+      } label: {
+        HStack(spacing: 4) {
+          Text("补充当前任务")
+          Text(commandReturn ? "⌘↩" : "↩").foregroundStyle(.secondary)
+        }.foregroundStyle(chat.canSupplement ? Color.accentColor : Color.secondary)
+      }.disabled(!chat.canSupplement).help("补充到当前任务，不中断生成")
+        .accessibilityLabel("补充当前任务")
+      Button {
+        sender.enqueue(chat, after: turn)
+      } label: {
+        Label(queueTitle, systemImage: "clock")
+          .foregroundStyle(chat.canQueue ? Color.accentColor : Color.secondary)
+      }.disabled(!chat.canQueue).help(queueHelp).accessibilityLabel(queueTitle)
+    }.buttonStyle(.borderless).font(.callout.weight(.medium)).lineLimit(1)
+      .padding(.horizontal, 6).padding(.bottom, 2)
+  }
+}
+#endif
+
 // Only animate the plate. TextKit keeps its original hit targets during a click or drag.
 private struct ComposerSurface: View {
   let sender: ComposerSender
@@ -1502,6 +1587,9 @@ struct Conversation: View {
           }
         }.padding(10).chrome(16)
       }
+      #if !LEGACY_MESSAGE_QUEUE
+        QueuedMessages(chat: chat, sender: sender)
+      #endif
       VStack(spacing: 8) {
         if !chat.photos.isEmpty {
           PhotoStrip(items: chat.photos, remove: { id in
@@ -1529,6 +1617,7 @@ struct Conversation: View {
             ChatControls(chat: chat)
             ModelControl(chat: chat)
             if chat.running {
+              #if LEGACY_MESSAGE_QUEUE
               if chat.codex && !chat.draft.isEmpty {
                 Button { sender.submit(chat) } label: {
                   Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
@@ -1536,13 +1625,14 @@ struct Conversation: View {
                   .disabled(!chat.canSupplement)
                   .help("补充到当前任务，不中断生成").accessibilityLabel("补充到当前任务")
               }
+              #endif
               Button {
                 if chat.acceptsComposerInput { chat.stop() }
               } label: {
                 Image(systemName: "stop.circle.fill").font(.system(size: 27))
               }.buttonStyle(ComposerActionStyle()).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")
             } else {
-              Button { sender.submit(chat) } label: {
+              Button { if !chat.running { sender.submit(chat) } } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
               }.buttonStyle(ComposerActionStyle()).foregroundStyle(
                 chat.canSend ? Color.accentColor : Color.secondary.opacity(0.5)
@@ -1553,17 +1643,30 @@ struct Conversation: View {
             }
           }
         }
+        #if !LEGACY_MESSAGE_QUEUE
+          if chat.codex && chat.running && !chat.automaticCompaction && !chat.draft.isEmpty {
+            RunningActions(chat: chat, sender: sender, commandReturn: commandReturn)
+          }
+        #endif
       }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7)
         .background { ComposerSurface(sender: sender) }
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: chat.running)
       UsageStrip(chat: chat, meter: meter)
     }.frame(maxWidth: reading.style.column).padding(.horizontal, 24).padding(.bottom, 13)
   }
+  private var promptPreview: Outgoing? {
+    guard chat.running, chat.promptID.isEmpty, chat.activeTurn.isEmpty else { return nil }
+    #if !LEGACY_PROMPT
+      // A queued prompt can start before SwiftUI sees an idle frame.
+      guard chat.pendingUser?.id == outgoing?.row.id else { return nil }
+    #endif
+    return outgoing
+  }
   private var feed: some View {
     Timeline(
       // The local user row replaces the preview before turn/start. A server echo
       // can clear promptID in that same frame, by which point activeTurn is set.
-      chat: chat, pending: chat.running && chat.promptID.isEmpty && chat.activeTurn.isEmpty ? outgoing : nil,
+      chat: chat, pending: promptPreview,
       arriving: arrivingIndex,
       phase: phase, jump: jump, footer: footerHeight, follow: $follow, returnControl: returnControl
     )

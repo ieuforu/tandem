@@ -51,7 +51,10 @@ import SwiftUI
   @Published private(set) var workspaceSuspended = false
   func setWorkspaceSuspended(_ suspended: Bool) {
     guard workspaceSuspended != suspended else { return }
-    if suspended { projectCheck.cancel() }
+    if suspended {
+      chat?.pauseQueue()
+      projectCheck.cancel()
+    }
     workspaceSuspended = suspended
     meter.setSuspended(suspended)
   }
@@ -67,7 +70,12 @@ import SwiftUI
   @Published private(set) var slowProjectPath: String?
   lazy var projectCheck = ProjectFolderCheck { [weak self] in self?.slowProjectPath = $0 }
   @Published var chat: Chat? {
-    willSet { if newValue !== chat { projectCheck.cancel() } }
+    willSet {
+      if newValue !== chat {
+        chat?.pauseQueue()
+        projectCheck.cancel()
+      }
+    }
   }
   @Published var tabs = [Chat]()
   @Published var alerts = [UUID: String]()

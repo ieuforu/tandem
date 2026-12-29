@@ -411,6 +411,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   weak var meter: Meter? {
     didSet {
       guard oldValue !== meter else { return }
+      pauseQueue()
       quotaAccount = meter?.account
       #if canImport(AppKit)
         accountObserver = meter?.accountInvalidated.sink { [weak self] in self?.invalidateLogin() }
@@ -427,6 +428,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   // A new login must not adopt the tab merely by opening a new CLI.
   func invalidateLogin() {
     guard codex, !ended else { return }
+    pauseQueue()
     requiresAccountConfirmation = true
     recovery?.cancel()
     recovery = nil
@@ -476,7 +478,12 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var inspector: InspectorTab?
   @Published var title: String
   @Published var sessionID: String {
-    didSet { if oldValue != sessionID { turnDiff.replace("") } }
+    didSet {
+      if !SourceText.identical(oldValue, sessionID) {
+        pauseQueue()
+        turnDiff.replace("")
+      }
+    }
   }
   // Publish a scalar so appending to uniquely held storage doesn't copy
   // every historical Line through @Published's get/set accessor.
@@ -1040,6 +1047,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private func syncSharedDirectory(_ path: String) {
     guard rpc.shared, !ended, !requiresAccountConfirmation, !sessionID.isEmpty,
       path.hasPrefix("/"), !path.utf8.contains(0), !SourceText.identical(path, cwd) else { return }
+    pauseQueue()
     inspector = nil
     cwd = path
     workspace?.scheduleSave()
@@ -1173,6 +1181,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
 
   func retireConnection() {
+    pauseQueue()
     idleWriter?.cancel()
     idleWriter = nil
     attached = false
@@ -1841,7 +1850,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
 
   // Both protocols feed the same text accumulator and terminal-state handler.
-  private func receive(_ event: AgentEvent) {
+  private func receive(_ event: AgentEvent, completedTurn: String = "") {
     guard !ended else { return }
     switch event {
     case .item(var row, let final):
@@ -1926,9 +1935,15 @@ enum InspectorTab: String, CaseIterable, Sendable {
       lastStatus = result.status
       error = result.message
       let maintenance = automaticCompaction
-      clearTurn()
+      // A generic finish, a stop racing a success or an unscoped event
+      // must never authorize another write.
+      let advance = !queuedMessages.isEmpty && result.status == "completed"
+        && !completedTurn.isEmpty && SourceText.identical(completedTurn, activeTurn)
+        && canContinueQueue
+      clearTurn(advanceQueue: advance)
       if !maintenance { changed?(result.label) }
     case .disconnected(let reason):
+      pauseQueue()
       flushText()
       syncing?.cancel()
       generation &+= 1
@@ -1961,16 +1976,100 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
   }
 
-  private func recoveredDraft(_ user: Line) -> (text: String, photos: [Attachment]) {
-    ([pendingDraft, draft].filter { !$0.isEmpty }.joined(separator: "\n"), user.photos + photos)
+  // A queue is private to one attached writer. A shared daemon has no
+  // atomic "start only if still idle" operation, so every write there
+  // also requires a fresh user action and an idle check.
+  struct QueuedMessage: Identifiable {
+    let id = UUID()
+    let text: String
+    fileprivate let thread: String, source: ObjectIdentifier, account: Int?
+    fileprivate let shared: Bool
+    fileprivate let mode: CodexMode, model: String, effort: String
+  }
+  static let queueLimit = 3
+  @Published private(set) var queuedMessages = [QueuedMessage]()
+  @Published private(set) var queuePaused = false
+  @Published private(set) var checkingQueue = false
+  private var pendingQueued: QueuedMessage?
+
+  private var queueAvailable: Bool {
+    #if canImport(AppKit)
+      if let workspace, workspace.chat !== self || workspace.workspaceSuspended { return false }
+    #endif
+    return codex && ready && attached && rpc.connected && !ended && !stopping
+      && !requiresAccountConfirmation && quotaAccount == meter?.account && !archiving
+      && link == .normal && !changingConnection && !automaticCompaction && !sessionID.isEmpty
+      && uncertainTurn == nil && requests.isEmpty && supplements.isEmpty && supplementNotice.isEmpty
+      && !queuePaused
+  }
+  private var canContinueQueue: Bool {
+    running && (rpc.shared || (sent && pendingUser != nil)) && !activeTurn.isEmpty && queueAvailable
+  }
+  var canQueue: Bool {
+    canContinueQueue && queuedMessages.count < Self.queueLimit && !importingImages && photos.isEmpty
+      && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+  private func mayDispatch(_ message: QueuedMessage) -> Bool {
+    queueAvailable && message.source == ObjectIdentifier(rpc) && message.shared == rpc.shared
+      && SourceText.identical(message.thread, sessionID) && message.account == quotaAccount
+      && message.mode == mode && message.model == selected && message.effort == effort
+  }
+  func enqueueDraft(after turn: String) {
+    guard canQueue, SourceText.identical(activeTurn, turn) else { return }
+    queuedMessages.append(QueuedMessage(text: draft, thread: sessionID, source: ObjectIdentifier(rpc),
+      account: quotaAccount, shared: rpc.shared, mode: mode, model: selected, effort: effort))
+    draft = ""
+    workspace?.scheduleSave()
+  }
+  func pauseQueue() {
+    if !queuePaused && (!queuedMessages.isEmpty || (pendingQueued != nil && !sent)) {
+      queuePaused = true
+    }
+  }
+  @discardableResult func withdrawQueued(_ id: UUID) -> String? {
+    guard !ended, let index = queuedMessages.firstIndex(where: { $0.id == id }) else { return nil }
+    let message = queuedMessages.remove(at: index)
+    if queuedMessages.isEmpty && (pendingQueued == nil || sent) { queuePaused = false }
+    workspace?.scheduleSave()
+    return message.text
+  }
+
+  var canConfirmQueued: Bool {
+    guard let next = queuedMessages.first else { return false }
+    return next.shared && !checkingQueue && !running && lastStatus == "completed" && mayDispatch(next)
+  }
+  func confirmQueued(_ id: UUID) async {
+    guard canConfirmQueued, let next = queuedMessages.first, next.id == id else { return }
+    let source = rpc, ticket = submission
+    checkingQueue = true
+    defer { checkingQueue = false }
+    let thread = try? await source.call("thread/read", ["threadId": next.thread, "includeTurns": false],
+      timeout: 5).obj("thread")
+    guard queuedMessages.first?.id == id, !ended else { return }
+    guard !Task.isCancelled, ticket == submission, !running, mayDispatch(next),
+      let thread, SourceText.identical(thread.str("id"), next.thread),
+      thread.str("cwd").isEmpty || SourceText.identical(thread.str("cwd"), cwd),
+      thread.obj("status").str("type") == "idle" else {
+      pauseQueue()
+      return
+    }
+    queuedMessages.removeFirst()
+    submitPrompt(next.text, [], queued: next)
   }
 
   // The optimistic prompt can still be queued behind another request,
   // or halfway through writing an image. A live turn ID confirms receipt.
   var workspaceDraft: (text: String, photos: [Attachment]) {
     var snapshot = (text: draft, photos: photos)
+    // Restore queued text as an ordinary draft. A workspace never carries
+    // permission to dispatch on launch or after a connection is replaced.
+    if !queuedMessages.isEmpty {
+      snapshot.text = (queuedMessages.map(\.text) + [snapshot.text]).filter { !$0.isEmpty }
+        .joined(separator: "\n")
+    }
     if running, !sent || (activeTurn.isEmpty && rpc.hasUnwrittenPrompt), let user = pendingUser {
-      snapshot = recoveredDraft(user)
+      snapshot.text = [pendingDraft, snapshot.text].filter { !$0.isEmpty }.joined(separator: "\n")
+      snapshot.photos = user.photos + snapshot.photos
     }
     if !supplements.isEmpty {
       snapshot.text = (supplements.map(\.text) + [snapshot.text]).filter { !$0.isEmpty }
@@ -1988,7 +2087,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   @Published private var supplements = [Supplement]()
   @Published private(set) var supplementNotice = ""
-  var hasDraft: Bool { importingImages || !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty }
+  var hasDraft: Bool {
+    importingImages || !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty || !queuedMessages.isEmpty
+  }
   var awaitingSupplement: Bool { supplements.contains { !$0.failed } }
   var canSupplement: Bool {
     codex && !automaticCompaction && !requiresAccountConfirmation && running && !stopping && !ended && ready && !importingImages && !activeTurn.isEmpty
@@ -2054,9 +2155,15 @@ enum InspectorTab: String, CaseIterable, Sendable {
 
   private func restorePrompt() {
     guard let user = pendingUser else { return }
-    let recovered = recoveredDraft(user)
-    draft = recovered.text
-    photos = recovered.photos
+    if let pendingQueued {
+      queuedMessages.insert(pendingQueued, at: 0)
+      self.pendingQueued = nil
+      pauseQueue()
+      workspace?.scheduleSave()
+      return
+    }
+    draft = [pendingDraft, draft].filter { !$0.isEmpty }.joined(separator: "\n")
+    photos = user.photos + photos
   }
 
   private func endUnsent() {
@@ -2066,7 +2173,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
     changed?(uncertainTurn == nil ? "消息未发送" : "结果待确认")
   }
 
-  private func clearTurn() {
+  private func clearTurn(advanceQueue: Bool = false) {
+    if !advanceQueue { pauseQueue() }
     submission &+= 1
     stopDeadline?.cancel()
     stopDeadline = nil
@@ -2078,6 +2186,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     stopping = false
     sent = false
     pendingUser = nil
+    pendingQueued = nil
     pendingDraft = ""
     requests = []
     promptID = ""
@@ -2085,35 +2194,48 @@ enum InspectorTab: String, CaseIterable, Sendable {
     restoreFailedSupplements()
     if requiresAccountConfirmation { invalidateLogin() } else { scheduleWriterRelease() }
     finalized.removeAll(keepingCapacity: true)
+    if advanceQueue, let next = queuedMessages.first {
+      guard mayDispatch(next) else { pauseQueue(); return }
+      guard !next.shared else { return }
+      queuedMessages.removeFirst()
+      submitPrompt(next.text, [], queued: next)
+    }
   }
 
   func submit() {
-    let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard canSend else { return }
     guard photos.isEmpty || (codex ? choice?.acceptsImages != false : rpc.images) else {
       error = "当前模型或引擎未声明支持图片，请切换模型或移除图片。"
       return
     }
-    let pics = photos
+    submitPrompt(draft, photos)
+  }
+
+  private func submitPrompt(_ text: String, _ pics: [Attachment], queued: QueuedMessage? = nil) {
+    let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
     let requestedModel = selected, access = mode, options = selectedOverrides
     let user = Line(kind: .user, text: question, photos: pics)
     syncing?.cancel()
     submission &+= 1
     let ticket = submission
     pendingUser = user
-    pendingDraft = draft
+    pendingDraft = text
+    pendingQueued = queued
     sent = false
     lastStatus = ""
-    photos = []
-    draft = ""
+    if queued == nil {
+      photos = []
+      draft = ""
+    }
     running = true
     error = ""
     stopping = false
     activeTurn = ""
     agyStream = ""
-    Task {
+    Task { [self] in
       guard !ended, running, submission == ticket else { return }
       guard !requiresAccountConfirmation else { endUnsent(); return }
+      if let queued, !mayDispatch(queued) { endUnsent(); return }
       let previousInterruption = uncertainTurn
       let previousReceipt = promptReceipt
       do {
@@ -2174,6 +2296,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
             // must still see an unsent draft. Don't reuse a changed mode.
             guard !requiresAccountConfirmation, !ended, running, submission == ticket, source === rpc, sid == sessionID
             else { throw CancellationError() }
+            if let queued, !mayDispatch(queued) { throw Issue("排队已暂停，消息未发送。") }
             guard !codex || mode == access else { throw Issue("访问模式已更改，请确认后重新发送。") }
             if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
             uncertainTurn = nil
@@ -2196,7 +2319,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
               activeTurn = id
             }
             if ["failed", "completed", "interrupted"].contains(start.str("status")) {
-              receive(.finished(.codex(start)))
+              receive(.finished(.codex(start)), completedTurn: id)
             } else if stopping {
               interruptIfReady()
             }
@@ -2235,6 +2358,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   func stop() {
     guard !ended, running, !stopping else { return }
+    pauseQueue()
     stopping = true
     for r in requests { respond(r, allow: false) }
     // No turn has been dispatched. Retire the submit ticket immediately
@@ -2336,9 +2460,13 @@ enum InspectorTab: String, CaseIterable, Sendable {
         syncSharedDirectory(p.obj("threadSettings").str("cwd"))
         return
       }
-      if method == "turn/started", ready, attached, !running {
+      if method == "turn/started", ready, attached {
         let id = p.obj("turn").str("id")
-        if !retiredTurns.contains(id) { adoptSharedTurn(id) }
+        if !id.isEmpty, !retiredTurns.contains(id) {
+          // The phone won the race between the idle read and the write.
+          if pendingQueued != nil && waitingToSend { endUnsent() }
+          if !running { adoptSharedTurn(id) }
+        }
       }
     }
     if let key = requestID {
@@ -2389,6 +2517,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
       return
     }
     if method == "account/rateLimits/updated" || method == "account/updated" {
+      if method == "account/updated", p.str("reason") != "workspaceRoutingReady" { pauseQueue() }
       // Other processes can outlive an external login. Keep their local
       // usage events, but don't repopulate or clear the new login's quota.
       guard let meter, quotaAccount == meter.account else { return }
@@ -2451,8 +2580,12 @@ enum InspectorTab: String, CaseIterable, Sendable {
       receiveDelta(method, turn: tid, item: p.str("itemId"), text: p.str("delta"))
     case "turn/completed":
       if let ms = turn["durationMs"] as? Int { durations[tid] = max(1, ms / 1000) }
-      receive(.finished(.codex(turn)))
-    case "error": if p["willRetry"] as? Bool != true { error = p.obj("error").str("message") }
+      receive(.finished(.codex(turn)), completedTurn: tid)
+    case "error":
+      if p["willRetry"] as? Bool != true {
+        pauseQueue()
+        error = p.obj("error").str("message")
+      }
     default: break
     }
   }
