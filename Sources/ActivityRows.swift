@@ -804,6 +804,9 @@ struct ActivityStatus: View {
 }
 
 @MainActor final class RowMemory {
+  #if LEGACY_REPLY_TIME
+    var liveCompletionTimes = [String: Date]()
+  #endif
   #if LEGACY_SUPPLEMENT
     var steering = false
   #endif

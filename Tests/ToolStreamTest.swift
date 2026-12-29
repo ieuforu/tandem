@@ -4,7 +4,7 @@ import SwiftUI
 // Compare the incremental timeline with a fresh projection of the same chat.
 @main struct ToolStreamTest {
   @MainActor static func checkTimes() {
-    func page(_ ms: Int?) -> HistoryPage {
+    func page(_ ms: Int?, completedAt: Int? = nil) -> HistoryPage {
       let items: [JSON] = [
         ["id": "a", "type": "commandExecution", "command": "fixture", "status": "completed"],
         ["id": "r", "type": "agentMessage", "text": "说明"],
@@ -12,6 +12,7 @@ import SwiftUI
       ]
       var turn: JSON = ["id": "timed", "status": "completed", "items": items]
       if let ms { turn["durationMs"] = ms }
+      if let completedAt { turn["completedAt"] = completedAt }
       return HistoryPage([turn])
     }
     let chat = Chat(.codex, nil, "/tmp")
@@ -52,6 +53,17 @@ import SwiftUI
       precondition(memory.expanded.contains("timed/a") && chat.revision == revision && broad == 0)
     }
     print("PASS timing correction, hidden summary, stable row and no whole-chat notification")
+    let footer = ReplyFooter(chat: chat, messageID: "timed/r", turn: "timed")
+    precondition(footer.completedAt == nil)
+    let observed = DispatchSemaphore(value: 0)
+    _ = withObservationTracking { footer.completedAt } onChange: { observed.signal() }
+    let end = Calendar.current.date(bySettingHour: 17, minute: 7, second: 0, of: Date())!
+    precondition(chat.accept(page(75999, completedAt: Int(end.timeIntervalSince1970))))
+    precondition(observed.wait(timeout: .now()) == .success && footer.completedAt == end)
+    precondition(end.formatted(ReplyFooter.clock) == "17:07")
+    precondition(chat.revision == revision && broad == 0 && feed.replyFooterIDs == ["a/timed/r/0"])
+    precondition(chat.accept(page(75999)) && footer.completedAt == end)
+    print("PASS missing and late reply times, 24-hour clock and metadata-only update")
   }
 
   @MainActor static func checkWorkBoundaries() {
@@ -138,13 +150,17 @@ import SwiftUI
     event("item/agentMessage/delta", ["itemId": "b", "delta": "完成"])
     update()
     precondition(feed.insertedReplies == 2 && feed.mountedTime("m/t/f") == nil)
+    precondition(feed.replyFooterIDs.isEmpty)
     feed.isHidden = true
     event("item/completed", ["item": ["id": "b", "type": "agentMessage", "text": "完成"]])
-    event("turn/completed", ["turn": ["id": "t", "status": "completed", "durationMs": 65000] as JSON])
+    event("turn/completed", ["turn": ["id": "t", "status": "completed",
+      "durationMs": 65000, "completedAt": 1_800_000_123] as JSON])
     feed.isHidden = false
     feed.resumeDisplay()
     update(.done)
     precondition(feed.settledReplies == 1 && clock.text == "本轮 1 分 5 秒")
+    precondition(feed.replyFooterIDs == ["a/t/b/0"])
+    precondition(chat.completionTimes["t"] == Date(timeIntervalSince1970: 1_800_000_123))
     let work = "work/m/t/s"
     precondition(feed.projectedOffset(for: work) != nil)
     precondition(feed.projectedOffset(for: "m/t/s") == nil && feed.projectedOffset(for: "m/t/f") == nil)
@@ -153,6 +169,7 @@ import SwiftUI
     update(.done)
     precondition(feed.projectedOffset(for: "m/t/s") != nil && feed.projectedOffset(for: "m/t/f") != nil)
     precondition(feed.renderedText(for: "t/a") == "a中🙂" && feed.renderedText(for: "t/b") == "完成")
+    precondition(feed.replyFooterIDs == ["a/t/b/0"])
     feed.toggleWork(work)
     update(.done)
     precondition(feed.projectedOffset(for: "m/t/s") == nil && feed.renderedText(for: "t/a").isEmpty)

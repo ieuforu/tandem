@@ -666,7 +666,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var olderError = ""
   @Published var historyReady = false
   @Published var lastStatus = ""
-  let durations = TurnDurations()
+  let durations = TurnValues<Int>()
+  let completionTimes = TurnValues<Date>()
   private var pendingText = [String: String]()
   private let flushClock = DeltaClock()
   private var usageTask: Task<Void, Never>?
@@ -789,6 +790,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if !keepCursor && !SourceText.identical(earlier, page.next) { earlier = page.next }
     if !olderError.isEmpty { olderError = "" }
     durations.merge(page.durations) { _, fresh in fresh }
+    completionTimes.merge(page.results.compactMapValues(\.completedAt)) { _, fresh in fresh }
     if !running && page.turnIDs.last != lastTurnID { turnDiff.replace("") }
     lastTurnID = page.turnIDs.last ?? ""
     // A read before turn/start can already include an interrupted request
@@ -851,6 +853,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     // An overlapping older page must not retire the live turn.
     for id in page.turnIDs where id != activeTurn { retiredTurns.insert(id) }
     durations.merge(page.durations) { current, _ in current }
+    completionTimes.merge(page.results.compactMapValues(\.completedAt)) { current, _ in current }
     if !SourceText.identical(earlier, page.next) { earlier = page.next }
     defer { if earlier.isEmpty || !canKeepTurnIndex { loadedTurns = nil } }
     guard !page.lines.isEmpty else { return }
@@ -1902,6 +1905,15 @@ enum InspectorTab: String, CaseIterable, Sendable {
     case .finished(let result):
       flushText()
       guard running else { return }
+      // Only a live completion can use receipt time. Reopening history
+      // must never stamp old replies with the time the tab was opened.
+      if result.terminal {
+        if !activeTurn.isEmpty {
+          completionTimes[activeTurn] = result.completedAt ?? .now
+        } else if !codex, let last = lines.last, last.kind == .agent {
+          completionTimes[last.id] = .now
+        }
+      }
       if !activeTurn.isEmpty {
         lastTurnID = activeTurn
         retiredTurns.insert(activeTurn)

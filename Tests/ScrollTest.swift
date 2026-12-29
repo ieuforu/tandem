@@ -367,7 +367,7 @@ import SwiftUI
       model.setWorkspaceSuspended(true)
       // Resize the reading column itself by 120 pt, excluding unused window margins.
       let column = min(frame.width - 48, ReadingPreferences.shared.style.column)
-      guard width == column + MessageTools.gutter else { throw Issue("Unexpected reply width") }
+      guard width == column else { throw Issue("Unexpected reply width") }
       first.setFrameSize(NSSize(width: column + 48 - 120, height: frame.height))
       first.layoutSubtreeIfNeeded()
       guard passes == 0, first.visibleHost(before.id)?.frame.width == width else {

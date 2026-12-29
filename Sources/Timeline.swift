@@ -98,7 +98,7 @@ private struct TimelineRow {
   let id: String
   let content: Content
   let estimate: CGFloat
-  var showsReplyCopy = false
+  var showsReplyFooter = false
   var joinedToNext = false
   var isUserMessage: Bool {
     if case .group(let group, _, _) = content { return group.userIndex != nil }
@@ -151,9 +151,7 @@ private struct TimelineRow {
     return true
   }
   var copyMargin: CGFloat {
-    if showsReplyCopy { return MessageTools.gutter }
-    if case .group(let group, _, _) = content, group.userIndex != nil { return MessageTools.gutter }
-    return 0
+    isUserMessage ? MessageTools.gutter : 0
   }
   enum Reuse { case prose, table, code }
   var reuse: Reuse? {
@@ -167,7 +165,7 @@ private struct TimelineRow {
   // Equality is checked only on mounted rows. A stable row keeps its hosting
   // view, text selection, disclosure state and parsed body.
   func matches(_ other: Self) -> Bool {
-    guard showsReplyCopy == other.showsReplyCopy, joinedToNext == other.joinedToNext else { return false }
+    guard showsReplyFooter == other.showsReplyFooter, joinedToNext == other.joinedToNext else { return false }
     switch (content, other.content) {
     case (.earlier(let a, let b), .earlier(let c, let d)): return a == c && SourceText.identical(b, d)
     case (.browserCompletion(let a), .browserCompletion(let b)): return a == b
@@ -220,16 +218,21 @@ private struct RowContent: View {
     case .group(let group, let durationTurn, let arriving):
       if let first = group.rows.first, first.kind == .user {
         OutgoingBubble(tail: !row.joinedToNext, row: first, arriving: arriving, width: width)
-          .modifier(MessageTools(row: first, questionID: nil, chat: chat, sideCopy: true))
+          .modifier(MessageTools(row: first, questionID: nil, chat: chat))
       } else {
         WorkSummary(
           group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id))
       }
     case .reply(let line, let question, let text, _, let streaming):
-      RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
-        paragraphBuffer: paragraphBuffer)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(MessageTools(row: line, questionID: question, chat: chat, sideCopy: row.showsReplyCopy))
+      VStack(alignment: .leading, spacing: 0) {
+        RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
+          paragraphBuffer: paragraphBuffer)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .modifier(MessageTools(row: line, questionID: question, chat: chat))
+        if row.showsReplyFooter {
+          ReplyFooter(chat: chat, messageID: line.id, turn: line.activityTurn.map(String.init) ?? line.id)
+        }
+      }
     case .generated(let source, let embedded):
       let project = (source.path as NSString).deletingLastPathComponent
       ViewedImage(source: source, project: project, outputWidth: min(width, 480), embedded: embedded)
@@ -428,6 +431,7 @@ private final class PageCanvas: NSView {
     private(set) var overlappingUpdates = 0
     private(set) var revisedReplies = 0
     private(set) var earlierOutputUpdates = 0
+    var replyFooterIDs: [String] { rows.filter(\.showsReplyFooter).map(\.id) }
     func mountedTime(_ id: String) -> (NSView, TurnTime)? {
       guard let entry = mounted[id], case .group(_, let turn?, _) = entry.row.content else { return nil }
       return (entry.view, TurnTime(chat: chat, turn: turn))
@@ -1947,7 +1951,7 @@ private final class PageCanvas: NSView {
       }
       if let last = lastAnswer, case .reply(let answer, _, _, _, _) = next[last].content,
         !line.belongsToReply(endingAt: answer) {
-        next[last].showsReplyCopy = true
+        next[last].showsReplyFooter = true
         lastAnswer = nil
       }
       if chat.codex, let title = completion.title(of: line) {
@@ -2015,7 +2019,7 @@ private final class PageCanvas: NSView {
     }
     if prepend > 0 || finished { finishWork() }
     if let lastAnswer, prepend > 0 || !chat.running || showingPrompt {
-      next[lastAnswer].showsReplyCopy = true
+      next[lastAnswer].showsReplyFooter = true
     }
     if prepend == 0 && (firstTool == groups.count || beforeReply) && outputs.isEmpty {
       toolPrefix = ToolPrefix(input: chat.lines.count, output: next.count,
@@ -2392,7 +2396,7 @@ private final class PageCanvas: NSView {
       }
     }
     guard chat.running else {
-      if !line.text.isEmpty { rows[rows.count - 1].showsReplyCopy = true }
+      if !line.text.isEmpty { rows[rows.count - 1].showsReplyFooter = true }
       toolPrefix = nil
       toolsBeforeTail = nil
       return
@@ -2645,7 +2649,7 @@ private final class PageCanvas: NSView {
       toolPrefix = nil
       if rows.last?.id == "phase" { rows.removeLast() }
       if case .reply(let answer, _, _, true, _)? = rows.last?.content, !answer.text.isEmpty {
-        rows[rows.count - 1].showsReplyCopy = true
+        rows[rows.count - 1].showsReplyFooter = true
       }
     } else if visibility?.live == false {
       rows.append(TimelineRow(id: "phase", content: .badge(.working), estimate: 20))
@@ -2788,7 +2792,7 @@ private final class PageCanvas: NSView {
     if finishing {
       if toolPrefix?.live != true { rows.removeLast() } // active tools already hid the badge
       if !chat.running, line.id == chat.lines.last?.id, !line.text.isEmpty {
-        rows[index + pieces.count - 1 - part].showsReplyCopy = true
+        rows[index + pieces.count - 1 - part].showsReplyFooter = true
       }
       tail = nil
       toolPrefix = nil
@@ -3475,7 +3479,7 @@ private final class PageCanvas: NSView {
       entry.retainedPass = layoutPass
       kept += 1
       let f = NSRect(
-        x: floor((size.width - width) / 2) - (entry.row.showsReplyCopy ? entry.row.copyMargin : 0),
+        x: floor((size.width - width) / 2),
         y: offsets[i], width: width + entry.row.copyMargin,
         height: h)
       // An estimate above the viewport moved every row equally. A translation

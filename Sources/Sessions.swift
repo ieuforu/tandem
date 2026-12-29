@@ -2347,6 +2347,15 @@ struct TitleExcerpt {
         self.notices.removeAll { $0.chatID == c.id }
         let result = TurnResult(status: c.lastStatus)
         if !running && result.terminal {
+          #if LEGACY_REPLY_TIME && !LEGACY_CORE
+            // Older live hosts discard server timestamps. Record only
+            // completions observed in this process, never a history load.
+            if c.codex && !c.lastTurnID.isEmpty {
+              Timeline.memory(c.id).liveCompletionTimes[c.lastTurnID] = .now
+            } else if !c.codex, let last = c.lines.last, last.kind == .agent {
+              Timeline.memory(c.id).liveCompletionTimes[last.id] = .now
+            }
+          #endif
           let note = Notice(chatID: c.id, title: c.title, result: result)
           if UserDefaults.standard.object(forKey: "Tandem.inAppNotifications") as? Bool ?? true {
             self.notices.append(note)

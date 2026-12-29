@@ -132,11 +132,28 @@ extension Line {
   }
 }
 
+// Two offset rounded squares. Stop the back outline at the front sheet
+// so the overlap works on glass, code blocks and both window appearances.
+private struct CopyGlyph: Shape {
+  func path(in rect: CGRect) -> Path {
+    var path = Path()
+    path.addRoundedRect(in: CGRect(x: 1.25, y: 7, width: 15.75, height: 15.75),
+      cornerSize: CGSize(width: 4, height: 4))
+    path.move(to: CGPoint(x: 7, y: 7))
+    path.addArc(tangent1End: CGPoint(x: 7, y: 1.25), tangent2End: CGPoint(x: 22.75, y: 1.25), radius: 4)
+    path.addArc(tangent1End: CGPoint(x: 22.75, y: 1.25), tangent2End: CGPoint(x: 22.75, y: 17), radius: 4)
+    path.addArc(tangent1End: CGPoint(x: 22.75, y: 17), tangent2End: CGPoint(x: 17, y: 17), radius: 4)
+    path.addLine(to: CGPoint(x: 17, y: 17))
+    return path.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY)
+      .scaledBy(x: rect.width / 24, y: rect.height / 24))
+  }
+}
+
 // Keep feedback local to the control, without replacing the document
 // or changing its selection.
 struct ClipboardButton: View {
   let title: String
-  var symbol = "doc.on.doc"
+  var iconSize: CGFloat = 14
   let write: () -> Bool
   @State private var copied: Bool?
   var body: some View {
@@ -151,7 +168,10 @@ struct ClipboardButton: View {
             do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
             self.copied = nil
           }
-        } else { Image(systemName: symbol) }
+        } else {
+          CopyGlyph().stroke(style: StrokeStyle(lineWidth: iconSize / 11, lineCap: .round))
+            .frame(width: iconSize, height: iconSize)
+        }
       }
     }
     .help(name).accessibilityLabel(name)
@@ -160,6 +180,7 @@ struct ClipboardButton: View {
 }
 
 private struct CopyIconStyle: ButtonStyle {
+  var side: CGFloat = 20
   @State private var hovered = false
 
   func makeBody(configuration: Configuration) -> some View {
@@ -167,11 +188,47 @@ private struct CopyIconStyle: ButtonStyle {
       .labelStyle(.iconOnly)
       .font(.system(size: 12, weight: .medium))
       .foregroundStyle(hovered ? Color.primary : Color.secondary)
-      .frame(width: 20, height: 20)
+      .frame(width: side, height: side)
       .background(.primary.opacity(configuration.isPressed ? 0.15 : hovered ? 0.08 : 0),
         in: RoundedRectangle(cornerRadius: 5))
       .contentShape(Rectangle())
       .onHover { hovered = $0 }
+  }
+}
+
+struct ReplyFooter: View {
+  let chat: Chat
+  let messageID: String
+  let turn: String
+  static let clock = Date.VerbatimFormatStyle(
+    format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+    timeZone: .autoupdatingCurrent, calendar: .autoupdatingCurrent)
+
+  var completedAt: Date? {
+    #if LEGACY_REPLY_TIME
+      Timeline.memory(chat.id).liveCompletionTimes[turn]
+    #else
+      chat.completionTimes[turn]
+    #endif
+  }
+  var body: some View {
+    HStack(spacing: 6) {
+      ClipboardButton(title: "复制整条回复", iconSize: 16) {
+        MessageClipboard.copyReply(endingAt: messageID, in: chat, to: .general)
+      }
+      .id(messageID)
+      .buttonStyle(CopyIconStyle(side: 24))
+      .accessibilityIdentifier("reply.copy")
+      if let completedAt {
+        Text(verbatim: completedAt.formatted(Self.clock))
+          .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
+          .lineLimit(1)
+          .help(completedAt.formatted(date: .long, time: .standard))
+          .accessibilityLabel("回复完成时间")
+          .accessibilityValue(Text(completedAt, style: .time))
+      }
+    }
+    .padding(.top, 8)
   }
 }
 
@@ -821,7 +878,6 @@ struct OutgoingBubble: View {
   let questionID: String?
   let chat: Chat
   nonisolated static let gutter: CGFloat = 24
-  var sideCopy = false
 
   static func insertInDraft(_ source: Line, quoted: Bool, chat: Chat, window: NSWindow? = nil) {
     guard chat.acceptsComposerInput else { return }
@@ -920,13 +976,10 @@ struct OutgoingBubble: View {
   }
   func body(content: Content) -> some View {
     content
-      .padding(row.kind == .user ? .trailing : .leading, sideCopy ? Self.gutter : 0)
+      .padding(.trailing, row.kind == .user ? Self.gutter : 0)
       .overlay {
-        if sideCopy {
-          SideCopy(id: row.id, user: row.kind == .user) {
-            if row.kind == .user { return copy(to: .general) }
-            return MessageClipboard.copyReply(endingAt: row.id, in: chat, to: .general)
-          }
+        if row.kind == .user {
+          SideCopy(id: row.id) { copy(to: .general) }
         }
       }
       .contentShape(Rectangle())
@@ -937,7 +990,6 @@ struct OutgoingBubble: View {
   // re-render the Markdown or move the reading anchor.
   private struct SideCopy: View {
     let id: String
-    let user: Bool
     let write: () -> Bool
     @State private var hover = false
     @Environment(\.accessibilityReduceMotion) private var reduce
@@ -945,9 +997,9 @@ struct OutgoingBubble: View {
 
     var body: some View {
       HoverRegion(inside: $hover.animation(reduce ? nil : .easeOut(duration: 0.12)), message: true)
-        .overlay(alignment: user ? .trailing : .bottomLeading) {
+        .overlay(alignment: .trailing) {
           if hover || voiceOver {
-            ClipboardButton(title: user ? "复制消息" : "复制整条回复", write: write)
+            ClipboardButton(title: "复制消息", write: write)
               .id(id)
               .buttonStyle(CopyIconStyle())
               .transition(.opacity)

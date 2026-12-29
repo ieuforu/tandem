@@ -58,6 +58,7 @@ import Foundation
     print("PASS same thread, turn, snapshot and live text")
     a.close()
     let turn = b.activeTurn
+    precondition(b.completionTimes[turn] == nil)
     b.rpc.lost()
     precondition(!b.ready)
     try await until(b, "reconnect") { b.ready && b.running && b.activeTurn == turn }
@@ -72,6 +73,11 @@ import Foundation
     defer { c.close() }
     await c.open()
     guard c.ready, !c.running else { throw Issue("idle join C: " + c.error) }
+    guard let liveTime = b.completionTimes[turn], let restoredTime = c.completionTimes[turn],
+      abs(restoredTime.timeIntervalSince(liveTime)) < 2 else {
+      throw Issue("Missing or inconsistent shared completion time")
+    }
+    print("PASS live and restored reply completion times agree")
     let next = cwd + "/app-server-control"
     _ = try await c.rpc.call("thread/settings/update", ["threadId": session.id, "cwd": next])
     try await until(b, "shared directory") { b.cwd == next && c.cwd == next }

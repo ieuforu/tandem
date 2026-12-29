@@ -22,6 +22,7 @@ enum AgentLink: Equatable {
 struct TurnResult: Sendable, Equatable {
   let status: String
   var message = ""
+  var completedAt: Date?
   var terminal: Bool { ["completed", "failed", "interrupted"].contains(status) }
   var label: String {
     switch status {
@@ -33,8 +34,13 @@ struct TurnResult: Sendable, Equatable {
   }
 
   static func codex(_ turn: JSON) -> Self {
-    let status = turn.str("status")
-    guard status == "failed" else { return Self(status: status) }
+    var result = Self(status: turn.str("status"))
+    // Turn timestamps are Unix seconds, unlike per-item millisecond timestamps.
+    if result.terminal, let seconds = WireJSON.integerID(turn["completedAt"]),
+      (1...253_402_300_799).contains(seconds) {
+      result.completedAt = Date(timeIntervalSince1970: TimeInterval(seconds))
+    }
+    guard result.status == "failed" else { return result }
     let error = turn.obj("error")
     let code = error.str("codexErrorInfo")
     let hint: String
@@ -48,7 +54,8 @@ struct TurnResult: Sendable, Equatable {
     default: hint = ""
     }
     let description = [hint, error.str("message")].filter { !$0.isEmpty }.joined(separator: " ")
-    return Self(status: status, message: description.isEmpty ? "本轮执行失败" : description)
+    result.message = description.isEmpty ? "本轮执行失败" : description
+    return result
   }
 
   static func acp(_ reason: String) -> Self {
@@ -413,40 +420,39 @@ extension HistoryPage {
   }
 }
 
-// Only the duration label reads this store. A timing correction should
+// Only the corresponding time label reads each key. A correction should
 // neither republish Chat nor replace any mounted transcript rows.
-final class TurnDurations: Observable {
-  private var seconds = [String: Int]()
+final class TurnValues<Value: Equatable>: Observable {
+  private var values = [String: Value]()
   private var changes: ObservationRegistrar?
 
-  subscript(turn: String) -> Int? {
+  subscript(turn: String) -> Value? {
     get {
-      // Track even a missing value, so a late duration appears on the
-      // first eligible group without waking summaries for other turns.
+      // Track even missing metadata so late timing data can appear in place.
       if changes == nil { changes = ObservationRegistrar() }
       changes?.access(self, keyPath: \.[turn])
-      return seconds[turn]
+      return values[turn]
     }
     set {
-      guard seconds[turn] != newValue else { return }
+      guard values[turn] != newValue else { return }
       if let changes {
-        changes.withMutation(of: self, keyPath: \.[turn]) { seconds[turn] = newValue }
+        changes.withMutation(of: self, keyPath: \.[turn]) { values[turn] = newValue }
       } else {
-        seconds[turn] = newValue
+        values[turn] = newValue
       }
     }
   }
 
-  func merge(_ values: [String: Int], uniquingKeysWith choose: (Int, Int) -> Int) {
+  func merge(_ incoming: [String: Value], uniquingKeysWith choose: (Value, Value) -> Value) {
     // No label has read this store yet. The initial snapshot can share
     // its dictionary, even when the full thread arrived in one read.
     if changes == nil {
-      if seconds.isEmpty { seconds = values }
-      else { seconds.merge(values, uniquingKeysWith: choose) }
+      if values.isEmpty { values = incoming }
+      else { values.merge(incoming, uniquingKeysWith: choose) }
       return
     }
-    for (turn, incoming) in values {
-      self[turn] = seconds[turn].map { choose($0, incoming) } ?? incoming
+    for (turn, value) in incoming {
+      self[turn] = values[turn].map { choose($0, value) } ?? value
     }
   }
 }
