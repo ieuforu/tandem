@@ -50,7 +50,7 @@ touch "$run/workspace-suspension" "$run/workspace-commands" "$run/bookmarks" "$r
 touch "$run/chat-find" "$run/navigation" "$run/reply-batches" "$run/tool-replies" "$run/reply-revisions" "$run/inspector-menu"
 touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/active-page" "$run/tool-page" "$run/tail-page"
 touch "$run/supplement" "$run/supplement-images" "$run/session-writer"
-touch "$run/workspace-recovery"
+touch "$run/workspace-recovery" "$run/native-draft-comparison"
 touch "$run/shared-arrival"
 touch "$run/reading-line"
 touch "$run/finder-folders" "$run/project-tabs" "$run/image-import-notice"

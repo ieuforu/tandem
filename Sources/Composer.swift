@@ -199,7 +199,7 @@ extension DraftPNG {
 
 extension DraftRecovery {
   static func identical(_ left: String, _ right: String) -> Bool {
-    #if LIVE || (DRAFT_TEST && !WORKSPACE_TEST)
+    #if (LIVE && !NATIVE_DRAFT_COMPARISON) || (DRAFT_TEST && !WORKSPACE_TEST)
       // Older hosts and standalone composer fixtures lack the workspace helper.
       let lhs = left as NSString, rhs = right as NSString
       return lhs === rhs || (lhs.length == rhs.length && lhs.compare(right, options: .literal) == .orderedSame)
