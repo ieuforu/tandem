@@ -3,6 +3,7 @@ import func CoreFoundation.CFBooleanGetTypeID
 import Foundation
 #if canImport(Darwin)
   import Darwin
+  import CFNetwork
 #else
   import Glibc
 #endif
@@ -59,6 +60,36 @@ struct AgentExecutable: Sendable {
     let tool = try await Task.detached(priority: .userInitiated) { try find(engine) }.value
     try Task.checkCancellation()
     return tool
+  }
+
+  func serverEnvironment(_ inherited: [String: String], engine: Engine, proxies: Bool = true) -> [String: String] {
+    var env = inherited.filter {
+      ["HOME", "USER", "LANG", "TMPDIR", "LOGNAME", "SHELL", "CODEX_HOME", "XDG_CONFIG_HOME"]
+        .contains($0.key)
+    }
+    env["PATH"] = path
+    // Only Desktop should host Remote. Never change global pairing or the parent environment.
+    if engine == .codex { env["CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"] = "1" }
+    guard proxies else { return env }
+    // Finder-launched apps may not inherit a shell's proxy variables.
+    #if canImport(CFNetwork)
+      let system = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? Object ?? [:]
+    #else
+      let system = Object()
+    #endif
+    for name in ["HTTP", "HTTPS"] {
+      let key = name + "_PROXY"
+      if let value = inherited[key] ?? inherited[key.lowercased()] {
+        env[key] = value
+      } else if system[name + "Enable"] as? Int == 1,
+        let host = system[name + "Proxy"] as? String,
+        ["localhost", "127.0.0.1"].contains(host), let port = system[name + "Port"] as? Int
+      {
+        env[key] = "http://" + host + ":" + String(port)
+      }
+    }
+    env["NO_PROXY"] = inherited["NO_PROXY"] ?? "localhost,127.0.0.1,::1"
+    return env
   }
 
   private static func needsNode(_ url: URL) -> Bool {
@@ -163,12 +194,7 @@ struct Bridge {
     proc.executableURL = tool.url
     proc.arguments = engine == .codex ? ["app-server"] : ["acp", "--disable-telemetry"]
     proc.currentDirectoryURL = URL(fileURLWithPath: "/")
-    var env = ProcessInfo.processInfo.environment.filter {
-      ["HOME", "USER", "LANG", "TMPDIR", "LOGNAME", "SHELL", "CODEX_HOME", "XDG_CONFIG_HOME"]
-        .contains($0.key)
-    }
-    env["PATH"] = tool.path
-    proc.environment = env
+    proc.environment = tool.serverEnvironment(ProcessInfo.processInfo.environment, engine: engine, proxies: false)
     proc.standardInput = input
     proc.standardOutput = output
     proc.standardError = FileHandle.nullDevice

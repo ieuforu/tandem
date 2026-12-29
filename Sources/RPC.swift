@@ -106,31 +106,8 @@ struct WireUserMessage: Sendable {
     child.arguments =
       engine == .codex ? ["app-server"] : ["acp", "--disable-telemetry", "--sandbox"]
     child.currentDirectoryURL = URL(fileURLWithPath: cwd, isDirectory: true)
-    var env = ProcessInfo.processInfo.environment.filter {
-      ["HOME", "USER", "LANG", "TMPDIR", "LOGNAME", "SHELL", "CODEX_HOME", "XDG_CONFIG_HOME"]
-        .contains($0.key)
-    }
-    env["PATH"] = tool.path
-    // Finder-launched apps may not inherit a shell's proxy variables.
-    #if canImport(CFNetwork)
-      let system = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? JSON ?? [:]
-    #else
-      let system = JSON()
-    #endif
     let inherited = ProcessInfo.processInfo.environment
-    for name in ["HTTP", "HTTPS"] {
-      let key = name + "_PROXY"
-      if let value = inherited[key] ?? inherited[key.lowercased()] {
-        env[key] = value
-      } else if system[name + "Enable"] as? Int == 1,
-        let host = system[name + "Proxy"] as? String,
-        ["localhost", "127.0.0.1"].contains(host), let port = system[name + "Port"] as? Int
-      {
-        env[key] = "http://" + host + ":" + String(port)
-      }
-    }
-    env["NO_PROXY"] = inherited["NO_PROXY"] ?? "localhost,127.0.0.1,::1"
-    child.environment = env
+    child.environment = tool.serverEnvironment(inherited, engine: engine)
     try await launch(child, engine: engine, useRust: inherited["TANDEM_RUST"] != "0")
   }
 

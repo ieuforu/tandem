@@ -80,6 +80,15 @@ struct HistoryPage {
   }
 
   static func checkLaunchers() throws {
+    let key = "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"
+    let inherited = [key: "0", "OPENAI_API_KEY": "never-forward"]
+    let tool = AgentExecutable(url: URL(fileURLWithPath: "/bin/codex"), path: "/bin")
+    for proxies in [true, false] {
+      let env = tool.serverEnvironment(inherited, engine: .codex, proxies: proxies)
+      precondition(env[key] == "1" && env["OPENAI_API_KEY"] == nil)
+      precondition(tool.serverEnvironment(inherited, engine: .agy, proxies: proxies)[key] == nil)
+    }
+    print("PASS Remote isolation for Codex chat and one-shot launchers")
     let fs = FileManager.default
     let home = fs.temporaryDirectory.appendingPathComponent("开发 目录 \(UUID())", isDirectory: true)
     defer { try? fs.removeItem(at: home) }
