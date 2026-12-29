@@ -223,7 +223,7 @@ private struct RowContent: View {
       }
     case .reply(let line, let question, let text, _, let streaming):
       RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
-        paragraphBuffer: paragraphBuffer)
+        paragraphBuffer: paragraphBuffer, chat: chat)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(MessageTools(row: line, questionID: question, chat: chat))
         .padding(.bottom, row.showsReplyFooter ? 32 : 0)

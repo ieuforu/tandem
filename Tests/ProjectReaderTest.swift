@@ -6,7 +6,7 @@ import Glibc
 #endif
 
 @main struct ProjectReaderTest {
-  static func rejects(_ read: () throws -> String, line: UInt = #line) {
+  static func rejects<T>(_ read: () throws -> T, line: UInt = #line) {
     do {
       _ = try read()
       preconditionFailure("Expected preview to fail", line: line)
@@ -159,7 +159,7 @@ import Glibc
     let clipped = try ProjectReader.text(resolved)
     precondition(complete == html && clipped.hasSuffix("\n… 已截取前 256 KB"))
 
-    for (ext, limit) in [("txt", 1024 * 1024), ("htm", 8 * 1024 * 1024)] {
+    for (ext, limit) in [("txt", 1024 * 1024), ("swift", 1024 * 1024), ("htm", 8 * 1024 * 1024)] {
       let file = root.appendingPathComponent("limit." + ext)
       try Data(repeating: UInt8(ascii: "a"), count: limit).write(to: file)
       let exact = try ProjectReader.document(file, root: root)
@@ -187,6 +187,31 @@ import Glibc
       rejects { try ProjectReader.document(text, root: root) }
     }
 
+    let pdf = nested.appendingPathComponent("分析.PDF")
+    for bytes in [Data(), Data("<!DOCTYPE html>".utf8)] {
+      try bytes.write(to: pdf)
+      rejects { try ProjectReader.pdf(pdf, root: root) }
+    }
+    // Keep binary bytes intact across the reader's 256 KiB chunk boundary.
+    let bytes = Data("%PDF-1.7\n".utf8) + Data(repeating: 0xff, count: 256 * 1024) + Data([0, 1])
+    try bytes.write(to: pdf)
+    let loaded = try ProjectReader.pdf(pdf, root: root)
+    precondition(loaded == bytes)
+    let handle = try FileHandle(forWritingTo: pdf)
+    let limit = 32 * 1024 * 1024
+    try handle.truncate(atOffset: UInt64(limit))
+    let size = try ProjectReader.pdf(pdf, root: root).count
+    precondition(size == limit)
+    try handle.truncate(atOffset: UInt64(limit + 1))
+    try handle.close()
+    rejects { try ProjectReader.pdf(pdf, root: root) }
+    try bytes.write(to: pdf)
+    let outsidePDF = sibling.appendingPathComponent(pdf.lastPathComponent)
+    try bytes.write(to: outsidePDF)
+    rejects { try ProjectReader.pdf(outsidePDF, root: root) }
+    let remote = URL(string: "file://example.org" + pdf.path(percentEncoded: true))!
+    rejects { try ProjectReader.pdf(remote, root: root) }
+
     let external = sibling.appendingPathComponent("outside.txt")
     try Data("outside".utf8).write(to: external)
     rejects { try ProjectReader.document(external, root: root) }
@@ -197,6 +222,8 @@ import Glibc
     rejects { try ProjectReader.document(fifo, root: root) }
     rejects { try ProjectReader.document(nested, root: root) }
     rejects { try ProjectReader.document(root, root: root) }
+    rejects { try ProjectReader.pdf(fifo, root: root) }
+    rejects { try ProjectReader.pdf(nested, root: root) }
 
     let cancelled = Task.detached {
       withUnsafeCurrentTask { $0?.cancel() }
@@ -206,7 +233,18 @@ import Glibc
       _ = try await cancelled.value
       preconditionFailure("cancelled document read completed")
     } catch is CancellationError {}
+    let cancelledPDF = Task.detached {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try ProjectReader.pdf(pdf, root: root)
+    }
+    do {
+      _ = try await cancelledPDF.value
+      preconditionFailure("cancelled PDF read completed")
+    } catch is CancellationError {}
 
+    try fs.removeItem(at: pdf)
+    try fs.createSymbolicLink(at: pdf, withDestinationURL: outsidePDF)
+    rejects { try ProjectReader.pdf(pdf, root: root) }
     try fs.removeItem(at: page)
     try fs.createSymbolicLink(at: page, withDestinationURL: external)
     rejects { try ProjectReader.document(resolved, root: root) }
@@ -214,7 +252,8 @@ import Glibc
     try fs.createSymbolicLink(at: nested, withDestinationURL: sibling)
     try Data("outside".utf8).write(to: sibling.appendingPathComponent(page.lastPathComponent))
     rejects { try ProjectReader.document(resolved, root: root) }
-    print("PASS complete HTML and bounded text documents, encodings, cancellation, and stale or outside paths")
+    rejects { try ProjectReader.pdf(pdf, root: root) }
+    print("PASS bounded text, source, HTML and PDF reads, encodings, cancellation, and stale or outside paths")
   }
 
   static func snapshot(_ root: URL) throws {
@@ -420,6 +459,9 @@ import Glibc
     try fs.createSymbolicLink(at: file("link"), withDestinationURL: file("File2"))
     let before = try ProjectReader.entries(dir)
     precondition(before.count == 4)
+    let resolved = dir.resolvingSymlinksInPath()
+    let listed = try ProjectReader.entries(resolved)
+    precondition(listed.count == 4 && listed.allSatisfy { ProjectReader.canBrowse($0.url, root: resolved) })
     try fs.removeItem(at: file("remove"))
     try fs.removeItem(at: file("项目"))
     try fs.createDirectory(at: file("项目"), withIntermediateDirectories: false)

@@ -64,7 +64,13 @@ private struct CommentPill: View {
 
 struct ReplyDocument: Hashable {
   enum Format: Hashable {
-    case html, markdown, patch, text
+    case html, markdown, patch, text, source, pdf
+
+    fileprivate static let sourceNames: Set<String> = [
+      "makefile", "gnumakefile", "dockerfile", "containerfile", "justfile", "gemfile", "rakefile",
+      "podfile", "procfile", "jenkinsfile", ".gitignore", ".gitattributes", ".gitmodules",
+      ".dockerignore", ".editorconfig", ".env", ".eslintrc", ".prettierrc", ".clang-format",
+    ]
 
     init?(_ url: URL) {
       switch url.pathExtension.lowercased() {
@@ -72,6 +78,15 @@ struct ReplyDocument: Hashable {
       case "md", "markdown": self = .markdown
       case "patch", "diff": self = .patch
       case "txt", "log": self = .text
+      case "pdf": self = .pdf
+      case "swift", "swiftinterface", "m", "mm", "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx",
+        "rs", "go", "java", "kt", "kts", "scala", "cs", "fs", "dart", "zig", "rb", "py", "pyi",
+        "php", "lua", "pl", "r", "ex", "exs", "hs", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts",
+        "cts", "vue", "svelte", "astro", "css", "scss", "sass", "less", "sh", "bash", "zsh", "fish",
+        "ps1", "sql", "graphql", "proto", "json", "jsonc", "json5", "jsonl", "xml", "yaml", "yml",
+        "toml", "ini", "conf", "cfg", "properties", "plist", "strings", "xcconfig", "cmake", "gradle":
+        self = .source
+      case _ where Self.sourceNames.contains(url.lastPathComponent.lowercased()): self = .source
       default: return nil
       }
     }
@@ -81,6 +96,8 @@ struct ReplyDocument: Hashable {
       case .html: "macwindow"
       case .markdown, .text: "doc.text"
       case .patch: "plus.forwardslash.minus"
+      case .source: "chevron.left.forwardslash.chevron.right"
+      case .pdf: "doc.richtext"
       }
     }
   }
@@ -88,6 +105,16 @@ struct ReplyDocument: Hashable {
   let file: URL
   let root: URL
   let format: Format
+  let line: Int?
+  let column: Int?
+
+  init(file: URL, root: URL, format: Format, line: Int? = nil, column: Int? = nil) {
+    self.file = file
+    self.root = root
+    self.format = format
+    self.line = line
+    self.column = column
+  }
 }
 
 // SwiftUI and TextKit share one link policy. Never launch a local file.
@@ -112,11 +139,56 @@ enum ReplyLink: Equatable {
     }
   }
 
-  private static func droppingLocation(_ path: String) -> String? {
-    guard path.contains(":"),
-      let suffix = path.range(of: #":[0-9]+(?::[0-9]+)?\z"#, options: .regularExpression)
-    else { return nil }
-    return String(path[..<suffix.lowerBound])
+  // Parse without touching the filesystem. Rendering, missing-file feedback
+  // and clicks must recognize the same links, including names like File.swift:12.
+  fileprivate struct LocalReference {
+    let literal: String
+    let path: String
+    let line: Int?
+    let column: Int?
+    var hint: URL { URL(filePath: path, directoryHint: .notDirectory) }
+
+    init?(_ url: URL) {
+      guard url.user == nil, url.password == nil, url.port == nil,
+        url.host?.isEmpty != false || (url.isFileURL && url.host?.lowercased() == "localhost")
+      else { return nil }
+      // Foundation treats the filename in "File.swift:12:3" as a scheme.
+      // Allow only a filename followed entirely by a numeric position.
+      let scheme = url.isFileURL ? nil : url.scheme
+      literal = scheme == nil ? url.path : url.absoluteString
+      guard !literal.isEmpty, !literal.utf8.contains(0) else { return nil }
+      let location: (Substring, Substring?)?
+      if literal.contains(":"), let suffix = literal.firstMatch(of: /:([0-9]+)(?::([0-9]+))?\z/) {
+        path = String(literal[..<suffix.range.lowerBound])
+        location = (suffix.1, suffix.2)
+      } else {
+        path = literal
+        let fragment = url.fragment(percentEncoded: false)
+        location = fragment?.wholeMatch(of: /[Ll]([0-9]+)(?:[Cc:]([0-9]+))?(?:-[Ll]?[0-9]+(?:[Cc:][0-9]+)?)?/)
+          .map { ($0.1, $0.2) }
+      }
+      if let scheme {
+        guard path == scheme,
+          scheme.contains(".") || ReplyDocument.Format.sourceNames.contains(scheme.lowercased())
+        else { return nil }
+      }
+      func positive(_ digits: Substring) -> Int? {
+        guard let number = Int(digits), number > 0 else { return nil }
+        return number
+      }
+      line = location.flatMap { positive($0.0) }
+      column = line == nil ? nil : location?.1.flatMap(positive)
+    }
+  }
+
+  // A code span such as Sources/App.swift:42 can work without a Markdown
+  // destination. Never probe the disk during layout or turn commands into links.
+  static func sourceLocation(_ text: String) -> URL? {
+    guard text.utf8.count <= 4096, text.contains(":") || text.contains("#L"),
+      !text.contains("://"), !text.contains(where: { $0.isWhitespace }),
+      let url = URL(string: text), let ref = LocalReference(url), ref.line != nil,
+      ReplyDocument.Format(ref.hint) == .source else { return nil }
+    return url
   }
 
   init?(_ url: URL, project: String?) {
@@ -124,29 +196,22 @@ enum ReplyLink: Equatable {
       self = .external(url)
       return
     }
-    guard let project, project.hasPrefix("/"), url.user == nil, url.port == nil,
-      url.host?.isEmpty != false || (url.isFileURL && url.host?.lowercased() == "localhost")
+    guard let project, project.hasPrefix("/"), !project.utf8.contains(0), let ref = LocalReference(url)
     else { return nil }
-    let path: String
-    if let scheme = url.scheme, !url.isFileURL {
-      // Foundation reads the name in "File.swift:12:3" as a URL scheme.
-      guard scheme.contains("."), Self.droppingLocation(url.absoluteString) == scheme else { return nil }
-      path = url.absoluteString
-    } else {
-      path = url.path
-    }
     let root = URL(fileURLWithPath: project, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
     func existing(_ name: String) -> URL? {
-      guard !name.isEmpty, !name.contains("\0"), let file = ProjectReader.local(name, root: root),
+      guard !name.isEmpty, let file = ProjectReader.local(name, root: root),
         FileManager.default.fileExists(atPath: file.path) else { return nil }
       return file
     }
     // A real filename may end with a colon and digits. Give it priority.
-    guard let file = existing(path) ?? Self.droppingLocation(path).flatMap(existing) else { return nil }
+    let exact = ref.literal == ref.path ? nil : existing(ref.literal)
+    guard let file = exact ?? existing(ref.path) else { return nil }
     if !file.hasDirectoryPath, Picture.extensions.contains(file.pathExtension.lowercased()) {
       self = .image(file)
     } else if !file.hasDirectoryPath, let format = ReplyDocument.Format(file) {
-      self = .document(ReplyDocument(file: file, root: root, format: format))
+      self = .document(ReplyDocument(file: file, root: root, format: format,
+        line: exact == nil ? ref.line : nil, column: exact == nil ? ref.column : nil))
     } else {
       self = .reveal(file)
     }
@@ -162,8 +227,8 @@ enum ReplyLink: Equatable {
       case .reveal(let file):
         NSWorkspace.shared.activateFileViewerSelecting([file])
       case nil:
-        guard (url.scheme == nil || url.isFileURL),
-          Picture.extensions.contains(url.pathExtension.lowercased()) || ReplyDocument.Format(url) != nil
+        guard let hint = LocalReference(url)?.hint,
+          Picture.extensions.contains(hint.pathExtension.lowercased()) || ReplyDocument.Format(hint) != nil
         else { NSSound.beep(); return .discarded }
         preview(.unavailable)
       }
@@ -1380,18 +1445,20 @@ struct CodeDocument: NSViewRepresentable {
       if kind.contains(.strikethrough) {
         attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
       }
-      if let link = run.link {
+      let location = run.link == nil && kind.contains(.code) ? ReplyLink.sourceLocation(token) : nil
+      if let link = run.link ?? location {
         attrs[.link] = link
         attrs[.foregroundColor] = NSColor.linkColor
-        let ext = link.pathExtension.lowercased()
-        let document = link.scheme == nil || link.isFileURL ? ReplyDocument.Format(link) : nil
-        if link != lastLink,
+        let hint = ReplyLink.LocalReference(link)?.hint
+        let ext = (hint ?? link).pathExtension.lowercased()
+        let document = hint.flatMap(ReplyDocument.Format.init)
+        if location == nil, link != lastLink,
           document != nil || [
             "swift", "cpp", "h", "hpp", "c", "go", "py", "js", "jsx", "ts", "tsx", "rs", "java",
             "json", "md", "css", "html",
           ].contains(ext)
         {
-          let name = document?.icon ?? (ext == "swift" ? "swift" : "chevron.left.forwardslash.chevron.right")
+          let name = ext == "swift" ? "swift" : (document?.icon ?? ReplyDocument.Format.source.icon)
           if let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))?
             .withSymbolConfiguration(.init(paletteColors: [.linkColor]))

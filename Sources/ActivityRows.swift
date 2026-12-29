@@ -995,8 +995,524 @@ struct OfflineReport: NSViewRepresentable {
   }
 }
 
+struct SourceExcerpt: Equatable {
+  let text: String
+  let firstLine: Int
+  let lastLine: Int
+}
+
+struct SourcePreview: View {
+  let text: String
+  let line: Int?
+  let column: Int?
+  @Binding var selection: SourceExcerpt?
+  @State private var document: Document?
+
+  // Canonically equivalent strings can have different TextKit offsets.
+  private struct Input: Equatable {
+    let text: String
+    static func == (a: Input, b: Input) -> Bool { SourceText.identical(a.text, b.text) }
+  }
+
+  var body: some View {
+    let input = Input(text: text)
+    Group {
+      if let document, document.input == input {
+        VStack(spacing: 0) {
+          if let line, !(1...document.rows.count).contains(line) {
+            Label("第 \(line) 行不存在，当前文件共 \(document.rows.count) 行", systemImage: "info.circle")
+              .font(.callout).foregroundStyle(.secondary).padding(.vertical, 8)
+            Divider()
+          }
+          Reader(document: document, line: line, column: column, selection: $selection)
+            .id(ObjectIdentifier(document))
+        }
+      } else { ProgressView().controlSize(.small) }
+    }
+    .task(id: input) {
+      guard document?.input != input else { return }
+      selection = nil
+      let prepared = await Document.prepare(input, style: ReadingPreferences.shared.style)
+      if !Task.isCancelled { document = prepared }
+    }
+  }
+
+  // Build an isolated TextKit network off the main thread. Hand it over
+  // once, with the exact line positions for fallback fonts and CRLF.
+  private final class Document {
+    let input: Input
+    let storage = NSTextStorage()
+    let manager = NSLayoutManager()
+    let container = NSTextContainer(containerSize: NSSize(width: 10_000_000, height: CGFloat.greatestFiniteMagnitude))
+    let font: NSFont
+    private(set) var rows = [(offset: Int, y: CGFloat)]()
+    private(set) var size = NSSize.zero
+
+    static func prepare(_ input: Input, style: ReadingStyle) async -> sending Document {
+      Document(input, style: style)
+    }
+
+    private init(_ input: Input, style: ReadingStyle) {
+      self.input = input
+      font = style.mono()
+      let paragraph = NSMutableParagraphStyle()
+      paragraph.lineSpacing = style.codeGap
+      paragraph.tabStops = []
+      paragraph.defaultTabInterval = ("    " as NSString).size(withAttributes: [.font: font]).width
+      storage.setAttributedString(NSAttributedString(string: input.text, attributes: [
+        .font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph, .ligature: 0,
+      ]))
+      manager.backgroundLayoutEnabled = false
+      container.widthTracksTextView = false
+      container.heightTracksTextView = false
+      container.lineFragmentPadding = 0
+      storage.addLayoutManager(manager)
+      manager.addTextContainer(container)
+      for token in RichReply.tokens(input.text) {
+        manager.addTemporaryAttribute(.foregroundColor, value: token.color, forCharacterRange: token.range)
+      }
+      guard !Task.isCancelled else { return }
+      manager.ensureLayout(for: container)
+      guard !Task.isCancelled else { return }
+      let source = input.text as NSString
+      manager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs)) {
+        rect, used, _, glyphs, _ in
+        self.size.width = max(self.size.width, ceil(used.maxX))
+        let offset = self.manager.characterIndexForGlyph(at: glyphs.location)
+        // A soft wrap at TextKit's width limit still belongs to this line.
+        if offset == 0 || CharacterSet.newlines.contains(UnicodeScalar(source.character(at: offset - 1)) ?? " ") {
+          self.rows.append((offset, rect.minY))
+        }
+      }
+      if rows.isEmpty || (input.text.last?.isNewline == true && manager.extraLineFragmentTextContainer === container) {
+        rows.append((source.length, manager.extraLineFragmentRect.minY))
+      }
+      size.height = ceil(manager.usedRect(for: container).height)
+    }
+
+    func lastRow(where before: ((offset: Int, y: CGFloat)) -> Bool) -> Int {
+      var low = 0, high = rows.count
+      while low < high {
+        let mid = (low + high) / 2
+        if before(rows[mid]) { low = mid + 1 } else { high = mid }
+      }
+      return max(0, low - 1)
+    }
+
+    func excerpt(_ range: NSRange) -> SourceExcerpt? {
+      guard range.length > 0, range.location != NSNotFound, NSMaxRange(range) <= storage.length else { return nil }
+      return SourceExcerpt(text: storage.mutableString.substring(with: range),
+        firstLine: lastRow { $0.offset <= range.location } + 1,
+        lastLine: lastRow { $0.offset < NSMaxRange(range) } + 1)
+    }
+
+    func offset(row: Int, column: Int?) -> Int {
+      let start = rows[row].offset
+      guard let column, column > 1, start < storage.length else { return start }
+      var end = 0
+      storage.mutableString.getLineStart(nil, end: nil, contentsEnd: &end, for: NSRange(location: start, length: 0))
+      let line = storage.mutableString.substring(with: NSRange(location: start, length: end - start))
+      let index = line.index(line.startIndex, offsetBy: column - 1, limitedBy: line.endIndex) ?? line.endIndex
+      return start + index.utf16Offset(in: line)
+    }
+
+    func band(row: Int, width: CGFloat) -> NSRect {
+      let y = rows[row].y
+      let next = row + 1 < rows.count ? rows[row + 1].y : size.height
+      return NSRect(x: 0, y: y, width: width, height: next - y)
+    }
+  }
+
+  private final class Editor: NSTextView {
+    var document: Document?
+    var target: Int?
+    var marker: CGFloat?
+
+    func fit(_ size: NSSize) {
+      guard let document else { return }
+      let next = NSSize(width: max(size.width, document.size.width + 2 * textContainerInset.width),
+        height: max(size.height, document.size.height + 2 * textContainerInset.height))
+      if next != frame.size { setFrameSize(next) }
+    }
+
+    override func drawBackground(in rect: NSRect) {
+      super.drawBackground(in: rect)
+      guard let target, let document else { return }
+      let band = document.band(row: target, width: bounds.width).offsetBy(dx: 0, dy: textContainerOrigin.y)
+      guard band.intersects(rect) else { return }
+      NSColor.controlAccentColor.withAlphaComponent(0.10).setFill()
+      band.intersection(rect).fill()
+      if let marker, marker + 1 > rect.minX, marker - 1 < rect.maxX {
+        NSColor.controlAccentColor.setFill()
+        NSRect(x: marker - 1, y: band.minY, width: 2, height: band.height).intersection(rect).fill()
+      }
+    }
+
+    override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+      if type == .string, selectedRanges.count == 1, let excerpt = document?.excerpt(selectedRange()) {
+        return pasteboard.setString(excerpt.text, forType: type)
+      }
+      return super.writeSelection(to: pasteboard, type: type)
+    }
+  }
+
+  private final class Gutter: NSRulerView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirty: NSRect) {
+      guard let view = clientView as? Editor, let document = view.document else { return }
+      let origin = convert(view.textContainerOrigin, from: view)
+      NSColor.textBackgroundColor.setFill()
+      dirty.fill()
+      let start = document.lastRow { $0.y + origin.y <= dirty.minY }
+      for row in start..<document.rows.count {
+        let band = document.band(row: row, width: bounds.width).offsetBy(dx: 0, dy: origin.y)
+        if band.minY >= dirty.maxY { break }
+        let active = view.target == row
+        if active {
+          NSColor.controlAccentColor.withAlphaComponent(0.10).setFill()
+          band.fill()
+        }
+        let attributes: [NSAttributedString.Key: Any] = [.font: document.font,
+          .foregroundColor: active ? NSColor.controlAccentColor : NSColor.secondaryLabelColor]
+        let value = String(row + 1) as NSString
+        value.draw(at: NSPoint(x: bounds.width - 10 - value.size(withAttributes: attributes).width,
+          y: band.minY), withAttributes: attributes)
+      }
+      NSColor.separatorColor.setFill()
+      NSRect(x: bounds.width - 1, y: dirty.minY, width: 1, height: dirty.height).fill()
+    }
+  }
+
+  private final class Scroll: NSScrollView, NSTextViewDelegate {
+    var selection: Binding<SourceExcerpt?>?
+    private var escape: Any?
+    private var pending = false
+    private var viewport = NSSize.zero
+    private var position: (line: Int?, column: Int?)?
+
+    func jump(line: Int?, column: Int?) {
+      if let position, position == (line, column) { return }
+      position = (line, column)
+      pending = true
+      needsLayout = true
+    }
+
+    override func reflectScrolledClipView(_ clip: NSClipView) {
+      super.reflectScrolledClipView(clip)
+      if viewport != clip.bounds.size {
+        viewport = clip.bounds.size
+        needsLayout = true
+      }
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if let escape { NSEvent.removeMonitor(escape); self.escape = nil }
+      guard window != nil else { return }
+      needsLayout = true
+      // Let Escape close the native find bar before SwiftUI handles the
+      // enclosing sheet's cancel shortcut. Never consume an IME cancellation.
+      escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        guard let self, let window = self.window, event.window === window,
+          self.isFindBarVisible, event.keyCode == 53,
+          (window.firstResponder as? NSTextView)?.hasMarkedText() != true,
+          self.performKeyEquivalent(with: event)
+        else { return event }
+        return nil
+      }
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+      guard let editor = documentView as? Editor else { return }
+      selection?.wrappedValue = editor.selectedRanges.count == 1 ? editor.document?.excerpt(editor.selectedRange()) : nil
+    }
+
+    override func layout() {
+      super.layout()
+      guard let view = documentView as? Editor, let document = view.document, !contentView.bounds.isEmpty else { return }
+      // Overlay rulers occupy the clip view's left inset. Starting at x = 0
+      // would hide the first few columns underneath the line numbers.
+      let inset = contentView.contentInsets
+      let width = contentSize.width - inset.left - inset.right
+      let height = contentSize.height - inset.top - inset.bottom
+      view.fit(NSSize(width: width, height: height))
+      guard pending, let position, let window else { return }
+      pending = false
+      view.target = nil
+      view.marker = nil
+      if let line = position.line, (1...document.rows.count).contains(line) {
+        view.target = line - 1
+        let offset = document.offset(row: line - 1, column: position.column)
+        view.setSelectedRange(NSRange(location: offset, length: 0))
+        if let column = position.column, column > 0 {
+          let manager = document.manager
+          var x: CGFloat = 0
+          if offset < document.storage.length {
+            x = manager.location(forGlyphAt: manager.glyphIndexForCharacter(at: offset)).x
+          } else if offset > document.rows[line - 1].offset {
+            x = manager.lineFragmentUsedRect(forGlyphAt: manager.numberOfGlyphs - 1, effectiveRange: nil).maxX
+          }
+          view.marker = view.textContainerOrigin.x + x
+        }
+      } else {
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+      }
+      view.needsDisplay = true
+      verticalRulerView?.needsDisplay = true
+      window.makeFirstResponder(view)
+      let x = max(0, (view.marker ?? 0) - width / 2) - inset.left
+      let y = view.target.map { document.band(row: $0, width: width).midY + view.textContainerOrigin.y } ?? 0
+      var rect = contentView.bounds
+      rect.origin = NSPoint(x: x, y: max(0, y - height / 2) - inset.top)
+      contentView.scroll(to: contentView.constrainBoundsRect(rect).origin)
+      reflectScrolledClipView(contentView)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+      let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+      let action: NSTextFinder.Action
+      switch (event.charactersIgnoringModifiers?.lowercased(), flags) {
+      case ("f", .command): action = .showFindInterface
+      case ("g", .command): action = .nextMatch
+      case ("g", [.command, .shift]): action = .previousMatch
+      case ("\u{1b}", []) where isFindBarVisible: action = .hideFindInterface
+      default: return super.performKeyEquivalent(with: event)
+      }
+      let item = NSMenuItem()
+      item.tag = action.rawValue
+      documentView?.performTextFinderAction(item)
+      return true
+    }
+  }
+
+  private struct Reader: NSViewRepresentable {
+    let document: Document
+    let line: Int?
+    let column: Int?
+    @Binding var selection: SourceExcerpt?
+
+    func makeNSView(context: Context) -> Scroll {
+      let scroll = Scroll()
+      scroll.automaticallyAdjustsContentInsets = false
+      scroll.hasVerticalScroller = true
+      scroll.hasHorizontalScroller = true
+      scroll.autohidesScrollers = true
+      let view = Editor(frame: .zero, textContainer: document.container)
+      view.document = document
+      view.isEditable = false
+      view.isSelectable = true
+      view.isHorizontallyResizable = false
+      view.isVerticallyResizable = false
+      view.textContainerInset = NSSize(width: 12, height: 14)
+      view.usesFindBar = true
+      view.isIncrementalSearchingEnabled = true
+      view.setAccessibilityLabel("源码")
+      let gutter = Gutter(scrollView: scroll, orientation: .verticalRuler)
+      gutter.clipsToBounds = true
+      gutter.clientView = view
+      gutter.ruleThickness = max(44, ceil((String(document.rows.count) as NSString)
+        .size(withAttributes: [.font: document.font]).width) + 24)
+      view.fit(.zero)
+      scroll.documentView = view
+      scroll.verticalRulerView = gutter
+      scroll.hasVerticalRuler = true
+      scroll.rulersVisible = true
+      view.delegate = scroll
+      return scroll
+    }
+
+    func updateNSView(_ scroll: Scroll, context: Context) {
+      scroll.selection = $selection
+      scroll.jump(line: line, column: column)
+    }
+  }
+}
+
+// Only draw page content from the in-memory snapshot. There is no PDF viewer
+// to run document actions, follow annotations or open external resources.
+private actor PDFPages {
+  private let document: CGPDFDocument
+  let ratios: [CGFloat]
+
+  enum Failure: String, LocalizedError {
+    case damaged = "无法读取 PDF，文件可能已损坏"
+    case locked = "PDF 已加密，无法预览"
+    var errorDescription: String? { rawValue }
+  }
+
+  private static func size(of page: CGPDFPage) -> CGSize {
+    let box = page.getBoxRect(.cropBox).intersection(page.getBoxRect(.mediaBox))
+    return page.rotationAngle.isMultiple(of: 180) ? box.size : CGSize(width: box.height, height: box.width)
+  }
+
+  init(data: Data) throws {
+    guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider)
+    else { throw Failure.damaged }
+    guard document.isUnlocked else { throw Failure.locked }
+    let count = document.numberOfPages
+    guard count > 0 else { throw Failure.damaged }
+    self.document = document
+    // Store only layout metrics. Never allocate a bitmap using the PDF's own dimensions.
+    var ratios = [CGFloat]()
+    for number in 1...count {
+      try Task.checkCancellation()
+      guard let page = document.page(at: number) else { throw Failure.damaged }
+      let size = Self.size(of: page)
+      guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { throw Failure.damaged }
+      ratios.append(min(16, max(1 / 16, size.height / size.width)))
+    }
+    self.ratios = ratios
+  }
+
+  func draw(_ index: Int, size: CGSize) -> CGImage? {
+    guard !Task.isCancelled, let page = document.page(at: index + 1),
+      size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return nil }
+    // Limit each visible page to 16 MiB, including at high zoom on Retina.
+    let factor = min(1, 4096 / max(size.width, size.height), sqrt(4_194_304 / (size.width * size.height)))
+    let width = max(1, Int(size.width * factor)), height = max(1, Int(size.height * factor))
+    guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+    let rect = CGRect(x: 0, y: 0, width: width, height: height)
+    context.setFillColor(gray: 1, alpha: 1)
+    context.fill(rect)
+    // getDrawingTransform alone never enlarges a page. Scale the context first.
+    let original = Self.size(of: page)
+    let fit = min(rect.width / original.width, rect.height / original.height)
+    guard fit > 0, fit.isFinite else { return nil }
+    context.translateBy(x: (rect.width - original.width * fit) / 2, y: (rect.height - original.height * fit) / 2)
+    context.scaleBy(x: fit, y: fit)
+    let box = CGRect(origin: .zero, size: original)
+    context.clip(to: box)
+    context.concatenate(page.getDrawingTransform(.cropBox, rect: box, rotate: 0, preserveAspectRatio: true))
+    context.drawPDFPage(page)
+    return context.makeImage()
+  }
+}
+
+private struct PDFSheet: View {
+  let pages: PDFPages
+  let index: Int
+  let size: CGSize
+  @Environment(\.displayScale) private var scale
+  @State private var image: CGImage?
+  @State private var failed = false
+
+  var body: some View {
+    let pixels = CGSize(width: size.width * scale, height: size.height * scale)
+    ZStack {
+      Color.white
+      if let image {
+        Image(decorative: image, scale: 1).resizable()
+      } else if failed {
+        Text("此页无法显示").foregroundStyle(.black)
+      } else {
+        ProgressView().controlSize(.small)
+      }
+    }
+    .frame(width: size.width, height: size.height)
+    .clipped()
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(failed ? "第 \(index + 1) 页无法显示" : "第 \(index + 1) 页")
+    .task(id: pixels) {
+      let result = await pages.draw(index, size: pixels)
+      guard !Task.isCancelled else { return }
+      image = result
+      failed = result == nil
+    }
+    .onDisappear { image = nil }
+  }
+}
+
+struct PDFPreview: View {
+  let data: Data
+  @State private var pages: PDFPages?
+  @State private var failure: String?
+  @State private var page: Int?
+  @State private var zoom: CGFloat = 1
+
+  private static let steps: [CGFloat] = [0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 2.5, 3, 4]
+  private var index: Int { page ?? 0 }
+  private func zoomIn() { zoom = Self.steps.first { $0 > zoom } ?? zoom }
+  private func zoomOut() { zoom = Self.steps.last { $0 < zoom } ?? zoom }
+
+  private func controls(_ count: Int) -> some View {
+    HStack(spacing: 4) {
+      Button("上一页", systemImage: "chevron.up") { page = max(0, index - 1) }
+        .keyboardShortcut(.leftArrow, modifiers: []).disabled(index <= 0).help("上一页  ←")
+      Text("\(index + 1) / \(count)").accessibilityLabel("第 \(index + 1) 页，共 \(count) 页")
+      Button("下一页", systemImage: "chevron.down") { page = min(count - 1, index + 1) }
+        .keyboardShortcut(.rightArrow, modifiers: []).disabled(index + 1 >= count).help("下一页  →")
+      Divider().frame(height: 16).padding(.horizontal, 6)
+      Button("缩小", systemImage: "minus.magnifyingglass", action: zoomOut)
+        .keyboardShortcut("-").disabled(zoom <= 0.5).help("缩小  ⌘−")
+      Text("\(Int((zoom * 100).rounded()))%").frame(width: 44).help("相对于适应宽度的缩放比例")
+      Button("放大", systemImage: "plus.magnifyingglass", action: zoomIn)
+        .keyboardShortcut("=").disabled(zoom >= 4).help("放大  ⌘+")
+      Button("适应宽度", systemImage: "arrow.left.and.right") { zoom = 1 }
+        .keyboardShortcut("0").disabled(zoom == 1).help("适应宽度  ⌘0")
+    }
+    .font(.system(size: 12).monospacedDigit())
+    .buttonStyle(PreviewControl())
+    .frame(height: 44)
+    .background {
+      Button("放大", action: zoomIn).keyboardShortcut("+")
+        .opacity(0).allowsHitTesting(false).accessibilityHidden(true)
+    }
+  }
+
+  var body: some View {
+    Group {
+      if let pages {
+        VStack(spacing: 0) {
+          GeometryReader { area in
+            // Reserve the non-overlay scrollbar so fit-to-width never scrolls sideways.
+            let available = max(1, area.size.width - 18)
+            let width = max(1, available - 24) * zoom
+            ScrollView([.horizontal, .vertical]) {
+              LazyVStack(spacing: 12) {
+                ForEach(pages.ratios.indices, id: \.self) { index in
+                  PDFSheet(pages: pages, index: index,
+                    size: CGSize(width: width, height: width * pages.ratios[index]))
+                }
+              }
+              .scrollTargetLayout()
+              .padding(12)
+              .frame(minWidth: available, alignment: .top)
+            }
+            .scrollPosition(id: $page, anchor: .top)
+            .background(Color(nsColor: .underPageBackgroundColor))
+          }
+          Divider()
+          controls(pages.ratios.count)
+        }.id(ObjectIdentifier(pages))
+      } else if let failure {
+        Label(failure, systemImage: "doc.badge.ellipsis").foregroundStyle(.secondary)
+      } else {
+        ProgressView().controlSize(.small).accessibilityLabel("正在加载 PDF")
+      }
+    }.task(id: data) {
+      pages = nil
+      failure = nil
+      page = nil
+      zoom = 1
+      do {
+        pages = try await readProject { [data] in try PDFPages(data: data) }
+      } catch {
+        if !Task.isCancelled { failure = error.localizedDescription }
+      }
+    }
+  }
+}
+
 struct DocumentPreview: View {
   let document: ReplyDocument
+  var chat: Chat? = nil
+  var onQuote: () -> Void = {}
+  @State private var destination: SourceQuote?
+  @State private var selection: SourceExcerpt?
+  @State private var quoteFailed = false
+  @State private var pdfData: Data?
   @Environment(\.dismiss) private var dismiss
   @State private var source: String?
   @State private var pieces = [String]()
@@ -1011,6 +1527,10 @@ struct DocumentPreview: View {
 
   @ViewBuilder private func content(_ text: String) -> some View {
     switch document.format {
+    case .source:
+      SourcePreview(text: text, line: document.line, column: document.column, selection: $selection)
+    case .pdf:
+      EmptyView() // PDF data never passes through the text decoder.
     case .html:
       OfflineReport(html: text, failed: $failedHTML)
     case .patch:
@@ -1021,7 +1541,7 @@ struct DocumentPreview: View {
         LazyVStack(alignment: .leading, spacing: ReadingPreferences.shared.style.blockGap) {
           ForEach(pieces.indices, id: \.self) { i in
             RichReply(text: pieces[i], project: document.file.deletingLastPathComponent().path,
-              columnWidth: width)
+              columnWidth: width, chat: chat)
           }
         }.frame(width: width, alignment: .leading).padding(.vertical, 24)
       }
@@ -1041,8 +1561,25 @@ struct DocumentPreview: View {
         Text(verbatim: document.file.lastPathComponent)
           .font(.headline).lineLimit(1).truncationMode(.middle).help(document.file.path)
         Spacer(minLength: 0)
+        if selection != nil, destination != nil, chat != nil {
+          Button("引用选区", systemImage: "quote.bubble") {
+            // SwiftUI can retain a key equivalent while the selection changes.
+            // Resolve the live binding at invocation, never the first range.
+            guard let selection, let destination, let chat else { return }
+            guard destination.insert(selection, from: document.file, into: chat) else {
+              quoteFailed = true
+              return
+            }
+            onQuote()
+            dismiss()
+          }.buttonStyle(.borderedProminent).controlSize(.small)
+            .keyboardShortcut(.return, modifiers: .command)
+            .help("把所选代码和行号添加到当前草稿  ⌘↩")
+            .accessibilityIdentifier("preview.quote")
+        }
         if let source, !source.isEmpty {
           ClipboardButton(title: "复制原文") { MessageClipboard.copy(source, to: .general) }
+            .keyboardShortcut("c", modifiers: [.command, .shift])
         }
         Button("在访达中显示", systemImage: "folder") {
           guard ProjectReader.canBrowse(document.file, root: document.root) else {
@@ -1057,6 +1594,8 @@ struct DocumentPreview: View {
       Group {
         if let failure {
           Label(failure, systemImage: "doc.badge.ellipsis").foregroundStyle(.secondary)
+        } else if let pdfData {
+          PDFPreview(data: pdfData)
         } else if failedHTML {
           Text("无法加载网页预览，可复制原文或在访达中查看文件").foregroundStyle(.secondary)
         } else if let source {
@@ -1068,14 +1607,23 @@ struct DocumentPreview: View {
       }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(nsColor: .textBackgroundColor))
     }
     .frame(width: size.width, height: size.height)
+    .alert("会话或工作目录已变化，请重新打开文件", isPresented: $quoteFailed) {}
     .task {
       do {
+        if let chat { destination = SourceQuote(chat) }
+        if document.format == .pdf {
+          let data = try await readProject { [document] in
+            try ProjectReader.pdf(document.file, root: document.root)
+          }
+          if !Task.isCancelled { pdfData = data }
+          return
+        }
         let loaded = try await readProject { [document] in
           let text = try ProjectReader.document(document.file, root: document.root)
           var slices = ReplySlices()
           return (text, document.format == .markdown ? slices.render(text) : [])
         }
-        (source, pieces) = loaded
+        if !Task.isCancelled { (source, pieces) = loaded }
       } catch {
         if !Task.isCancelled { failure = (error as? Issue)?.message ?? "无法读取文件" }
       }

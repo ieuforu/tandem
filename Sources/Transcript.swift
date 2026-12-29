@@ -328,6 +328,7 @@ struct RichReply: View {
   var streaming = false
   var columnWidth: CGFloat?
   var paragraphBuffer: ParagraphBuffer?
+  var chat: Chat? = nil
   private static let inlineMemo = RenderMemo<AttributedString>(count: 2048, bytes: 4 << 20)
   private static let syntaxMemo = RenderMemo<AttributedString>(count: 96, bytes: 12 << 20)
   private static let partsMemo = RenderMemo<[Part]>(count: 600, bytes: 4 << 20)
@@ -657,21 +658,79 @@ struct RichReply: View {
       }
     }.font(Font(style.font())).lineSpacing(lineGap).textSelection(.enabled)
       .environment(\.openURL, ReplyLink.action(project: project) { [$preview] in $preview.wrappedValue = $0 })
-      .sheet(item: $preview) { item in
-        switch item {
-        case .image(let file):
-          Picture(url: file, alt: file.lastPathComponent, previewOnly: true)
-        case .document(let document):
-          DocumentPreview(document: document)
-        case .unavailable:
-          VStack(spacing: 16) {
-            Text("文件不存在或不在当前工作目录内").foregroundStyle(.secondary)
-            Button("关闭") { preview = nil }.keyboardShortcut(.cancelAction)
-          }.padding(32)
-        }
-      }
+      .filePreview($preview, chat: chat)
   }
 }
+
+// The sheet may outlive a tab change or an account transition. A selection
+// belongs to the original editor, even when the new tab has the same cwd.
+@MainActor struct SourceQuote {
+  private weak var owner: Chat?
+  private let session: String
+  private let directory: String
+
+  init(_ chat: Chat) {
+    owner = chat
+    session = chat.sessionID
+    directory = chat.projectDirectory
+  }
+
+  func insert(_ selection: SourceExcerpt, from file: URL, into chat: Chat) -> Bool {
+    guard owner === chat, chat.acceptsComposerInput,
+      SourceText.identical(session, chat.sessionID), SourceText.identical(directory, chat.projectDirectory),
+      !selection.text.isEmpty else { return false }
+    #if !LEGACY_SESSION_WRITER
+      guard !chat.requiresAccountConfirmation else { return false }
+    #endif
+    let root = URL(fileURLWithPath: directory, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+    let prefix = root.path == "/" ? "/" : root.path + "/"
+    guard file.path.utf8.starts(with: prefix.utf8) else { return false }
+    let relative = String(decoding: file.path.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
+    let range = selection.firstLine == selection.lastLine
+      ? "\(selection.firstLine)" : "\(selection.firstLine)-\(selection.lastLine)"
+    let source = Line(kind: .agent, text: "\(relative):\(range)\n\(selection.text)")
+    var window = NSApp.keyWindow
+    while let parent = window?.sheetParent { window = parent }
+    #if !LEGACY_WORKSPACE
+      window = chat.workspace?.workspaceWindow ?? window
+    #endif
+    MessageTools.insertInDraft(source, quoted: true, chat: chat, window: window)
+    return true
+  }
+}
+
+private struct FilePreviewSheet: ViewModifier {
+  @Binding var item: ReplyLink.Preview?
+  let chat: Chat?
+  @State private var quoted = false
+
+  func body(content: Content) -> some View {
+    content.sheet(item: $item, onDismiss: {
+      guard quoted else { return }
+      quoted = false
+      if let chat, chat.acceptsComposerInput { chat.workspace?.focusComposer() }
+    }) { preview in
+      switch preview {
+      case .image(let file):
+        Picture(url: file, alt: file.lastPathComponent, previewOnly: true)
+      case .document(let document):
+        DocumentPreview(document: document, chat: chat, onQuote: { quoted = true })
+      case .unavailable:
+        VStack(spacing: 16) {
+          Text("文件不存在或不在当前工作目录内").foregroundStyle(.secondary)
+          Button("关闭") { item = nil }.keyboardShortcut(.cancelAction)
+        }.padding(32)
+      }
+    }
+  }
+}
+
+extension View {
+  func filePreview(_ item: Binding<ReplyLink.Preview?>, chat: Chat?) -> some View {
+    modifier(FilePreviewSheet(item: item, chat: chat))
+  }
+}
+
 // Keep a snapshot of the thumbnails the user clicked. A recovered draft
 // may prepend other photos while the sheet is open.
 struct PhotoSelection: Identifiable {

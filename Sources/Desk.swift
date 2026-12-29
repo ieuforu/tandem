@@ -1880,6 +1880,9 @@ private extension Model {
   func finishComposition() {
     (inputWindow?.firstResponder as? MessageView)?.finishComposition()
   }
+}
+
+extension Model {
   func focusComposer(when allowed: @escaping @MainActor () -> Bool = { true }) {
     guard let chat else { return }
     let owner = inputWindow

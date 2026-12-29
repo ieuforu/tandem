@@ -18,6 +18,8 @@ import WebKit
     checkCodeSelection()
     checkInterruptedCode()
     try await checkDocumentPreviews(in: dir)
+    checkSourceQuote(in: dir.resolvingSymlinksInPath())
+    try await checkQuoteShortcut(in: dir.resolvingSymlinksInPath())
     if CommandLine.arguments.contains("--headless") {
       precondition(app.windows.allSatisfy { !$0.isVisible })
       print("PASS Markdown checks without ordering any windows")
@@ -218,6 +220,65 @@ import WebKit
     print("PASS mixed-script glyph advances, exact copy, Unicode, code, tables, headings, width and tracking")
   }
 
+  @MainActor static func checkQuoteShortcut(in root: URL) async throws {
+    let chat = Chat(.codex, Session(id: "preview", title: "Demo", cwd: root.path), root.path)
+    let file = root.appendingPathComponent("Selection.swift")
+    let source = "let first = 1\nlet second = 2\nlet third = 3\n"
+    try Data(source.utf8).write(to: file)
+    let doc = ReplyDocument(file: file, root: root, format: .source, line: 3, column: 5)
+    let host = NSHostingView(rootView: DocumentPreview(document: doc, chat: chat))
+    host.setFrameSize(host.fittingSize)
+    let window = NSWindow(contentRect: host.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    defer { window.contentView = nil; chat.close() }
+    func editor(_ view: NSView) -> NSTextView? {
+      if let text = view as? NSTextView, text.string == source { return text }
+      for child in view.subviews { if let value = editor(child) { return value } }
+      return nil
+    }
+    for _ in 0..<200 {
+      try await Task.sleep(for: .milliseconds(20))
+      host.layoutSubtreeIfNeeded()
+      guard let text = editor(host) else { continue }
+      let third = (source as NSString).range(of: "third")
+      precondition(text.selectedRange().location == third.location)
+      // SwiftUI can keep the original shortcut action after a range change.
+      text.setSelectedRange((source as NSString).range(of: "first"))
+      host.layoutSubtreeIfNeeded()
+      text.setSelectedRange(third)
+      host.layoutSubtreeIfNeeded()
+      let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+        characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+      precondition(window.performKeyEquivalent(with: key))
+      precondition(!window.isVisible && chat.draft == "> Selection.swift:3\n> third\n\n" && !chat.running)
+      print("PASS source line and column, Command-Return quotes only the latest range without sending")
+      return
+    }
+    throw Issue("Source preview did not load")
+  }
+
+  @MainActor static func checkSourceQuote(in root: URL) {
+    let chat = Chat(.codex, Session(id: "original", title: "预览", cwd: root.path), root.path)
+    let other = Chat(.codex, nil, root.path)
+    defer { chat.close(); other.close() }
+    let file = root.appendingPathComponent("Sources/示例.swift")
+    let selection = SourceExcerpt(text: "let 名 = \"🙂\"\r\n  return 名", firstLine: 3, lastLine: 4)
+    let quote = SourceQuote(chat)
+    let photo = Attachment(data: Data([1, 2]))
+    chat.photos = [photo]
+    chat.draft = "草稿\n"
+    precondition(!quote.insert(selection, from: file, into: other) && other.draft.isEmpty)
+    precondition(!quote.insert(selection, from: root.deletingLastPathComponent().appendingPathComponent("x.swift"), into: chat))
+    precondition(quote.insert(selection, from: file, into: chat))
+    let expected = "草稿\n\n> Sources/示例.swift:3-4\n> let 名 = \"🙂\"\n>   return 名\n\n"
+    precondition(chat.draft == expected && chat.photos.map(\.id) == [photo.id] && !chat.running && chat.lines.isEmpty)
+    chat.sessionID = "different"
+    precondition(!quote.insert(selection, from: file, into: chat) && chat.draft == expected)
+    print("PASS code selections append with relative line ranges, keep attachments and reject stale destinations")
+  }
+
   @MainActor static func checkDocumentPreviews(in dir: URL) async throws {
     let root = dir.resolvingSymlinksInPath()
     let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a2kAAAAASUVORK5CYII="
@@ -229,6 +290,7 @@ import WebKit
     let samples: [(String, ReplyDocument.Format, String)] = [
       ("PR report.HTML", .html, html), ("记录.md", .markdown, "# Result\n\n**ok**"),
       ("code.patch", .patch, "@@ -1 +1 @@\n-old\n+new"), ("build.log", .text, "ok\n"),
+      ("App.swift", .source, "// 示例\nlet answer = 42"), ("说明.PDF", .pdf, "%PDF-1.7\n"),
     ]
     let view = SelectableRun.makeTextView()
     var result: ReplyLink.Preview?
@@ -247,13 +309,42 @@ import WebKit
       precondition(result == .document(doc))
       if format == .html { try await checkOfflineReport(doc) }
     }
-    let missing = root.appendingPathComponent("removed.md")
-    view.clicked(onLink: missing, at: 0)
-    precondition(result == .unavailable)
+    let source = root.appendingPathComponent("App.swift")
+    for target in ["App.swift:2:5", "./App.swift#L2C5"] {
+      let text = ReplyTypography.prose("[源码](\(target))")
+      let index = (text.string as NSString).range(of: "源码").location
+      let url = text.attribute(.link, at: index, effectiveRange: nil) as! URL
+      let doc = ReplyDocument(file: source, root: root, format: .source, line: 2, column: 5)
+      precondition(ReplyLink(url, project: root.path) == .document(doc))
+      precondition(text.string.contains("\u{FFFC}\u{2009}源码"))
+      view.textStorage?.setAttributedString(text)
+      result = nil
+      view.clicked(onLink: url, at: index)
+      precondition(result == .document(doc))
+    }
+    let inline = ReplyTypography.prose("`App.swift:2:5`")
+    precondition(inline.string == "App.swift:2:5")
+    let location = inline.attribute(.link, at: 0, effectiveRange: nil) as! URL
+    view.textStorage?.setAttributedString(inline)
+    result = nil
+    view.clicked(onLink: location, at: 0)
+    precondition(result == .document(ReplyDocument(file: source, root: root, format: .source, line: 2, column: 5)))
+    for plain in ["App.swift", "run App.swift:2", "localhost:8080", "https://example.org/App.swift#L2"] {
+      precondition(ReplyLink.sourceLocation(plain) == nil)
+    }
+    for missing in ["removed.md", "removed.pdf", "removed.swift:12", "./removed.tsx:3:1"] {
+      result = nil
+      view.clicked(onLink: URL(string: missing)!, at: 0)
+      precondition(result == .unavailable)
+    }
     for ext in ["html", "HTM", "md", "markdown", "txt", "log", "diff", "patch"] {
       precondition(ReplyDocument.Format(root.appendingPathComponent("a." + ext)) != nil)
     }
-    for ext in ["app", "command", "sh", "swift", "dylib"] {
+    for name in ["a.swift", "a.JS", "a.ts", "a.tsx", "a.py", "a.go", "a.rs", "a.sh", "a.cpp",
+      "a.json", "a.yml", "Dockerfile", "Makefile", ".gitignore", ".editorconfig"] {
+      precondition(ReplyDocument.Format(root.appendingPathComponent(name)) == .source)
+    }
+    for ext in ["app", "command", "dylib", "zip", "bin"] {
       precondition(ReplyDocument.Format(root.appendingPathComponent("a." + ext)) == nil)
     }
     print("PASS document link clicks, formats and missing file feedback")
@@ -469,9 +560,13 @@ import WebKit
     let root = project.resolvingSymlinksInPath()
     let swift = root.appendingPathComponent("Reply.swift")
     let literal = root.appendingPathComponent("Reply.swift:3")
+    let hash = root.appendingPathComponent("Reply.swift#L2")
     let spaces = root.appendingPathComponent("A B.swift")
+    let makefile = root.appendingPathComponent("Makefile")
+    let binary = root.appendingPathComponent("raw.bin")
     let outside = directory.appendingPathComponent("other.swift")
-    for file in [swift, literal, spaces, outside] { try Data().write(to: file) }
+    for file in [swift, literal, hash, spaces, makefile, binary, outside,
+      root.appendingPathComponent("javascript")] { try Data().write(to: file) }
     try fs.createSymbolicLink(at: root.appendingPathComponent("alias.swift"), withDestinationURL: outside)
     let linkedFolder = root.appendingPathComponent("linked", isDirectory: true)
     try fs.createSymbolicLink(at: linkedFolder, withDestinationURL: root)
@@ -494,14 +589,30 @@ import WebKit
     precondition(ReplyLink(alias, project: root.path) == nil)
     let web = URL(string: "https://example.org/example.png")!
     precondition(ReplyLink(web, project: root.path) == .external(web))
-    reveal("Reply.swift:12:5", swift)
+    func source(_ input: String, _ file: URL, _ line: Int? = nil, _ column: Int? = nil) {
+      let doc = ReplyDocument(file: file, root: root, format: .source, line: line, column: column)
+      precondition(ReplyLink(URL(string: input)!, project: root.path) == .document(doc),
+        "wrong source target for " + input)
+    }
+    source("Reply.swift", swift)
+    source("Reply.swift:12:5", swift, 12, 5)
+    source("./Reply.swift#L23", swift, 23)
+    source("Reply.swift#L12C5", swift, 12, 5)
+    source("Reply.swift#L12-L19", swift, 12)
+    source("Reply.swift#L12C5-L14C3", swift, 12, 5)
+    source("./A%20B.swift:8", spaces, 8)
+    source(spaces.absoluteString + ":15:2", spaces, 15, 2)
+    source("Makefile:2", makefile, 2)
+    source("Reply.swift#section", swift)
+    source("Reply.swift:0:5", swift)
+    source("Reply.swift#L9999999999999999999999", swift)
     reveal("Reply.swift:3", literal)
-    reveal("./Reply.swift#L23", swift)
-    reveal("./A%20B.swift:8", spaces)
-    reveal(spaces.absoluteString + ":15:2", spaces)
+    reveal("Reply.swift%23L2", hash)
+    reveal("raw.bin:18", binary)
     let remote = swift.absoluteString.replacingOccurrences(of: "file://", with: "file://example.org")
-    for input in ["../other.swift:4", "alias.swift:5", "missing.md", "./Reply.swift:line", "foo:1",
-      remote, "custom://launch", "javascript:alert(1)"] {
+    for input in ["../other.swift:4", "%2e%2e/other.swift#L3", "alias.swift:5", "missing.md",
+      "./Reply.swift:line", "./Reply.swift%00:2", "foo:1", remote, "//example.org/Reply.swift",
+      "custom://launch", "javascript:alert(1)", "javascript:1", "Reply.swift://launch:1"] {
       precondition(ReplyLink(URL(string: input)!, project: root.path) == nil)
     }
     precondition(ReplyLink(swift, project: nil) == nil)
@@ -509,7 +620,7 @@ import WebKit
       let link = URL(string: input)!
       precondition(ReplyLink(link, project: nil) == .external(link))
     }
-    print("PASS Finder links, source positions, literal names, project containment and web URLs")
+    print("PASS source positions, literal names, Finder fallback, project containment and web URLs")
   }
 
   @MainActor static func copyLinks() {

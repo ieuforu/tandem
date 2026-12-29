@@ -164,7 +164,6 @@ struct BrowserPreview: Sendable {
   let request: BrowserRequest
   var entries: [ProjectEntry] = []
   var content: String?
-  var image = false
   var error = ""
   var filtered: (query: String, items: [ProjectEntry])?
 
@@ -430,7 +429,11 @@ enum ProjectReader {
       guard let a = try? url.resourceValues(forKeys: keys), a.isSymbolicLink != true,
         a.isDirectory == true || a.isRegularFile == true
       else { return nil }
-      return ProjectEntry(url: url, directory: a.isDirectory == true)
+      // Directory enumeration can spell the same parent as /private/var instead of /var.
+      // Keep the checked root's spelling without following a replacement symlink.
+      let directory = a.isDirectory == true
+      let child = dir.appendingPathComponent(url.lastPathComponent, isDirectory: directory)
+      return ProjectEntry(url: child, directory: directory)
     }
     // Use the last order as a starting point with fresh URLs and metadata.
     // Equal names follow the current enumeration.
@@ -462,14 +465,25 @@ enum ProjectReader {
     guard file.isFileURL else { throw Issue("无法预览这个文件") }
     return try preview(file.path, addition: false)
   }
+  static func document(_ url: URL, root: URL) throws -> String {
+    let maximumMiB = ["html", "htm"].contains(url.pathExtension.lowercased()) ? 8 : 1
+    let data = try documentBytes(url, root: root, maximumMiB: maximumMiB)
+    let text = try decodePreview(data)
+    try Task.checkCancellation()
+    return text
+  }
+  static func pdf(_ url: URL, root: URL) throws -> Data {
+    let data = try documentBytes(url, root: root, maximumMiB: 32)
+    guard data.starts(with: "%PDF-".utf8) else { throw Issue("无效的 PDF 文件") }
+    return data
+  }
   // The click resolved both URLs before presenting the sheet. Open the saved
   // path directly so a symlink added since then cannot redirect the read.
-  static func document(_ url: URL, root: URL) throws -> String {
+  private static func documentBytes(_ url: URL, root: URL, maximumMiB: Int) throws -> Data {
     try Task.checkCancellation()
     let path = url.path
     guard url.isFileURL, url.host() == nil, root.isFileURL, root.host() == nil,
       isDescendant(path, of: root.path) else { throw Issue("文件不在当前目录内") }
-    let maximumMiB = ["html", "htm"].contains(url.pathExtension.lowercased()) ? 8 : 1
     let limit = maximumMiB * 1024 * 1024
     let tooLarge = Issue("文件过大，最多可预览 \(maximumMiB) MB")
     return try withFile(path) { handle, info in
@@ -482,9 +496,8 @@ enum ProjectReader {
         data.append(chunk)
       }
       guard data.count <= limit else { throw tooLarge }
-      let text = try decodePreview(data)
       try Task.checkCancellation()
-      return text
+      return data
     }
   }
   // The project root was resolved when selected. Open each component
@@ -890,7 +903,7 @@ struct FileChangeHistory: Sendable {
     turns = groups
   }
 
-  private static func record(_ row: Line) -> Line? {
+  fileprivate static func record(_ row: Line) -> Line? {
     guard row.kind == .tool, row.activityKind == .edit,
       row.label == "文件变更" || row.label.hasPrefix("文件变更 · ") else { return nil }
     #if !LEGACY_ACTIVITY
@@ -1123,13 +1136,14 @@ private struct DiffRows: View {
   let lines: DiffLines
   let rows: Range<Int>
   var wrap = false
+  var sign = ""
   var body: some View {
     LazyVStack(alignment: .leading, spacing: 0) {
       ForEach(rows, id: \.self) { i in
-        let line = lines[i]
+        let line = sign + lines[i]
         let tint: Color =
-          line.hasPrefix("+")
-          ? .green : line.hasPrefix("-") ? .red : line.hasPrefix("@@") ? .blue : .clear
+          line.utf8.first == UInt8(ascii: "+")
+          ? .green : line.utf8.first == UInt8(ascii: "-") ? .red : line.hasPrefix("@@") ? .blue : .clear
         Text(verbatim: line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
           .fixedSize(horizontal: !wrap, vertical: true).padding(.horizontal, 6).padding(.vertical, 2)
           .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
@@ -1343,6 +1357,8 @@ struct ActivityFeed: View {
 struct FileBrowser: View {
   let root: URL
   let revision: Int
+  var chat: Chat? = nil
+  @State private var quickLook: ReplyLink.Preview?
   @State private var folder: URL?
   @State private var selected: URL?
   @State private var search = ""
@@ -1351,6 +1367,21 @@ struct FileBrowser: View {
   private var request: BrowserRequest {
     BrowserRequest(root: root, directory: dir, file: selected, revision: revision)
   }
+  // Resolve only on activation, never while rendering a directory listing.
+  private func open(_ file: URL, for key: BrowserRequest) {
+    guard request == key, preview?.request == key else { return }
+    guard ProjectReader.canBrowse(file, root: root) else {
+      quickLook = .unavailable
+      return
+    }
+    switch ReplyLink(file, project: root.path) {
+    case .document(let document): quickLook = .document(document)
+    case .image(let url): quickLook = .image(url)
+    case .reveal: selected = file
+    default: quickLook = .unavailable
+    }
+  }
+
   @ViewBuilder private func actions(_ url: URL) -> some View {
     Button("在访达中显示", systemImage: "folder") {
       guard preview?.request == request else { return }
@@ -1394,10 +1425,8 @@ struct FileBrowser: View {
           .help("在访达中显示或复制路径").accessibilityLabel("文件与目录操作")
       }
       if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
-      if let selected = key.file {
-        if current?.image == true {
-          Picture(url: selected, alt: selected.lastPathComponent).id(key)
-        } else if let content = current?.content {
+      if key.file != nil {
+        if let content = current?.content {
           ScrollView([.vertical, .horizontal]) {
             Text(content).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
               .fixedSize()
@@ -1426,7 +1455,7 @@ struct FileBrowser: View {
                   folder = entry.url
                   search = ""
                 } else {
-                  selected = entry.url
+                  open(entry.url, for: key)
                 }
               } label: {
                 HStack {
@@ -1440,6 +1469,11 @@ struct FileBrowser: View {
                   }
                 }.padding(.vertical, 6).contentShape(Rectangle())
               }.buttonStyle(.plain).help(entry.url.path)
+                .onKeyPress(.space) {
+                  guard !entry.directory else { return .ignored }
+                  open(entry.url, for: key)
+                  return .handled
+                }
                 .contextMenu { actions(entry.url) }.accessibilityActions { actions(entry.url) }
             }
             if visible?.isEmpty == true && error.isEmpty {
@@ -1456,7 +1490,8 @@ struct FileBrowser: View {
         }.id(current?.id)
       }
       Spacer(minLength: 0)
-    }.task(id: key) {
+    }.filePreview($quickLook, chat: chat)
+    .task(id: key) {
       guard !Task.isCancelled, request == key else { return }
       let previous = preview?.request.directory == key.directory ? preview?.entries ?? [] : []
       let result: BrowserPreview
@@ -1467,9 +1502,6 @@ struct FileBrowser: View {
           }
           if key.file == nil {
             return BrowserPreview(request: key, entries: try ProjectReader.entries(target, previous: previous))
-          }
-          if Picture.extensions.contains(target.pathExtension.lowercased()) {
-            return BrowserPreview(request: key, image: true)
           }
           return BrowserPreview(request: key, content: try ProjectReader.text(target))
         }
@@ -2004,7 +2036,7 @@ struct InspectorPane: View {
         LiveActivityFeed(chat: chat)
       // A symlink used as the working directory can be repointed while
       // the inspector is open. Its previous subfolder no longer belongs here.
-      case .files: FileBrowser(root: root, revision: revision).id(root)
+      case .files: FileBrowser(root: root, revision: revision, chat: chat).id(root)
       case .diff:
         #if !LEGACY_TURN_DIFF
           TurnDiffButton(patch: chat.turnDiff).id(chat.id)
