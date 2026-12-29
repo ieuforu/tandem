@@ -75,6 +75,80 @@ import SwiftUI
     print("PASS rendered Markdown length, short/long handoff and native selection")
   }
 
+  @MainActor static func checkWaitingDots() async {
+    // Use an injected occlusion state so that the test also runs with the display asleep.
+    final class Window: NSWindow {
+      var visibleForTest = false
+      override var occlusionState: NSWindow.OcclusionState { visibleForTest ? .visible : [] }
+    }
+    struct Fixture: View {
+      var state: ReplyState = .working
+      var scheme: ColorScheme = .light
+      var body: some View { ReplyBadge(state: state).environment(\.colorScheme, scheme) }
+    }
+    func dots(in view: NSView) -> WaitingDots.PulseView? {
+      if let pulse = view as? WaitingDots.PulseView { return pulse }
+      return view.subviews.lazy.compactMap { dots(in: $0) }.first
+    }
+
+    let window = Window(contentRect: NSRect(x: 0, y: 0, width: 220, height: 48),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: Fixture())
+    host.sizingOptions = []
+    window.contentView = host
+    window.alphaValue = 0
+    window.orderFront(nil)
+    defer { window.orderOut(nil) }
+    host.layoutSubtreeIfNeeded()
+    guard let view = dots(in: host), let layers = view.layer?.sublayers, layers.count == 3,
+      let light = layers[0].backgroundColor else { preconditionFailure("missing waiting dots") }
+    precondition(view.bounds.size == CGSize(width: 21, height: 5))
+    for (index, dot) in layers.enumerated() {
+      precondition(dot.bounds.size == CGSize(width: 5, height: 5) && dot.cornerRadius == 2.5)
+      precondition(dot.position == CGPoint(x: 2.5 + 8 * CGFloat(index), y: 2.5))
+    }
+
+    func setVisible(_ visible: Bool) async {
+      window.visibleForTest = visible
+      NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+      await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        DispatchQueue.main.async { done.resume() }
+      }
+    }
+    func checkStatic() {
+      for dot in layers {
+        precondition(dot.animationKeys()?.isEmpty ?? true)
+        precondition(abs(dot.opacity - 0.7725) < 0.0001 && abs(dot.transform.m11 - 0.93) < 0.0001)
+      }
+    }
+    checkStatic()
+    host.rootView = Fixture(scheme: .dark)
+    host.layoutSubtreeIfNeeded()
+    guard let dark = layers[0].backgroundColor else { preconditionFailure("missing dark dot color") }
+    precondition(dark != light && dots(in: host) === view)
+
+    view.apply(color: dark, reduceMotion: false)
+    await setVisible(true)
+    if ProcessInfo.processInfo.isLowPowerModeEnabled {
+      checkStatic()
+    } else {
+      for dot in layers {
+        guard let pulse = dot.animation(forKey: "pulse") else { preconditionFailure("visible dot did not start") }
+        precondition(abs(pulse.duration - 2 * .pi / 5.4) < 0.0001 && pulse.repeatCount.isInfinite)
+      }
+    }
+    view.apply(color: dark, reduceMotion: true)
+    checkStatic()
+    view.apply(color: dark, reduceMotion: false)
+    await setVisible(false)
+    checkStatic()
+
+    host.rootView = Fixture(state: .done)
+    host.layoutSubtreeIfNeeded()
+    precondition(dots(in: host) == nil && view.window == nil)
+    print("PASS native waiting dots geometry, appearance, motion preference, occlusion and removal")
+  }
+
   @MainActor static func checkPartialHandoff() async throws {
     // Even the short fixture must cross ParagraphBuffer.minimum.
     let text = "正在回复。" + (0..<(functional ? 384 : 1600)).map { "继续\($0)🙂 " }.joined()
@@ -166,6 +240,7 @@ import SwiftUI
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
     app.setActivationPolicy(.prohibited)
     checkStreamLine()
+    await checkWaitingDots()
     try await checkPartialHandoff()
     try await checkParagraphLimit()
     let root = URL(fileURLWithPath: CommandLine.arguments[1])

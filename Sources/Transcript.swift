@@ -773,19 +773,100 @@ extension ReplyState {
     }
   }
 }
-private struct WaitingDots: View {
-  @Environment(\.accessibilityReduceMotion) private var reduce
+struct WaitingDots: View {
   var body: some View {
-    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduce)) { tick in
-      HStack(spacing: 3) {
-        ForEach(0..<3, id: \.self) { i in
-          let t = tick.date.timeIntervalSinceReferenceDate
-          let pulse = reduce ? 0.65 : 0.5 + 0.5 * sin(t * 5.4 - Double(i) * 0.95)
-          Circle().fill(.secondary).frame(width: 5, height: 5)
-            .opacity(0.35 + pulse * 0.65).scaleEffect(0.8 + pulse * 0.2)
-        }
+    Layers().frame(width: 21, height: 5)
+      .allowsHitTesting(false).accessibilityHidden(true)
+  }
+
+  private struct Layers: NSViewRepresentable {
+    @Environment(\.accessibilityReduceMotion) private var reduce
+
+    func makeNSView(context: Context) -> PulseView { PulseView() }
+    func updateNSView(_ view: PulseView, context: Context) {
+      view.apply(color: Color.secondary.resolve(in: context.environment).cgColor, reduceMotion: reduce)
+    }
+  }
+
+  final class PulseView: NSView {
+    private let dots = (0..<3).map { _ in CALayer() }
+    private var changes: AnyCancellable?
+    private var reduceMotion = false
+    private var animating = false
+
+    init() {
+      super.init(frame: .zero)
+      wantsLayer = true
+      for (index, dot) in dots.enumerated() {
+        dot.bounds = CGRect(x: 0, y: 0, width: 5, height: 5)
+        dot.position = CGPoint(x: 2.5 + CGFloat(index) * 8, y: 2.5)
+        dot.cornerRadius = 2.5
+        // The model layer holds the same resting appearance as Reduce Motion.
+        dot.opacity = 0.7725
+        dot.transform = CATransform3DMakeScale(0.93, 0.93, 1)
+        layer?.addSublayer(dot)
       }
-    }.accessibilityHidden(true)
+      let center = NotificationCenter.default
+      changes = center.publisher(for: NSWindow.didChangeOcclusionStateNotification)
+        .merge(with: center.publisher(for: .NSProcessInfoPowerStateDidChange))
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] note in
+          if note.name == .NSProcessInfoPowerStateDidChange || note.object as? NSWindow === self?.window {
+            self?.updateAnimation()
+          }
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func apply(color: CGColor, reduceMotion: Bool) {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      for dot in dots where dot.backgroundColor != color { dot.backgroundColor = color }
+      CATransaction.commit()
+      self.reduceMotion = reduceMotion
+      updateAnimation()
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      updateAnimation()
+    }
+    override func viewDidHide() {
+      super.viewDidHide()
+      updateAnimation()
+    }
+    override func viewDidUnhide() {
+      super.viewDidUnhide()
+      updateAnimation()
+    }
+
+    private func updateAnimation() {
+      let shouldAnimate = !reduceMotion && !isHiddenOrHasHiddenAncestor
+        && window?.occlusionState.contains(.visible) == true && !ProcessInfo.processInfo.isLowPowerModeEnabled
+      guard shouldAnimate != animating else { return }
+      animating = shouldAnimate
+      // Core Animation interpolates the same sine wave without a SwiftUI tick.
+      let period = 2 * Double.pi
+      for (index, dot) in dots.enumerated() {
+        guard shouldAnimate else {
+          dot.removeAnimation(forKey: "pulse")
+          continue
+        }
+        let pulses = (0...24).map { 0.5 + 0.5 * sin(period * Double($0) / 24 - Double(index) * 0.95) }
+        let opacity = CAKeyframeAnimation(keyPath: "opacity")
+        opacity.values = pulses.map { 0.35 + $0 * 0.65 }
+        opacity.duration = period / 5.4
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = pulses.map { 0.8 + $0 * 0.2 }
+        scale.duration = opacity.duration
+        let pulse = CAAnimationGroup()
+        pulse.animations = [opacity, scale]
+        pulse.duration = opacity.duration
+        pulse.repeatCount = .infinity
+        dot.add(pulse, forKey: "pulse")
+      }
+    }
   }
 }
 struct ReplyBadge: View {
