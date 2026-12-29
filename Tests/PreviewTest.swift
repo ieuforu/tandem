@@ -664,7 +664,7 @@ import SwiftUI
     (window.firstResponder as? NSTextView)?.setMarkedText("shuru",
       selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: 2, length: 0))
     guard let project = menu.items.first(where: { $0.keyEquivalent == "t" }),
-      let nextTab = menu.items.first(where: { $0.keyEquivalent == "]" && $0.keyEquivalentModifierMask == [.command, .shift] }),
+      let nextTab = menu.items.first(where: { $0.keyEquivalent == "}" && $0.keyEquivalentModifierMask == [.command, .shift] }),
       !delegate.validateMenuItem(project), !delegate.validateMenuItem(nextTab)
     else { throw Issue("project shortcut interrupted a search candidate") }
     // A ready page with no messages can still be connected to the old

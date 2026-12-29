@@ -184,8 +184,8 @@ import SwiftUI
     print("PASS folder-specific reuse, protected text and image drafts, and the native New Chat menu")
 
     guard let project = menu.items.first(where: { $0.keyEquivalent == "t" && $0.keyEquivalentModifierMask == .command }),
-      let previous = menu.items.first(where: { $0.keyEquivalent == "[" && $0.keyEquivalentModifierMask == [.command, .shift] }),
-      let nextTab = menu.items.first(where: { $0.keyEquivalent == "]" && $0.keyEquivalentModifierMask == [.command, .shift] })
+      let previous = menu.items.first(where: { $0.keyEquivalent == "{" && $0.keyEquivalentModifierMask == [.command, .shift] }),
+      let nextTab = menu.items.first(where: { $0.keyEquivalent == "}" && $0.keyEquivalentModifierMask == [.command, .shift] })
     else { throw Issue("missing project tab shortcuts") }
     func open(_ item: NSMenuItem, expecting target: Chat) throws {
       guard delegate.validateMenuItem(item), let action = item.action,

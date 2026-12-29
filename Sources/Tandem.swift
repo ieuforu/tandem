@@ -223,8 +223,10 @@ import SwiftUI
     conversations.addItem(.separator())
     add(.goBack, "后退", "[")
     add(.goForward, "前进", "]")
-    add(.adjacentTab(forward: false), "上一个打开的会话", "[", shift: true)
-    add(.adjacentTab(forward: true), "下一个打开的会话", "]", shift: true)
+    // AppKit matches the shifted punctuation in charactersIgnoringModifiers.
+    // Keep the unshifted brackets for history navigation.
+    add(.adjacentTab(forward: false), "上一个打开的会话", "{", shift: true)
+    add(.adjacentTab(forward: true), "下一个打开的会话", "}", shift: true)
     let ordered = NSMenu(title: "按打开顺序切换")
     for number in 1...9 {
       if number == 9 { ordered.addItem(.separator()) }
