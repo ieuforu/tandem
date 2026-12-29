@@ -21,6 +21,12 @@ private struct SidebarRowID: Hashable {
   let pinned: Bool
 }
 
+private struct SidebarReveal: Equatable {
+  let row: SidebarRowID?
+  let grouped: Bool
+  let request: Int
+}
+
 private struct SidebarDirectoryID: Hashable {
   let anchor: SidebarRowID
   let directory: Data
@@ -1006,6 +1012,7 @@ private struct Recents: View {
   @State private var dropTarget: Data?
   @State private var searching = false
   @State private var selectRequest = 0
+  @State private var revealRequest = 0
   @State private var choice: (query: String, row: HistorySearch.Row)?
   private var preferred: HistorySearch.Row? { choice?.query == store.query ? choice?.row : nil }
   @State private var showSearch = false
@@ -1192,12 +1199,13 @@ private struct Recents: View {
   }
   private func sessionList<Content: View>(reveal: SidebarRowID?,
     @ViewBuilder content: @escaping () -> Content) -> some View {
-    ScrollViewReader { proxy in
+    let target = SidebarReveal(row: reveal, grouped: grouped, request: revealRequest)
+    return ScrollViewReader { proxy in
       ScrollView { content() }.scrollIndicators(.hidden)
-        // Reveal a selection only when its identity changes. A refresh,
-        // live status or manual scroll must not recenter the sidebar.
-        .onChange(of: reveal, initial: true) { _, next in if let next { proxy.scrollTo(next) } }
-        .onChange(of: grouped) { _, _ in if let reveal { proxy.scrollTo(reveal) } }
+        // An explicit request also reveals a row when it is already selected.
+        .onChange(of: target, initial: true) { _, next in
+          if let row = next.row { proxy.scrollTo(row) }
+        }
     }
   }
   func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?,
@@ -1448,6 +1456,7 @@ private struct Recents: View {
             WaitingChats.eligible(tab, archiving: store.archivingID), store.openNotice(tab.id) else { return }
           filter = .all
           changeLayout { $0.folded.remove(SidebarProject.key(tab.projectDirectory)) }
+          revealRequest &+= 1
         } label: {
           HStack(spacing: 7) {
             Image(systemName: "hand.raised.fill").foregroundStyle(.orange)

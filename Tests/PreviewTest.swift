@@ -152,6 +152,56 @@ import SwiftUI
       waiting[0].ended = true
       precondition(WaitingChats.next(waiting, selected: nil, archiving: nil) == nil)
       print("PASS live recap, pending request navigation, wraparound, draft and approval isolation")
+
+      let distant = (0..<90).map { i in
+        Session(id: "pending-list-\(i)", title: "会话 \(i)", cwd: root.path)
+      }
+      store.rows = distant.map { RecentEntry($0) }
+      let near = Chat(.codex, distant[0], root.path)
+      near.ready = true
+      near.opened = true
+      model.register(near)
+      model.chat = near
+      let far = Chat(.codex, distant.last!, root.path)
+      far.ready = true
+      far.opened = true
+      far.running = true
+      far.activeTurn = "waiting"
+      far.lines = (0..<1024).map { i in
+        Line(id: "previous-\(i)/q", kind: .user, text: "历史消息 \(i)")
+      }
+      far.lines.append(Line(id: "waiting/a", kind: .agent, text: "正在回复"))
+      far.requests = [Consent(key: 1, title: "等待确认", detail: "检查改动", yes: [:], no: [:])]
+      model.register(far)
+      try await wait("new sidebar rows") { visibleRow(host, near.id) != nil }
+      model.chat = far
+      try await wait("distant pending row") { visibleRow(host, far.id) != nil }
+      try await Task.sleep(for: .milliseconds(300))
+      guard let scroll = visibleRow(host, far.id)?.enclosingScrollView, let document = scroll.documentView
+      else { throw Issue("Missing pending row's sidebar scroll view") }
+      let clip = scroll.contentView
+      let top = document.isFlipped ? document.bounds.minY : document.bounds.maxY - clip.bounds.height
+      clip.scroll(to: NSPoint(x: clip.bounds.minX, y: top))
+      scroll.reflectScrolledClipView(clip)
+      try await wait("distant pending row scrolled away") { visibleRow(host, near.id) != nil && visibleRow(host, far.id) == nil }
+      try await Task.sleep(for: .milliseconds(150))
+      guard visibleRow(host, far.id) == nil else { throw Issue("native scroll was not retained before any update") }
+      store.rows[0].title = "后台更新"
+      for _ in 0..<12 {
+        far.event("item/agentMessage/delta", ["threadId": far.sessionID, "turnId": "waiting",
+          "itemId": "a", "delta": "。"], nil)
+        far.flushText()
+      }
+      try await Task.sleep(for: .milliseconds(150))
+      guard far.lines.last?.text == "正在回复" + String(repeating: "。", count: 12) else {
+        throw Issue("fixture did not append streaming deltas: \(far.lines.last?.text ?? "")")
+      }
+      guard visibleRow(host, far.id) == nil else { throw Issue("streaming or refresh changed the manually scrolled sidebar") }
+      press(window, at: NSPoint(x: 68, y: host.bounds.height - 103))
+      try await wait("show the selected pending request") { visibleRow(host, far.id) != nil }
+      guard model.chat === far, far.requests.count == 1, chat.draft == "保留草稿"
+      else { throw Issue("request navigation changed the approval or draft") }
+      print("PASS a long sidebar keeps its scroll position during streaming and reveals the selected pending request on click")
       return
     }
     for hidden in [true, false] {
