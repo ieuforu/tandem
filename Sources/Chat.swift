@@ -305,6 +305,7 @@ struct Choice: Identifiable {
   let name: String
   var levels: [String] = []
   var acceptsImages = true
+  var supportsFast = false
 }
 enum CodexMode: String, CaseIterable, Identifiable {
   case readOnly, workspace, fullAccess
@@ -487,6 +488,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     didSet {
       guard oldValue !== meter else { return }
       pauseQueue()
+      speedOverride = nil
       turnDiff.reset()
       quotaAccount = meter?.account
       #if canImport(AppKit)
@@ -505,6 +507,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   func invalidateLogin() {
     guard codex, !ended else { return }
     pauseQueue()
+    speedOverride = nil
     requiresAccountConfirmation = true
     turnDiff.reset()
     recovery?.cancel()
@@ -558,6 +561,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     didSet {
       if !SourceText.identical(oldValue, sessionID) {
         pauseQueue()
+        if !oldValue.isEmpty { speedOverride = nil }
         turnDiff.reset()
       }
     }
@@ -1050,9 +1054,34 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   @Published var stopping = false
   @Published var error = ""
-  @Published var choices: [Choice] = []
+  @Published var choices: [Choice] = [] {
+    didSet { if choice?.supportsFast != true { speedOverride = nil } }
+  }
   @Published var selected = "" {
-    didSet { if !SourceText.identical(oldValue, selected) { pauseQueue() } }
+    didSet {
+      if !SourceText.identical(oldValue, selected) {
+        pauseQueue()
+        speedOverride = nil
+      }
+    }
+  }
+  // Never persist a paid choice or change the thread shared with another client.
+  // An untouched tab inherits its server tier. Explicitly turning Fast off
+  // requests standard speed even if a different client selected Fast.
+  @Published private(set) var fastMode = false
+  private var speedOverride: String? {
+    didSet {
+      guard oldValue != speedOverride else { return }
+      pauseQueue()
+      fastMode = speedOverride == "priority"
+    }
+  }
+  @discardableResult func setFastMode(_ enabled: Bool) -> Bool {
+    guard codex, ready, !ended, !archiving, !requiresAccountConfirmation,
+      !running || !activeTurn.isEmpty, quotaAccount == meter?.account, !selected.isEmpty,
+      choice?.supportsFast == true else { return false }
+    speedOverride = enabled ? "priority" : "default"
+    return true
   }
   @Published var photos: [Attachment] = [] {
     didSet { clearDraftNoticesIfEmpty() }
@@ -1156,6 +1185,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     var result = [String: String]()
     if manualModel { result["model"] = selected }
     if manualEffort { result["effort"] = effort }
+    if let speedOverride { result["serviceTierForTurn"] = speedOverride }
     return result
   }
   func overrides() -> JSON { selectedOverrides }
@@ -1694,11 +1724,15 @@ enum InspectorTab: String, CaseIterable, Sendable {
         choices = rows.compactMap { row in
           let id = row.str("model")
           let levels = row.rows("supportedReasoningEfforts").map { $0.str("reasoningEffort") }
+          let fast = row["serviceTiers"] == nil
+            ? (row["additionalSpeedTiers"] as? [String])?.contains("fast") == true
+            : row.rows("serviceTiers").contains { $0.str("id") == "priority" }
           return id.isEmpty
             ? nil
             : Choice(
               id: id, name: id, levels: levels,
-              acceptsImages: (row["inputModalities"] as? [String])?.contains("image") ?? true)
+              acceptsImages: (row["inputModalities"] as? [String])?.contains("image") ?? true,
+              supportsFast: fast)
         }
       } else {
         var params: JSON = ["cwd": cwd, "mcpServers": [JSON]()]
@@ -2446,6 +2480,10 @@ enum InspectorTab: String, CaseIterable, Sendable {
             else { throw CancellationError() }
             if let queued, !mayDispatch(queued) { throw Issue("排队已暂停，消息未发送。") }
             guard !codex || mode == access else { throw Issue("访问模式已更改，请确认后重新发送。") }
+            guard options["serviceTierForTurn"] == speedOverride,
+              speedOverride == nil || (requestedModel == selected && choice?.supportsFast == true
+                && quotaAccount == meter?.account)
+            else { throw Issue("模型或速度已更改，请确认后重新发送。") }
             if lines.isEmpty { title = question.isEmpty ? "图片" : String(question.prefix(42)) }
             uncertainTurn = nil
             sent = true
@@ -2641,7 +2679,14 @@ enum InspectorTab: String, CaseIterable, Sendable {
         return
       }
       if method == "thread/settings/updated", requestID == nil, attached {
-        syncSharedDirectory(p.obj("threadSettings").str("cwd"))
+        let settings = p.obj("threadSettings")
+        syncSharedDirectory(settings.str("cwd"))
+        // An inherited model may have changed on the phone. Its successor
+        // must not inherit a paid speed selection from this Mac.
+        let model = settings.str("model")
+        if !manualModel, !requiresAccountConfirmation, !model.isEmpty, !SourceText.identical(model, selected) {
+          selected = model
+        }
         return
       }
       // A scoped item can precede turn/started. It can veto an idle read,

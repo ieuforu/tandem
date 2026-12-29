@@ -16,6 +16,6 @@ if [[ ${1:-} == --headless ]]; then
 else
   echo "Test artifacts: $d"
 fi
-swiftc "${flags[@]}" Sources/{Features,Chat,Bridge,RPC,Attachment,Composer,Glass,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/UsageTest.swift -o "$d/test"
+swiftc "${flags[@]}" Sources/{Features,Chat,Bridge,RPC,Attachment,Composer,Glass,ContextCompaction,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/UsageTest.swift -o "$d/test"
 mkdir -p "$d/home"
 HOME="$d/home" CFFIXED_USER_HOME="$d/home" CODEX_HOME="$d" "$d/test" "$d"

@@ -2037,12 +2037,17 @@ struct Conversation: View {
           }
         }
         #if !LEGACY_MESSAGE_QUEUE
-          if chat.codex && chat.running && !chat.automaticCompaction && (!chat.draft.isEmpty || !chat.photos.isEmpty) {
+          if chat.codex && chat.running && !chat.automaticCompaction && !SlashCommands.matches(chat.draft)
+            && (!chat.draft.isEmpty || !chat.photos.isEmpty) {
             RunningActions(chat: chat, sender: sender, commandReturn: commandReturn)
           }
         #endif
       }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7)
         .background { ComposerSurface(sender: sender) }
+        .overlay(alignment: .topLeading) {
+          SlashPanel(chat: chat, commands: sender.commands, sender: sender)
+            .alignmentGuide(.top) { $0[.bottom] + 8 }
+        }
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: chat.running)
       UsageStrip(chat: chat, meter: meter)
     }.frame(maxWidth: reading.style.column).padding(.horizontal, 24).padding(.bottom, 13)

@@ -53,6 +53,6 @@ if [[ ${TANDEM_CI_SUITE:-} != performance || $# == 1 ]]; then
     "$d/history" "$d"
 fi
 if [[ $native == 0 || ${1:-} == --cli || ${1:-} == --paginated ]]; then exit 0; fi
-swiftc -swift-version 6 ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Glass,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/TimelineTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/timeline"
+swiftc -swift-version 6 ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Glass,ContextCompaction,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/TimelineTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/timeline"
 mkdir -p "$d/home" "$d/xdg"
 HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" "$d/timeline" "$d"

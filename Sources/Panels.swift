@@ -697,6 +697,95 @@ private struct ComposerMenu<Items: View>: View {
   }
 }
 
+struct SlashPanel: View {
+  typealias Item = SlashCommands.Item
+  @ObservedObject var chat: Chat
+  @ObservedObject var commands: SlashCommands
+  let sender: ComposerSender
+  @State private var hovered: Item?
+
+  var body: some View {
+    if let items = commands.items(chat) {
+      let draft = chat.draft
+      let active = commands.highlighted(items, draft: draft)
+      VStack(spacing: 0) {
+        if items.isEmpty {
+          Text("没有匹配的模型").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 38)
+        } else if items.count > 5 {
+          ScrollViewReader { proxy in
+            ScrollView {
+              rows(items, active: active, draft: draft)
+            }.frame(height: 190)
+              .onChange(of: active) { _, id in
+                if let id { proxy.scrollTo(id) }
+              }
+          }
+        } else {
+          rows(items, active: active, draft: draft)
+        }
+      }
+      .padding(6).frame(maxWidth: 360).fixedSize(horizontal: false, vertical: true)
+      .background {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        ChromeSurface(shape)
+          .background(shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.88)))
+          .overlay(shape.strokeBorder(.primary.opacity(0.10), lineWidth: 0.5))
+          .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+      }
+      .accessibilityIdentifier("composer.commands")
+    }
+  }
+
+  private func rows(_ items: [Item], active: Item?, draft: String) -> some View {
+    VStack(spacing: 0) {
+      ForEach(items, id: \.self) { item in
+        let detail = commands.detail(item, in: chat)
+        let blocked = commands.blocked(item, in: chat) != nil
+        let selected = active == item
+        Button {
+          guard let editor = sender.boundEditor(for: chat) else { return }
+          commands.choose(item, in: chat, draft: draft, editor: editor)
+          sender.resumeTyping(in: chat)
+        } label: {
+          HStack(spacing: 10) {
+            Image(systemName: icon(item)).frame(width: 18).foregroundStyle(.secondary)
+            Text(verbatim: item.title).font(.system(size: 13, weight: .medium, design: .monospaced))
+            if !detail.isEmpty {
+              Text(verbatim: detail).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            if item == .choice(chat.selected) {
+              Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+            } else if selected && !blocked {
+              Image(systemName: "return").foregroundStyle(.secondary)
+            }
+          }
+          .lineLimit(1).padding(.horizontal, 10).frame(height: 38)
+          .background {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+              .fill(selected ? Color.accentColor.opacity(0.14) : .primary.opacity(hovered == item ? 0.06 : 0))
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(blocked)
+        .onHover { over in
+          if over { hovered = item } else if hovered == item { hovered = nil }
+        }
+        .help(detail.isEmpty ? item.title : detail)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+      }
+    }
+  }
+
+  private func icon(_ item: Item) -> String {
+    switch item {
+    case .fast: "bolt"
+    case .compact: "arrow.down.right.and.arrow.up.left"
+    case .model, .choice: "cpu"
+    }
+  }
+}
+
 struct ModelControl: View {
   @ObservedObject var chat: Chat
   var onSelection: () -> Void = {}
@@ -791,6 +880,13 @@ struct ModelControl: View {
         choices.menu("更多模型", rows: modelItems)
       }
       .accessibilityIdentifier("composer.model")
+      #if !LEGACY_FAST_MODE
+        if chat.fastMode {
+          Image(systemName: "bolt.fill").font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.orange).padding(.trailing, 3).help("Fast 已开启，输入 /fast 关闭")
+            .accessibilityLabel("Fast 已开启")
+        }
+      #endif
       if chat.codex, !levels.primary.isEmpty {
         Rectangle().fill(.primary.opacity(0.15)).frame(width: 1, height: 12).accessibilityHidden(true)
         ComposerMenu(title: "推理强度", label: chat.effort.isEmpty ? "强度" : chat.effort,

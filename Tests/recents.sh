@@ -16,7 +16,7 @@ if [[ $(uname -s) == Linux ]]; then
     Tests/HistoryHeadless.swift)
 else
   sources=(-O
-    Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Glass,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift)
+    Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Glass,ContextCompaction,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift)
 fi
 
 d=$(mktemp -d)

@@ -370,9 +370,165 @@ extension Chat {
   }
 }
 
+// Keep command selection local to the mounted composer. Resolve again at
+// submission so a stale menu cannot consume a restored draft in another tab.
+@MainActor final class SlashCommands: ObservableObject {
+  enum Item: Hashable {
+    case fast, compact, model, choice(String)
+    var title: String {
+      switch self {
+      case .fast: "/fast"
+      case .compact: "/compact"
+      case .model: "/model"
+      case .choice(let id): id
+      }
+    }
+  }
+  private static let roots: [Item] = [.fast, .compact, .model]
+  static func matches(_ text: String) -> Bool {
+    guard text.first == "/", text.utf8.count < 150, !text.contains(where: \.isNewline) else { return false }
+    if text.hasPrefix("/model ") { return true }
+    return roots.contains { $0.title.hasPrefix(text) }
+  }
+
+  @Published private var dismissed: String?
+  @Published private var cursor: Item?
+  @Published private var checking = false
+  @Published private var failure: String?
+
+  func edited() {
+    if dismissed != nil { dismissed = nil }
+    if cursor != nil { cursor = nil }
+    if failure != nil { failure = nil }
+  }
+
+  func items(_ chat: Chat) -> [Item]? {
+    let draft = chat.draft
+    guard chat.codex, Self.matches(draft), draft != dismissed else { return nil }
+    if draft.hasPrefix("/model ") {
+      let query = draft.dropFirst(7).trimmingCharacters(in: .whitespaces)
+      return chat.choices.filter {
+        query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) || $0.name.localizedCaseInsensitiveContains(query)
+      }.map { .choice($0.id) }
+    }
+    return Self.roots.filter { $0.title.hasPrefix(draft) }
+  }
+
+  func highlighted(_ items: [Item], draft: String) -> Item? {
+    if let cursor, items.contains(cursor) { return cursor }
+    // A lone slash must never toggle a paid option by default.
+    return draft == "/" ? nil : items.first
+  }
+
+  func blocked(_ item: Item, in chat: Chat) -> String? {
+    if !chat.photos.isEmpty { return "请先处理草稿中的图片" }
+    #if !LEGACY_IMAGE_IMPORT_QUEUE
+      if chat.importingImages { return "正在导入图片" }
+    #endif
+    #if !LEGACY_SESSION_WRITER
+      if chat.archiving || chat.requiresAccountConfirmation { return "请先确认会话状态" }
+    #endif
+    if !chat.ready { return "请先连接 Codex" }
+    switch item {
+    case .fast:
+      #if LEGACY_FAST_MODE
+        return "任务结束后重开 Tandem 即可使用"
+      #else
+        if chat.running && chat.activeTurn.isEmpty { return "请等待当前任务启动" }
+        return chat.choice?.supportsFast == true ? nil : "当前模型不支持 Fast"
+      #endif
+    case .compact:
+      #if LEGACY_COMPACTION
+        return "请重新打开新版 Tandem 后再压缩"
+      #else
+        if checking { return "正在确认会话状态…" }
+        return ContextCompaction.manualBlock(chat)
+      #endif
+    case .model, .choice:
+      if chat.running { return "请等待当前任务结束" }
+      return chat.choices.isEmpty ? "暂无可用模型" : nil
+    }
+  }
+
+  func detail(_ item: Item, in chat: Chat) -> String {
+    if item == .compact, let failure { return failure }
+    if let reason = blocked(item, in: chat) { return reason }
+    switch item {
+    case .fast:
+      #if !LEGACY_FAST_MODE
+        if chat.fastMode { return "关闭 Fast，恢复标准速度" }
+      #endif
+      return "开启 Fast，可能消耗更多额度"
+    case .compact: return "压缩当前上下文，会消耗额度"
+    case .model: return "切换模型"
+    case .choice: return ""
+    }
+  }
+
+  func key(_ event: NSEvent, chat: Chat, editor: MessageView) -> Bool {
+    guard event.modifierFlags.isDisjoint(with: [.command, .control, .shift, .option]),
+      [53, 125, 126, 48].contains(event.keyCode), let rows = items(chat) else { return false }
+    switch event.keyCode {
+    case 53:
+      dismissed = chat.draft
+    case 48:
+      if !event.isARepeat { editor.submitVisibleDraft() }
+    default:
+      guard !rows.isEmpty else { return true }
+      let step = event.keyCode == 125 ? 1 : -1
+      let index = highlighted(rows, draft: chat.draft).flatMap { rows.firstIndex(of: $0) } ?? (step == 1 ? -1 : 0)
+      cursor = rows[(index + step + rows.count) % rows.count]
+    }
+    return true
+  }
+
+  func submit(_ chat: Chat, editor: MessageView) -> Bool {
+    guard chat.codex, Self.matches(chat.draft) else { return false }
+    if let rows = items(chat), let item = highlighted(rows, draft: chat.draft) {
+      choose(item, in: chat, draft: chat.draft, editor: editor)
+    } else {
+      edited()
+    }
+    return true
+  }
+
+  func choose(_ item: Item, in chat: Chat, draft: String, editor: MessageView) {
+    guard editor.chat === chat, chat.acceptsComposerInput, !editor.hasMarkedText(),
+      !editor.isHiddenOrHasHiddenAncestor, editor.window?.attachedSheet == nil,
+      SourceText.identical(editor.string, draft), SourceText.identical(chat.draft, draft),
+      items(chat)?.contains(item) == true, blocked(item, in: chat) == nil else { return }
+    edited()
+    switch item {
+    case .fast:
+      #if !LEGACY_FAST_MODE
+        guard chat.setFastMode(!chat.fastMode) else { return }
+      #else
+        return
+      #endif
+    case .model: break
+    case .choice(let id):
+      ModelControl(chat: chat).modelBinding(id).wrappedValue = true
+      guard chat.selected == id else { return }
+    case .compact:
+      #if !LEGACY_COMPACTION
+        checking = true
+        Task { [weak self, weak editor] in
+          let reason = await ContextCompaction.manual(chat, draft: draft)
+          self?.checking = false
+          if editor?.chat === chat, chat.draft == draft { self?.failure = reason }
+        }
+      #endif
+      return
+    }
+    chat.draft = item == .model ? "/model " : ""
+    editor.syncDraft(chat.draft)
+  }
+}
+
 // Send buttons and the keyboard must consult the same native editor,
 // including a draft restored between SwiftUI updates.
 @MainActor final class ComposerSender {
+  let commands = SlashCommands()
   let presses = PassthroughSubject<Void, Never>()
   private weak var editor: MessageView?
   func boundEditor(for chat: Chat) -> MessageView? {
@@ -387,6 +543,7 @@ extension Chat {
   }
   func bind(_ input: MessageView, firstPhoto: UUID?) {
     editor = input
+    input.commands = commands
     input.presses = presses
     if firstPhoto == input.submittedPhoto { input.submittedPhoto = nil }
   }
@@ -422,6 +579,7 @@ extension Chat {
 }
 
 final class MessageView: NSTextView {
+  weak var commands: SlashCommands?
   weak var chat: Chat?
   var send: (() -> Void)?
   weak var presses: PassthroughSubject<Void, Never>?
@@ -542,6 +700,7 @@ final class MessageView: NSTextView {
   }
   override func didChangeText() {
     super.didChangeText()
+    commands?.edited()
     publishDraft()
   }
   func finishComposition() {
@@ -562,7 +721,7 @@ final class MessageView: NSTextView {
     finishComposition()
     let first = chat.photos.first?.id
     if !restored && (first == nil || first != submittedPhoto) {
-      (action ?? send)?()
+      if commands?.submit(chat, editor: self) != true { (action ?? send)?() }
       if let first, chat.photos.isEmpty {
         submittedPhoto = first
         // A photo-only submission leaves the editor string unchanged.
@@ -603,8 +762,10 @@ final class MessageView: NSTextView {
   }
   override func keyDown(with event: NSEvent) {
     guard acceptsInput else { return }
+    if !hasMarkedText(), let chat, commands?.key(event, chat: chat, editor: self) == true { return }
     if [36, 76].contains(event.keyCode), !hasMarkedText() {
       let requireCommand = UserDefaults.standard.bool(forKey: "Tandem.commandReturn")
+        && !(chat.map { commands?.items($0) != nil } ?? false)
       if !event.modifierFlags.isDisjoint(with: [.shift, .option, .control])
         || (requireCommand && !event.modifierFlags.contains(.command)) {
         insertNewline(nil)

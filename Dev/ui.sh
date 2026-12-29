@@ -2,10 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 flags=(-DLIVE)
+if [[ ! -f "$1/fast-mode" ]]; then flags+=(-DLEGACY_FAST_MODE); fi
 if [[ ! -f "$1/file-edits" ]]; then flags+=(-DLEGACY_FILE_EDITS); fi
 if [[ ! -f "$1/project-message-queue" ]]; then flags+=(-DLEGACY_MESSAGE_QUEUE); fi
 if [[ ! -f "$1/reply-time" ]]; then flags+=(-DLEGACY_REPLY_TIME); fi
 if [[ ! -f "$1/context-compaction" ]]; then flags+=(-DLEGACY_COMPACTION); fi
+if [[ -f "$1/context-compaction" || -f "$1/account-month" ]]; then flags+=(Sources/ContextCompaction.swift); fi
 if [[ ! -f "$1/shared-cwd" ]]; then flags+=(-DLEGACY_CWD); fi
 if [[ -f "$1/shared-codex" && ! -f "$1/shared-cwd" ]]; then flags+=(-DLIVE_SHARED_CWD); fi
 if [[ ! -f "$1/session-writer" ]]; then flags+=(-DLEGACY_SESSION_WRITER); fi
@@ -63,6 +65,6 @@ if [[ ! -f "$1/paged" ]]; then flags+=(-DLEGACY_CORE); fi
 # Reuse the settings window of hosts that predate the context compaction setting.
 if [[ ! -f "$1/context-compaction" && -f "$1/account-month" ]]; then
   if [[ ! -f "$1/shared-codex" ]]; then flags+=(-DLEGACY_SHARED_CODEX); fi
-  flags+=(-DLEGACY_SETTINGS Sources/{Settings,ContextCompaction,DisplaySampling,Updates}.swift)
+  flags+=(-DLEGACY_SETTINGS Sources/{Settings,DisplaySampling,Updates}.swift)
 fi
 swiftc -swift-version 6 "${flags[@]}" -emit-library -module-name "UI$2" -I "$1" -L "$1" -lTandemCore "$PWD/Sources/Panels.swift" Sources/{Glass,Desk,Sessions,HistorySearch,ReplyMarkdown,Formula,Transcript,Composer,Workspace,Selection,Typography,ActivityRows,TimelinePolicy,Timeline}.swift Dev/Factory.swift -o "$1/UI$2.dylib"

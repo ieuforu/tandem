@@ -101,6 +101,101 @@ import Foundation
 
 @main struct SendPathTest {
   #if canImport(AppKit)
+  @MainActor static func checkComposerCommands() {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.ready = true
+    chat.choices = [Choice(id: "a", name: "a", supportsFast: true), Choice(id: "b", name: "b")]
+    chat.selected = "a"
+    let sender = ComposerSender(), editor = MessageView()
+    editor.chat = chat
+    sender.bind(editor, firstPhoto: nil)
+    var sent = [String]()
+    editor.send = { [weak chat] in sent.append(chat?.draft ?? "") }
+    func enter(_ text: String) {
+      chat.draft = text
+      editor.syncDraft(text)
+      sender.submit(chat)
+    }
+    enter("/")
+    precondition(!chat.fastMode && chat.draft == "/")
+    enter("/fast")
+    precondition(chat.fastMode && editor.string.isEmpty && chat.draft.isEmpty)
+    chat.running = true
+    enter("/fast")
+    precondition(chat.fastMode && chat.draft == "/fast")
+    chat.activeTurn = "work"
+    sender.enqueue(chat, after: "work")
+    precondition(!chat.fastMode && chat.queuedMessages.isEmpty && chat.draft.isEmpty)
+    chat.running = false
+    chat.activeTurn = ""
+    enter("/model")
+    precondition(chat.draft == "/model ")
+    enter("/model b")
+    precondition(chat.selected == "b" && chat.draft.isEmpty)
+    enter("/fast")
+    precondition(!chat.fastMode && chat.draft == "/fast")
+    enter("/compact")
+    precondition(chat.draft == "/compact" && sent.isEmpty)
+    for draft in ["/Users/me", "/fast/file", "输入 /fast", "/foo", "/model a\nb", "/compact\n"] {
+      enter(draft)
+      precondition(sent.last == draft)
+    }
+    print("PASS native command routing, busy guard, queue, ordinary paths and multiline input")
+  }
+
+  @MainActor static func checkManualCompaction() async {
+    let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
+    let model = Model()
+    chat.workspace = model
+    model.chat = chat
+    let rpc = chat.rpc
+    defer { rpc.read = nil; model.pendingSave?.cancel(); chat.close() }
+    rpc.shared = true
+    chat.draft = "/compact"
+    chat.ready = true
+    chat.lastStatus = "completed"
+    chat.contextUsed = 1
+    chat.contextMax = 1000
+    precondition(ContextCompaction.manualBlock(chat) != nil)
+    chat.attached = true
+    for mode in ["phone", "edit", "switch", "rejected", "success"] {
+      model.chat = chat
+      chat.draft = "/compact"
+      var calls = [String]()
+      rpc.read = { method, params in
+        precondition(params.str("threadId") == "demo")
+        calls.append(method)
+        if method == "thread/read" {
+          precondition(chat.draft == "/compact")
+          if mode == "edit" { chat.draft = "改主意了" }
+          if mode == "switch" { model.chat = nil }
+          let status = mode == "phone" ? "active" : "idle"
+          return ["thread": ["id": "demo", "status": ["type": status]] as JSON]
+        }
+        precondition(method == "thread/compact/start" && chat.automaticCompaction && chat.draft.isEmpty)
+        if mode == "rejected" { throw Issue("unsupported") }
+        rpc.emit("turn/started", ["turn": ["id": "t", "status": "inProgress"]])
+        return [:]
+      }
+      let reason = await ContextCompaction.manual(chat, draft: chat.draft)
+      precondition((reason == nil) == (mode == "success"))
+      if mode == "success" {
+        precondition(chat.running && chat.automaticCompaction && chat.draft.isEmpty)
+        chat.draft = "下一条草稿"
+        rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+        precondition(chat.draft == "下一条草稿")
+      } else {
+        precondition(chat.draft == (mode == "edit" ? "改主意了" : "/compact"))
+      }
+      let expected = ["rejected", "success"].contains(mode) ? ["thread/read", "thread/compact/start"] : ["thread/read"]
+      precondition(calls == expected && !chat.running && !chat.automaticCompaction && chat.lastStatus == "completed")
+    }
+    print("PASS manual compaction, phone handoff, draft edits, tab switch, rejection and completion")
+  }
+  #endif
+
+  #if canImport(AppKit)
   @MainActor static func main() {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
@@ -127,6 +222,75 @@ import Foundation
   @MainActor static func waitFor(_ note: String, _ ready: () -> Bool) async throws {
     for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
     guard ready() else { throw Issue("timeout: " + note) }
+  }
+  @MainActor static func checkFastMode() async throws {
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    let models: [JSON] = [
+      ["model": "a", "serviceTiers": [["id": "priority"]]],
+      ["model": "b", "additionalSpeedTiers": ["fast"]],
+      ["model": "c", "serviceTiers": [["id": "other"]], "additionalSpeedTiers": ["fast"]],
+    ]
+    var tiers = [String](), steers = 0
+    RPC.nextReader = { method, params in
+      precondition(params["serviceTier"] == nil)
+      if method != "turn/start" { precondition(params["serviceTierForTurn"] == nil) }
+      switch method {
+      case "config/read": return ["config": ["model": "a"]]
+      case "model/list": return ["data": models]
+      case "thread/start": return ["thread": ["id": "demo", "model": "a"]]
+      case "turn/start":
+        tiers.append(params.str("serviceTierForTurn"))
+        return ["turn": ["id": "t\(tiers.count)", "status": "inProgress"]]
+      case "turn/steer":
+        steers += 1
+        return ["turnId": "t1"]
+      default: preconditionFailure("unexpected RPC \(method)")
+      }
+    }
+    chat.rpc.shared = true
+    await chat.open()
+    precondition(chat.choices.map(\.supportsFast) == [true, true, false])
+    precondition(chat.overrides()["serviceTierForTurn"] == nil && chat.setFastMode(true) && chat.fastMode)
+    for i in 1...3 {
+      if i == 3 { precondition(chat.setFastMode(false) && !chat.fastMode) }
+      chat.draft = "message \(i)"
+      chat.submit()
+      try await waitFor("local speed") { chat.activeTurn == "t\(i)" }
+      if i == 1 {
+        chat.draft = "more"
+        chat.supplement()
+        try await waitFor("untiered steer") { steers == 1 && !chat.awaitingSupplement }
+      }
+      if i == 2 {
+        chat.draft = "queued"
+        chat.enqueueDraft(after: "t2")
+        guard let queued = chat.queuedMessages.first else { throw Issue("missing queued follow-up") }
+        precondition(chat.setFastMode(false) && chat.queuePaused)
+        precondition(chat.withdrawQueued(queued.id) == "queued")
+      }
+      chat.event("turn/completed", ["threadId": "demo", "turn": ["id": "t\(i)", "status": "completed"]], nil)
+    }
+    precondition(tiers == ["priority", "priority", "default"])
+    precondition(chat.setFastMode(true))
+    chat.event("thread/settings/updated", ["threadId": "demo", "threadSettings": ["model": "b"]], nil)
+    precondition(!chat.fastMode && chat.selected == "b" && chat.overrides()["serviceTierForTurn"] == nil)
+    chat.select("c")
+    precondition(!chat.setFastMode(true) && chat.overrides()["serviceTierForTurn"] == nil)
+    chat.select("b")
+    precondition(chat.setFastMode(true))
+    chat.select("a")
+    precondition(!chat.fastMode && chat.setFastMode(true))
+    chat.rpc.duringPreparation = { [weak chat] in chat?.choices = [] }
+    chat.draft = "keep this"
+    chat.submit()
+    try await waitFor("lost speed capability") { !chat.running }
+    precondition(tiers.count == 3 && chat.draft == "keep this" && !chat.fastMode)
+    chat.choices = [Choice(id: "a", name: "a", supportsFast: true)]
+    precondition(chat.setFastMode(true))
+    chat.invalidateLogin()
+    precondition(!chat.fastMode && !chat.setFastMode(true) && chat.overrides()["serviceTierForTurn"] == nil)
+    print("PASS per-turn Fast, shared thread isolation, steer, queue, model and account changes")
   }
   @MainActor static func checkMessageQueue() async throws {
     enum Scenario: CaseIterable {
@@ -2444,6 +2608,12 @@ import Foundation
   #endif
 
   @MainActor static func run() async throws {
+    try await checkFastMode()
+    #if canImport(AppKit)
+      checkComposerCommands()
+      await checkManualCompaction()
+    #endif
+    if CommandLine.arguments.contains("--commands") { return }
     try await checkQueueAfterObservedStart(CommandLine.arguments[1])
     try await checkPrivateQueueReceipt()
     try await checkMessageQueue()
