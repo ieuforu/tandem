@@ -1114,8 +1114,68 @@ private struct ProjectDrag: Codable, Transferable {
   extension SidebarKeys: NumberedSidebar {}
 #endif
 
-private struct Recents: View {
+struct SidebarFooter: View {
+  let meter: Meter
+  @ObservedObject var store: RecentStore
+  let sessions: Sessions
+  @Binding var style: SidebarStyle
   private var glass = GlassMode()
+
+  var body: some View {
+    VStack(spacing: 8) {
+      Rectangle().fill(.primary.opacity(0.10)).frame(height: 0.5).padding(.horizontal, 4)
+        .accessibilityHidden(true)
+      HStack(spacing: 3) {
+        WeekButton(meter: meter)
+        Spacer(minLength: 0)
+        Button {
+          store.notificationError = nil
+          store.completionAlerts.configure()
+        } label: {
+          Image(systemName: store.alertsAllowed ? "bell" : "bell.slash")
+        }.buttonStyle(SidebarFooterStyle())
+          .help(store.notificationError ?? (store.alertsAllowed ? "管理 macOS 通知" : "开启 macOS 后台完成通知"))
+          .accessibilityLabel("macOS 后台完成通知")
+          .accessibilityValue(store.alertsAllowed ? "已开启" : "未开启")
+        Button {
+          sessions.present(.library, .codex)
+        } label: {
+          Image(systemName: "archivebox")
+        }.buttonStyle(SidebarFooterStyle()).help("已归档").accessibilityLabel("已归档会话")
+        Button {
+          NotificationCenter.default.post(name: Notification.Name("Tandem.openSettings"), object: nil)
+        } label: {
+          Image(systemName: "gearshape")
+        }.buttonStyle(SidebarFooterStyle()).help("设置  ⌘,").accessibilityLabel("设置")
+          .contextMenu {
+            Picker("侧栏样式", selection: $style) {
+              ForEach(SidebarStyle.allCases, id: \.self) { layout in Text(layout.title).tag(layout) }
+            }.pickerStyle(.inline)
+            if #available(macOS 26, *) {
+              Toggle("磨砂效果", isOn: glass.frosted)
+            }
+          }
+      }
+    }
+  }
+}
+
+struct SidebarFooterStyle: ButtonStyle {
+  @State private var hovered = false
+
+  func makeBody(configuration: Configuration) -> some View {
+    let fill = configuration.isPressed ? 0.13 : hovered ? 0.07 : 0
+    configuration.label
+      .font(.system(size: 14))
+      .foregroundStyle(.primary.opacity(hovered ? 1 : 0.72))
+      .frame(minWidth: 28, minHeight: 28)
+      .background(.primary.opacity(fill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .contentShape(Rectangle())
+      .onHover { hovered = $0 }
+  }
+}
+
+private struct Recents: View {
   let model: Model
   let sessions: Sessions
   @ObservedObject var store: RecentStore
@@ -1725,40 +1785,7 @@ private struct Recents: View {
         }
         .buttonStyle(.plain).font(.caption).foregroundStyle(.orange)
       }
-      HStack(spacing: 4) {
-        if compact {
-          WeekButton(meter: model.meter).labelStyle(.iconOnly)
-        } else {
-          WeekButton(meter: model.meter)
-        }
-        Button {
-          store.notificationError = nil
-          store.completionAlerts.configure()
-        } label: {
-          Image(systemName: store.alertsAllowed ? "bell" : "bell.slash").frame(width: 26, height: 26)
-        }.buttonStyle(.plain)
-          .help(store.notificationError ?? (store.alertsAllowed ? "管理 macOS 通知" : "开启 macOS 后台完成通知"))
-          .accessibilityLabel("macOS 后台完成通知")
-        Button {
-          sessions.present(.library, .codex)
-        } label: {
-          Image(systemName: "archivebox").frame(width: 26, height: 26)
-        }
-        .buttonStyle(.plain).help("已归档").accessibilityLabel("已归档会话")
-        Button {
-          NotificationCenter.default.post(name: Notification.Name("Tandem.openSettings"), object: nil)
-        } label: {
-          Image(systemName: "gearshape").frame(width: 26, height: 26)
-        }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
-          .contextMenu {
-            Picker("侧栏样式", selection: $style) {
-              ForEach(SidebarStyle.allCases, id: \.self) { layout in Text(layout.title).tag(layout) }
-            }.pickerStyle(.inline)
-            if #available(macOS 26, *) {
-              Toggle("磨砂效果", isOn: glass.frosted)
-            }
-          }
-      }.padding(.trailing, 6)
+      SidebarFooter(meter: model.meter, store: store, sessions: sessions, style: $style)
     }.padding(.horizontal, 10).padding(.top, attached ? 0 : 14).padding(.bottom, 12)
       .environmentObject(keys)
       .onChange(of: targets, initial: true) { _, rows in keys.update(rows, in: model) }

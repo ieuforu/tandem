@@ -8,21 +8,45 @@ import SwiftUI
 struct WeekButton: View {
   @ObservedObject var meter: Meter
   @State private var presented = false
+  @Environment(\.colorScheme) private var scheme
+
   var body: some View {
+    let weekly = meter.limits.first { $0.minutes == 10080 }?.used
+    let ink = scheme == .dark
+      ? Color(red: 0.64, green: 0.74, blue: 0.88)
+      : Color(red: 0.34, green: 0.44, blue: 0.57)
     Button {
       presented.toggle()
     } label: {
-      HStack {
-        Label("Codex 用量", systemImage: "chart.bar").foregroundStyle(Color(nsColor: .labelColor))
-        Spacer()
-        if let limit = meter.limits.first(where: { $0.minutes == 10080 }) {
-          Text("\(limit.used)%").monospacedDigit().foregroundStyle(.secondary)
+      HStack(spacing: 6) {
+        ZStack {
+          Circle().strokeBorder(ink.opacity(0.28),
+            style: StrokeStyle(lineWidth: 1.6, dash: weekly == nil ? [3, 2] : []))
+          if let weekly, weekly > 0 {
+            Circle().inset(by: 0.8).trim(from: 0, to: CGFloat(weekly) / 100)
+              .stroke(ink, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+              .rotationEffect(.degrees(-90))
+          }
+        }.frame(width: 13, height: 13)
+        if let weekly {
+          let percent = Text(verbatim: "\(weekly)%").fontWeight(.semibold).foregroundStyle(Color.primary)
+          ViewThatFits(in: .horizontal) {
+            Text("本周已用 \(percent)").fixedSize()
+            Text("已用 \(percent)").fixedSize()
+            percent.fixedSize()
+          }.monospacedDigit()
         } else {
-          Image(systemName: "chevron.right").font(.caption2)
+          ViewThatFits(in: .horizontal) {
+            Text("Codex 用量").fixedSize()
+            Text("用量")
+          }
         }
-      }.padding(.horizontal, 11).frame(height: 32).contentShape(Rectangle())
-    }.buttonStyle(.plain).help("Codex 周额度、账号近 30 天和本机近 7 天用量")
-      .popover(isPresented: $presented, arrowEdge: .trailing) {
+      }.font(.system(size: 13)).lineLimit(1).padding(.horizontal, 4)
+    }.buttonStyle(SidebarFooterStyle())
+      .help(weekly.map { "Codex 本周已用 \($0)% · 查看用量明细" } ?? "查看 Codex 账号近 30 天和本机近 7 天用量")
+      .accessibilityLabel("Codex 用量")
+      .accessibilityValue(weekly.map { "本周已用 \($0)%" } ?? "暂无周额度")
+      .popover(isPresented: $presented, arrowEdge: .top) {
         WeekPanel(meter: meter)
       }
   }
