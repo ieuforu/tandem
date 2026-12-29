@@ -59,7 +59,7 @@ private final class PageCanvas: NSView {
     var row: TimelineRow
     var index = -1
     var retainedPass = 0
-    var reflow: (line: ReadingLine, offset: CGFloat)?
+    var reflow: (spot: ReadingSpot, offset: CGFloat)?
     let view: NSHostingView<TimelineRowView>
     var width: CGFloat
     init(_ row: TimelineRow, _ view: NSHostingView<TimelineRowView>, width: CGFloat) {
@@ -2955,7 +2955,8 @@ private final class PageCanvas: NSView {
     ready = 0..<0
     invalidate(anchor: mark)
   }
-  @discardableResult private func mount(_ i: Int, preparing: Bool = false) -> Bool {
+  @discardableResult private func mount(_ i: Int, preparing: Bool = false,
+    beforeUpdate: (Mounted) -> Void = { _ in }) -> Bool {
     let row = rows[i]
     let id = row.id
     let existing = mounted[id]
@@ -2987,6 +2988,7 @@ private final class PageCanvas: NSView {
     let host: NSHostingView<TimelineRowView>
     if let existing {
       host = existing.view
+      beforeUpdate(existing)
       existing.reflow = nil
       existing.row = row
       existing.width = width
@@ -3051,56 +3053,122 @@ private final class PageCanvas: NSView {
   #else
     fileprivate typealias ReadingLine = ReadingStore.Line
   #endif
-  private func prose<T>(in node: NSView, _ match: (SelectionView, ReplyPosition, NSLayoutManager) -> T?) -> T? {
+  // The sample belongs only to this mounted block. Bookmarks and evicted
+  // tabs retain the numeric ReadingLine, never any part of the reply.
+  private struct ReadingSpot {
+    var line: ReadingLine
+    let sample: String?
+    var tableRow: Int?
+
+    init(line: ReadingLine, storage: NSTextStorage? = nil, table: Bool = false) {
+      self.line = line
+      guard let storage else { sample = nil; return }
+      let raw = storage.mutableString
+      var end = min(line.character + 24, raw.length)
+      if end < raw.length, UTF16.isTrailSurrogate(raw.character(at: end)) { end -= 1 }
+      sample = raw.substring(with: NSRange(location: line.character, length: end - line.character))
+      // A wrapping table has one paragraph per cell. At the compact
+      // threshold the same row becomes a single tab-delimited paragraph.
+      if table {
+        let style = storage.attribute(.paragraphStyle, at: line.character, effectiveRange: nil) as? NSParagraphStyle
+        tableRow = (style?.textBlocks.first as? NSTextTableBlock)?.startingRow
+      }
+    }
+
+    func character(in raw: NSString) -> Int? {
+      let start = line.character
+      guard let sample else { return raw.length == line.length ? start : nil }
+      let length = sample.utf16.count
+      if start <= raw.length - length, raw.compare(sample, options: .literal,
+        range: NSRange(location: start, length: length)) == .orderedSame { return start }
+      // Closing inline Markdown can remove delimiters before the reader.
+      // Search only a small neighborhood, and reject ambiguous corrections.
+      let lower = max(0, start - 64), upper = min(raw.length, start + 64 + length)
+      guard upper - lower >= length else { return nil }
+      let range = NSRange(location: lower, length: upper - lower)
+      let hit = raw.range(of: sample, options: .literal, range: range)
+      guard hit.location != NSNotFound,
+        raw.range(of: sample, options: [.backwards, .literal], range: range) == hit else { return nil }
+      return hit.location
+    }
+  }
+  private func replyText<T>(in node: NSView, _ match: (SelectionView, ReplyPosition, NSLayoutManager) -> T?) -> T? {
     if let text = node as? SelectionView {
-      guard let position = text.position, let layout = text.layoutManager else { return nil }
+      guard let position = text.readingPosition, let layout = text.layoutManager else { return nil }
       return match(text, position, layout)
     }
     for child in node.subviews where !child.isHidden {
-      if let result = prose(in: child, match) { return result }
+      if let result = replyText(in: child, match) { return result }
     }
     return nil
   }
-  private func readingLine(_ mark: Anchor?) -> ReadingLine? {
-    guard !pinned, memoryPreview == nil, restorePosition == nil, saved == nil,
-      let mark, mark.owner == chat.id, mark.offset > 0, let i = mark.indexHint,
-      rows.indices.contains(i), rows[i].id == mark.id, let entry = mounted[mark.id],
-      case .reply = entry.row.content, entry.row.matches(rows[i]) else { return nil }
-    if let cached = entry.reflow, abs(cached.offset - mark.offset) < 1 { return cached.line }
-    let top = entry.view.frame.minY + mark.offset
-    let line: ReadingLine? = prose(in: entry.view) { text, position, layout in
-      let bounds = text.convert(text.bounds, to: canvas)
-      guard top >= bounds.minY, top < bounds.maxY, let container = text.textContainer else { return nil }
-      let y = top - text.convert(text.textContainerOrigin, to: canvas).y
-      let glyph = layout.glyphIndex(for: NSPoint(x: 0, y: y), in: container)
-      guard glyph < layout.numberOfGlyphs else { return nil }
-      var range = NSRange()
-      let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
-      guard y >= rect.minY, y < rect.maxY, range.length > 0,
-        let length = text.textStorage?.length else { return nil }
-      let character = layout.characterIndexForGlyph(at: range.location)
-      // The very first line already starts at the row origin.
-      guard position.section != 0 || position.line != 0 || character > 0 else { return nil }
-      return ReadingLine(section: position.section, line: position.line,
-        character: character, length: length, inset: y - rect.minY)
-    }
-    if let line { entry.reflow = (line, mark.offset) }
-    return line
+  private func readingLine(_ mark: Anchor) -> ReadingLine? {
+    guard let i = mark.indexHint, rows.indices.contains(i), rows[i].id == mark.id,
+      let entry = mounted[mark.id], entry.row.matches(rows[i]) else { return nil }
+    return readingSpot(mark, in: entry)?.line
   }
-  private func reflowOffset(_ line: ReadingLine, in entry: Mounted) -> CGFloat? {
+  private func readingSpot(_ mark: Anchor, in entry: Mounted) -> ReadingSpot? {
+    guard !pinned, memoryPreview == nil, restorePosition == nil, saved == nil,
+      mark.owner == chat.id, mark.offset > 0, case .reply = entry.row.content,
+      SourceText.identical(mark.id, entry.row.id) else { return nil }
+    if let cached = entry.reflow, abs(cached.offset - mark.offset) <= 0.5 { return cached.spot }
+    let top = entry.view.frame.minY + mark.offset
+    return replyText(in: entry.view) { text, position, layout in
+      let bounds = text.convert(text.bounds, to: canvas)
+      guard top >= bounds.minY, top < bounds.maxY, let container = text.textContainer,
+        let storage = text.textStorage, storage.length > 0 else { return nil }
+      let y = top - text.convert(text.textContainerOrigin, to: canvas).y
+      let glyph = layout.glyphIndex(for: NSPoint(x: text.isTable ? 14 : 0, y: y), in: container)
+      guard layout.isValidGlyphIndex(glyph) else { return nil }
+      var range = NSRange()
+      // Compact table fragments include inter-row spacing except on the
+      // first row. Anchor the text itself across both table layouts.
+      let rect = text.isTable ? layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: &range)
+        : layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+      // TextKit can return the next cell for a point in a table's
+      // vertical padding. Keep the distance to that first readable line.
+      guard range.length > 0, (y >= rect.minY && y < rect.maxY)
+        || (text.isTable && abs(y - rect.minY) <= 24) else { return nil }
+      let character = layout.characterIndexForGlyph(at: range.location)
+      // Unlike a first prose line, a table header has its own inset.
+      guard character < storage.length, position.section != 0 || position.line != 0
+        || character > 0 || text.isTable else { return nil }
+      let line = ReadingLine(section: position.section, line: position.line,
+        character: character, length: storage.length, inset: y - rect.minY)
+      return ReadingSpot(line: line, storage: storage, table: text.isTable && text.tabularRows == 0)
+    }
+  }
+  private func reflowOffset(_ spot: ReadingSpot, in entry: Mounted) -> CGFloat? {
     guard let height = heights[entry.row.id] else { return nil }
+    let line = spot.line
     let host = entry.view
     host.setFrameSize(NSSize(width: width, height: height))
     host.layoutSubtreeIfNeeded()
-    return prose(in: host) { text, pos, layout in
+    return replyText(in: host) { text, pos, layout in
       guard pos.section == line.section, pos.line == line.line,
-        let storage = text.textStorage, storage.length == line.length,
-        line.character >= 0, line.character < storage.length else { return nil }
-      let glyph = layout.glyphIndexForCharacter(at: line.character)
-      guard glyph < layout.numberOfGlyphs else { return nil }
-      let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let storage = text.textStorage, storage.length > 0 else { return nil }
       let top = text.convert(text.textContainerOrigin, to: canvas).y - host.frame.minY
-      return top + rect.minY + min(line.inset, max(0, rect.height - 1))
+      if let row = spot.tableRow, text.tabularRows > row {
+        let pitch = SelectionView.rowHeight
+        return top + CGFloat(row) * pitch + min(line.inset, pitch - 1)
+      }
+      guard let character = spot.character(in: storage.mutableString),
+        character >= 0, character < storage.length else { return nil }
+      let glyph = layout.glyphIndexForCharacter(at: character)
+      guard layout.isValidGlyphIndex(glyph) else { return nil }
+      let rect = text.isTable ? layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+        : layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+      let adjusted = top + rect.minY + min(line.inset, max(0, rect.height - 1))
+      let next = ReadingLine(section: line.section, line: line.line,
+        character: character, length: storage.length, inset: line.inset)
+      var cached = spot
+      if spot.sample == nil || text.isTable {
+        cached = ReadingSpot(line: next, storage: storage, table: text.isTable && text.tabularRows == 0)
+      } else {
+        cached.line = next
+      }
+      entry.reflow = (cached, adjusted)
+      return adjusted
     }
   }
 
@@ -3121,7 +3189,6 @@ private final class PageCanvas: NSView {
     let next = ReadingPreferences.shared.style
     let column = min(next.column, floor(contentView.bounds.width - 48))
     let restyle = readingStyle != next
-    let liveLine = width != column || restyle ? readingLine(initial) : nil
     if restyle {
       readingStyle = next
       for entry in mounted.values { entry.width = -1 }
@@ -3171,9 +3238,9 @@ private final class PageCanvas: NSView {
     let target = match?.index
     // A replacement or surviving neighbor owns different text. Only the
     // original row may use a UTF-16 position from before remounting.
-    let line = match?.neighbor == nil ? (anchor?.line ?? liveLine) : nil
+    var spot = match?.neighbor == nil ? anchor?.line.map { ReadingSpot(line: $0) } : nil
     #if !LEGACY_CORE && !LEGACY_BOOKMARKS
-      let movedMark = match?.neighbor != nil || line != nil ? anchor : nil
+      var movedMark = match?.neighbor != nil || spot != nil ? anchor : nil
     #endif
     if let neighbor = match?.neighbor {
       let offset = StreamViewport.neighborOffset(neighbor.offset, height: viewH, footer: footer)
@@ -3232,7 +3299,15 @@ private final class PageCanvas: NSView {
       }
       // A resized or restored row may be shorter than its saved offset.
       // Measure the anchor itself first, even if the estimate skips past it.
-      if !pinned, let target, mount(target) { updateOffsets() }
+      if !pinned, let target {
+        // Capture the old TextKit document only if this very host will
+        // change. Ordinary scrolling, prefetch and other rows bypass it.
+        let changed = mount(target) { entry in
+          guard spot == nil, match?.neighbor == nil, let anchor else { return }
+          spot = self.readingSpot(anchor, in: entry)
+        }
+        if changed { updateOffsets() }
+      }
       var offset = anchor?.offset ?? 0
       // Reveal newly opened output above the composer once. Later batches
       // can grow beneath the reader without moving the command again.
@@ -3242,10 +3317,12 @@ private final class PageCanvas: NSView {
         offset = max(offset, min(-62, height - bottom))
         inspectedTool?.beforeExpansion = nil
       }
-      if let line, let target, let id = anchor?.id, SourceText.identical(id, rows[target].id),
-        let entry = mounted[id], let adjusted = reflowOffset(line, in: entry) {
+      if let spot, let target, let id = anchor?.id, SourceText.identical(id, rows[target].id),
+        let entry = mounted[id], let adjusted = reflowOffset(spot, in: entry) {
+        #if !LEGACY_CORE && !LEGACY_BOOKMARKS
+          if abs(offset - adjusted) > 0.5 { movedMark = anchor }
+        #endif
         offset = adjusted
-        entry.reflow = (line, adjusted)
       }
       while true {
         let position = target.map { i in

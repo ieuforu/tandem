@@ -481,6 +481,7 @@ struct RichReply: View {
     let source: String
     let end: CodeEnd
     let marker: Character
+    let section: Int
     @AppStorage("Tandem.showCodeNumbers") private var showNumbers = false
 
     var body: some View {
@@ -508,7 +509,8 @@ struct RichReply: View {
             .buttonStyle(CopyIconStyle())
         }
         OverflowScroll {
-          CodeDocument(text: body, closed: end != .streaming, showNumbers: showNumbers).fixedSize()
+          CodeDocument(text: body, closed: end != .streaming, showNumbers: showNumbers,
+            position: ReplyPosition(section: section, line: 0, breaks: 0, last: false, marker: "")).fixedSize()
         }
       }.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 14).background(
         .primary.opacity(0.046), in: RoundedRectangle(cornerRadius: 13)
@@ -544,19 +546,20 @@ struct RichReply: View {
     let render: (ReplyTypography.TableBuffer) -> Content
     var body: some View { render(buffer) }
   }
-  @ViewBuilder private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column]) -> some View {
+  @ViewBuilder private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column],
+    position: ReplyPosition) -> some View {
     if streaming {
       LiveTable { buffer in
-        tableDocument(ReplyTypography.table(rows, columns, streaming: true, buffer: buffer))
+        tableDocument(ReplyTypography.table(rows, columns, streaming: true, buffer: buffer), position: position)
       }
     } else {
-      tableDocument(ReplyTypography.table(rows, columns))
+      tableDocument(ReplyTypography.table(rows, columns), position: position)
     }
   }
-  private func tableDocument(_ grid: ReplyTypography.Table) -> some View {
+  private func tableDocument(_ grid: ReplyTypography.Table, position: ReplyPosition) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       let content = SelectableRun(value: grid.text, project: project, appending: streaming && grid.tabularRows > 0,
-        tableWidth: grid.width, tabularRows: grid.tabularRows)
+        position: position, tableWidth: grid.width, tabularRows: grid.tabularRows)
         .frame(width: grid.width)
         .fixedSize(horizontal: false, vertical: true)
         .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -591,7 +594,7 @@ struct RichReply: View {
         if i % 2 == 1 {
           let end = CodeEnd(last: i == parts.count - 1, streaming: streaming)
           let marker: Character = end == .streaming ? Self.openMarker(in: text, tail: s) : "`"
-          CodeBlock(source: s, end: end, marker: marker)
+          CodeBlock(source: s, end: end, marker: marker, section: i)
         } else {
           let lines = Self.parse(s)
           VStack(alignment: .leading, spacing: blockGap - 1) {
@@ -599,7 +602,7 @@ struct RichReply: View {
               switch part {
               case .formula(let source): equation(source)
               case .table(let rows, let alignments):
-                table(rows, alignments)
+                table(rows, alignments, position: position(lines, j, section: i, final: i == parts.count - 1))
               case .list(let item):
                 HStack(alignment: .top, spacing: 8) {
                   Group {

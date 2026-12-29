@@ -516,7 +516,9 @@ struct ReplyPosition {
     return NSRange(start..<end, in: text)
   }
 
-  var position: ReplyPosition?
+  // Keep code and table addresses out of the adjacent-prose drag chain.
+  var readingPosition: ReplyPosition?
+  var position: ReplyPosition? { isCode || isTable ? nil : readingPosition }
   private var drag: ReplyDrag?
   fileprivate weak var participant: ReplyDrag?
   var hasExtendedSelection: Bool { drag?.extended == true }
@@ -1174,7 +1176,7 @@ struct SelectableRun: NSViewRepresentable {
     let view = textView(host)
     view.project = project
     view.openReplyURL = context.environment.openURL
-    view.position = position
+    view.readingPosition = position
     view.isTable = tableWidth != nil
     if view.tabularRows != tabularRows {
       view.tabularRows = tabularRows
@@ -1238,6 +1240,7 @@ struct CodeDocument: NSViewRepresentable {
   let text: String
   let closed: Bool
   var showNumbers = false
+  var position: ReplyPosition?
 
   @MainActor final class Coordinator {
     var snapshot = ""
@@ -1369,6 +1372,7 @@ struct CodeDocument: NSViewRepresentable {
     return view
   }
   func updateNSView(_ view: SelectionView, context: Context) {
+    view.readingPosition = position
     context.coordinator.update(text, closed: closed, view: view, showNumbers: showNumbers)
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView view: SelectionView, context: Context)

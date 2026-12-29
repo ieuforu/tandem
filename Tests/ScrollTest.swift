@@ -298,7 +298,133 @@ import SwiftUI
   }
 
   #if SCROLL_TEST
+    // A row offset can remain unchanged while the actual text jumps. Keep
+    // the native clip view attached for scroll callbacks, never order it in.
+    @MainActor static func checkLiveReflow(_ root: URL) async throws {
+      let chat = Chat(.codex, Session(id: "layout", title: "fixture", cwd: root.path), root.path)
+      chat.ready = true
+      chat.opened = true
+      chat.historyReady = true
+      chat.running = true
+      chat.activeTurn = "t"
+      let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 370),
+        styleMask: .borderless, backing: .buffered, defer: true)
+      let feed = FeedScroll(chat, saved: nil)
+      window.contentView = feed
+      let control = ReturnControl()
+      defer { window.contentView = nil; chat.close() }
+      func draw() {
+        feed.layoutSubtreeIfNeeded()
+        feed.verifyOffsets()
+        precondition(!window.isVisible)
+      }
+      func update(_ text: String? = nil) {
+        if let text { chat.upsert(Line(id: "t/live", kind: .agent, text: text)) }
+        feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: chat.running ? .working : .done,
+          jump: 0, footer: 72, follow: .constant(false), returnControl: control)) { _ in }
+        draw()
+        precondition(feed.stamp == chat.revision)
+      }
+      func append(_ delta: String) {
+        chat.event("item/agentMessage/delta", ["threadId": "layout", "turnId": "t",
+          "itemId": "live", "delta": delta], nil)
+        chat.flushText()
+        update()
+      }
+      func textView(_ node: NSView, token: String) -> SelectionView? {
+        if let text = node as? SelectionView, text.string.contains(token) { return text }
+        for child in node.subviews where !child.isHidden {
+          if let text = textView(child, token: token) { return text }
+        }
+        return nil
+      }
+      func line(_ token: String) throws -> (y: CGFloat, first: String) {
+        guard let text = textView(feed, token: token), let manager = text.layoutManager else {
+          throw Issue("Missing reading text \(token)")
+        }
+        if text.isCode || text.isTable { precondition(text.position == nil) }
+        let source = text.string as NSString
+        let glyph = manager.glyphIndexForCharacter(at: source.range(of: token).location)
+        var range = NSRange()
+        let rect = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+        // Compare ink bounds, independent of a paragraph's spacing.
+        let ink = text.isTable ? manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1),
+          in: text.textContainer!) : rect
+        let frame = text.convert(ink.offsetBy(dx: 0, dy: text.textContainerOrigin.y), to: feed.contentView)
+        let first = manager.characterIndexForGlyph(at: range.location)
+        return (frame.minY, source.substring(with: NSRange(location: first, length: min(16, source.length - first))))
+      }
+      var inset: CGFloat = 4
+      @discardableResult func read(_ token: String) throws -> String {
+        let start = try line(token)
+        feed.contentView.scroll(to: NSPoint(x: 0, y: start.y + inset))
+        feed.reflectScrolledClipView(feed.contentView)
+        draw()
+        precondition(feed.reading != nil)
+        return start.first
+      }
+      var drift: CGFloat = 0
+      func check(_ token: String) throws {
+        drift = max(drift, abs(try line(token).y - feed.y + inset))
+        guard drift < 1, feed.reading != nil else { throw Issue("Reading \(token) moved by \(drift) pt") }
+      }
+      let paragraph = (0..<350).map { "word\($0) abc " }.joined()
+      update("**" + paragraph + "done")
+      let first = try read("word180")
+      append("**")
+      try check(first)
+      for _ in 0..<6 {
+        append(" continued")
+        try check(first)
+      }
+      // A new upward gesture must supersede the old cached character.
+      let next = try read("word120")
+      append("🙂")
+      window.setContentSize(NSSize(width: 480, height: 370))
+      draw()
+      try check(next)
+      // A same-length correction has no matching text. Its old character
+      // offset would jump several screens into this wider replacement.
+      let originalY = feed.y
+      let length = textView(feed, token: next)!.textStorage!.length
+      update(String(repeating: "W", count: length))
+      precondition(feed.reading != nil && abs(feed.y - originalY) < 1)
+      precondition(feed.returnToLatest())
+      let code = (0..<100).map { "let value_\($0) = \($0) // 中文测试\n" }.joined()
+      update(paragraph + "\n```swift\n" + code)
+      try read("let value_50 ")
+      window.setContentSize(NSSize(width: 432, height: 370))
+      draw()
+      try check("let value_50 ")
+      append("let more = 0\n")
+      try check("let value_50 ")
+      precondition(feed.returnToLatest())
+      append("let last = 1\n")
+      precondition(feed.reading == nil && abs(feed.y - feed.maximum) < 1)
+      func table(_ count: Int) -> String {
+        "| 名称 | 数量 |\n| --- | --- |\n" + (0..<count).map { "| 项\($0) | \($0) |\n" }.joined()
+      }
+      for token in ["名称", "项32"] {
+        update(table(63))
+        try read(token)
+        append("| 项63 | 63 |\n")
+        try check(token)
+        precondition(feed.returnToLatest())
+      }
+      update(table(51))
+      inset = -6 // The top edge crosses the cell padding.
+      try read("项32")
+      chat.running = false
+      update()
+      try check("项32")
+      await Task.yield()
+      draw()
+      try check("项32")
+      print("PASS live Markdown, gesture change, code, table threshold, settlement and return, drift pt", drift)
+    }
+
     @MainActor static func checkResources(_ root: URL) async throws {
+      try await checkLiveReflow(root)
       let chat = Chat(.codex, Session(id: "drag", title: "drag", cwd: root.path), root.path)
       chat.opened = true
       chat.ready = true
