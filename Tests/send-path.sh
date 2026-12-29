@@ -19,7 +19,7 @@ if [[ $(uname -s) == Linux ]]; then
 fi
 swiftc -DSTREAM_TEST -whole-module-optimization -swift-version 6 \
   "${VIEW_SOURCES[@]}" "${MAC_CHAT_SOURCES[@]}" \
-  "$d/Wire.swift" Tests/SendPathTest.swift -o "$d/test"
+  "$d/Wire.swift" Tests/{SendPathTest,ConversationFocus}.swift -o "$d/test"
 mkdir -p "$d/home"
 cp Assets/OpenAI-Blossom.svg "$d/"
 HOME="$d/home" CFFIXED_USER_HOME="$d/home" "$d/test" "$d" "$@"

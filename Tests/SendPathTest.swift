@@ -3202,6 +3202,10 @@ import Foundation
 
   @MainActor static func run() async throws {
     #if canImport(AppKit)
+      if CommandLine.arguments.contains("--focus") {
+        try await checkConversationFocus(CommandLine.arguments[1])
+        return
+      }
       try await checkEditorEviction()
       if CommandLine.arguments.contains("--editor") { return }
       checkBackgroundDeltas()
@@ -3248,6 +3252,7 @@ import Foundation
     checkSidebarKeys(root)
     checkWorkspaceBytes(root)
     if headless {
+      try await checkConversationFocus(root)
       precondition(NSApp.windows.allSatisfy { !$0.isVisible })
       return
     }
