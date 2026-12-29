@@ -820,13 +820,41 @@ import Combine
   func clearSharedArrival() {
     if sharedArrival != nil { sharedArrival = nil }
   }
+  private static func sharedMessage(_ row: Line) -> Bool {
+    row.kind != .tool && !row.id.hasSuffix("/") && (!row.text.isEmpty || !row.photos.isEmpty)
+  }
   private func noteSharedArrival(_ row: Line) {
     guard rpc.shared, codex, ready, attached, sharedArrival == nil, !ended,
       !requiresAccountConfirmation, !sessionID.isEmpty, !activeTurn.isEmpty,
-      row.kind != .tool, !row.id.hasSuffix("/"), SourceText.identical(row.turnID, activeTurn),
-      !row.text.isEmpty || !row.photos.isEmpty,
+      Self.sharedMessage(row), SourceText.identical(row.turnID, activeTurn),
       let workspace, workspace.chat !== self || !workspace.workspaceIsFront else { return }
     sharedArrival = row.id
+  }
+
+  // A rollout may replace a live ID. Only transfer an existing marker
+  // when the same turn contains exactly one copy of the original message.
+  private func reconcileSharedArrival(_ page: HistoryPage) {
+    guard let id = sharedArrival, let slash = id.firstIndex(of: "/") else { return }
+    let turn = String(id[..<slash])
+    guard let result = page.results[turn] else { return }
+    guard let old = lines.last(where: { SourceText.identical($0.id, id) }) else {
+      clearSharedArrival()
+      return
+    }
+    if let current = page.lines.first(where: { $0.id == id }) {
+      if current.kind == old.kind, SourceText.identical(current.id, id) { return }
+    } else if !result.terminal || !page.lines.contains(where: { $0.turnID == turn }) {
+      // HistoryPage retains omitted live rows in these two cases.
+      return
+    }
+    var replacement: String?
+    for row in page.lines where row.kind == old.kind && Self.sharedMessage(row)
+      && SourceText.identical(row.turnID, turn) && SourceText.identical(row.text, old.text)
+      && row.photos.elementsEqual(old.photos, by: { $0.data == $1.data }) {
+      if replacement != nil { clearSharedArrival(); return }
+      replacement = row.id
+    }
+    sharedArrival = replacement
   }
 
   // A suspended tab can miss every live event. Only advance beyond a known
@@ -839,19 +867,14 @@ import Combine
       return
     }
     defer { sharedAnchor = page.turnIDs.last ?? "" }
-    if let id = sharedArrival, let slash = id.firstIndex(of: "/"),
-      page.results[String(id[..<slash])] != nil,
-      !page.lines.contains(where: { SourceText.identical($0.id, id) }) {
-      clearSharedArrival()
-    }
+    reconcileSharedArrival(page)
     let anchor = uncertainTurn ?? sharedAnchor
     guard sharedArrival == nil, workspace != nil, !anchor.isEmpty, page.turnIDs.last != anchor,
       let previous = page.turnIDs.lastIndex(where: { SourceText.identical($0, anchor) })
     else { return }
     let newer = Set(page.turnIDs[(previous + 1)...].filter { !retiredTurns.contains($0) })
     guard !newer.isEmpty, let first = page.lines.first(where: {
-      $0.kind != .tool && !$0.id.hasSuffix("/") && (!$0.text.isEmpty || !$0.photos.isEmpty)
-        && newer.contains($0.turnID)
+      Self.sharedMessage($0) && newer.contains($0.turnID)
     }) else { return }
     sharedArrival = first.id
   }
@@ -1711,7 +1734,12 @@ import Combine
           if (!final || repeated || reply), row.photos.isEmpty, old.sameContent(as: row) { return }
         }
         if let index {
-          if row.kind == .agent && lines[index].text.isEmpty { noteSharedArrival(row) }
+          let old = lines[index]
+          if old.kind == row.kind && old.text.isEmpty && old.photos.isEmpty {
+            noteSharedArrival(row)
+          } else if old.kind != row.kind, let id = sharedArrival, SourceText.identical(id, old.id) {
+            clearSharedArrival()
+          }
         } else {
           noteSharedArrival(row)
         }

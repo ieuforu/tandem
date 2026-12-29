@@ -1271,19 +1271,22 @@ struct JumpToBottom: View {
   }
   var body: some View {
     let hidden = follow && !control.restoring
+    let firstUnread = hidden ? nil : arrival
     ZStack(alignment: .bottom) {
       HStack(spacing: 7) {
         #if !LEGACY_SHARED_ARRIVAL
-          if let arrival {
+          if let arrival = firstUnread {
             HStack(spacing: 0) {
               Button { control.scroll?.revealSharedArrival(arrival) } label: {
-                Label("定位新消息", systemImage: "bookmark.fill")
+                Label("从新消息读起", systemImage: "bookmark.fill")
                   .padding(.leading, 11).padding(.trailing, 4).frame(height: 29)
                   .contentShape(Rectangle())
               }
               .help("跳到离开期间收到的第一条新消息")
               .accessibilityIdentifier("conversation.sharedArrival")
-              Button { chat.clearSharedArrival() } label: {
+              Button {
+                if let current = chat.sharedArrival, SourceText.identical(current, arrival) { chat.clearSharedArrival() }
+              } label: {
                 Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
                   .foregroundStyle(.secondary).frame(width: 26, height: 29).contentShape(Rectangle())
               }
@@ -1294,20 +1297,20 @@ struct JumpToBottom: View {
             .transition(motion.fade)
           }
         #endif
-        if arrival == nil || !hidden { jumpButton(hidden: hidden) }
+        jumpButton(hidden: hidden, unread: firstUnread != nil)
       }
-      notices?.padding(.horizontal, 12).padding(.bottom, hidden && arrival == nil ? 0 : 37)
+      notices?.padding(.horizontal, 12).padding(.bottom, hidden ? 0 : 37)
     }
   }
-  private func jumpButton(hidden: Bool) -> some View {
-    let expanded = control.pending && arrival == nil
+  private func jumpButton(hidden: Bool, unread: Bool) -> some View {
+    let expanded = unread || control.pending
     return Button {
       control.scroll?.returnToLatest()
     } label: {
       HStack(spacing: 5) {
         Image(systemName: "arrow.down").font(.system(size: 14, weight: .semibold))
         if expanded {
-          Text("查看新内容").font(.system(size: 12, weight: .medium))
+          Text(unread ? "回到最新" : "查看新内容").font(.system(size: 12, weight: .medium))
             .transition(.opacity)
         }
       }
@@ -1320,7 +1323,7 @@ struct JumpToBottom: View {
     .background { ChromeSurface(Capsule(), interactive: true) }
     .animation(hidden ? nil : motion.feedback, value: expanded)
     .help("回到最新消息  ⌥⌘↓")
-    .accessibilityLabel(control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
+    .accessibilityLabel(!unread && control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
     // Keep the button laid out so that the first scroll doesn't have to
     // construct it. A pending restore can move a pinned preview off the bottom.
     .disabled(hidden)

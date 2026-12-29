@@ -606,6 +606,9 @@ private final class PageCanvas: NSView {
       }
     #endif
     cancelSeek()
+    #if !LEGACY_SHARED_ARRIVAL
+      if chat.workspace?.workspaceIsFront == true { acknowledgeSharedArrival() }
+    #endif
     failed?()
   }
   // A message may contain identical code fences. Use the exact row and
@@ -682,15 +685,45 @@ private final class PageCanvas: NSView {
   }
 
   #if !LEGACY_SHARED_ARRIVAL
+    private var sharedFocus: AnyCancellable?
+    private var checkingArrival = false
+
+    // A temporarily pinned preview is not a decision to follow the tail.
+    // Wait for the owning feed to catch up before consuming its marker.
+    private func acknowledgeSharedArrival() {
+      guard pinned, let id = chat.sharedArrival, !committing, !chat.ended,
+        !presentationHidden, window != nil, latestState?.returnControl?.scroll === self,
+        chat.workspace?.chat === chat, restorePosition == nil, memoryPreview == nil,
+        saved == nil, locateRequest == nil, stamp == chat.revision, !ready.isEmpty,
+        y >= maximum - 3, let row = chat.lines.last(where: { SourceText.identical($0.id, id) }),
+        !row.text.isEmpty || !row.photos.isEmpty else { return }
+      chat.clearSharedArrival()
+    }
+
+    private func checkSharedArrivalAfterLayout() {
+      guard pinned, !checkingArrival, chat.sharedArrival != nil, !presentationHidden,
+        restorePosition == nil, memoryPreview == nil, locateRequest == nil,
+        chat.workspace?.workspaceIsFront == true else { return }
+      checkingArrival = true
+      // A refresh can finish after activation, inside updateNSView.
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.checkingArrival = false
+        if self.chat.workspace?.workspaceIsFront == true { self.acknowledgeSharedArrival() }
+      }
+    }
+
     func revealSharedArrival(_ id: String) {
       guard window != nil, !presentationHidden, !committing, !chat.ended,
         latestState?.returnControl?.scroll === self, chat.workspace?.chat === chat,
-        let current = chat.sharedArrival, SourceText.identical(current, id),
-        let index = chat.lines.lastIndex(where: { SourceText.identical($0.id, id) }) else { return }
+        let current = chat.sharedArrival, SourceText.identical(current, id) else { return }
+      guard let index = chat.lines.lastIndex(where: { SourceText.identical($0.id, id) }),
+        chat.lines[index].kind != .tool else { chat.clearSharedArrival(); return }
       // A deliberate jump supersedes a pending search or bookmark. The
       // marker's arrival alone never moves the viewport or first responder.
       findRevision &+= 1
       cancelSeek()
+      if chat.lines[index].kind == .agent && chat.lines[index].text.isEmpty { chat.flushText() }
       if reveal(id, using: nil, byte: 0, hint: index) { chat.clearSharedArrival() }
     }
   #endif
@@ -1054,6 +1087,13 @@ private final class PageCanvas: NSView {
     documentView = canvas
     automaticallyAdjustsContentInsets = false
     #if !LEGACY_SUSPENSION
+      #if !LEGACY_SHARED_ARRIVAL
+        // Switching apps need not hide, re-layout or update the feed.
+        sharedFocus = chat.workspace?.didReadChat.sink { [weak self] active in
+          guard let self, self.chat === active else { return }
+          self.acknowledgeSharedArrival()
+        }
+      #endif
       workspaceVisibility = chat.workspace?.$workspaceSuspended.sink { [weak self] pause in
         guard let self, self.suspended != pause else { return }
         self.suspended = pause
@@ -1233,6 +1273,9 @@ private final class PageCanvas: NSView {
       }
       prepareNearby()
       startSeek()
+      #if !LEGACY_SHARED_ARRIVAL
+        checkSharedArrivalAfterLayout()
+      #endif
     }
     if let state = latestState, let report {
       let phase = ReplyState.current(chat, fallback: state.phase)
@@ -1314,6 +1357,9 @@ private final class PageCanvas: NSView {
       committing = false
       if work.contains(.scroll) { persistReading() }
       startSeek()
+      #if !LEGACY_SHARED_ARRIVAL
+        checkSharedArrivalAfterLayout()
+      #endif
     }
     while !pendingWork.isEmpty {
       let batch = pendingWork
@@ -3478,16 +3524,6 @@ private final class PageCanvas: NSView {
     let bottom = y >= maximum - (towardsTop ? 0.5 : 3)
     if bottom != pinned {
       pinned = bottom
-      #if !LEGACY_SHARED_ARRIVAL
-        if bottom, let arrival = chat.sharedArrival {
-          DispatchQueue.main.async { [weak self] in
-            guard let self, self.pinned, !self.presentationHidden, self.window != nil,
-              self.chat.workspace?.chat === self.chat, self.chat.workspace?.workspaceIsFront == true,
-              self.chat.sharedArrival == arrival else { return }
-            self.chat.clearSharedArrival()
-          }
-        }
-      #endif
       notify()
     }
     let top = StreamViewport.readingTop(y, maximum: maximum)

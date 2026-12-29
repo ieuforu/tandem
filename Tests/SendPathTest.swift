@@ -589,7 +589,23 @@ import Foundation
     await chat.open()
     precondition(chat.ready && chat.sharedArrival == "afterResume/q")
     precondition(calls.suffix(2) == ["thread/resume", "model/list"])
-    chat.clearSharedArrival()
+    // Later batches must not move the first unread item. A completed
+    // rollout can assign a different ID to the same live prompt.
+    page.turns = [turn("afterResume", item: "posted")]
+    for suffix in ["one", "two"] {
+      page.turns.append(turn(suffix))
+      chat.reconcile(force: true)
+      try await waitFor("shared arrival renumbering") { chat.link != .refreshing }
+      guard chat.link == .normal, chat.sharedArrival == "afterResume/posted" else {
+        throw Issue("Lost the first shared prompt across refreshes")
+      }
+    }
+    var duplicate = turn("afterResume", item: "copy")
+    duplicate["items"] = duplicate.rows("items") + turn("afterResume", item: "also-copy").rows("items")
+    page.turns[0] = duplicate
+    chat.reconcile(force: true)
+    try await waitFor("ambiguous shared prompt") { chat.link != .refreshing }
+    guard chat.sharedArrival == nil else { throw Issue("Guessed a renumbered prompt") }
     chat.event("turn/started", ["threadId": "demo", "turn": ["id": "live"]], nil)
     chat.event("item/started", ["threadId": "demo", "turnId": "live",
       "item": ["type": "agentMessage", "id": "r"]], nil)
@@ -600,7 +616,117 @@ import Foundation
     chat.invalidateLogin()
     precondition(chat.sharedArrival == nil)
     print("PASS shared arrival, inactive tab/window, replay, pagination, reconnect and account isolation")
+    #if canImport(AppKit)
+      try checkSharedReading()
+    #endif
   }
+  #if canImport(AppKit)
+  @MainActor static func checkSharedReading() throws {
+    let model = Model()
+    model.storage = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("arrival.plist")
+    let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
+    chat.workspace = model
+    model.chat = chat
+    chat.ready = true
+    chat.historyReady = true
+    chat.attached = true
+    chat.rpc.shared = true
+    chat.draft = "保留输入"
+    chat.lines = (0..<50).map { Line(id: "old\($0)/a", kind: .agent, text: "历史 \($0)") }
+    // Provide native clip bounds and lifecycle callbacks without ordering
+    // a window on screen. Model sends didReadChat when key focus returns.
+    let frame = CGRect(x: 0, y: 0, width: 760, height: 530)
+    let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: true)
+    let control = ReturnControl()
+    let feed = FeedScroll(chat, saved: nil)
+    window.contentView = feed
+    defer { control.scroll?.detach(); chat.close() }
+    func update(_ feed: FeedScroll) {
+      feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .done,
+        jump: 0, footer: 88, follow: .constant(true), returnControl: control)) { _ in }
+    }
+    func receive(_ turn: String) {
+      func emit(_ method: String, _ payload: JSON) {
+        chat.event(method, payload.merging(["threadId": "demo", "turnId": turn]) { _, v in v }, nil)
+      }
+      emit("turn/started", ["turn": ["id": turn]])
+      emit("item/started", ["item": ["type": "userMessage", "id": "q", "content": []]])
+      emit("item/completed", ["item": ["type": "userMessage", "id": "q",
+        "content": [["type": "text", "text": turn]]]])
+      emit("item/agentMessage/delta", ["itemId": "a", "delta": String(repeating: "回复\n", count: 20)])
+      emit("turn/completed", ["turn": ["id": turn, "status": "completed"]])
+    }
+    update(feed)
+    model.setWorkspaceSuspended(true)
+    receive("bottom")
+    model.didReadChat.send(chat)
+    guard chat.sharedArrival == "bottom/q", feed.stamp != chat.revision else {
+      throw Issue("Consumed a shared prompt before resuming")
+    }
+    model.setWorkspaceSuspended(false)
+    model.didReadChat.send(chat)
+    guard feed.reading == nil, abs(feed.y - feed.maximum) < 1, chat.sharedArrival == nil,
+      feed.visibleIDs.contains("a/bottom/a/0") else { throw Issue("Did not resume following the latest reply") }
+
+    feed.contentView.scroll(to: CGPoint(x: 0, y: feed.maximum - 1300))
+    feed.reflectScrolledClipView(feed.contentView)
+    guard let mark = feed.reading else { throw Issue("Missing reading position") }
+    model.setWorkspaceSuspended(true)
+    receive("first")
+    receive("second")
+    model.setWorkspaceSuspended(false)
+    model.didReadChat.send(chat)
+    feed.revealSharedArrival("second/q")
+    guard chat.sharedArrival == "first/q", let after = feed.reading, after.id == mark.id,
+      abs(after.offset - mark.offset) < 1 else { throw Issue("Reading moved while away") }
+    feed.revealSharedArrival("first/q")
+    guard chat.sharedArrival == nil, feed.visibleIDs.contains("m/first/q"), feed.y < feed.maximum - 100
+    else { throw Issue("First unread jump skipped to the end") }
+
+    feed.isHidden = true
+    model.chat = nil
+    receive("latest")
+    feed.revealSharedArrival("latest/q")
+    model.chat = chat
+    feed.isHidden = false
+    feed.resumeDisplay()
+    model.didReadChat.send(chat)
+    guard chat.sharedArrival == "latest/q", feed.returnToLatest(), chat.sharedArrival == nil,
+      feed.visibleIDs.contains("a/latest/a/0"), abs(feed.y - feed.maximum) < 1
+    else { throw Issue("Direct return failed to consume the marker") }
+    // Merely switching apps leaves the feed attached and up to date.
+    receive("inactive")
+    model.didReadChat.send(chat)
+    guard chat.sharedArrival != nil else { throw Issue("Consumed before projection") }
+    update(feed)
+    model.didReadChat.send(chat)
+    guard chat.sharedArrival == nil, !window.isVisible, chat.draft == "保留输入" else {
+      throw Issue("Stale marker after returning to a visible window")
+    }
+    // A remounted timeline shows the latest page while it is still looking
+    // for an old bookmark. It must not mistake this for following the tail.
+    feed.detach()
+    chat.readingStore = model.readingStore
+    model.readingStore.set(.init(row: "m/earlier/q", offset: 3), for: "Codex/demo")
+    receive("duringRestore")
+    chat.historyReady = false
+    let restored = FeedScroll(chat, saved: nil)
+    window.contentView = restored
+    update(restored)
+    model.didReadChat.send(chat)
+    guard restored.reading == nil, chat.sharedArrival == "duringRestore/q" else {
+      throw Issue("Pinned preview consumed the unread marker")
+    }
+    let prompt: JSON = ["id": "q", "type": "userMessage", "content": [["type": "text", "text": "早先"]]]
+    chat.prepend(HistoryPage([["id": "earlier", "status": "completed", "items": [prompt]]]))
+    chat.historyReady = true
+    update(restored)
+    model.didReadChat.send(chat)
+    guard restored.reading?.id == "m/earlier/q", chat.sharedArrival == "duringRestore/q",
+      !window.isVisible else { throw Issue("Arrival displaced the restored bookmark") }
+    print("PASS shared tab follows latest or retains history, first unread, direct return, inactive window, pending restore")
+  }
+  #endif
   @MainActor static func checkSharedRejoin() async throws {
     let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
     defer { chat.close() }
