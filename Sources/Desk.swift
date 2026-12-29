@@ -1,5 +1,7 @@
 import Combine
+import CryptoKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if LIVE
   @testable import TandemCore
@@ -850,6 +852,8 @@ struct SidebarProject: Identifiable {
   var title: String
   var items: [Item] = []
 
+  static func key(_ path: String) -> Data { Data(SHA256.hash(data: Data(path.utf8))) }
+
   @MainActor static func groups(local: [Chat], recents: [RecentEntry], opened: [String: Chat]) -> [Self] {
     var groups: [Self] = []
     var indices: [Data: Int] = [:]
@@ -865,7 +869,7 @@ struct SidebarProject: Identifiable {
       let title = path.isEmpty ? "其他会话" : path == home ? "~" : (path as NSString).lastPathComponent
       indices[key] = groups.count
       names[title, default: 0] += 1
-      groups.append(Self(id: key, path: path, title: title, items: [item]))
+      groups.append(Self(id: Self.key(path), path: path, title: title, items: [item]))
     }
     for tab in local {
       let entry = RecentEntry(Session(id: tab.sessionID, title: tab.title, cwd: tab.projectDirectory))
@@ -878,6 +882,78 @@ struct SidebarProject: Identifiable {
       groups[i].title = (groups[i].path as NSString).abbreviatingWithTildeInPath
     }
     return groups
+  }
+}
+
+// Keep the sidebar local. Neither the saved layout nor a drag needs a
+// project path, a conversation title or the identity of the signed-in user.
+struct ProjectArrangement: Codable, Equatable {
+  var order: [Data] = []
+  var folded: Set<Data> = []
+  private static let limit = 1024
+
+  static func load(_ key: String?, defaults: UserDefaults = .standard) -> Self {
+    guard let key, let data = defaults.data(forKey: key), data.count <= 128 * 1024,
+      let layout = try? PropertyListDecoder().decode(Self.self, from: data),
+      layout.order.count <= limit, layout.folded.count <= limit,
+      Set(layout.order).count == layout.order.count else { return Self() }
+    return layout
+  }
+  func save(_ key: String?, defaults: UserDefaults = .standard) {
+    guard let key else { return }
+    if order.isEmpty && folded.isEmpty { defaults.removeObject(forKey: key); return }
+    if let data = try? PropertyListEncoder().encode(self) { defaults.set(data, forKey: key) }
+  }
+  func arrange(_ groups: [SidebarProject]) -> [SidebarProject] {
+    guard !order.isEmpty else { return groups }
+    var items = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+    let known = order.compactMap { items.removeValue(forKey: $0) }
+    return known + groups.filter { items[$0.id] != nil }
+  }
+  mutating func move(_ source: Data, to target: Data, in ids: [Data]) -> Bool {
+    guard source != target, let from = ids.firstIndex(of: source), let to = ids.firstIndex(of: target),
+      ids.count <= Self.limit else { return false }
+    var visible = ids
+    visible.insert(visible.remove(at: from), at: to)
+    // Retain the slots of earlier pages temporarily absent during a refresh.
+    let set = Set(ids)
+    var next = visible.makeIterator()
+    var reordered = order.compactMap { set.contains($0) ? next.next() : $0 }
+    reordered.append(contentsOf: next)
+    order = reordered.count <= Self.limit ? reordered : visible
+    return true
+  }
+  mutating func toggle(_ id: Data) {
+    if folded.remove(id) == nil, folded.count < Self.limit { folded.insert(id) }
+  }
+}
+
+// Own the state above the collapsible sidebar so closing it during a
+// temporary disconnect does not discard the user's manual ordering.
+@MainActor final class SidebarLayout: ObservableObject {
+  @Published private(set) var value = ProjectArrangement()
+  private var key: String?
+  func restore(_ next: String?) {
+    guard next != key else { return }
+    key = next
+    value = ProjectArrangement.load(next)
+  }
+  func change(_ expected: String?, _ edit: (inout ProjectArrangement) -> Void) {
+    guard key == expected else { return }
+    var next = value
+    edit(&next)
+    guard next != value else { return }
+    value = next
+    next.save(key)
+  }
+}
+
+private struct ProjectDrag: Codable, Transferable {
+  let owner: UUID
+  let id: Data
+  static var transferRepresentation: some TransferRepresentation {
+    CodableRepresentation(contentType: UTType(exportedAs: "local.tandem.sidebar-project"))
+      .visibility(.ownProcess)
   }
 }
 
@@ -924,7 +1000,10 @@ private struct Recents: View {
   @Binding var style: SidebarStyle
   private var attached: Bool { style == .attached }
   private var grouped: Bool { attached && !showSearch && filter == .all }
-  @State private var folded: Set<Data> = []
+  @ObservedObject var layout: SidebarLayout
+  private var arrangement: ProjectArrangement { layout.value }
+  @State private var dragOwner = UUID()
+  @State private var dropTarget: Data?
   @State private var searching = false
   @State private var selectRequest = 0
   @State private var choice: (query: String, row: HistorySearch.Row)?
@@ -1244,10 +1323,20 @@ private struct Recents: View {
     }
   }
 
-  private func projectHeader(_ group: SidebarProject) -> some View {
-    let closed = folded.contains(group.id)
+  private func changeLayout(_ edit: (inout ProjectArrangement) -> Void) {
+    layout.change(store.projectLayoutKey, edit)
+  }
+
+  private func projectHeader(_ group: SidebarProject, ids: [Data]) -> some View {
+    let closed = arrangement.folded.contains(group.id)
+    let index = ids.firstIndex(of: group.id) ?? 0
+    let owner = dragOwner
+    func move(to position: Int) {
+      guard owner == dragOwner, ids.indices.contains(position) else { return }
+      changeLayout { _ = $0.move(group.id, to: ids[position], in: ids) }
+    }
     return Button {
-      if closed { folded.remove(group.id) } else { folded.insert(group.id) }
+      changeLayout { $0.toggle(group.id) }
     } label: {
       HStack(spacing: 6) {
         Text(verbatim: group.title).lineLimit(1).truncationMode(.middle)
@@ -1258,7 +1347,36 @@ private struct Recents: View {
         .padding(.horizontal, 9).frame(height: 26).contentShape(Rectangle())
     }.buttonStyle(.plain).padding(.top, 8)
       .accessibilityAddTraits(.isHeader).accessibilityValue(closed ? "已折叠" : "已展开")
+      .accessibilityLabel(Text(verbatim: group.title))
+      .accessibilityActions {
+        if index > 0 { Button("上移") { move(to: index - 1) } }
+        if index + 1 < ids.count { Button("下移") { move(to: index + 1) } }
+      }
       .help(group.path.isEmpty ? group.title : group.path)
+      .contextMenu {
+        Button("移到最上方") { move(to: 0) }.disabled(index == 0)
+        Button("上移") { move(to: index - 1) }.disabled(index == 0)
+        Button("下移") { move(to: index + 1) }.disabled(index + 1 >= ids.count)
+        Divider()
+        Button("恢复按最近活跃排序") { changeLayout { $0.order = [] } }.disabled(arrangement.order.isEmpty)
+        Button("展开所有项目") { changeLayout { $0.folded = [] } }.disabled(arrangement.folded.isEmpty)
+      }
+      .draggable(ProjectDrag(owner: owner, id: group.id)) {
+        Text(verbatim: group.title).lineLimit(1).frame(maxWidth: 220).padding(8)
+      }
+      .background {
+        if dropTarget == group.id { RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.14)) }
+      }
+      .dropDestination(for: ProjectDrag.self) { items, _ in
+        defer { dropTarget = nil }
+        guard grouped, items.count == 1, let item = items.first, item.owner == dragOwner,
+          owner == dragOwner, ids.contains(item.id), item.id != group.id else { return false }
+        changeLayout { _ = $0.move(item.id, to: group.id, in: ids) }
+        return true
+      } isTargeted: { over in
+        if over { dropTarget = group.id }
+        else if dropTarget == group.id { dropTarget = nil }
+      }
   }
 
   private func matchingRows(_ tabs: [Chat], selected: UUID?, alerts: [UUID: String]) -> (
@@ -1314,11 +1432,12 @@ private struct Recents: View {
         matchingRows(model.tabs, selected: model.chat?.id, alerts: model.alerts).results
       return options?.target(preferred, step: step)
     }
-    let groups = grouped ? SidebarProject.groups(local: local, recents: recents, opened: opened) : []
-    let project = grouped ? tabs.first(where: { $0.id == selected }).map { Data($0.projectDirectory.utf8) } : nil
+    let groups = grouped ? arrangement.arrange(SidebarProject.groups(local: local, recents: recents, opened: opened)) : []
+    let groupIDs = groups.map(\.id)
+    let project = grouped ? tabs.first(where: { $0.id == selected }).map { SidebarProject.key($0.projectDirectory) } : nil
     let anchor = reveal().flatMap { target -> SidebarRowID? in
       let isPin = pinned.contains { titleID($0.id) == target }
-      if !isPin, let project, folded.contains(project) { return nil }
+      if !isPin, let project, arrangement.folded.contains(project) { return nil }
       return SidebarRowID(row: target, pinned: isPin)
     }
     return VStack(spacing: 5) {
@@ -1328,7 +1447,7 @@ private struct Recents: View {
           guard let tab = model.tabs.first(where: { $0.id == target.id }),
             WaitingChats.eligible(tab, archiving: store.archivingID), store.openNotice(tab.id) else { return }
           filter = .all
-          folded.remove(Data(tab.projectDirectory.utf8))
+          changeLayout { $0.folded.remove(SidebarProject.key(tab.projectDirectory)) }
         } label: {
           HStack(spacing: 7) {
             Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
@@ -1372,12 +1491,12 @@ private struct Recents: View {
           if grouped {
             ForEach(groups) { group in
               Section {
-                if !folded.contains(group.id) {
+                if !arrangement.folded.contains(group.id) {
                   ForEach(group.items) { item in
                     row(item.entry, item.tab, id: item.id, highlight: nil)
                   }
                 }
-              } header: { projectHeader(group) }
+              } header: { projectHeader(group, ids: groupIDs) }
             }
           } else {
             if store.query.isEmpty {
@@ -1464,12 +1583,16 @@ private struct Recents: View {
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, attached ? 0 : 14).padding(.bottom, 12)
       .onChange(of: selected) { _, _ in
-        if let project { folded.remove(project) }
+        if let project { changeLayout { $0.folded.remove(project) } }
       }
       .onChange(of: grouped) { _, showing in
-        if showing, let project { folded.remove(project) }
+        if showing, let project { changeLayout { $0.folded.remove(project) } }
       }
-      .onChange(of: generation) { _, _ in folded.removeAll() }
+      .onChange(of: store.projectLayoutKey, initial: true) { _, key in
+        layout.restore(key)
+        dragOwner = UUID()
+        dropTarget = nil
+      }
       .onChange(of: store.query) { _, query in if choice?.query != query { choice = nil } }
       .onReceive(store.cancelSearch) { _ in
         if showSearch { closeSearch(restoreFocus: false) }
@@ -1660,9 +1783,11 @@ struct Desk: View {
   @ObservedObject var model: Model
   @StateObject private var sessions = Sessions()
   @StateObject private var store: RecentStore
-  init(model: Model, index: RecentStore? = nil) {
+  @StateObject private var projectLayout: SidebarLayout
+  init(model: Model, index: RecentStore? = nil, projectLayout: SidebarLayout? = nil) {
     self.model = model
     _store = StateObject(wrappedValue: index ?? RecentStore())
+    _projectLayout = StateObject(wrappedValue: projectLayout ?? SidebarLayout())
   }
   @AppStorage(SidebarStyle.key) private var sidebarStyle = SidebarStyle.attached
   @AppStorage("Tandem.recents.width") private var width = 290.0
@@ -1875,7 +2000,8 @@ struct Desk: View {
           Recents(
             model: model, sessions: sessions, store: store, selected: model.chat?.id,
             tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat, chooseFolder: chooseFolder,
-            willSearch: dismissFind, collapse: { visibility = -1 }, compact: side < 254, style: $sidebarStyle
+            willSearch: dismissFind, collapse: { visibility = -1 }, compact: side < 254, style: $sidebarStyle,
+            layout: projectLayout
           )
           .frame(width: attached ? side : side - 20)
           .frame(maxHeight: .infinity)

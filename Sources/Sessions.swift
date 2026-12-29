@@ -1634,6 +1634,12 @@ struct TitleExcerpt {
   private var stamp: String?
   private var identified = false
   private var scope = ""
+  // Reuse the verified account/workspace digest, never the provisional
+  // cache marker. A change of login cannot reorder another account's list.
+  var projectLayoutKey: String? {
+    guard live, identified, !scope.isEmpty else { return nil }
+    return "Tandem.sidebar.projects.v1." + scope
+  }
   private var validated = Set<String>()
   private var marker: URL?
   private var lastAuth = Date.distantPast
@@ -2033,6 +2039,7 @@ struct TitleExcerpt {
           self.preview = nil
           self.disk = nil
           if switched {
+            self.lastSync = .distantPast
             // A workspace can change without replacing auth.json. Retire
             // actions opened against the cached identity during startup.
             self.epoch += 1

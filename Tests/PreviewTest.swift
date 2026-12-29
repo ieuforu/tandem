@@ -34,7 +34,8 @@ import SwiftUI
     let domain = "Tandem.GlassTest." + UUID().uuidString
     let defaults = UserDefaults(suiteName: domain)!
     defer { defaults.removePersistentDomain(forName: domain) }
-    let host = NSHostingView(rootView: Desk(model: model, index: store).defaultAppStorage(defaults))
+    let layout = SidebarLayout()
+    let host = NSHostingView(rootView: Desk(model: model, index: store, projectLayout: layout).defaultAppStorage(defaults))
     window.contentView = host
     window.makeKeyAndOrderFront(nil)
     NSApp.activate()
@@ -94,6 +95,7 @@ import SwiftUI
     guard projects.count == 2, projects[0].title != projects[1].title,
       projects[0].items.map({ $0.entry.id }) == [rows[0].id, rows[1].id], projects[0].items.first?.tab === chat
     else { throw Issue("Sidebar grouped distinct paths or lost recency") }
+    try checkProjectOrder(projects, defaults: defaults)
     try await capture("chat")
     try await wait("attached project row") { visibleRow(host, chat.id) != nil }
     if CommandLine.arguments.contains("--catch-up") {
@@ -158,6 +160,23 @@ import SwiftUI
       guard model.chat === chat else { throw Issue("Folding a project switched chats") }
     }
     print("PASS attached project grouping and collapse")
+    if CommandLine.arguments.contains("--projects") {
+      let first = SidebarProject.key(rows[0].cwd), second = SidebarProject.key(rows.last!.cwd)
+      func top() -> CGFloat {
+        guard let row = visibleRow(host, chat.id) else { return -1 }
+        return row.convert(row.bounds, to: host).minY
+      }
+      let initial = top()
+      chat.draft = "保留项目草稿"
+      layout.change(nil) { _ = $0.move(first, to: second, in: [first, second]) }
+      try await wait("project reordered") { top() > 0 && abs(top() - initial) > 40 }
+      try await capture("project-order")
+      layout.change(nil) { _ = $0.move(first, to: second, in: [second, first]) }
+      try await wait("project returned") { abs(top() - initial) < 1 }
+      guard model.chat === chat, chat.draft == "保留项目草稿" else { throw Issue("Move replaced a draft") }
+      print("PASS native project reorder, selection and draft")
+      return
+    }
     window.appearance = NSAppearance(named: .darkAqua)
     try await capture("dark")
     if #available(macOS 26, *) {
@@ -708,6 +727,30 @@ import SwiftUI
     window.styleMask.remove(.fullSizeContentView)
     window.appearance = nil
     try await checkPhotos(window, root: root)
+  }
+
+  @MainActor static func checkProjectOrder(_ projects: [SidebarProject], defaults: UserDefaults) throws {
+    let first = projects[0].id, second = projects[1].id
+    let missing = SidebarProject.key("/offline")
+    var layout = ProjectArrangement()
+    guard first != second, SidebarProject.key("/é") != SidebarProject.key("/e\u{301}"),
+      layout.move(second, to: first, in: [first, second]),
+      layout.arrange(projects).map(\.id) == [second, first],
+      !layout.move(missing, to: first, in: [first, second]) else { throw Issue("project move") }
+    layout.order.insert(missing, at: 1)
+    guard layout.move(second, to: first, in: [second, first]), layout.order == [first, missing, second]
+    else { throw Issue("Reordering lost a project on an unloaded page") }
+    layout.toggle(second)
+    layout.save("A", defaults: defaults)
+    guard ProjectArrangement.load("A", defaults: defaults) == layout,
+      ProjectArrangement.load("B", defaults: defaults) == ProjectArrangement(),
+      let data = defaults.data(forKey: "A"), data.range(of: Data(projects[0].path.utf8)) == nil
+    else { throw Issue("Project preferences crossed workspaces or stored a plain path") }
+    layout.order = []
+    layout.toggle(second)
+    layout.save("A", defaults: defaults)
+    guard defaults.data(forKey: "A") == nil else { throw Issue("Reset failed") }
+    print("PASS project order, hidden pages, distinct names, per-account folds and reset")
   }
 
   @MainActor static func press(_ window: NSWindow, at point: NSPoint) {
