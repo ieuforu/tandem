@@ -9,6 +9,13 @@ import AppKit
 import Combine
 import SwiftUI
 
+// The sidebar can include sessions that do not have a Chat yet. Menu
+// validation must never open one just to ask for its title.
+@MainActor protocol NumberedSidebar: AnyObject {
+  func item(_ number: Int) -> (title: String, cwd: String, selected: Bool)?
+  func select(_ number: Int)
+}
+
 @MainActor final class Model: ObservableObject {
   // The menu belongs to the app host. The current Desk (including a live
   // reload) owns the search field, composer and sidebar state.
@@ -26,6 +33,7 @@ import SwiftUI
   // The sidebar owns the current account and pending archive exclusions.
   var adjacentTab: (@MainActor (Bool) -> Chat?)?
   var numberedTab: (@MainActor (Int) -> Chat?)?
+  weak var numberedSidebar: (any NumberedSidebar)?
   // Keep this across Desk reloads. Even an empty page can own a live
   // connection to the login that created it.
   var previousLoginTabs = Set<UUID>() {

@@ -198,6 +198,24 @@ private struct RowHitArea: NSViewRepresentable {
     return term.matches(entry?.title ?? tab?.title ?? "", tab?.projectDirectory ?? entry?.cwd ?? "")
   }
 }
+// Only the small glyphs observe modifier changes. Holding Command must
+// not filter the history again or change row measurements under the mouse.
+private struct SidebarKeyHint: ViewModifier {
+  @EnvironmentObject private var keys: SidebarKeys
+  let number: Int?
+  func body(content: Content) -> some View {
+    let show = number != nil && keys.held
+    content.opacity(show ? 0 : 1).overlay {
+      if show, let number {
+        Text(verbatim: String(number)).font(.system(size: 11, weight: .semibold, design: .rounded))
+          .monospacedDigit().foregroundStyle(.primary).frame(width: 16, height: 16)
+          .background(.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+          .accessibilityHidden(true).allowsHitTesting(false)
+      }
+    }
+  }
+}
+
 struct RecentRow: View, Equatable {
   let item: RecentEntry
   let query: String
@@ -213,9 +231,11 @@ struct RecentRow: View, Equatable {
   var filter = SessionScope.all
   var attached = false
   var grouped = false
+  var shortcut: Int?
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.attached == rhs.attached && lhs.grouped == rhs.grouped && lhs.query == rhs.query && lhs.filter == rhs.filter
+    lhs.shortcut == rhs.shortcut && lhs.attached == rhs.attached && lhs.grouped == rhs.grouped
+      && lhs.query == rhs.query && lhs.filter == rhs.filter
       && lhs.generation == rhs.generation && lhs.item == rhs.item
       && lhs.chat === rhs.chat && lhs.selected == rhs.selected
       && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.isSearchResult == rhs.isSearchResult
@@ -273,17 +293,20 @@ struct RecentRow: View, Equatable {
     guard menuItem != nil, pinned == store.pins.contains(item.id) else { return }
     store.toggle(item.id, generation: generation)
   }
-  func select() {
+  fileprivate var selection: RecentEntry? {
     let results = SessionFilter(term: .init(query), mode: filter, selected: model.chat?.id,
       alerts: model.alerts, store: store)
-    guard query == store.query, let row = current(matching: results) else { return }
+    return query == store.query ? current(matching: results) : nil
+  }
+  func select(focus: Bool = false) {
+    guard let row = selection else { return }
     guard chat != nil || Self.canOpen(row, in: model) else {
       sessions.operationNotice = Self.invalidDirectory
       return
     }
     model.finishComposition()
     store.choose(row, tab: chat)
-    if isSearchResult {
+    if isSearchResult || focus {
       if let chat {
         guard model.chat === chat else { return }
       } else if model.chat?.sessionID != item.id { return }
@@ -300,7 +323,7 @@ struct RecentRow: View, Equatable {
         Image(systemName: engine.icon)
           .font(.system(size: 14, weight: .medium))
           .foregroundStyle(engine == .codex ? Color.secondary : Color.indigo)
-          .frame(width: 18).padding(.trailing, 5)
+          .frame(width: 18).modifier(SidebarKeyHint(number: shortcut)).padding(.trailing, 5)
           .accessibilityLabel(engine.rawValue)
       }
       if query.isEmpty {
@@ -350,7 +373,7 @@ struct RecentRow: View, Equatable {
         } else if unread {
           Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
         }
-      }.frame(width: 15)
+      }.frame(width: 15).modifier(SidebarKeyHint(number: attached ? nil : shortcut))
     }.padding(.horizontal, 9).frame(height: query.isEmpty ? 32 : 48)
       .background(
         selected ? (attached ? Color.primary.opacity(0.12) : Color.accentColor.opacity(0.12))
@@ -368,6 +391,7 @@ struct RecentRow: View, Equatable {
         }.help([status, item.title, item.cwd].compactMap { $0 }.joined(separator: "\n"))
       }
       .accessibilityElement(children: .combine)
+      .accessibilityHint(shortcut.map { "⌘\($0)" } ?? "")
       .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
       .accessibilityAction { select() }
       .accessibilityActions {
@@ -989,6 +1013,107 @@ private struct ProjectDrag: Codable, Transferable {
   }
 }
 
+// Share the exact rendered order between badges and the native menu. Keep
+// only the nine targets and revalidate them at use time, just like a click.
+@MainActor private final class SidebarKeys: ObservableObject {
+  struct Target: Equatable {
+    let id: HistorySearch.Row
+    let row: RecentRow
+  }
+  @Published private(set) var held = false
+  private weak var model: Model?
+  private weak var window: NSWindow?
+  private var targets = [Target]()
+  private var monitor: Any?
+
+  static func eligible(_ chat: Chat?, in model: Model) -> Bool {
+    guard let chat else { return true }
+    #if !LEGACY_PROJECT_TABS
+      if model.previousLoginTabs.contains(chat.id) { return false }
+    #endif
+    #if !LEGACY_SESSION_WRITER
+      if chat.requiresAccountConfirmation { return false }
+    #endif
+    return !chat.ended
+  }
+  private func resolve(_ number: Int) -> (RecentRow, RecentEntry, Chat?)? {
+    guard (1...9).contains(number), number <= targets.count, let model else { return nil }
+    let row = targets[number - 1].row
+    guard let entry = row.selection else { return nil }
+    let tab = row.chat ?? model.tabs.first { $0.codex && $0.sessionID == entry.id }
+    guard Self.eligible(tab, in: model), tab != nil || RecentRow.canOpen(entry, in: model) else { return nil }
+    return (row, entry, tab)
+  }
+  func item(_ number: Int) -> (title: String, cwd: String, selected: Bool)? {
+    guard let (_, entry, tab) = resolve(number) else { return nil }
+    return (entry.title, entry.cwd, tab != nil && tab === model?.chat)
+  }
+  func select(_ number: Int) {
+    guard let (row, _, _) = resolve(number) else { return }
+    model?.cancelProjectCheck()
+    row.select(focus: true)
+  }
+  private func commandOnly(_ flags: NSEvent.ModifierFlags) -> Bool {
+    flags.intersection([.command, .option, .control, .shift, .function]) == .command
+  }
+  func syncModifiers() {
+    let active = window?.isKeyWindow == true && NSApp.modalWindow == nil && window?.attachedSheet == nil
+    let show = active && commandOnly(NSEvent.modifierFlags)
+    if held != show { held = show }
+  }
+  func update(_ rows: [Target]?, in model: Model) {
+    guard let rows else { stop(); return }
+    #if !LEGACY_WORKSPACE
+      window = model.workspaceWindow
+    #endif
+    self.model = model
+    targets = rows
+    guard monitor == nil else { return }
+    syncModifiers()
+    var events: NSEvent.EventTypeMask = .flagsChanged
+    #if LEGACY_NUMBERED_SIDEBAR
+      // Already-running development hosts still route digits by tab order.
+      events.insert(.keyDown)
+    #else
+      model.numberedSidebar = self
+    #endif
+    monitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+      guard let self, let window = self.window, window === (event.window ?? NSApp.keyWindow),
+        NSApp.keyWindow == nil || NSApp.keyWindow === window,
+        window.attachedSheet == nil, NSApp.modalWindow == nil else { return event }
+      let command = self.commandOnly(event.modifierFlags)
+      if event.type == .flagsChanged {
+        if self.held != command { self.held = command }
+      }
+      #if LEGACY_NUMBERED_SIDEBAR
+        if event.type == .keyDown, command, let key = event.charactersIgnoringModifiers,
+          key.count == 1, let n = Int(key), (1...9).contains(n) {
+          if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
+            return event
+          }
+          if !event.isARepeat { self.select(n) }
+          return nil
+        }
+      #endif
+      return event
+    }
+  }
+  func stop() {
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    monitor = nil
+    #if !LEGACY_NUMBERED_SIDEBAR
+      if model?.numberedSidebar === self { model?.numberedSidebar = nil }
+    #endif
+    targets.removeAll()
+    model = nil
+    window = nil
+    if held { held = false }
+  }
+}
+#if !LEGACY_NUMBERED_SIDEBAR
+  extension SidebarKeys: NumberedSidebar {}
+#endif
+
 private struct Recents: View {
   private var glass = GlassMode()
   let model: Model
@@ -1016,6 +1141,7 @@ private struct Recents: View {
   @State private var choice: (query: String, row: HistorySearch.Row)?
   private var preferred: HistorySearch.Row? { choice?.query == store.query ? choice?.row : nil }
   @State private var showSearch = false
+  @State private var keys = SidebarKeys()
   @State private var filter = SessionScope.all
   @StateObject private var history = HistoryLookup()
   @AppStorage("Tandem.automaticTitles") private var automaticTitles = true
@@ -1208,15 +1334,19 @@ private struct Recents: View {
         }
     }
   }
-  func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?,
-    pinned: Bool = false) -> some View {
+  private func recent(_ entry: RecentEntry, _ c: Chat?, pinned: Bool, highlighted: Bool = false,
+    shortcut: Int? = nil) -> RecentRow {
     RecentRow(
       item: entry, query: store.query, generation: store.searchGeneration, isSearchResult: showSearch, chat: c,
-      selected: highlight == nil && selected != nil && c?.id == selected,
+      selected: !highlighted && selected != nil && c?.id == selected,
       pinned: pinned,
       unread: store.isUnread(entry.id, tab: c, alerts: alerts),
-      store: store, sessions: sessions, model: model, filter: filter, attached: attached, grouped: grouped
-    ).equatable()
+      store: store, sessions: sessions, model: model, filter: filter, attached: attached, grouped: grouped, shortcut: shortcut
+    )
+  }
+  private func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?,
+    pinned: Bool = false, shortcut: Int? = nil) -> some View {
+    recent(entry, c, pinned: pinned, highlighted: highlight != nil, shortcut: shortcut).equatable()
       // Rebuild the AppKit hit target and its tooltip after a directory move.
       // Keep the outer scroll anchor stable for keyboard navigation.
       .id(SidebarDirectoryID(anchor: SidebarRowID(row: id, pinned: pinned), directory: Data(entry.cwd.utf8)))
@@ -1442,6 +1572,43 @@ private struct Recents: View {
     }
     let groups = grouped ? arrangement.arrange(SidebarProject.groups(local: local, recents: recents, opened: opened)) : []
     let groupIDs = groups.map(\.id)
+    func shortcuts() -> [SidebarKeys.Target] {
+      var targets = [SidebarKeys.Target]()
+      func add(_ entry: RecentEntry, _ tab: Chat?, _ id: HistorySearch.Row, pinned: Bool = false) {
+        guard SidebarKeys.eligible(tab, in: model), tab != nil || RecentRow.canOpen(entry, in: model) else { return }
+        targets.append(.init(id: id, row: recent(entry, tab, pinned: pinned)))
+      }
+      if !grouped {
+        for c in local {
+          add(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.projectDirectory)), c, .local(c.id))
+          if targets.count == 9 { return targets }
+        }
+      }
+      for r in pinned {
+        add(r, opened[r.id], .recent(r.id), pinned: true)
+        if targets.count == 9 { return targets }
+      }
+      if grouped {
+        for group in groups where !arrangement.folded.contains(group.id) {
+          for item in group.items {
+            add(item.entry, item.tab, item.id)
+            if targets.count == 9 { return targets }
+          }
+        }
+      } else {
+        for r in recents {
+          add(r, opened[r.id], .recent(r.id))
+          if targets.count == 9 { return targets }
+        }
+      }
+      return targets
+    }
+    #if LEGACY_WORKSPACE
+      let targets: [SidebarKeys.Target]? = nil
+    #else
+      let targets = showSearch || model.workspaceWindow == nil ? nil : shortcuts()
+    #endif
+    func number(_ id: HistorySearch.Row) -> Int? { targets?.firstIndex { $0.id == id }.map { $0 + 1 } }
     let project = grouped ? tabs.first(where: { $0.id == selected }).map { SidebarProject.key($0.projectDirectory) } : nil
     let anchor = reveal().flatMap { target -> SidebarRowID? in
       let isPin = pinned.contains { titleID($0.id) == target }
@@ -1488,13 +1655,13 @@ private struct Recents: View {
             label("工作中")
             ForEach(local) { c in
               row(RecentEntry(Session(id: c.sessionID, title: c.title, cwd: c.projectDirectory)), c,
-                id: .local(c.id), highlight: highlight)
+                id: .local(c.id), highlight: highlight, shortcut: number(.local(c.id)))
             }
           }
           if !pinned.isEmpty {
             label("置顶")
             ForEach(pinned) { r in
-              row(r, opened[r.id], id: titleID(r.id), highlight: highlight, pinned: true)
+              row(r, opened[r.id], id: titleID(r.id), highlight: highlight, pinned: true, shortcut: number(titleID(r.id)))
             }
           }
           if grouped {
@@ -1502,7 +1669,7 @@ private struct Recents: View {
               Section {
                 if !arrangement.folded.contains(group.id) {
                   ForEach(group.items) { item in
-                    row(item.entry, item.tab, id: item.id, highlight: nil)
+                    row(item.entry, item.tab, id: item.id, highlight: nil, shortcut: number(item.id))
                   }
                 }
               } header: { projectHeader(group, ids: groupIDs) }
@@ -1513,7 +1680,9 @@ private struct Recents: View {
             } else if !recents.isEmpty {
               label("匹配的最近会话 · \(recents.count)")
             }
-            ForEach(recents) { r in row(r, opened[r.id], id: titleID(r.id), highlight: highlight) }
+            ForEach(recents) { r in
+              row(r, opened[r.id], id: titleID(r.id), highlight: highlight, shortcut: number(titleID(r.id)))
+            }
           }
           if let request {
             // thread/search only covers message text. Keep metadata pages
@@ -1591,6 +1760,12 @@ private struct Recents: View {
           }
       }.padding(.trailing, 6)
     }.padding(.horizontal, 10).padding(.top, attached ? 0 : 14).padding(.bottom, 12)
+      .environmentObject(keys)
+      .onChange(of: targets, initial: true) { _, rows in keys.update(rows, in: model) }
+      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)
+        .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification),
+          NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification))) { _ in keys.syncModifiers() }
+      .onDisappear { keys.stop() }
       .onChange(of: selected) { _, _ in
         if let project { changeLayout { $0.folded.remove(project) } }
       }
@@ -2180,6 +2355,9 @@ struct Desk: View {
           #endif
           #if !LEGACY_NUMBERED_TABS
             case .numberedTab(let number):
+              #if !LEGACY_NUMBERED_SIDEBAR
+                if let sidebar = model.numberedSidebar { sidebar.select(number); return }
+              #endif
               guard let tab = model.numberedTab?(number) else { return }
               model.cancelProjectCheck()
               navigation.select(tab, model: model, store: store)

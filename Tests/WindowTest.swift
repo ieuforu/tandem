@@ -229,7 +229,8 @@ import SwiftUI
     else { throw Issue("project shortcuts replaced a draft or duplicated a blank page") }
     print("PASS Command-T reuses a blank project chat and shifted brackets cycle already open tabs")
 
-    guard let ordered = menu.items.compactMap(\.submenu).first(where: { $0.title == "按打开顺序切换" }),
+    guard model.numberedSidebar == nil,
+      let ordered = menu.items.compactMap(\.submenu).first(where: { $0.title == "按编号切换" }),
       let one = ordered.items.first(where: { $0.keyEquivalent == "1" }),
       let two = ordered.items.first(where: { $0.keyEquivalent == "2" }),
       let empty = ordered.items.first(where: { $0.keyEquivalent == "5" }),
@@ -252,6 +253,14 @@ import SwiftUI
     }
     print("PASS direct conversation shortcuts use open order and skip retained tabs from another login")
 
+    // The simulated Dock reopen above can leave the test process in the
+    // background. Finish activating the workspace before testing focus transfer.
+    if !window.isKeyWindow {
+      NSApp.activate()
+      window.makeKeyAndOrderFront(nil)
+      for _ in 0..<250 where !window.isKeyWindow { try await Task.sleep(for: .milliseconds(20)) }
+      guard window.isKeyWindow else { throw Issue("preview workspace did not become key") }
+    }
     let items = NSApp.mainMenu!.items.compactMap { $0.submenu }.flatMap { $0.items }
     guard let settings = items.first(where: { $0.keyEquivalent == "," }), let settingsAction = settings.action,
       NSApp.sendAction(settingsAction, to: settings.target, from: settings) else { throw Issue("missing settings") }

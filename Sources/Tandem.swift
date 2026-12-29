@@ -50,21 +50,23 @@ import SwiftUI
     }
     guard let command = menuItem.representedObject as? Model.Command else { return true }
     if case .numberedTab(let number) = command {
-      // Never retain a tab or show a previous account's title in a
-      // disabled slot. Resolve in the current opening order on each use.
-      let tab = model.numberedTab?(number)
-      menuItem.state = number != 9 && tab != nil && tab === model.chat ? .on : .off
-      if number == 9 {
+      // A missing sidebar slot must not jump to an unrelated open tab.
+      let sidebar = model.numberedSidebar
+      let entry = sidebar?.item(number)
+      let tab = sidebar == nil ? model.numberedTab?(number) : nil
+      let last = sidebar == nil && number == 9
+      menuItem.state = (entry?.selected ?? (!last && tab != nil && tab === model.chat)) ? .on : .off
+      if last {
         menuItem.title = "最后一个会话"
-      } else if let tab {
-        let name = tab.title.prefix(40).prefix { !$0.isNewline }
-        let folder = (tab.cwd as NSString).lastPathComponent.prefix(24).prefix { !$0.isNewline }
+      } else if let label = entry?.title ?? tab?.title, let cwd = entry?.cwd ?? tab?.cwd {
+        let name = label.prefix(40).prefix { !$0.isNewline }
+        let folder = (cwd as NSString).lastPathComponent.prefix(24).prefix { !$0.isNewline }
         let title = name.isEmpty ? "新对话" : String(name)
         menuItem.title = "\(number)　" + title + (folder.isEmpty ? "" : " · " + folder)
       } else {
         menuItem.title = "第 \(number) 个会话"
       }
-      guard tab != nil else { return false }
+      guard entry != nil || tab != nil else { return false }
     }
     guard !closing, !installing, let window, window.attachedSheet == nil, NSApp.modalWindow == nil,
       NSApp.keyWindow == nil || NSApp.keyWindow === window
@@ -94,6 +96,10 @@ import SwiftUI
   }
   @objc private func performCommand(_ item: NSMenuItem) {
     guard let command = item.representedObject as? Model.Command, validateMenuItem(item) else { return }
+    // In the unread filter, opening a row can put a different chat in the
+    // same slot before the user releases the digit.
+    if case .numberedTab = command, let event = NSApp.currentEvent,
+      event.type == .keyDown, event.isARepeat { return }
     switch command {
     case .newChat, .newProjectChat, .chooseFolder, .goBack, .goForward, .adjacentTab, .numberedTab:
       // Raising a hidden window marks its selection as read. Let Desk
@@ -227,10 +233,9 @@ import SwiftUI
     // Keep the unshifted brackets for history navigation.
     add(.adjacentTab(forward: false), "上一个打开的会话", "{", shift: true)
     add(.adjacentTab(forward: true), "下一个打开的会话", "}", shift: true)
-    let ordered = NSMenu(title: "按打开顺序切换")
+    let ordered = NSMenu(title: "按编号切换")
     for number in 1...9 {
-      if number == 9 { ordered.addItem(.separator()) }
-      let title = number == 9 ? "最后一个会话" : "第 \(number) 个会话"
+      let title = "第 \(number) 个会话"
       let item = ordered.addItem(withTitle: title, action: #selector(performCommand(_:)), keyEquivalent: String(number))
       item.keyEquivalentModifierMask = .command
       item.target = self

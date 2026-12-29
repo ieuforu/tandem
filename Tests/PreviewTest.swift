@@ -4,7 +4,11 @@ import SwiftUI
 @main struct PreviewTest {
   @MainActor static func main() {
     let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
+    // The full suite closes and reopens the last window, then checks key
+    // equivalents and sheet dismissal. An accessory can lose activation
+    // when the last window closes. Match the host for those checks.
+    let focusedPreview = CommandLine.arguments.dropFirst(2).contains { $0.hasPrefix("--") }
+    app.setActivationPolicy(focusedPreview ? .accessory : .regular)
     Task { @MainActor in
       do { try await run(); exit(0) }
       catch { print("FAIL", error.localizedDescription); exit(1) }
@@ -98,6 +102,72 @@ import SwiftUI
     try checkProjectOrder(projects, defaults: defaults)
     try await capture("chat")
     try await wait("attached project row") { visibleRow(host, chat.id) != nil }
+    if CommandLine.arguments.contains("--shortcuts") {
+      delegate.installMenu()
+      guard let conversations = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "会话" }),
+        let one = conversations.items.compactMap(\.submenu).flatMap(\.items).first(where: {
+          if case .numberedTab(1)? = $0.representedObject as? Model.Command { return true }
+          return false
+        }), let three = one.menu?.items.first(where: { $0.keyEquivalent == "3" })
+      else { throw Issue("Missing numbered conversation menu") }
+      func opened(_ row: Session) -> Chat {
+        let tab = Chat(.codex, row, row.cwd)
+        tab.opened = true
+        tab.ready = true
+        model.register(tab)
+        return tab
+      }
+      let pinned = opened(rows[1]), notes = opened(rows.last!)
+      store.pins = [pinned.sessionID]
+      chat.draft = "保留草稿"
+      func key(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags, _ code: UInt16, _ text: String = "") -> NSEvent {
+        NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+          isARepeat: false, keyCode: code)!
+      }
+      func select(_ number: Int) -> Bool {
+        NSApp.mainMenu?.performKeyEquivalent(with: key(.keyDown, .command, UInt16(17 + number), String(number))) == true
+      }
+      NSApp.sendEvent(key(.flagsChanged, .command, 55))
+      try await capture("shortcuts")
+      NSApp.sendEvent(key(.flagsChanged, [], 55))
+      try await capture("shortcuts-off")
+      // Keep focus() from reconciling synthetic sessions against a live transport.
+      for tab in model.tabs { tab.loadingOlder = true }
+      guard delegate.validateMenuItem(one), one.title.contains(rows[1].title), model.tabs.count == 3,
+        select(1), model.chat === pinned, select(2), model.chat === chat,
+        select(3), let recent = model.chat, recent.sessionID == rows[2].id
+      else { throw Issue("Command-digits missed the pinned, active or unopened row") }
+      // Complete the offline preview before choose()'s deferred connection.
+      recent.opened = true
+      recent.ready = true
+      recent.loadingOlder = true
+      try await wait("opened recent row") { visibleRow(host, recent.id) != nil }
+      layout.change(nil) { $0.toggle(SidebarProject.key(rows[0].cwd)) }
+      try await wait("folded shortcut rows") { visibleRow(host, recent.id) == nil && !delegate.validateMenuItem(three) }
+      _ = select(3)
+      guard model.chat === recent, select(2), model.chat === notes, select(1), model.chat === pinned,
+        model.tabs.count == 4, chat.draft == "保留草稿"
+      else { throw Issue("Collapsed shortcuts fell through to open tabs, duplicated a chat or lost the draft") }
+      model.commands.send(.search)
+      try await wait("search releases sidebar shortcuts") { model.numberedSidebar == nil }
+      guard select(1), model.chat === chat, chat.draft == "保留草稿", model.tabs.count == 4
+      else { throw Issue("Search did not switch back to open order") }
+      try await wait("sidebar shortcuts back") { model.numberedSidebar?.item(1)?.title == pinned.title }
+      defaults.set(-1, forKey: "Tandem.recents.visibility")
+      try await wait("hidden sidebar") { model.numberedSidebar == nil }
+      guard select(2), model.chat === pinned else { throw Issue("Hidden sidebar did not use open order") }
+      defaults.set(SidebarStyle.floating.rawValue, forKey: SidebarStyle.key)
+      defaults.set(1, forKey: "Tandem.recents.visibility")
+      window.appearance = NSAppearance(named: .darkAqua)
+      try await wait("floating sidebar") { model.numberedSidebar?.item(1)?.title == pinned.title }
+      NSApp.sendEvent(key(.flagsChanged, .command, 55))
+      try await capture("shortcuts-floating")
+      NSApp.sendEvent(key(.flagsChanged, [], 55))
+      guard select(2), model.chat === chat else { throw Issue("Floating sidebar missed the second row") }
+      print("PASS numbered shortcuts, pins, folds, unopened recent, empty slot, draft, search, hidden and floating sidebar")
+      return
+    }
     if CommandLine.arguments.contains("--composer") {
       guard let editor = window.firstResponder as? MessageView, editor.chat === chat,
         let scroll = editor.enclosingScrollView, let font = editor.font
@@ -286,11 +356,13 @@ import SwiftUI
       // Select from outside the sidebar, first off the bottom of the
       // recent list and then back to a local draft above the viewport.
       guard let local = model.chat else { throw Issue("missing local project tab") }
+      // Keep the long list in the selected draft's group, as in --sidebar.
+      // The full suite also has earlier groups left by the account-switch test.
       let distant = (0..<90).map { i in
-        Session(id: "long-list-\(i)", title: "会话 \(i)", cwd: root.path)
+        Session(id: "long-list-\(i)", title: "会话 \(i)", cwd: local.projectDirectory)
       }
       store.rows = distant.map { RecentEntry($0) }
-      let far = Chat(.codex, distant.last!, root.path)
+      let far = Chat(.codex, distant.last!, local.projectDirectory)
       far.opened = true
       far.ready = true
       model.register(far)
@@ -782,16 +854,19 @@ import SwiftUI
     guard !delegate.validateMenuItem(nextTab) else { throw Issue("tab shortcut crossed accounts") }
     guard store.query.isEmpty else { throw Issue("old field editor revived search after an account change") }
     print("PASS account change clears search and history while preserving open drafts")
+    defaults.set(-1, forKey: "Tandem.recents.visibility")
+    try await wait("hidden sidebar releases numbered shortcuts") { model.numberedSidebar == nil }
     guard let second = activeFeed(host) else { throw Issue("missing second timeline") }
     try await WindowTest.run(delegate, chat: other, feed: second, root: root)
     guard oldBlank.sessionID.isEmpty, oldBlank.lines.isEmpty, !oldBlank.hasDraft, model.chat !== oldBlank
     else { throw Issue("new project action reused a previous account's connection") }
+    defaults.set(1, forKey: "Tandem.recents.visibility")
+    try await wait("visible sidebar restores numbered shortcuts") { model.numberedSidebar != nil }
     try await checkSidebarScroll()
     let settingsWindow = Delegate.makePreferencesWindow()
     settingsWindow.alphaValue = 0
     settingsWindow.ignoresMouseEvents = true
     settingsWindow.orderFront(nil)
-    defer { settingsWindow.orderOut(nil) }
     for (name, page) in [("settings", PreferencesPane.Page.general), ("appearance", .appearance), ("performance", .display),
                          ("preferences-reading", .reading), ("updates", .updates)] {
       let content = NSHostingView(rootView: PreferencesPane(page: page,
@@ -803,9 +878,13 @@ import SwiftUI
       content.cacheDisplay(in: content.bounds, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent(name + ".png"))
     }
+    settingsWindow.orderOut(nil)
     print("PASS native settings and math previews")
     window.styleMask.remove(.fullSizeContentView)
     window.appearance = nil
+    NSApp.activate()
+    window.makeKeyAndOrderFront(nil)
+    try await wait("workspace focus before photo preview") { window.isKeyWindow }
     try await checkPhotos(window, root: root)
   }
 
