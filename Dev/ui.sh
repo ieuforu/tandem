@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 flags=(-DLIVE)
+if [[ ! -f "$1/project-message-queue" ]]; then flags+=(-DLEGACY_MESSAGE_QUEUE); fi
 if [[ ! -f "$1/reply-time" ]]; then flags+=(-DLEGACY_REPLY_TIME); fi
 if [[ ! -f "$1/context-compaction" ]]; then flags+=(-DLEGACY_COMPACTION); fi
 if [[ ! -f "$1/shared-cwd" ]]; then flags+=(-DLEGACY_CWD); fi

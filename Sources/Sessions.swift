@@ -695,6 +695,9 @@ extension Chat {
   // A supplement awaiting acknowledgment still blocks closing the tab,
   // but it's no longer an editable draft.
   var hasEditorDraft: Bool {
+    #if !LEGACY_MESSAGE_QUEUE
+      if !queuedMessages.isEmpty { return true }
+    #endif
     #if !LEGACY_IMAGE_IMPORT_QUEUE
       if importingImages { return true }
     #endif
@@ -2348,6 +2351,9 @@ struct TitleExcerpt {
         observeFlag(c.$requiresAccountConfirmation) { $0 }
       #endif
       observeFlag(c.$draft, \.isEmpty)
+      #if !LEGACY_MESSAGE_QUEUE
+        observeFlag(c.$queuedMessages, \.isEmpty)
+      #endif
       observeFlag(c.$photos, \.isEmpty)
       #if !LEGACY_IMAGE_IMPORT_QUEUE
         observeFlag(c.$importingImages) { $0 }
