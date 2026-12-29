@@ -167,6 +167,7 @@ Tandem 使用本机已登录的 Codex CLI。从访达或 Dock 启动时，先查
 | `bash Tests/pipe.sh` | Mac 和 Linux 均可运行。用离线子进程检查空闲连接、断线、图片编码和请求超时。加 `TANDEM_RUST=1` 同时覆盖两种解码路径 |
 | `bash Tests/preview.sh --sidebar` | 在 216 pt 窄侧栏检查按项目分组、折叠、长列表跳转与手动滚动，在 macOS 26 及以上检查输入中文时切换样式和材质 |
 | `bash Tests/preview.sh --catch-up` | 通过原生窗口点击会话回顾、回底和下一条待回应，检查跨轮隔离、循环定位及草稿和审批保留 |
+| `bash Tests/preview.sh --composer` | 在原生窗口粘贴长草稿，检查六行高度上限、调整窗口宽度后的文本与光标、清空后的高度恢复 |
 | `bash Tests/image-preview.sh` | 原生窗口验证双击与捏合的焦点、拖动、切图、旋转和实际像素尺寸 |
 | `bash Tests/preview.sh --projects` | 检查项目顺序、分页、折叠偏好隔离以及窄侧栏重排后的选中项和草稿 |
 | `bash Tests/preview.sh` | 用合成会话检查 ⌘F、⌘K、面板快捷键、选中代码查找、组字关窗、后台收消息、Dock 恢复、按目录新建对话及待发草稿存盘，界面预览保存在 build/previews |

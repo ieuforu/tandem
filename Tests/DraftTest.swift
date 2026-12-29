@@ -1,7 +1,38 @@
 import Foundation
+#if canImport(AppKit)
+import AppKit
+#endif
 
 @main struct DraftTest {
+  #if canImport(AppKit)
+  @MainActor static func checkHeight() {
+    let samples = ["", "单行", "行尾\n", "行尾\r\n", "第一行\u{2028}", "a\nb\nc\nd\ne\nf",
+      String(repeating: "中文输入👩🏾‍💻 e\u{301}\t第二段 \n", count: 200),
+      String(repeating: "a", count: 12_000),
+      String(repeating: " ", count: 1_100) + "短",
+      String(repeating: "\u{200B}", count: 1_500) + "正文\n",
+      String(repeating: "i", count: 1_040), String(repeating: "字", count: 1_025)]
+    for size: CGFloat in [12, 15, 22] {
+      let font = NSFont.systemFont(ofSize: size)
+      let maximum = 6 * NSLayoutManager().defaultLineHeight(for: font)
+      for width: CGFloat in [80, 282, 612, 1120] {
+        for draft in samples {
+          let body = draft.last?.isNewline == true ? draft + " " : draft
+          let full = (body as NSString).boundingRect(
+            with: NSSize(width: width - 10, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+          let expected = min(maximum, max(22, ceil(full.height) + 3))
+          precondition(DraftHeight.measure(draft, width: width, font: font) == expected)
+        }
+      }
+    }
+    print("PASS composer height matches full layout across fonts, widths, trailing newlines and long pastes")
+  }
+  #endif
   static func main() async throws {
+    #if canImport(AppKit)
+    checkHeight()
+    #endif
     // Some input methods publish intermediate candidates before the
     // rejection arrives. Others publish only after the user confirms.
     for eager in [true, false] {

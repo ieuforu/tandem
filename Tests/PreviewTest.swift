@@ -98,6 +98,28 @@ import SwiftUI
     try checkProjectOrder(projects, defaults: defaults)
     try await capture("chat")
     try await wait("attached project row") { visibleRow(host, chat.id) != nil }
+    if CommandLine.arguments.contains("--composer") {
+      guard let editor = window.firstResponder as? MessageView, editor.chat === chat,
+        let scroll = editor.enclosingScrollView, let font = editor.font
+      else { throw Issue("Missing composer") }
+      let cap = 6 * NSLayoutManager().defaultLineHeight(for: font)
+      let text = String(repeating: "我刚粘贴了一段文字 👩🏾‍💻 test\n", count: 3_200) + "文本结束"
+      editor.insertText(text, replacementRange: editor.selectedRange())
+      for width: CGFloat in [1120, 740, 1120] {
+        window.setContentSize(CGSize(width: width, height: 780))
+        try await wait("six-line viewport after resize") {
+          abs(scroll.bounds.height - cap) < 1 && scroll.documentVisibleRect.maxY >= editor.bounds.maxY - 2
+        }
+        guard editor.string.utf8.elementsEqual(text.utf8), chat.draft.utf8.elementsEqual(text.utf8),
+          editor.selectedRange() == NSRange(location: text.utf16.count, length: 0)
+        else { throw Issue("Long text or caret truncated") }
+        if width == 740 { try await capture("long-draft") }
+      }
+      editor.insertText("短消息", replacementRange: NSRange(location: 0, length: text.utf16.count))
+      try await wait("shrink composer") { scroll.bounds.height < cap && chat.draft == "短消息" }
+      print("PASS native long paste, six-row limit, caret and intact draft through reflow and shrink")
+      return
+    }
     if CommandLine.arguments.contains("--catch-up") {
       chat.lines = [
         Line(id: "past/q", kind: .user, text: "上次提问"),

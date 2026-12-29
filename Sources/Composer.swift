@@ -117,6 +117,34 @@ enum DraftPNG {
   }
 }
 
+#if canImport(AppKit)
+import AppKit
+
+@MainActor enum DraftHeight {
+  static func measure(_ draft: String, width: CGFloat, font: NSFont) -> CGFloat {
+    let line = NSLayoutManager().defaultLineHeight(for: font)
+    let maximum = 6 * line
+    func height(_ text: String, limit: CGFloat) -> CGFloat {
+      (text as NSString).boundingRect(
+        with: NSSize(width: width - 10, height: limit),
+        options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height
+    }
+
+    // A large paste normally fills all six rows very early. Require a spare
+    // row so a word cut at the probe boundary cannot decide the final height.
+    // Narrow glyphs, whitespace and zero-width text still get an exact fit.
+    if draft.utf8.count > 1024 {
+      let probe = draft.prefix(1024)
+      if probe.endIndex != draft.endIndex, height(String(probe), limit: 9 * line) >= maximum + line {
+        return maximum
+      }
+    }
+    let text = draft.last?.isNewline == true ? draft + " " : draft
+    return min(maximum, max(22, ceil(height(text, limit: .greatestFiniteMagnitude)) + 3))
+  }
+}
+#endif
+
 #if canImport(AppKit) && !DRAFT_TEST
 import Combine
 import ImageIO
@@ -685,19 +713,12 @@ struct Composer: NSViewRepresentable {
   let commandReturn: Bool
   let sender: ComposerSender
   let send: () -> Void
-  // Cap the viewport at whole text rows when scrolling to the caret.
   @ObservedObject private var reading = ReadingPreferences.shared
-  private var maxHeight: CGFloat { 6 * NSLayoutManager().defaultLineHeight(for: reading.style.font()) }
 
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize?
   {
     guard let width = proposal.width, width > 12, width.isFinite else { return nil }
-    let text = draft + (draft.hasSuffix("\n") ? " " : "")
-    let bounds = (text as NSString).boundingRect(
-      with: NSSize(width: width - 10, height: CGFloat.greatestFiniteMagnitude),
-      options: [.usesLineFragmentOrigin, .usesFontLeading],
-      attributes: [.font: reading.style.font()])
-    return CGSize(width: width, height: min(maxHeight, max(22, ceil(bounds.height) + 3)))
+    return CGSize(width: width, height: DraftHeight.measure(draft, width: width, font: reading.style.font()))
   }
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = HoverEditorScroll()
