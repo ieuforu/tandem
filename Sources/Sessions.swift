@@ -14,6 +14,7 @@ import SwiftUI
 #if LIVE
   @testable import TandemCore
 #endif
+#endif
 
 extension Chat {
   #if LIVE_SHARED_CWD
@@ -36,6 +37,7 @@ extension Chat {
   }
 }
 
+#if !HISTORY_OFFLINE
 extension Model {
   func newHomeChat() {
     newChat(in: NSHomeDirectory())
