@@ -88,60 +88,54 @@ struct ReplyFence {
 
   static func sections(_ text: String) -> [String] {
     let bytes = text.utf8
-    var start = bytes.startIndex
-    var cursor = start
-    var parts = [String]()
-    var fence = Self()
-    // Scan for candidate markers in UTF-8. Avoid splitting a large live
-    // document into a new array of lines on every update.
-    func candidate(from index: String.Index) -> String.Index? {
-      // A non-marker at the end of a window rules out all three starts.
-      // Mixed runs such as two backticks and a tilde cannot open a block.
-      if let offset = bytes.withContiguousStorageIfAvailable({ buffer -> Int in
-        var i = bytes.distance(from: bytes.startIndex, to: index)
-        // Most live paragraphs have neither backticks nor tildes. Check
-        // just once so repeated examples cannot rescan the entire tail.
-        if i == 0, buffer.count > 480, let p = buffer.baseAddress,
-          memchr(p, 0x60, buffer.count) == nil, memchr(p, 0x7E, buffer.count) == nil { return buffer.count }
-        while i + 2 < buffer.count {
-          let byte = buffer[i + 2]
-          if !Self.isMarker(byte) { i += 3 }
-          else if buffer[i + 1] != byte { i += 2 }
-          else if buffer[i] != byte { i += 1 }
-          else { return i }
+    var source = text
+    return source.withUTF8 { buffer in
+      // Plain long replies rarely contain either marker.
+      if buffer.count > 480, let base = buffer.baseAddress,
+        memchr(base, 0x60, buffer.count) == nil, memchr(base, 0x7E, buffer.count) == nil
+      { return [text] }
+
+      func startsLine(_ index: Int) -> Bool {
+        if index == 0 { return true }
+        switch buffer[index - 1] {
+        case 10...13: return true
+        case 0x85: return index >= 2 && buffer[index - 2] == 0xC2
+        case 0xA8, 0xA9: return index >= 3 && buffer[index - 2] == 0x80 && buffer[index - 3] == 0xE2
+        default: return false
         }
-        return buffer.count
-      }) {
-        return offset == bytes.count ? nil : bytes.index(bytes.startIndex, offsetBy: offset)
       }
-      return bytes[index...].indices.first { i in
-        guard Self.isMarker(bytes[i]) else { return false }
-        let run = bytes[i...].prefix(3)
-        return run.count == 3 && run.allSatisfy { $0 == bytes[i] }
+
+      var parts = [String]()
+      var fence = Self()
+      var start = 0
+      var cursor = 0
+      // Stay in one UTF-8 buffer while rejecting inline runs and the other
+      // fence marker inside code. Resolve String indices for line candidates only.
+      while cursor + 2 < buffer.count {
+        let byte = buffer[cursor + 2]
+        if !Self.isMarker(byte) || (fence.open && byte != fence.marker) { cursor += 3; continue }
+        if buffer[cursor + 1] != byte { cursor += 2; continue }
+        if buffer[cursor] != byte { cursor += 1; continue }
+
+        var left = cursor
+        cursor += 3
+        for _ in 0..<3 {
+          guard left > 0, buffer[left - 1] == 32 else { break }
+          left -= 1
+        }
+        guard startsLine(left) else { continue }
+        let line = bytes.index(bytes.startIndex, offsetBy: left)
+        let end = text[line...].firstIndex(where: \.isNewline) ?? text.endIndex
+        cursor = bytes.distance(from: bytes.startIndex, to: end)
+        guard let range = fence.consume(text[line..<end]) else { continue }
+        let lower = bytes.distance(from: bytes.startIndex, to: range.lowerBound)
+        parts.append(String(decoding: buffer[start..<lower], as: UTF8.self))
+        start = bytes.distance(from: bytes.startIndex, to: range.upperBound)
       }
+      if parts.isEmpty { return [text] }
+      parts.append(String(decoding: buffer[start...], as: UTF8.self))
+      return parts
     }
-    while let next = candidate(from: cursor) {
-      cursor = bytes.index(next, offsetBy: 3)
-      var left = next
-      for _ in 0..<3 where left != bytes.startIndex {
-        let prior = bytes.index(before: left)
-        guard bytes[prior] == 32 else { break }
-        left = prior
-      }
-      // An ASCII tick can share a grapheme with a preceding Unicode scalar.
-      // Check the actual scalar immediately before the candidate indentation.
-      let scalars = text.unicodeScalars
-      guard left == text.startIndex || Character(scalars[scalars.index(before: left)]).isNewline else {
-        continue
-      }
-      cursor = text[left...].firstIndex(where: \.isNewline) ?? text.endIndex
-      guard let range = fence.consume(text[left..<cursor]) else { continue }
-      parts.append(String(decoding: bytes[start..<range.lowerBound], as: UTF8.self))
-      start = range.upperBound
-    }
-    if parts.isEmpty { return [text] }
-    parts.append(String(decoding: bytes[start...], as: UTF8.self))
-    return parts
   }
 }
 

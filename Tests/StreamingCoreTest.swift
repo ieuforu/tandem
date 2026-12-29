@@ -282,6 +282,17 @@ import Foundation
       precondition(ReplyFence.sections(open) == [prose, body])
       precondition(ReplyFence.sections(open + "```\nOK") == [prose, body, "\nOK"])
     }
+    for newline in ["\n", "\r", "\r\n", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+      let lead = "正文🙂" + newline
+      let body = ["md", "  ```swift", "let s = \"行内 ~~~~~`示例\"", "  ```", ""].joined(separator: newline)
+      let tail = newline + "后续"
+      let source = lead + "   ~~~~" + body + "  ~~~~~\t" + tail
+      precondition(ReplyFence.sections(source) == [lead, body, tail])
+    }
+    for symbol in ["\u{84}", "¥", "❨", "🌩", "\u{2027}", "\u{202A}", "👨‍💻"] {
+      let prose = "行内 " + symbol + "```lang"
+      precondition(ReplyFence.sections(prose) == [prose])
+    }
     print("PASS literal backticks, mixed tilde and backtick fences, indentation, widths and nested examples")
     print("PASS short tail, correction, split Unicode, CRLF, tables and fences")
 

@@ -137,13 +137,16 @@ enum ReplyMarkdown {
     }.joined(separator: "\n")
   }
   private static func paragraphLines(_ text: String) -> [String] {
-    // Preserve the single-line path for a long paragraph returning to view.
-    if let first = text.unicodeScalars.first, let last = text.unicodeScalars.last,
-      !CharacterSet.newlines.contains(first), !CharacterSet.newlines.contains(last),
-      text.utf8.withContiguousStorageIfAvailable({ !$0.contains(10) }) == true {
-      return [text]
-    }
-    var body = text.trimmingCharacters(in: .newlines)
+    let newlines = CharacterSet.newlines
+    let needsTrim = text.unicodeScalars.first.map(newlines.contains) == true
+      || text.unicodeScalars.last.map(newlines.contains) == true
+    if !needsTrim, text.utf8.withContiguousStorageIfAvailable({ bytes in
+      guard let base = bytes.baseAddress else { return true }
+      return memchr(base, 10, bytes.count) == nil
+    }) == true { return [text] }
+    // A live suffix usually ends in text. Avoid rebuilding the whole
+    // multi-line string when neither end contains a newline.
+    var body = needsTrim ? text.trimmingCharacters(in: newlines) : text
     return body.withUTF8 { bytes -> [String]? in
       var result = [String]()
       var from = 0
@@ -195,9 +198,12 @@ enum ReplyMarkdown {
         i = block.next
         continue
       }
-      guard i + 1 < lines.count, let header = cells(lines[i]), let rule = cells(lines[i + 1]),
-        header.count == rule.count,
-        rule.allSatisfy({ $0.range(of: "^:?-+:?$", options: .regularExpression) != nil })
+      // Rule out a table before tokenizing the header. A prose line can
+      // contain pipes alongside many kilobytes of otherwise ordinary text.
+      guard i + 1 < lines.count, lines[i].utf8.contains(UInt8(ascii: "|")),
+        lines[i + 1].utf8.contains(UInt8(ascii: "-")), let rule = cells(lines[i + 1]),
+        rule.allSatisfy({ $0.range(of: "^:?-+:?$", options: .regularExpression) != nil }),
+        let header = cells(lines[i]), header.count == rule.count
       else {
         if let item = ListItem(lines[i]) {
           parts.append(.list(item))

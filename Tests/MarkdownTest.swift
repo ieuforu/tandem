@@ -669,6 +669,20 @@ import SwiftUI
     guard case let .table(rows, _)? = ReplyMarkdown.parse(table).first else { preconditionFailure() }
     precondition(rows == [["表达式", "结果"], ["``a|b``", "1"], ["``a`|b``", "2"],
       ["a`", "3"], ["a|b", "4"], ["a\\`", "5"]])
+    let longPipeLine = String(repeating: "正文🙂含 `标签` 和 | 原文。", count: 2_000)
+    let token = "https://example.org/" + String(repeating: "longtoken", count: 12_000)
+    for pendingRule in ["普通后续", "普通 - | 后续", "| --- | 示例 |", "| --- :"] {
+      let source = longPipeLine + "\n" + pendingRule
+      let plain = ReplyMarkdown.parse(source)
+      guard plain.count == 2, case .line(let first) = plain[0], case .line(let second) = plain[1]
+      else { preconditionFailure("prose with pipes was parsed as a table") }
+      precondition(first.utf8.elementsEqual(longPipeLine.utf8) && second == pendingRule)
+    }
+    let longHeader = "  | " + token + " | 表头 |\r\n  | :--- | ---: |\r\n | `a|b` | 内容 |"
+    guard case .table(let longRows, let alignment)? = ReplyMarkdown.parse(longHeader).first,
+      alignment.count == 2, case .leading = alignment[0], case .trailing = alignment[1]
+    else { preconditionFailure("long header did not form a table") }
+    precondition(longRows == [[token, "表头"], ["`a|b`", "内容"]])
     print("PASS table delimiters with matched, unmatched and escaped inline backticks")
     print("PASS long paragraph, list marker limit, boundary newlines and image references")
   }
