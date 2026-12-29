@@ -177,6 +177,28 @@ enum ActivityFilterChecks {
     print("PASS review boundaries, searchable details and neutral status on exit")
   }
 
+  private static func checkCommandSummary() {
+    let items: [JSON] = [
+      ["type": "commandExecution", "id": "a", "command": "git status", "status": "completed"],
+      ["type": "commandExecution", "id": "b", "command": "git diff", "status": "completed"],
+      ["type": "commandExecution", "id": "c", "command": "rg private-query", "status": "completed",
+        "commandActions": [["type": "search", "query": "private-query"]], "exitCode": 2,
+        "aggregatedOutput": "search error"],
+      ["type": "commandExecution", "id": "d", "command": "swift test", "status": "failed"],
+    ]
+    let rows = HistoryPage([["id": "t", "status": "completed", "items": items]]).lines
+    let mixed = ActivityDigest(Array(rows.prefix(3)), running: true)
+    precondition(mixed.title == "执行了 2 条命令" && mixed.failures == 1 && mixed.failureLabel == nil)
+    precondition(rows[2].activity?.state == .failed && rows[2].activity?.exitCode == 2)
+    precondition(rows[2].text == "rg private-query\nsearch error")
+    for failed in [[rows[2]], [rows[2], rows[3]]] {
+      let summary = ActivityDigest(failed, running: false)
+      precondition(summary.title == "命令记录" && summary.live == nil && summary.failureLabel == nil)
+      precondition(summary.failures == failed.count)
+    }
+    print("PASS quiet shell summaries, completed counts and preserved failure details")
+  }
+
   @MainActor private static func checkExternalTools() throws {
     let hidden = "VEVTVF9QQVlMT0FE"
     let first = "Cafe\u{301}\r\n  保留缩进"
@@ -211,7 +233,8 @@ enum ActivityFilterChecks {
     precondition(rows[2].activity?.state == .failed && rows[2].text.contains("连接断开"))
     precondition(rows[3].label == "动态工具" && rows[3].activity?.title == "notes · collect")
     precondition(rows[3].text == "notes · collect · completed\n首段\n末段")
-    precondition(ActivityDigest(rows, running: false).failures == 2)
+    let summary = ActivityDigest(rows, running: false)
+    precondition(summary.failures == 2 && summary.failureLabel == "2 次失败")
     var rejected = dynamic
     rejected["namespace"] = NSNull()
     rejected["success"] = false
@@ -333,6 +356,8 @@ enum ActivityFilterChecks {
     let history = HistoryPage([["id": "t", "status": "completed", "items": [patch(changes)]]])
     let summary = ActivityDigest(history.lines, running: false)
     precondition(summary.additions == 12 && summary.deletions == 7)
+    let failed = Chat.line(patch(changes, status: "failed"), turn: "t")!
+    precondition(ActivityDigest([failed], running: false).failureLabel == "1 次失败")
     for status in ["failed", "declined", "inProgress"] {
       let skipped = ToolActivity.codex(patch(changes, status: status), started: status == "inProgress")
       precondition(skipped.additions == 0 && skipped.deletions == 0)
@@ -529,6 +554,7 @@ enum ActivityFilterChecks {
     checkPlans()
     try checkWebSearch()
     try checkReview()
+    checkCommandSummary()
     try checkExternalTools()
     try checkMCPProgress()
     checkFileChanges()

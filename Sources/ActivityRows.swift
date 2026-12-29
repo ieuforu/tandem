@@ -268,6 +268,7 @@ struct ActivityFilter {
 struct ActivityDigest {
   let title: String
   let icon: String
+  let failureLabel: String?
   var live: String?
   var failures = 0
   var declined = 0
@@ -330,6 +331,8 @@ struct ActivityDigest {
         }
       }
     }
+    // Keep shell exit codes in the expandable details only.
+    failureLabel = kind != .shell && failures > 0 ? "\(failures) 次失败" : nil
     if let last = active.last {
       let action = last.activity?.title == "cua_repl · js" ? "操作界面" : last.activityTitle
       live = "正在" + action + (active.count > 1 ? " 等 \(active.count) 项" : "") + "…"
@@ -398,7 +401,11 @@ struct ActivityDigest {
       parts.append(kind == .image ? "\(unknown) 次图片查看" : "\(unknown) 次工具调用")
     }
     if parts.isEmpty && live == nil {
-      parts.append(records.count == 1 ? records[0].activityTitle : "\(records.count) 次工具调用")
+      if kind == .shell && failures > 0 {
+        parts.append("命令记录")
+      } else {
+        parts.append(records.count == 1 ? records[0].activityTitle : "\(records.count) 次工具调用")
+      }
     }
     title = parts.joined(separator: "，")
   }
@@ -1077,9 +1084,8 @@ struct WorkSummary: View {
             Text("+\(digest.additions)").foregroundStyle(.green).monospacedDigit()
             Text("−\(digest.deletions)").foregroundStyle(.red).monospacedDigit()
           }
-          if digest.failures > 0 {
-            Label("\(digest.failures) 次失败", systemImage: "exclamationmark.circle").foregroundStyle(
-              .red)
+          if let failure = digest.failureLabel {
+            Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(.red)
           }
           if digest.declined > 0 { Text("\(digest.declined) 次未执行").foregroundStyle(.orange) }
           if digest.unresolved > 0 { Text("\(digest.unresolved) 项结果未确认") }
