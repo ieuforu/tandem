@@ -3,6 +3,7 @@ import QuartzCore
 
 // Never launch an agent, even if a command is invoked through accessibility.
 @MainActor final class RPC {
+  let shared = false
   var experimentalSearch = false
   var images = false
   let hasUnwrittenPrompt = false

@@ -138,6 +138,7 @@ import SwiftUI
   }
   let model = Model()
   func applicationDidFinishLaunching(_ notification: Notification) {
+    _ = SharedCodexHost.enabled  // Freeze the connection mode before Settings can change it.
     TandemAppearance.apply(UserDefaults.standard.string(forKey: "Tandem.appearance") ?? "system")
     NotificationCenter.default.addObserver(self, selector: #selector(preferencesAction(_:)),
       name: Notification.Name("Tandem.openSettings"), object: nil)

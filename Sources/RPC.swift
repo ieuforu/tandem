@@ -1,6 +1,8 @@
 import Foundation
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
 #if canImport(Darwin)
-  import CFNetwork
   import Darwin
   import os
 #else
@@ -63,12 +65,13 @@ struct WireUserMessage: Sendable {
   static func supportsIncludedThreadIDs(_ userAgent: String) -> Bool {
     cliVersion(userAgent, atLeast: (0, 171, 0))
   }
-  private static func cliVersion(_ userAgent: String, atLeast minimum: (Int, Int, Int)) -> Bool {
+  private static func cliVersion(_ userAgent: String, atLeast minimum: (Int, Int, Int), stable: Bool = false) -> Bool {
     // The first token identifies the CLI. A trailing "(tandem; …)" is our
     // own client version and must never be used to infer CLI capabilities.
     let token = userAgent.prefix { !$0.isWhitespace }
     guard let v = token.wholeMatch(of: /tandem\/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?/),
       let major = Int(v.1), let minor = Int(v.2), let patch = Int(v.3) else { return false }
+    if stable && v.4 != nil { return false }
     if (major, minor, patch) == minimum { return v.4 == nil }
     return (major, minor, patch) > minimum
   }
@@ -89,7 +92,7 @@ struct WireUserMessage: Sendable {
   isolated deinit { close() }
   private var pending = [Int: (Result<JSON, Error>) -> Void]()
   private var closed = false
-  var connected: Bool { !closed && process.isRunning }
+  var connected: Bool { !closed && (shared ? socket?.state == .running : process.isRunning) }
   var onEvent: ((String, JSON, Any?) -> Void)?
   // Opt in before starting the reader. Plain text, server requests and
   // clients needing only the original JSON still use onEvent.
@@ -99,7 +102,93 @@ struct WireUserMessage: Sendable {
   #endif
   var onLoss: ((String) -> Void)?
 
+  private var socket: URLSessionWebSocketTask?
+  private var socketSession: URLSession?
+  private var writer: Task<Void, Never>?
+  private(set) var shared = false
+
+  // Never send a local capability token through a system proxy or a redirect.
+  private final class LocalOnly: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+      completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+      completionHandler(nil)
+    }
+  }
+
+  private func connectShared() async throws {
+    let address = try await SharedCodexHost.shared.address()
+    guard !closed, reader == nil else { throw Issue("连接已关闭或正在使用。") }
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    config.httpShouldSetCookies = false
+    config.urlCredentialStorage = nil
+    config.timeoutIntervalForRequest = 10
+    let session = URLSession(configuration: config, delegate: LocalOnly(), delegateQueue: nil)
+    socketSession = session
+    var request = URLRequest(url: address.url)
+    request.setValue("Bearer " + address.token, forHTTPHeaderField: "Authorization")
+    #if os(Linux)
+      request.setValue("Upgrade", forHTTPHeaderField: "Connection")
+    #endif
+    // launchctl returns before the listener accepts connections. Retry only
+    // a readiness check, never a submitted user request.
+    do {
+      let health = URL(string: "http://127.0.0.1:\(address.port)/readyz")!
+      let probe = URLRequest(url: health, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.5)
+      let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+      while true {
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        if let (_, response) = try? await session.data(for: probe),
+          (response as? HTTPURLResponse)?.statusCode == 200 { break }
+        guard ContinuousClock.now < deadline else { throw Issue("共享 Codex 尚未就绪。请检查 CLI、端口和共享服务。") }
+        try await Task.sleep(for: .milliseconds(200))
+      }
+      guard !closed else { throw CancellationError() }
+      let ws = session.webSocketTask(with: request)
+      ws.maximumMessageSize = 64 * 1024 * 1024
+      socket = ws
+      ws.resume()
+      shared = true
+      let prepareImages = onUserMessage != nil
+      reader = Task.detached { [weak self, requests] in
+        #if os(Linux)
+          // FoundationNetworking can deliver one message in 4 KiB curl chunks.
+          var fragments = Data()
+        #endif
+        do {
+          while !Task.isCancelled {
+            let bytes: Data
+            switch try await ws.receive() {
+            case .string(let text): bytes = Data(text.utf8)
+            case .data(let data): bytes = data
+            @unknown default: throw Issue("未知的共享服务消息格式。")
+            }
+            #if os(Linux)
+              fragments.append(bytes)
+              guard fragments.count <= ws.maximumMessageSize else { throw Issue("共享服务消息过大。") }
+              guard fragments.last == 125,
+                let packet = Self.decode(fragments, requests: requests, prepareImages: prepareImages)
+              else { continue }
+              fragments = Data()
+            #else
+              guard let packet = Self.decode(bytes, requests: requests, prepareImages: prepareImages)
+              else { throw Issue("共享服务消息解析失败。") }
+            #endif
+            await self?.consume(packet)
+          }
+        } catch { await self?.lost() }
+      }
+      try await initialize(.codex)
+    } catch {
+      close()
+      throw error
+    }
+  }
+
   func connect(_ engine: Engine, cwd: String) async throws {
+    if engine == .codex && SharedCodexHost.enabled { return try await connectShared() }
     let tool = try await AgentExecutable.locate(engine)
     let child = Process()
     child.executableURL = tool.url
@@ -129,8 +218,12 @@ struct WireUserMessage: Sendable {
     process = child
     input = commands.fileHandleForWriting
     startReading(output.fileHandleForReading, engine: engine, useRust: useRust)
+    try await initialize(engine)
+  }
+
+  private func initialize(_ engine: Engine) async throws {
     let client = ["name": "tandem", "version": "0.16.0"]
-    let capabilities: JSON = experimentalSearch ? ["experimentalApi": true] : [:]
+    let capabilities: JSON = (experimentalSearch || shared) ? ["experimentalApi": true] : [:]
     let params: JSON =
       engine == .codex
       ? ["clientInfo": client, "capabilities": capabilities]
@@ -144,6 +237,9 @@ struct WireUserMessage: Sendable {
       throw error
     }
     let userAgent = info.str("userAgent")
+    if shared && !Self.cliVersion(userAgent, atLeast: (0, 180, 0), stable: true) {
+      throw Issue("共享接力需要 Codex CLI 0.180.0 或更新的正式版本。")
+    }
     supportsIncludedThreadIDs = engine == .codex && Self.supportsIncludedThreadIDs(userAgent)
     experimentalSearch = experimentalSearch && engine == .codex && Self.supportsScopedSearch(userAgent)
     images = info.obj("agentCapabilities").obj("promptCapabilities")["image"] as? Bool == true
@@ -328,6 +424,22 @@ struct WireUserMessage: Sendable {
     return data
   }
   private func enqueue(_ data: Data, request: Int?, didWrite: (@MainActor @Sendable () -> Void)? = nil) {
+    if let socket, !closed {
+      // A single ordered chain keeps initialize/initialized and request IDs
+      // in wire order. Check cancellation at the head of the queue.
+      let previous = writer
+      writer = Task.detached { [weak self, requests] in
+        await previous?.value
+        guard !Task.isCancelled, requests.claim(request) else { return }
+        do {
+          try await socket.send(.string(String(decoding: data.dropLast(), as: UTF8.self)))
+          if let didWrite, let request, requests.wrotePrompt(request) {
+            await MainActor.run { [weak self] in if self?.closed == false { didWrite() } }
+          }
+        } catch { await self?.lost() }
+      }
+      return
+    }
     guard !closed, let handle = input else { return }
     writes.async { [weak self, data, requests] in
       guard requests.claim(request) else { return }
@@ -425,7 +537,7 @@ struct WireUserMessage: Sendable {
     guard !closed else { return }
     let notify = onLoss
     close()
-    notify?("CLI 连接已中断。")
+    notify?(shared ? "共享 Codex 连接已中断。" : "CLI 连接已中断。")
   }
 
   // A transport may resume more than one thread. Read-only clients never
@@ -465,6 +577,12 @@ struct WireUserMessage: Sendable {
       onDelta = nil
     #endif
     requests.close()
+    writer?.cancel()
+    writer = nil
+    socket?.cancel(with: .goingAway, reason: nil)
+    socket = nil
+    socketSession?.invalidateAndCancel()
+    socketSession = nil
     reader?.cancel()
     reader = nil
     let callbacks = pending

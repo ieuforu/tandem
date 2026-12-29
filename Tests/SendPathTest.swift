@@ -6,6 +6,7 @@ import Foundation
 
 // In-memory double. Sending is impossible outside this process, even on a failed assertion.
 @MainActor final class RPC {
+  let shared = false
   var experimentalSearch = false
   let supportsIncludedThreadIDs = true
   var images = false

@@ -57,7 +57,7 @@ struct PreferencesPane: View {
       let keywords: String
       switch self {
       case .general:
-        keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知"
+        keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知 Codex 共享本机 App Server 共享服务 接力 WebSocket"
       case .appearance:
         keywords = "增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
       case .reading:
@@ -90,6 +90,12 @@ struct PreferencesPane: View {
   @AppStorage("Tandem.streamRate") private var rate = 0
   @AppStorage("Tandem.autoUpdate") private var automatic = false
   @AppStorage("Tandem.installOnQuit") private var onQuit = false
+  #if !LEGACY_SHARED_CODEX
+  @AppStorage(SharedCodexHost.preference) private var sharedCodex = false
+  @State private var showStopServer = false
+  @State private var registered = false
+  @State private var serverNotice = ""
+  #endif
   @State private var clearPositions = false
   @State private var clearPositionsFailed = false
 
@@ -314,6 +320,44 @@ struct PreferencesPane: View {
       } label: { setting("发送消息", "paperplane.fill", .green) }
       Text(commandReturn ? "回车换行，⌘↩ 发送。" : "⇧↩ 或 ⌥↩ 换行，回车发送。").font(.caption).foregroundStyle(.secondary)
     }
+    #if !LEGACY_SHARED_CODEX
+    Section("Codex 接力 · 实验性") {
+      Toggle(isOn: $sharedCodex) { setting("共享本机 App Server", "desktopcomputer", .indigo) }
+        .accessibilityIdentifier("settings.sharedCodex")
+      Text("需要 Codex CLI 0.180.0 或更新版本。服务只监听本机，退出 Tandem 后仍运行，注销 Mac 后停止。")
+        .font(.caption).foregroundStyle(.secondary)
+      if sharedCodex != SharedCodexHost.enabled {
+        Text("重启 Tandem 后切换连接方式。切换前请先完成所有任务。")
+          .font(.caption).foregroundStyle(.orange)
+      }
+      if registered {
+        HStack {
+          Text("本机服务已注册").foregroundStyle(.secondary)
+          Spacer()
+          Button("停止共享服务…") { showStopServer = true }
+            .disabled(model.tabs.contains { $0.codex && $0.running })
+        }
+        .alert("停止共享服务？", isPresented: $showStopServer) {
+          Button("停止服务", role: .destructive) {
+            Task {
+              do {
+                guard !model.tabs.contains(where: { $0.codex && $0.running }) else {
+                  throw Issue("请等 Codex 任务结束后再停止服务。")
+                }
+                try await SharedCodexHost.shared.stop()
+                registered = false
+                serverNotice = "服务已停止。重启 Tandem 后使用所选连接方式。"
+              } catch { serverNotice = error.localizedDescription }
+            }
+          }
+          Button("取消", role: .cancel) {}
+        } message: {
+          Text("所有客户端都会断开，其他设备正在执行的任务也会中断。")
+        }
+      }
+      if !serverNotice.isEmpty { Text(serverNotice).font(.caption) }
+    }.task { registered = await SharedCodexHost.shared.isRegistered() }
+    #endif
     Section("任务提醒") {
       Toggle(isOn: $banner) { setting("应用内完成提示", "checkmark.circle", .green) }
       Toggle(isOn: $system) { setting("后台系统通知", "bell.fill", .red) }

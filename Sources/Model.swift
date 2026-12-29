@@ -96,7 +96,21 @@ import SwiftUI
     Task {
       defer { busy.remove(e) }
       do {
-        var snap = try await Task.detached { try Bridge.run(e, list: list) }.value
+        var snap: Snapshot
+        if e == .codex && SharedCodexHost.enabled {
+          let rpc = RPC()
+          defer { rpc.close() }
+          try await rpc.connect(.codex, cwd: NSHomeDirectory())
+          snap = Snapshot(info: "Codex 共享服务", canList: true, sessions: nil)
+          if list {
+            let result = try await rpc.call("thread/list", [
+              "limit": 50, "sortKey": "updated_at", "currentAccountOnly": true,
+            ])
+            snap.sessions = try Bridge.parse(.codex, reply: result)
+          }
+        } else {
+          snap = try await Task.detached { try Bridge.run(e, list: list) }.value
+        }
         if !list { snap.sessions = snapshots[e]?.sessions }
         snapshots[e] = snap
       } catch {

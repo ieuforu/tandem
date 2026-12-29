@@ -1088,6 +1088,19 @@ enum InspectorTab: String, CaseIterable, Sendable {
     title = session?.title ?? "新对话"
     bindRPC()
   }
+  // Approvals and deltas may arrive immediately around the resume response,
+  // before history preparation has finished. Drain them only on this connection.
+  private var joining: [(String, JSON, Any?, WireUserMessage?)]?
+  private func adoptSharedTurn(_ id: String) {
+    guard !id.isEmpty, !running, !ended, !requiresAccountConfirmation else { return }
+    retiredTurns.remove(id)
+    if uncertainTurn == id { uncertainTurn = nil }
+    lastStatus = ""
+    error = ""
+    running = true
+    activeTurn = id
+  }
+
   private func bindRPC() {
     let source = rpc
     rpc.onEvent = { [weak self, weak source] method, params, key in
@@ -1112,11 +1125,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
   }
 
-  // Each tab owns a dedicated CLI. Unsubscribing its listener alone can
+  // In stdio mode each tab owns a CLI. Unsubscribing its listener alone can
   // leave the CLI holding the writer. Reopen through the read-only path.
   func scheduleWriterRelease(after delay: Duration = .seconds(60)) {
     idleWriter?.cancel()
-    guard !requiresAccountConfirmation, codex, !ended, ready, !sessionID.isEmpty, rpc.connected else { return }
+    guard !rpc.shared, !requiresAccountConfirmation, codex, !ended, ready, !sessionID.isEmpty, rpc.connected else { return }
     let source = rpc, ticket = submission, id = sessionID
     idleWriter = Task { [weak self, weak source] in
       do { try await Task.sleep(for: delay) } catch { return }
@@ -1259,6 +1272,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
         self.lastChecked = Date()
         self.readSettings(meta)
         if meta.obj("status").str("type") == "active" || page.status == "inProgress" {
+          if source.shared {
+            self.resetConnection()
+            await self.open()
+            return
+          }
           self.ready = false
           self.link = .occupied
           self.error = "会话仍在执行，请完成后重新连接。"
@@ -1281,7 +1299,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
   }
 
-  private func snapshot(_ source: RPC, _ sid: String) async throws -> HistoryPage {
+  private func snapshot(_ source: RPC, _ sid: String, initial: HistoryPage? = nil) async throws -> HistoryPage {
     let anchor = lastTurnID
     let interrupted = uncertainTurn
     let loadedRevision = revision
@@ -1323,8 +1341,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
       page = try await fullHistory()
     } else {
       do {
-        page = try await HistoryPage.read(source, id: sid)
-        if page.lines.isEmpty {
+        if let initial { page = initial }
+        else { page = try await HistoryPage.read(source, id: sid) }
+        if initial == nil && page.lines.isEmpty {
           try await Task.sleep(for: .milliseconds(180))
           page = try await HistoryPage.read(source, id: sid)
         }
@@ -1411,6 +1430,24 @@ enum InspectorTab: String, CaseIterable, Sendable {
   // ordinary conversations, render the first page before reading metadata.
   private func openingHistory(_ source: RPC, id: String, restore: Bool, current: () -> Bool) async throws
     -> (page: HistoryPage, metadata: JSON?)? {
+    if source.shared {
+      // Get the active turn and history from one server snapshot. A second
+      // list/read after subscribing could include deltas already in the queue.
+      joining = []
+      let reply = try await source.call("thread/resume", [
+        "threadId": id, "excludeTurns": true,
+        "initialTurnsPage": ["limit": 8, "sortDirection": "desc", "itemsView": "full"] as JSON,
+      ])
+      guard current() else { return nil }
+      let thread = reply.obj("thread"), initial = reply.obj("initialTurnsPage")
+      guard thread.str("id") == id, let turns = initial["data"] as? [JSON] else {
+        throw Issue("共享服务未返回会话快照，请检查 Codex CLI 版本。")
+      }
+      var first = HistoryPage(Array(turns.reversed()))
+      first.next = initial.str("nextCursor")
+      let page = try await snapshot(source, id, initial: first)
+      return (page, reply)
+    }
     let page = try await snapshot(source, id)
     guard current() else { return nil }
     guard page.turnIDs.isEmpty, page.next.isEmpty, lines.isEmpty else { return (page, nil) }
@@ -1452,8 +1489,10 @@ enum InspectorTab: String, CaseIterable, Sendable {
     #endif
     guard !requiresAccountConfirmation, !archiving, !ended, !opening, !ready, !running, !loadingOlder else { return }
     let source = rpc
+    var joiningTurn: String?
     opening = true
     defer {
+      joining = nil
       opening = false
       releaseUnavailable(source)
     }
@@ -1491,13 +1530,19 @@ enum InspectorTab: String, CaseIterable, Sendable {
           else { reply = try await source.call("thread/read", ["threadId": sid, "includeTurns": false]) }
           guard !ended, sid == sessionID, source === rpc else { return }
           let thread = reply.obj("thread")
-          try checkThread(thread, id: sid)
+          if !source.shared { try checkThread(thread, id: sid) }
           readSettings(thread, reply: reply)
-          if page.status == "inProgress" {
+          if source.shared {
+            attached = true
+            if page.status == "inProgress" { joiningTurn = page.turnIDs.last }
+            if thread.obj("status").str("type") == "active" && page.status != "inProgress" {
+              throw Issue("共享服务未返回运行中的任务，请重新连接。")
+            }
+          } else if page.status == "inProgress" {
             link = .occupied
             throw Issue("会话仍在执行，请完成后重新连接。")
           }
-          resolveInterruption(page)
+          if !source.shared || page.status != "inProgress" { resolveInterruption(page) }
           let path = thread.str("path")
           if !path.isEmpty {
             usageTask = Task { [weak self] in
@@ -1544,6 +1589,13 @@ enum InspectorTab: String, CaseIterable, Sendable {
       if codex && account != meter?.account { throw Issue("连接期间账号已切换。") }
       ready = true
       link = .normal
+      if let queued = joining {
+        joining = nil
+        if let joiningTurn { adoptSharedTurn(joiningTurn) }
+        for (method, params, key, prepared) in queued {
+          event(method, params, key, prepared: prepared)
+        }
+      }
       if attached { scheduleWriterRelease() }
       lastChecked = Date()
     } catch {
@@ -2246,7 +2298,18 @@ enum InspectorTab: String, CaseIterable, Sendable {
       command: method == "item/commandExecution/outputDelta"))
   }
   func event(_ method: String, _ p: JSON, _ requestID: Any?, prepared: WireUserMessage? = nil) {
+    if rpc.shared, !ended, !sessionID.isEmpty, p.str("threadId") == sessionID {
+      if joining != nil {
+        joining?.append((method, p, requestID, prepared))
+        return
+      }
+      if method == "turn/started", ready, attached, !running {
+        let id = p.obj("turn").str("id")
+        if !retiredTurns.contains(id) { adoptSharedTurn(id) }
+      }
+    }
     if let key = requestID {
+      if rpc.shared && (!running || p.str("threadId") != sessionID) { return }
       approval(method, p, key)
       return
     }

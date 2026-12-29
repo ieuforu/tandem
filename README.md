@@ -95,6 +95,17 @@
 - 「Codex 用量」默认显示当前账号近 30 个自然日（含今天）的用量。打开面板或手动刷新时读取 Codex CLI 的 account/usage/read，按服务端日期汇总，悬停或点击柱形查看单日数值。灰色短线表示未返回，不推算缺失日期，也不另加本机数据。此接口不单列 Cloud，不能从账号总量中减去本机统计来推算 Cloud，也不能核实普通 ChatGPT 聊天及独立 API 用量。
 - 切换到「本机 · 近 7 天」查看输入、缓存和输出。按本地日历统计，来自 `CODEX_HOME`（默认 `~/.codex`）下的会话日志，可能包含其他账号和客户端，不含 agy。近七天统计会跳过超过 1 MiB 的单行记录。
 
+### Codex 本机接力（实验性）
+
+默认沿用每个标签独立的 stdio 连接。Tandem 启动 Codex 时会设置进程级的 `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1`，把官方 Remote 留给 Codex Desktop。这个内部开关的行为取决于 CLI 版本。Tandem 不改写官方配对记录，也不能接管 Desktop 自己启动的服务。
+
+1. 安装 Codex CLI 0.180.0 或更新的正式版，完成登录，等现有任务结束。
+2. 打开「设置 → 通用 → Codex 接力 · 实验性 → 共享本机 App Server」，完全退出并重开 Tandem。第一次连接时，Tandem 在当前用户的图形登录会话中通过 launchd 启动一个服务。连接失败时不会自动切回独立进程。
+3. 用同一服务上的客户端打开已有会话，可以接收未完成的回复、处理审批和中断当前任务。新会话至少发出一条消息后再尝试接力。草稿留在各自的客户端。请勿同时运行两个使用同一工作区文件的 Tandem 实例。
+4. 退出 Tandem 后共享服务仍会运行。注销 Mac、关机或停止服务会中断任务。锁屏期间也要保持 Mac 唤醒和联网。升级 CLI、变更代理或切换账号前，先等待所有客户端任务结束，然后在设置中点「停止共享服务」。如要恢复独立进程模式，再关掉开关并重启 Tandem。仅关闭开关不会停止已运行的服务。
+
+服务只监听 `127.0.0.1:47831`，使用本机令牌认证。令牌位于用户专属目录 `~/Library/Application Support/Tandem/SharedCodex/`。持有令牌的进程可以操作会话，请勿分享令牌或转发此端口。本功能尚未提供 iOS 客户端、跨网络配对或安全中继，无法直接从手机连接。
+
 ## 在本机运行
 
 在 GitHub Actions 的成功运行中下载 `Tandem-macOS`，解压外层归档和其中的应用压缩包。构建适用于 Apple Silicon，使用本机临时签名，没有 Apple 开发者签名或公证。macOS 可能阻止首次打开。仅在确认来源和内容后，通过「系统设置 → 隐私与安全性」核对系统提示。也可按下方步骤从代码构建。
@@ -150,6 +161,7 @@ Tandem 使用本机已登录的 Codex CLI。从访达或 Dock 启动时，先查
 | `bash Tests/preview.sh` | 用合成会话检查 ⌘F、⌘K、面板快捷键、选中代码查找、组字关窗、后台收消息、Dock 恢复、按目录新建对话及待发草稿存盘，界面预览保存在 build/previews |
 | `bash Dev/package.sh` | 打包 build/Tandem.app，解压后再验签。GitHub 托管的 macOS 环境还会离线启动并检查主窗口 |
 | `bash Tests/wire.sh` | Rust 单测、混合事件顺序和从管道到 Chat 的两条路径对照，需要 Cargo |
+| `bash Tests/shared-server.sh` | 用两个 Swift 聊天客户端、真实 Codex CLI 和本地模拟模型验证接力、断线、草稿、中断与审批。需要 Python 3 和 Codex CLI 0.180.0，可用 `CODEX_BIN` 指定路径。测试在临时目录运行，跳过 launchd |
 | `bash Tests/send-path.sh` | 用原生输入框发送到模拟服务，检查慢速重连、停止、审批、发送失败恢复、误重发保护和离屏更新 |
 | `bash Tests/prepend.sh` | 分页前插与全量构建对照，检查阅读位置、重复消息和服务端修正 |
 | `bash Tests/edge-bench.sh` | 长历史里的并行命令输出，以及未闭合长代码块的切片耗时 |
