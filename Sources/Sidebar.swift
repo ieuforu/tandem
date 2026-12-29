@@ -314,7 +314,7 @@ struct RecentRow: View, Equatable {
         guard model.chat === chat else { return }
       } else if model.chat?.sessionID != item.id { return }
       store.endSearch()
-      model.focusComposer()
+      model.focusComposer(automatic: focus)
     }
   }
   var body: some View {

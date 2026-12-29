@@ -89,6 +89,19 @@ extension SendPathTest {
     _ = try await editor(b)
     model.commands.send(.goBack)
     try await checkSelection()
+    // A number resolves through the sidebar, not DeskNavigation.move.
+    // Keep the slot fixed even if opening another tab reorders the list.
+    guard let keys = model.numberedSidebar as? SidebarKeys,
+      let number = (1...9).first(where: { keys.item($0)?.selected == true })
+    else { throw Issue("missing active sidebar shortcut") }
+    keys.modifiersChanged(.command)
+    precondition(store.openNotice(b.id))
+    _ = try await editor(b)
+    model.commands.send(.numberedTab(number))
+    keys.modifiersChanged([])
+    try await checkSelection()
+    precondition(Timeline.canResumeFocus(a, in: window) == false)
+    print("PASS numbered sidebar return respects reply selection")
     weak var old: SelectionView?
     old = code(host)[1]
     for chat in [b, c, d] {
