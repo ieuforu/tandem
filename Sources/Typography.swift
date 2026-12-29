@@ -136,7 +136,7 @@ enum MixedScriptSpacing {
 }
 
 extension ReadingStyle {
-  // SwiftUI draws short streaming tails, outgoing messages and the preview.
+  // SwiftUI draws short streaming tails and the preview.
   // Keep its tracking in sync with the selectable TextKit document.
   func spaced(_ source: AttributedString, heading: CGFloat? = nil) -> AttributedString {
     let base = letterSpacing(heading: heading)

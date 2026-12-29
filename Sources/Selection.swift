@@ -947,8 +947,25 @@ private final class ParagraphViewport: NSView {
   }
 }
 
+// AppKit replaces selectedTextAttributes with a pale gray when the
+// window resigns key. Only sent plain text uses this layout manager.
+// Its sole background is the selection. Leave glyphs and ranges to TextKit.
+private final class OutgoingLayoutManager: NSLayoutManager {
+  static let highlight = NSColor(srgbRed: 0.76, green: 0.89, blue: 1, alpha: 1)
+  static let ink = NSColor(srgbRed: 0.015, green: 0.16, blue: 0.38, alpha: 1)
+
+  override func fillBackgroundRectArray(_ rectArray: UnsafePointer<NSRect>, count rectCount: Int,
+    forCharacterRange charRange: NSRange, color: NSColor) {
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    Self.highlight.setFill()
+    super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: Self.highlight)
+  }
+}
+
 struct SelectableRun: NSViewRepresentable {
   let value: NSAttributedString
+  var outgoing = false
   var project: String?
   var appending = false
   var buffer: ParagraphBuffer?
@@ -963,6 +980,11 @@ struct SelectableRun: NSViewRepresentable {
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> NSView {
     let text = Self.makeTextView(buffer?.take(value, coordinator: context.coordinator))
+    if outgoing {
+      text.textContainer?.replaceLayoutManager(OutgoingLayoutManager())
+      text.selectedTextAttributes = [.foregroundColor: OutgoingLayoutManager.ink,
+        .backgroundColor: OutgoingLayoutManager.highlight]
+    }
     if text.preparedStorage != nil { return ParagraphViewport(text) }
     return text
   }
@@ -1028,7 +1050,9 @@ struct SelectableRun: NSViewRepresentable {
     // It belongs to the editor, outside the table's last row.
     let height = tableWidth != nil && !manager.extraLineFragmentRect.isEmpty
       ? manager.extraLineFragmentRect.minY : box.height
-    return CGSize(width: width, height: max(17, ceil(height)))
+    // A short sent message should hug its text, not occupy the entire column.
+    let fitted = outgoing ? min(width, max(1, ceil(box.maxX))) : width
+    return CGSize(width: fitted, height: max(17, ceil(height)))
   }
 }
 

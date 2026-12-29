@@ -614,7 +614,38 @@ struct PhotoStrip: View {
     .sheet(item: $selected, onDismiss: onDismiss) { PhotoPreview(selection: $0) }
   }
 }
+// Keep the tail inside the measured row so it survives native host clipping.
+private struct SentShape: Shape {
+  let tail: Bool
+  var bottomInset: CGFloat { tail ? 6 : 3 }
+
+  func path(in rect: CGRect) -> Path {
+    var box = rect
+    box.size.height = max(0, rect.height - bottomInset)
+    let r = min(17, box.width / 2, box.height / 2)
+    guard tail, r > 0 else { return Path(roundedRect: box, cornerRadius: max(0, r)) }
+    let x = box.maxX, y = box.maxY
+    var path = Path()
+    path.move(to: CGPoint(x: box.minX + r, y: box.minY))
+    path.addArc(tangent1End: CGPoint(x: x, y: box.minY), tangent2End: CGPoint(x: x, y: y), radius: r)
+    path.addLine(to: CGPoint(x: x, y: y - r))
+    let scale = min(r / 15, (box.width - r) / 17)
+    func point(_ dx: CGFloat, _ dy: CGFloat) -> CGPoint {
+      CGPoint(x: x + dx * scale, y: y + dy * r / 15)
+    }
+    path.addCurve(to: point(-6.5, -2.7), control1: point(0, -9.8), control2: point(-2.4, -5.2))
+    path.addCurve(to: point(-6.4, 3.8), control1: point(-8.8, -1.2), control2: point(-8.1, 1.8))
+    path.addQuadCurve(to: point(-7.4, 4.8), control: point(-5.2, 5.5))
+    path.addCurve(to: point(-17, 0), control1: point(-12, 3.4), control2: point(-13, 0))
+    path.addArc(tangent1End: CGPoint(x: box.minX, y: y), tangent2End: box.origin, radius: r)
+    path.addArc(tangent1End: box.origin, tangent2End: CGPoint(x: x, y: box.minY), radius: r)
+    path.closeSubpath()
+    return path
+  }
+}
+
 struct Bubble: View {
+  var tail = true
   let row: Line
   var width: CGFloat?
   @Environment(\.colorSchemeContrast) private var contrast
@@ -627,24 +658,20 @@ struct Bubble: View {
           if !row.photos.isEmpty { PhotoStrip(items: row.photos) }
           if !row.text.isEmpty {
             let style = ReadingPreferences.shared.style
-            let measure = min(580, (width ?? style.column) - 42) - 32
-            Group {
-              if row.text.utf8.count < 1024 {
-                Text(style.spaced(AttributedString(row.text))).font(Font(style.font()))
-                  .textSelection(.enabled).lineSpacing(style.lineGap(for: measure))
-              } else {
-                // Avoid thousands of SwiftUI attribute edits on a long paste.
-                SelectableRun(value: ReplyTypography.plain(row.text, style: style,
-                  width: measure, color: .white)).fixedSize(horizontal: false, vertical: true)
-              }
-            }
-              .padding(.horizontal, 16).padding(.vertical, 14)
+            let shape = SentShape(tail: tail)
+            let inset: CGFloat = 12
+            let measure = min(580, (width ?? style.column) - 42) - 2 * inset
+            SelectableRun(value: ReplyTypography.plain(row.text, style: style,
+              width: measure, color: .white), outgoing: true)
+              .fixedSize(horizontal: false, vertical: true).clipped()
+              .padding(.horizontal, inset).padding(.vertical, 6)
+              .padding(.bottom, shape.bottomInset)
               .foregroundStyle(.white)
-              .background(
-                contrast == .increased
+              .background {
+                shape.fill(contrast == .increased
                   ? Color(red: 0.03, green: 0.25, blue: 0.59)
-                  : Color(red: 0.10, green: 0.41, blue: 0.76),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                  : Color(red: 0.16, green: 0.63, blue: 1))
+              }
           }
         }.frame(maxWidth: 580, alignment: .trailing)
       }
@@ -771,6 +798,7 @@ struct Outgoing {
   let row: Line
 }
 struct OutgoingBubble: View {
+  let tail: Bool
   let row: Line
   let arriving: Bool
   var width: CGFloat?
@@ -778,7 +806,7 @@ struct OutgoingBubble: View {
   @State private var landed = false
   var body: some View {
     let moving = arriving && !landed && !reduceMotion
-    Bubble(row: row, width: width)
+    Bubble(tail: tail, row: row, width: width)
       .scaleEffect(moving ? 0.88 : 1, anchor: .bottomTrailing)
       .offset(x: moving ? -12 : 0, y: moving ? 44 : 0)
       .opacity(moving ? 0.12 : 1)
@@ -1134,6 +1162,25 @@ private struct ComposerActionStyle: ButtonStyle {
   }
 }
 
+// Only animate the plate. TextKit keeps its original hit targets during a click or drag.
+private struct ComposerSurface: View {
+  let sender: ComposerSender
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var pulse = 0
+
+  var body: some View {
+    ChromeSurface(RoundedRectangle(cornerRadius: 22, style: .continuous))
+      .keyframeAnimator(initialValue: CGFloat.zero, trigger: pulse) { surface, amount in
+        surface.scaleEffect(x: 1 + amount * 0.006, y: 1 + amount * 0.035)
+      } keyframes: { _ in
+        CubicKeyframe(1, duration: 0.09)
+        SpringKeyframe(0, duration: 0.28, spring: .snappy)
+      }
+      .onReceive(sender.presses) { if !reduceMotion { pulse &+= 1 } }
+      .allowsHitTesting(false)
+  }
+}
+
 struct Conversation: View {
   @ObservedObject private var reading = ReadingPreferences.shared
   static let findSpace: CGFloat = 88
@@ -1454,7 +1501,8 @@ struct Conversation: View {
             }
           }
         }
-      }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7).chrome(22)
+      }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7)
+        .background { ComposerSurface(sender: sender) }
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: chat.running)
       UsageStrip(chat: chat, meter: meter)
     }.frame(maxWidth: reading.style.column).padding(.horizontal, 24).padding(.bottom, 13)

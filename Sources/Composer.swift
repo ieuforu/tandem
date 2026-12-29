@@ -118,6 +118,7 @@ enum DraftPNG {
 }
 
 #if canImport(AppKit) && !DRAFT_TEST
+import Combine
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
@@ -344,6 +345,7 @@ extension Chat {
 // Send buttons and the keyboard must consult the same native editor,
 // including a draft restored between SwiftUI updates.
 @MainActor final class ComposerSender {
+  let presses = PassthroughSubject<Void, Never>()
   private weak var editor: MessageView?
   func boundEditor(for chat: Chat) -> MessageView? {
     guard let editor, editor.chat === chat, !chat.ended else { return nil }
@@ -357,6 +359,7 @@ extension Chat {
   }
   func bind(_ input: MessageView, firstPhoto: UUID?) {
     editor = input
+    input.presses = presses
     if firstPhoto == input.submittedPhoto { input.submittedPhoto = nil }
   }
   func submit(_ chat: Chat) {
@@ -378,6 +381,11 @@ extension Chat {
 final class MessageView: NSTextView {
   weak var chat: Chat?
   var send: (() -> Void)?
+  weak var presses: PassthroughSubject<Void, Never>?
+  override func mouseDown(with event: NSEvent) {
+    if event.clickCount == 1, acceptsInput { presses?.send(()) }
+    super.mouseDown(with: event)
+  }
   private var acceptsInput: Bool {
     chat?.acceptsComposerInput == true && !isHiddenOrHasHiddenAncestor && window?.attachedSheet == nil
   }

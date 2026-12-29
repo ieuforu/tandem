@@ -81,7 +81,7 @@ import SwiftUI
     try image.representation(using: .png, properties: [:])!.write(
       to: dir.appendingPathComponent("markdown.png"))
     await codeDocuments()
-    try await longBubble(in: window)
+    try await outgoingBubbles(in: window)
     try await liveParagraph(in: window)
     try await preparedParagraph(in: window)
     try await tables(in: window, output: dir)
@@ -778,7 +778,7 @@ import SwiftUI
     print("PASS paragraph handoff, fresh layout equivalence, width changes, copy, correction and cancellation")
   }
 
-  @MainActor static func longBubble(in window: NSWindow) async throws {
+  @MainActor static func outgoingBubbles(in window: NSWindow) async throws {
     let sample = String(repeating: "已导出3个PNG文件。", count: 48)
     let line = Line(id: "q", kind: .user, text: sample)
     let host = NSHostingView(rootView: Bubble(row: line, width: 480).frame(width: 480)
@@ -794,8 +794,36 @@ import SwiftUI
     precondition(store.string.utf8.elementsEqual(sample.utf8))
     precondition(store.attribute(.tracking, at: 2, effectiveRange: nil) != nil)
     precondition(store.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .white)
-    precondition(view.frame.width <= 480 - 42 - 32 && view.frame.height > 150)
+    precondition(view.frame.width <= 480 - 42 - 24 && view.frame.height > 150)
     print("PASS long outgoing message wraps within its bubble, retaining text, color and spacing")
+
+    let short = Line(id: "short", kind: .user, text: "cool")
+    let compact = NSHostingView(rootView: Bubble(row: short, width: 480).frame(width: 480)
+      .fixedSize(horizontal: false, vertical: true))
+    window.contentView = compact
+    try await Task.sleep(for: .milliseconds(50))
+    compact.layoutSubtreeIfNeeded()
+    guard let text = find(compact), text.frame.width < 80, window.makeFirstResponder(text)
+    else { preconditionFailure("Short message lost its compact selectable text") }
+    text.setSelectedRange(NSRange(location: 1, length: 2))
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    precondition(text.writeSelection(to: board, type: .string) && board.string(forType: .string) == "oo")
+    // Check rendered selection, since AppKit may substitute an inactive tint.
+    let bitmap = text.bitmapImageRepForCachingDisplay(in: text.bounds)!
+    text.cacheDisplay(in: text.bounds, to: bitmap)
+    var navy = 0, paleBlue = 0
+    for y in 0..<bitmap.pixelsHigh {
+      for x in 0..<bitmap.pixelsWide {
+        guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+        if c.alphaComponent > 0.9 && c.redComponent < 0.15 && c.greenComponent < 0.3
+          && (0.3...0.55).contains(c.blueComponent) { navy += 1 }
+        if c.alphaComponent > 0.9 && (0.70...0.82).contains(c.redComponent)
+          && c.greenComponent > 0.8 && c.blueComponent > 0.95 { paleBlue += 1 }
+      }
+    }
+    precondition(navy > 3 && paleBlue > 12, "Expected dark lettering on a light blue selection")
+    print("PASS compact sent message with high-contrast selection and exact copy")
   }
 
   @MainActor static func liveParagraph(in window: NSWindow) async throws {

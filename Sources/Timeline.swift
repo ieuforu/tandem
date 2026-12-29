@@ -99,6 +99,11 @@ private struct TimelineRow {
   let content: Content
   let estimate: CGFloat
   var showsReplyCopy = false
+  var joinedToNext = false
+  var isUserMessage: Bool {
+    if case .group(let group, _, _) = content { return group.userIndex != nil }
+    return false
+  }
   // Absence from the full projection's deduplication set can rule a row
   // out. Presence alone cannot prove its identity after regrouping.
   var sourceID: String? {
@@ -162,7 +167,7 @@ private struct TimelineRow {
   // Equality is checked only on mounted rows. A stable row keeps its hosting
   // view, text selection, disclosure state and parsed body.
   func matches(_ other: Self) -> Bool {
-    guard showsReplyCopy == other.showsReplyCopy else { return false }
+    guard showsReplyCopy == other.showsReplyCopy, joinedToNext == other.joinedToNext else { return false }
     switch (content, other.content) {
     case (.earlier(let a, let b), .earlier(let c, let d)): return a == c && SourceText.identical(b, d)
     case (.browserCompletion(let a), .browserCompletion(let b)): return a == b
@@ -214,7 +219,7 @@ private struct RowContent: View {
       #endif
     case .group(let group, let durationTurn, let arriving):
       if let first = group.rows.first, first.kind == .user {
-        OutgoingBubble(row: first, arriving: arriving, width: width)
+        OutgoingBubble(tail: !row.joinedToNext, row: first, arriving: arriving, width: width)
           .modifier(MessageTools(row: first, questionID: nil, chat: chat, sideCopy: true))
       } else {
         WorkSummary(
@@ -1990,6 +1995,9 @@ private final class PageCanvas: NSView {
         }
         let landing = group.userIndex != nil && group.userIndex == landingUser
         if landing { landingIndex = next.count }
+        if line.kind == .user, next.last?.isUserMessage == true {
+          next[next.count - 1].joinedToNext = true
+        }
         next.append(
           TimelineRow(
             id: landing ? "landing" : "m/" + line.id, content: .group(group, durationTurn, landing),
@@ -2035,6 +2043,9 @@ private final class PageCanvas: NSView {
       if let mark = layoutAnchor, mark.owner == chat.id, let i = mark.indexHint,
         i > 0, rows.indices.contains(i), SourceText.identical(rows[i].id, mark.id) {
         layoutAnchor?.indexHint = i + shift
+      }
+      if next.last?.isUserMessage == true, rows.count > 1, rows[1].isUserMessage {
+        next[next.count - 1].joinedToNext = true
       }
       rows.replaceSubrange(0..<1, with: next)
       if chat.running {
@@ -2294,6 +2305,7 @@ private final class PageCanvas: NSView {
       let landing = state.arriving != nil
       let group = RunGroup(rows: [question], userIndex: user, questionID: state.pending == nil ? question.id : nil)
       if replace { rows.removeLast(2) }
+      if !replace, rows.last?.isUserMessage == true { rows[rows.count - 1].joinedToNext = true }
       rows.append(TimelineRow(id: landing ? "landing" : "m/" + question.id,
         content: .group(group, nil, landing), estimate: 60))
       landingIndex = landing ? start : nil
@@ -2889,6 +2901,8 @@ private final class PageCanvas: NSView {
   private func gap(_ row: TimelineRow) -> CGFloat {
     if case .reply(_, _, _, false, _) = row.content { return readingStyle.blockGap }
     if case .group(let group, _, _) = row.content {
+      if row.joinedToNext { return group.rows.first?.text.isEmpty == true ? 6 : 0 }
+      if let first = group.rows.first, first.kind == .user, !first.text.isEmpty { return 15 }
       return group.rows.first?.kind == .tool ? 17 : 21
     }
     return 20
