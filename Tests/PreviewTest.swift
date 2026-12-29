@@ -300,6 +300,7 @@ import SwiftUI
       // Deliver input to the fixture only. Mutating the clip bounds directly
       // can be overwritten by a pending SwiftUI scrollTo even without a refresh.
       guard let scroll = visibleRow(host, far.id)?.enclosingScrollView else { throw Issue("Missing sidebar scroll view") }
+      var origins = [scroll.contentView.bounds.minY]
       for i in 0...8 {
         let delta: Int32 = i == 8 ? 0 : 480
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
@@ -309,8 +310,15 @@ import SwiftUI
         guard let wheel = NSEvent(cgEvent: event) else { throw Issue("Invalid wheel event") }
         scroll.scrollWheel(with: wheel)
         try await Task.sleep(for: .milliseconds(16))
+        origins.append(scroll.contentView.bounds.minY)
       }
-      try await wait("manual sidebar scroll") { visibleRow(host, local.id) != nil }
+      do {
+        try await wait("manual sidebar scroll") { visibleRow(host, local.id) != nil }
+      } catch {
+        print("sidebar wheel clip origins", origins, "final", scroll.contentView.bounds.minY,
+          "responsive", type(of: scroll).isCompatibleWithResponsiveScrolling)
+        throw error
+      }
       store.rows[0].title = "后台更新"
       try await Task.sleep(for: .milliseconds(150))
       guard visibleRow(host, local.id) != nil else { throw Issue("refresh reset manual sidebar scroll") }

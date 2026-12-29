@@ -358,6 +358,7 @@ private final class ProbeWindow: NSWindow {
         cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: i == 0 ? 1 : 2)
         guard let event = NSEvent(cgEvent: cg), event.hasPreciseScrollingDeltas,
           event.scrollingDeltaY == CGFloat(delta) else { throw Issue("invalid wheel event") }
+        let inputY = f.y
         let start = now()
         f.scrollWheel(with: event)
         let afterEvent = f.maximum - f.y
@@ -372,7 +373,9 @@ private final class ProbeWindow: NSWindow {
         }
         delivery.append(ms(now(), start))
         if i < 2 || abs(f.maximum - f.y - distance) >= 1 {
-          print("wheel step", i, "phase", event.phase.rawValue, "offset", afterEvent, f.maximum - f.y)
+          print("wheel step", i, "phase", event.phase.rawValue, "delta", event.scrollingDeltaY,
+            "offset", afterEvent, f.maximum - f.y, "clip origin", inputY, f.y,
+            "responsive", type(of: f).isCompatibleWithResponsiveScrolling)
         }
         try checkOffset(distance)
         // FeedScroll reports bottom changes asynchronously. Time the next

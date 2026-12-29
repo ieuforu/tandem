@@ -161,6 +161,7 @@ Tandem 使用本机已登录的 Codex CLI。从访达或 Dock 启动时，先查
 | --- | --- |
 | `bash Dev/quick.sh` | Linux 或 Mac 上检查语法、草稿与工作区保护、导航、搜索、流式分片、进程通信和 Rust 接口 |
 | `bash Dev/check.sh` | 脚本、Swift 语法和核心类型 |
+| `bash Tests/live-sources.sh` | 在临时目录验证开发版空闲时停止扫描、合并连续保存、拒绝过期界面以及文件删除后重新监听 |
 | `bash Tests/daily.sh` | 在 Mac 上一次检查进程通信、文件与 Git、窗口、收发、用量、刷新和滚动，使用合成会话，无需登录 Codex |
 | `bash Tests/history.sh --offline` | 在 Linux 或 Mac 上用合成数据检查历史合并、草稿与图片恢复、动态面板连续输出筛选，无需 Codex CLI |
 | `bash Tests/history.sh --cli` | 用已安装的 Codex CLI 和隔离的临时目录，检查断线恢复、分页和迟到事件，不发送模型请求 |
@@ -187,6 +188,7 @@ Tandem 使用本机已登录的 Codex CLI。从访达或 Dock 启动时，先查
 | `bash Tests/fence.sh` | 原生窗口中连续追加长中文段落和代码，检查表情、分批闭合、选区、中文组字、横滚和阅读位置 |
 | `bash Tests/scroll.sh` | 长对话、反向快速滚动、触控板回弹、隐藏时改宽、阅读位置、长代码和宽表格内定位 |
 | `bash Tests/motion.sh --returns` | 编译一次，滚动回底和点击按钮各运行三轮。分别记录同步返回、Core Animation 提交和返回后 200 ms 的主队列等待 |
+| `bash Tests/motion.sh --burst --split --flush --memory --backing-trace` | 记录回底前后的常驻内存与位图尺寸，再往返滚动 192 步，检查可见文字和重绘次数。日志里的提交耗时不代表屏幕帧率 |
 | `bash Tests/motion.sh --ca-study natural` | 在测试窗口比较首次和后续回底。可选 natural、visible 或 plain，分别检查系统自动提交、主动提交、无表情文本。在 Actions 显式选择发版压测可同时获取三组独立环境的数据 |
 | `bash Tests/display-check.sh --self-test` | 检查离线采样工具的窗口、事件统计和解压验签。自动自测不计入真机结果 |
 | `bash Tests/motion.sh` | 对比空闲、单条、每批 8 条增量时的主队列等待和滚动耗时。检查反向滚动、连续上翻、正文复用、中文组字、点击回底后的末尾字形、继续输出和视图释放。亮屏时可加 `TANDEM_LIVE_MOTION=1` 采样显示回调 |
