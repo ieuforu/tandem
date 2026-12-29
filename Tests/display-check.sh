@@ -13,7 +13,7 @@ mkdir -p "$d/home/.codex" "$app/Contents/MacOS" "$app/Contents/Resources"
 # Reuse wire types only. The process-backed RPC is never compiled into this tool.
 sed '/^@MainActor final class RPC/,$d' Sources/RPC.swift > "$d/Wire.swift"
 swiftc -O -whole-module-optimization -swift-version 6 -target "$arch-apple-macos14.0" \
-  Sources/{DisplaySampling,Features,Chat,Bridge,Attachment,Composer,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  Sources/{DisplaySampling,Features,Chat,Bridge,Attachment,Composer,Glass,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   "$d/Wire.swift" Tests/DisplayCheck.swift -o "$bin"
 cp Assets/Tandem.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'

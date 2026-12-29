@@ -109,7 +109,9 @@ struct WeekPanel: View {
           #endif
         } label: {
           Image(systemName: "arrow.clockwise")
-        }.disabled(busy).help("刷新")
+            .frame(width: 28, height: 28).contentShape(Circle())
+        }.buttonStyle(.plain).background { ChromeSurface(Circle(), interactive: true) }
+          .disabled(busy).help("刷新").accessibilityLabel("刷新用量")
       }
       HStack {
         Text("当前账号 · 订阅额度")

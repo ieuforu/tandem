@@ -212,15 +212,20 @@ struct InspectorButtons: View {
   @Binding var selection: InspectorTab?
   @State private var hover: InspectorTab?
   private var glass = GlassMode()
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var body: some View {
     Group {
       if #available(macOS 26, *), glass.active {
-        GlassEffectContainer(spacing: 10) {
-          HStack(spacing: 6) {
+        // Separate the two lenses when a pane opens, without resizing the header.
+        GlassEffectContainer(spacing: 8) {
+          HStack(spacing: selection == nil ? 4 : 12) {
             button(.activity).glassEffect(.regular.interactive(), in: Capsule())
             button(.files).glassEffect(.regular.interactive(), in: Capsule())
           }
-        }.padding(.vertical, 3)
+          .padding(.horizontal, selection == nil ? 4 : 0)
+        }
+        .padding(.vertical, 3)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: selection == nil)
       } else {
         HStack(spacing: 2) {
           button(.activity)
@@ -228,12 +233,7 @@ struct InspectorButtons: View {
           button(.files)
         }
         .padding(3)
-        .background {
-          Capsule()
-            .fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
-            .surface(18)
-            .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
-        }
+        .background { ChromeSurface(Capsule()) }
       }
     }.fixedSize()
     .contextMenu { Button("查看 Git 差异") { selection = .diff } }
@@ -1693,13 +1693,7 @@ struct InspectorPane: View {
       }
       Spacer(minLength: 0)
     }.padding(15).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background {
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
-          .fill(Color(nsColor: .textBackgroundColor).opacity(0.94))
-          .surface(20)
-          .shadow(color: .black.opacity(0.11), radius: 14, y: 5)
-          .glassBackground(20)
-      }
+      .chrome(20)
       .onChange(of: chat.running) { _, running in if !running { revision += 1 } }
   }
 }

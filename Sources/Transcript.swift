@@ -1123,6 +1123,17 @@ private struct ComposerLayout: Layout {
   }
 }
 
+private struct ComposerActionStyle: ButtonStyle {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .opacity(configuration.isPressed ? 0.82 : 1)
+      .scaleEffect(configuration.isPressed && !reduceMotion ? 0.90 : 1)
+      .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.16), value: configuration.isPressed)
+  }
+}
+
 struct Conversation: View {
   @ObservedObject private var reading = ReadingPreferences.shared
   static let findSpace: CGFloat = 88
@@ -1378,10 +1389,7 @@ struct Conversation: View {
               }
             #endif
           }
-        }.padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-          .overlay(
-            RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.08))
-              .allowsHitTesting(false))
+        }.padding(10).chrome(16)
       }
       VStack(spacing: 8) {
         if !chat.photos.isEmpty {
@@ -1413,7 +1421,7 @@ struct Conversation: View {
               if chat.codex && !chat.draft.isEmpty {
                 Button { sender.submit(chat) } label: {
                   Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
-                }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                }.buttonStyle(ComposerActionStyle()).foregroundStyle(Color.accentColor)
                   .disabled(!chat.canSupplement)
                   .help("补充到当前任务，不中断生成").accessibilityLabel("补充到当前任务")
               }
@@ -1421,11 +1429,11 @@ struct Conversation: View {
                 if chat.acceptsComposerInput { chat.stop() }
               } label: {
                 Image(systemName: "stop.circle.fill").font(.system(size: 27))
-              }.buttonStyle(.plain).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")
+              }.buttonStyle(ComposerActionStyle()).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")
             } else {
               Button { sender.submit(chat) } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
-              }.buttonStyle(.plain).foregroundStyle(
+              }.buttonStyle(ComposerActionStyle()).foregroundStyle(
                 chat.canSend ? Color.accentColor : Color.secondary.opacity(0.5)
               ).disabled(
                 !chat.canSend
@@ -1434,7 +1442,7 @@ struct Conversation: View {
             }
           }
         }
-      }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7).composerGlass()
+      }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7).chrome(22)
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: chat.running)
       UsageStrip(chat: chat, meter: meter)
     }.frame(maxWidth: reading.style.column).padding(.horizontal, 24).padding(.bottom, 13)
@@ -1549,13 +1557,10 @@ private struct ComposerBackdrop: View {
 }
 
 private struct ComposerHint: ViewModifier {
-  private var glass = GlassMode()
   func body(content: Content) -> some View {
     content.background {
-      if #available(macOS 26, *), glass.active {
-        Color.clear.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
-          .padding(.vertical, -3).allowsHitTesting(false)
-      }
+      ChromeSurface(RoundedRectangle(cornerRadius: 14))
+        .padding(.vertical, -3).allowsHitTesting(false)
     }
   }
 }
@@ -1701,12 +1706,7 @@ struct JumpToBottom: View {
     }
     .buttonStyle(.plain)
     .foregroundStyle(scheme == .dark ? Color.white : Color.black.opacity(0.84))
-    .background {
-      Capsule().fill((scheme == .dark ? Color(white: 0.2) : Color.white).opacity(0.96))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
-        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-        .glassBackground(15, interactive: true)
-    }
+    .background { ChromeSurface(Capsule(), interactive: true) }
     .help("回到最新消息  ⌥⌘↓")
     .accessibilityLabel(control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
     // Keep the button laid out so that the first scroll doesn't have to
@@ -1728,18 +1728,6 @@ extension View {
         LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
           .frame(width: 32)
       }
-    }
-  }
-
-  fileprivate func composerGlass() -> some View {
-    self.background {
-      RoundedRectangle(cornerRadius: 20, style: .continuous)
-        .fill(Color(nsColor: .textBackgroundColor).opacity(0.64))
-        .surface(20)
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-          .strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
-        .shadow(color: .black.opacity(0.075), radius: 12, y: 4)
-        .glassBackground(20)
     }
   }
 }

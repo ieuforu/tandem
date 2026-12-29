@@ -621,7 +621,8 @@ private struct PreviewControl: ButtonStyle {
       .foregroundStyle(.primary.opacity(enabled ? (hovering ? 1 : 0.78) : 0.28))
       .background {
         if circular {
-          Circle().fill(.primary.opacity(enabled ? max(0.07, fill) : 0))
+          ChromeSurface(Circle(), interactive: true)
+            .overlay(Circle().fill(.primary.opacity(enabled ? fill : 0)))
         } else {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
             .fill(.primary.opacity(enabled ? fill : 0))
@@ -633,6 +634,7 @@ private struct PreviewControl: ButtonStyle {
 }
 
 struct ImagePreview: View {
+  private var glass = GlassMode()
   let image: NSImage?
   let title: String
   var previous: (() -> Void)?
@@ -767,16 +769,20 @@ struct ImagePreview: View {
           control("square.and.arrow.down", "存储预览为 PNG", save).keyboardShortcut("s")
         }.disabled(image == nil)
       }.padding(.horizontal, 10).padding(.vertical, 6)
-        .background {
-          Capsule().fill(Color(nsColor: .textBackgroundColor).opacity(0.24)).surface(22)
-            .glassBackground(22)
-        }
+        .background { ChromeSurface(Capsule()) }
         .frame(height: 74)
     }
     .buttonStyle(PreviewControl())
     .frame(width: size.width, height: size.height)
-    .background(Color(nsColor: .windowBackgroundColor).opacity(0.72))
-    .presentationBackground(.regularMaterial)
+    .presentationBackground {
+      if glass.needsSolidBackground {
+        Color(nsColor: .windowBackgroundColor)
+      } else if glass.active {
+        Rectangle().fill(.thinMaterial)
+      } else {
+        Rectangle().fill(.regularMaterial)
+      }
+    }
     .alert("无法存储图片", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
       Button("好", role: .cancel) {}
     } message: { Text(saveError ?? "") }

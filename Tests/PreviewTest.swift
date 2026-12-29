@@ -31,7 +31,10 @@ import SwiftUI
     window.titlebarSeparatorStyle = .none
     window.appearance = NSAppearance(named: .aqua)
     let store = RecentStore()
-    let host = NSHostingView(rootView: Desk(model: model, index: store))
+    let domain = "Tandem.GlassTest." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let host = NSHostingView(rootView: Desk(model: model, index: store).defaultAppStorage(defaults))
     window.contentView = host
     window.makeKeyAndOrderFront(nil)
     NSApp.activate()
@@ -82,6 +85,35 @@ import SwiftUI
     try await capture("chat")
     window.appearance = NSAppearance(named: .darkAqua)
     try await capture("dark")
+    if #available(macOS 26, *) {
+      let panel = Delegate.makePreferencesWindow()
+      panel.alphaValue = 0
+      panel.ignoresMouseEvents = true
+      panel.orderFront(nil)
+      defer { panel.orderOut(nil) }
+      guard let editor = window.firstResponder as? MessageView else { throw Issue("No editor for glass check") }
+      let draft = chat.draft
+      editor.setMarkedText("切换材质", selectedRange: NSRange(location: 4, length: 0),
+        replacementRange: NSRange(location: draft.utf16.count, length: 0))
+      let markedDraft = chat.draft
+      defer {
+        editor.unmarkText()
+        chat.draft = draft
+      }
+      try await checkGlass(PreferencesPane(page: .appearance, updates: TandemUpdater(), sampler: SessionSampler(),
+        model: model, startSample: {}), in: panel, defaults: defaults) { liquid in
+        guard window.firstResponder === editor, editor.hasMarkedText(), editor.string == draft + "切换材质",
+          chat.draft == markedDraft, model.chat === chat else {
+          throw Issue("Material switch reset the composer")
+        }
+        if !liquid {
+          try await capture("frosted-dark")
+          window.appearance = NSAppearance(named: .aqua)
+          try await capture("frosted")
+          window.appearance = NSAppearance(named: .darkAqua)
+        }
+      }
+    }
     window.setContentSize(NSSize(width: 780, height: 636))
     chat.running = true
     chat.activeTurn = "t"
@@ -557,7 +589,7 @@ import SwiftUI
     model.chat = local
     try await wait("local project row") { visibleRow(host, local.id) != nil }
     print("PASS sidebar follows tab changes across a long list and respects manual scroll")
-    for (term, target) in [("glass", PreferencesPane.Page.appearance), ("字号", .appearance), ("归档", .reading),
+    for (term, target) in [("glass", PreferencesPane.Page.appearance), ("磨砂", .appearance), ("字号", .appearance), ("归档", .reading),
                            ("采样", .display), ("GitHub", .updates)] {
       guard PreferencesPane.Page.allCases.filter({ $0.matches(term) }) == [target] else {
         throw Issue("Wrong settings search result for " + term)
@@ -579,8 +611,6 @@ import SwiftUI
       content.cacheDisplay(in: content.bounds, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent(name + ".png"))
     }
-    try await checkGlass(PreferencesPane(page: .appearance, updates: updates, sampler: sampler,
-      model: model, startSample: {}), in: settingsWindow)
     print("PASS native settings and math previews")
     window.styleMask.remove(.fullSizeContentView)
     window.appearance = nil
@@ -589,24 +619,22 @@ import SwiftUI
 
   // Use a private preference domain. Press the switch in the actual settings
   // window, including when SwiftUI renders it without an NSSwitch subview.
-  @MainActor static func checkGlass(_ settings: PreferencesPane, in window: NSWindow) async throws {
-    guard #available(macOS 26, *) else { return }
-    let domain = "Tandem.GlassTest." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: domain)!
-    defer { defaults.removePersistentDomain(forName: domain) }
+  @MainActor static func checkGlass(_ settings: PreferencesPane, in window: NSWindow, defaults: UserDefaults,
+    verify: (Bool) async throws -> Void) async throws {
     let host = NSHostingView(rootView: settings.defaultAppStorage(defaults))
     window.contentView = host
     try await Task.sleep(for: .milliseconds(350))
     host.layoutSubtreeIfNeeded()
     let point = NSPoint(x: host.bounds.width - 46, y: host.bounds.height - 146)
-    for expected in [true, false] {
+    for expected in [false, true] {
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
         window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
       }
       try await Task.sleep(for: .milliseconds(300))
-      guard defaults.bool(forKey: "Tandem.enhancedGlass") == expected else { throw Issue("Glass preference lost") }
+      guard defaults.object(forKey: GlassMode.key) as? Bool == expected else { throw Issue("Glass preference lost") }
+      try await verify(expected)
     }
     print("PASS native glass preference on and off")
   }

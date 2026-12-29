@@ -52,8 +52,10 @@ if [[ ! -f "$1/runtime" ]]; then flags+=(-DLEGACY_RUNTIME); fi
 if [[ ! -f "$1/account-month" ]]; then flags+=(-DLEGACY_MONTH); fi
 if [[ ! -f "$1/usage" ]]; then flags+=(-DLEGACY_USAGE); fi
 if [[ ! -f "$1/paged" ]]; then flags+=(-DLEGACY_CORE); fi
-if [[ ! -f "$1/reading-style" && -f "$1/account-month" ]]; then
+# Older live hosts own a settings window with the previous glass toggle.
+# Use the same hot-reload bridge for them until their next host build.
+if [[ ! -f "$1/frosted-glass" && -f "$1/account-month" ]]; then
   if [[ ! -f "$1/shared-codex" ]]; then flags+=(-DLEGACY_SHARED_CODEX); fi
   flags+=(-DLEGACY_SETTINGS Sources/{Settings,DisplaySampling,Updates}.swift)
 fi
-swiftc -swift-version 6 "${flags[@]}" -emit-library -module-name "UI$2" -I "$1" -L "$1" -lTandemCore Sources/{Desk,Sessions,HistorySearch,ReplyMarkdown,Formula,Transcript,Composer,Panels,Workspace,Selection,Typography,ActivityRows,TimelinePolicy,Timeline}.swift Dev/Factory.swift -o "$1/UI$2.dylib"
+swiftc -swift-version 6 "${flags[@]}" -emit-library -module-name "UI$2" -I "$1" -L "$1" -lTandemCore Sources/{Glass,Desk,Sessions,HistorySearch,ReplyMarkdown,Formula,Transcript,Composer,Panels,Workspace,Selection,Typography,ActivityRows,TimelinePolicy,Timeline}.swift Dev/Factory.swift -o "$1/UI$2.dylib"

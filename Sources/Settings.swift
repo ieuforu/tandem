@@ -59,7 +59,7 @@ struct PreferencesPane: View {
       case .general:
         keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知 Codex 与 iPhone 共用 Codex 后台服务 共享服务 接力 iPhone Remote daemon"
       case .appearance:
-        keywords = "增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
+        keywords = "磨砂效果 增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
       case .reading:
         keywords = "显示代码行号 恢复阅读位置 清除 历史会话正文 全文搜索 已归档 本机存储 草稿 附件 工作区 访达"
       case .display:
@@ -75,9 +75,7 @@ struct PreferencesPane: View {
   @ObservedObject var sampler: SessionSampler
   @ObservedObject var model: Model
   var startSample: () -> Void
-  @AppStorage("Tandem.enhancedGlass") private var enhancedGlass = false
-  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-  @Environment(\.colorSchemeContrast) private var contrast
+  private var glass = GlassMode()
   @AppStorage("Tandem.appearance") private var appearance = "system"
   @AppStorage("Tandem.recents.visibility") private var sidebar = 0
   @AppStorage("Tandem.commandReturn") private var commandReturn = false
@@ -100,8 +98,6 @@ struct PreferencesPane: View {
   @State private var back: [Page] = []
   @State private var forward: [Page] = []
   @FocusState private var searching: Bool
-
-  private var systemLimitsGlass: Bool { reduceTransparency || contrast == .increased }
 
   private var matches: [Page] {
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -140,18 +136,9 @@ struct PreferencesPane: View {
       }
     }
     .padding(.horizontal, 10).frame(height: 30)
-    .background { glassCapsule }
+    .background { ChromeSurface(Capsule()) }
     .overlay(Capsule().strokeBorder(searching ? Color.accentColor : Color.clear, lineWidth: 2))
     .contentShape(Capsule()).onTapGesture { searching = true }
-  }
-
-  @ViewBuilder private var glassCapsule: some View {
-    if #available(macOS 26, *), !systemLimitsGlass {
-      Capsule().fill(Color.primary.opacity(0.025)).glassEffect(.regular, in: Capsule())
-    } else {
-      Capsule().fill(Color(nsColor: .controlBackgroundColor))
-        .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5))
-    }
   }
 
   private var navigation: some View {
@@ -190,13 +177,12 @@ struct PreferencesPane: View {
       }
     }.frame(width: 218)
       .background {
-        if systemLimitsGlass {
+        if glass.needsSolidBackground {
           Color(nsColor: .windowBackgroundColor)
+        } else if glass.active {
+          ChromeSurface(Rectangle())
         } else {
           SettingsSidebar()
-          if #available(macOS 26, *), enhancedGlass {
-            Rectangle().fill(.clear).glassEffect(.regular, in: Rectangle())
-          }
         }
       }
   }
@@ -236,7 +222,7 @@ struct PreferencesPane: View {
       arrow(true)
       Divider().frame(height: 19)
       arrow(false)
-    }.background { glassCapsule }
+    }.background { ChromeSurface(Capsule()) }
       .padding(.leading, 10).frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
   }
 
@@ -293,11 +279,16 @@ struct PreferencesPane: View {
       } label: { setting("主题", "circle.lefthalf.filled", .black) }
       .onChange(of: appearance) { _, value in TandemAppearance.apply(value) }
       if #available(macOS 26, *) {
-        Toggle(isOn: $enhancedGlass) { setting("增强玻璃效果", "square.on.square", .cyan) }
-          .accessibilityIdentifier("settings.enhancedGlass")
-          .help("减少侧栏和工具栏的底色，使用原生 Liquid Glass 交互效果")
-        if enhancedGlass && systemLimitsGlass {
-          Text("系统已开启降低透明度或增强对比度，暂时使用标准样式。")
+        Toggle(isOn: glass.frosted) {
+          setting("磨砂效果", "square.2.layers.3d", .cyan)
+        }
+        .accessibilityIdentifier("settings.frosted")
+        .help("开启后使用磨砂材质，关闭后使用 Liquid Glass")
+        if glass.needsSolidBackground {
+          Text("系统已开启降低透明度或增强对比度，暂时使用不透明背景。")
+            .font(.caption).foregroundStyle(.secondary)
+        } else {
+          Text(glass.active ? "正在使用 Liquid Glass。开启磨砂可减少背景干扰。" : "正在使用磨砂材质。关闭后恢复 Liquid Glass。")
             .font(.caption).foregroundStyle(.secondary)
         }
       }
@@ -450,8 +441,8 @@ private struct SettingsGlassButton: ButtonStyle {
       .foregroundStyle(Color(nsColor: .labelColor))
       .padding(.horizontal, 12).frame(minHeight: 28)
       .background {
-        Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.10 : 0.04))
-          .glassEffect(.regular.interactive(), in: Capsule())
+        ChromeSurface(Capsule(), interactive: true)
+          .overlay(Capsule().fill(.primary.opacity(configuration.isPressed ? 0.10 : 0)))
       }
       .contentShape(Capsule())
       .opacity(enabled ? 1 : 0.45)

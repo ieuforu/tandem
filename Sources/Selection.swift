@@ -28,12 +28,7 @@ private struct CommentPill: View {
         Text("引用选区").font(.system(size: 13, weight: .medium))
       }.frame(width: 102, height: 30).contentShape(Capsule())
     }.buttonStyle(.plain)
-      .background {
-        Capsule().fill(.regularMaterial).surface(15)
-          .overlay(Capsule().strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false))
-          .shadow(color: .black.opacity(0.14), radius: 9, y: 3)
-          .glassBackground(15, interactive: true)
-      }
+      .background { ChromeSurface(Capsule(), interactive: true) }
       .help("引用所选内容到输入框").accessibilityLabel("引用选中内容")
   }
 }

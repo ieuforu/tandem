@@ -5,51 +5,6 @@ import SwiftUI
   @testable import TandemCore
 #endif
 
-// Observe only the chrome. Switching materials must not recreate the editor,
-// timeline or any of their state while a turn is running.
-struct GlassMode: DynamicProperty {
-  @AppStorage("Tandem.enhancedGlass") var enabled = false
-  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-  @Environment(\.colorSchemeContrast) private var contrast
-
-  var active: Bool {
-    if #available(macOS 26, *) { return enabled && !reduceTransparency && contrast != .increased }
-    return false
-  }
-}
-
-private struct GlassBackground<Standard: View>: View {
-  private var mode = GlassMode()
-  let radius: CGFloat
-  let interactive: Bool
-  let standard: Standard
-
-  var body: some View {
-    if #available(macOS 26, *), mode.active {
-      let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-      shape.strokeBorder(Color.primary.opacity(0.065), lineWidth: 0.5)
-        .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
-    } else {
-      standard
-    }
-  }
-}
-
-extension View {
-  // Apply only to the background, never to a view containing controls.
-  func glassBackground(_ radius: CGFloat, interactive: Bool = false) -> some View {
-    GlassBackground(radius: radius, interactive: interactive, standard: self)
-  }
-
-  @ViewBuilder func surface(_ radius: CGFloat) -> some View {
-    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-    if #available(macOS 26, *) {
-      self.glassEffect(.regular, in: shape)
-    } else {
-      self.background(.thinMaterial, in: shape)
-    }
-  }
-}
 private struct SessionStatusHelp: PreferenceKey {
   static let defaultValue: String? = nil
   static func reduce(value: inout String?, nextValue: () -> String?) {
@@ -816,9 +771,7 @@ private struct ChatFindBar: View {
     }
     .frame(maxWidth: 380)
     .padding(.horizontal, 12).padding(.vertical, 7)
-    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.1)) }
-    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+    .chrome(12)
     .onReceive(chat.transcript.$value) { _ in finder.changed() }
   }
 }
@@ -1303,7 +1256,7 @@ private struct Recents: View {
         }.buttonStyle(.plain).help("设置  ⌘,").accessibilityLabel("设置")
           .contextMenu {
             if #available(macOS 26, *) {
-              Toggle("增强玻璃效果", isOn: glass.$enabled)
+              Toggle("磨砂效果", isOn: glass.frosted)
             }
           }
       }.padding(.trailing, 6)
@@ -1715,16 +1668,7 @@ struct Desk: View {
           )
           .frame(width: side - 20)
           .foregroundStyle(Color(nsColor: .labelColor).opacity(0.88))
-          .background {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-              .fill(LinearGradient(colors: [
-                Color.cyan.opacity(0.075), Color(nsColor: .textBackgroundColor).opacity(0.32),
-                Color.cyan.opacity(0.045)
-              ], startPoint: .topLeading, endPoint: .bottomTrailing))
-              .surface(24)
-              .shadow(color: .black.opacity(0.07), radius: 13, y: 5)
-              .glassBackground(24)
-          }
+          .chrome(24)
           .padding(.horizontal, 10).padding(.top, 38).padding(.bottom, 10)
           .overlay(alignment: .trailing) {
             Color.clear.frame(width: 8).contentShape(Rectangle())
@@ -1758,7 +1702,7 @@ struct Desk: View {
               .disabled(chat.codex && store.archivingID == chat.sessionID)
               .overlay(alignment: .top) {
                 if chat.codex && store.archivingID == chat.sessionID {
-                  Text("正在归档…").font(.callout).padding(8).background(.regularMaterial, in: Capsule())
+                  Text("正在归档…").font(.callout).padding(8).background { ChromeSurface(Capsule()) }
                     .padding(.top, 48)
                 }
               }
@@ -1791,12 +1735,7 @@ struct Desk: View {
               }.help("关闭提示").accessibilityLabel("关闭提示")
             }.buttonStyle(.plain).font(.system(size: 12, weight: .medium))
               .padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 4)
-              .background {
-                Capsule().fill(Color(nsColor: .textBackgroundColor).opacity(0.72))
-                  .surface(15)
-                  .shadow(color: .black.opacity(0.055), radius: 5, y: 2)
-                  .glassBackground(15)
-              }
+              .background { ChromeSurface(Capsule()) }
               .padding(.top, 54 + (showingFind ? Conversation.findSpace : 0)).id(note.id)
               .task(id: note.id) { await expireNotice(note.id) }
           }
@@ -1816,12 +1755,7 @@ struct Desk: View {
         ZStack {
           if hidden {
             SidebarToggle(hidden: true) { visibility = 1 }
-              .background {
-                Circle().fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
-                  .surface(18)
-                  .shadow(color: .black.opacity(0.09), radius: 8, y: 3)
-                  .glassBackground(18, interactive: true)
-              }
+              .background { ChromeSurface(Circle(), interactive: true) }
               .padding(.leading, 90).padding(.top, 8)
               .transition(.offset(x: -8).combined(with: .opacity))
           }
