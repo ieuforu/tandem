@@ -6,64 +6,42 @@ import SwiftUI
   @testable import TandemCore
 #endif
 
-@available(macOS 15, *)
-private struct StreamInk: TextRenderer, Animatable {
-  var visible: Double
-  let length: Double
-  var animatableData: Double {
-    get { visible }
-    set { visible = newValue }
-  }
-  func draw(layout: Text.Layout, in context: inout GraphicsContext) {
-    let tail = min(14, max(0, length - visible))
-    guard tail > 0 else {
-      for line in layout { context.draw(line) }
-      return
-    }
-    var remaining = layout.reduce(0) { sum, line in sum + line.reduce(0) { $0 + $1.count } }
-    let fading = Int(ceil(tail))
-    for line in layout {
-      for run in line {
-        let solid = min(run.count, max(0, remaining - fading))
-        if solid == run.count {
-          context.draw(run)
-        } else {
-          // Keep the settled prefix in one draw even in a long, unstyled run.
-          if solid > 0 { context.draw(run[..<solid]) }
-          for i in solid..<run.count {
-            var layer = context
-            layer.opacity *= max(0.32, 1 - (tail - Double(remaining - i - 1)) * 0.34)
-            layer.draw(run[i])
-          }
-        }
-        remaining -= run.count
-      }
-    }
-  }
-}
-struct StreamLine: View {
-  private let rendered: Text
-  let length: Int
-  @Environment(\.accessibilityReduceMotion) private var reduce
-
-  init(_ text: String) {
-    var parsed = RichReply.parsedInline(text)
-    // Markdown delimiters never appear, so don't dim older text for them.
-    length = parsed.characters.count
-    for run in parsed.runs where run.inlinePresentationIntent?.contains(.code) == true {
-      parsed[run.range].font = Font(ReadingPreferences.shared.style.mono(inline: true))
-    }
-    rendered = Text(ReadingPreferences.shared.style.spaced(parsed))
-  }
+// Keep one selectable TextKit document through Markdown closure, the short
+// paragraph cutoff and completion. Only the temporary ink is interpolated.
+struct StreamLine: View, Animatable {
+  var run: SelectableRun
+  var animatableData: Double
 
   var body: some View {
-    if #available(macOS 15, *), !reduce {
-      rendered.textRenderer(StreamInk(visible: Double(length), length: Double(length)))
-        .animation(.easeOut(duration: 0.16), value: length)
-        // Hand off immediately when the same text moves to TextKit.
-        .transition(.identity)
-    } else {
-      rendered
+    var content = run
+    if animatableData < Double(run.value.length) { content.ink = animatableData }
+    return content
+  }
+
+  // Advance by composed characters, not individual UTF-16 units. A burst
+  // shares one dim span after the leading edge instead of one draw per glyph.
+  static func fade(_ view: SelectionView, from start: Int, visible: Double) -> NSRange? {
+    guard let manager = view.layoutManager, let storage = view.textStorage,
+      view.selectedRange().length == 0 else { return nil }
+    let text = storage.string as NSString
+    // A new scalar may extend the old last grapheme. Leave it settled.
+    let seam = start > 0 ? NSMaxRange(text.rangeOfComposedCharacterSequence(at: start - 1)) : 0
+    let first = max(seam, text.length - 48, Int(visible))
+    guard first < text.length else { return nil }
+    var edge = text.rangeOfComposedCharacterSequence(at: first)
+    let range = NSRange(location: edge.location, length: text.length - edge.location)
+    while true {
+      let dim = min(1, (Double(NSMaxRange(edge)) - visible) / 2)
+      if dim == 1 { edge.length = text.length - edge.location }
+      storage.enumerateAttributes(in: edge) { attrs, part, _ in
+        guard attrs[.link] == nil, attrs[.attachment] == nil,
+          let color = attrs[.foregroundColor] as? NSColor else { return }
+        let ink = color.withAlphaComponent(color.alphaComponent * (1 - 0.52 * dim))
+        manager.addTemporaryAttribute(.foregroundColor, value: ink, forCharacterRange: part)
+      }
+      let next = NSMaxRange(edge)
+      if next == text.length { return range }
+      edge = text.rangeOfComposedCharacterSequence(at: next)
     }
   }
 }
@@ -200,6 +178,7 @@ struct ClipboardButton: View {
 
 private struct CopyIconStyle: ButtonStyle {
   var side: CGFloat = 20
+  private var motion = InterfaceMotion()
   @State private var hovered = false
 
   func makeBody(configuration: Configuration) -> some View {
@@ -211,6 +190,7 @@ private struct CopyIconStyle: ButtonStyle {
       .background(.primary.opacity(configuration.isPressed ? 0.15 : hovered ? 0.08 : 0),
         in: RoundedRectangle(cornerRadius: 5))
       .contentShape(Rectangle())
+      .animation(motion.feedback, value: hovered)
       .onHover { hovered = $0 }
   }
 }
@@ -297,7 +277,7 @@ struct MessageActions<Footer: View>: View {
   var hasFooter = true
   @ViewBuilder let footer: () -> Footer
   @State private var token = UUID()
-  @Environment(\.accessibilityReduceMotion) private var reduce
+  private var motion = InterfaceMotion()
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
   var body: some View {
@@ -308,7 +288,7 @@ struct MessageActions<Footer: View>: View {
       .overlay(alignment: alignment) {
         if visible { footer().transition(.opacity) }
       }
-      .animation(reduce ? nil : .easeOut(duration: 0.12), value: visible)
+      .animation(motion.feedback, value: visible)
       .onChange(of: target) {
         // A posted prompt can keep its landing host but acquire a new ID.
         // Recheck the pointer in the new bounds, just as on first mount.
@@ -321,6 +301,7 @@ struct MessageActions<Footer: View>: View {
 }
 
 struct RichReply: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var preview: ReplyLink.Preview?
   private typealias Part = ReplyMarkdown.Part
   let text: String
@@ -547,10 +528,25 @@ struct RichReply: View {
     }.padding(.horizontal, 14).padding(.vertical, 10)
       .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
   }
-  private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column]) -> some View {
-    let grid = ReplyTypography.table(rows, columns, streaming: streaming)
-    return VStack(alignment: .leading, spacing: 0) {
-      let content = SelectableRun(value: grid.text, project: project,
+  // Scope the snapshot to this table's position, and release it as soon
+  // as the reply settles or its host leaves the timeline.
+  private struct LiveTable<Content: View>: View {
+    @State private var buffer = ReplyTypography.TableBuffer()
+    let render: (ReplyTypography.TableBuffer) -> Content
+    var body: some View { render(buffer) }
+  }
+  @ViewBuilder private func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column]) -> some View {
+    if streaming {
+      LiveTable { buffer in
+        tableDocument(ReplyTypography.table(rows, columns, streaming: true, buffer: buffer))
+      }
+    } else {
+      tableDocument(ReplyTypography.table(rows, columns))
+    }
+  }
+  private func tableDocument(_ grid: ReplyTypography.Table) -> some View {
+    VStack(alignment: .leading, spacing: 0) {
+      let content = SelectableRun(value: grid.text, project: project, appending: streaming && grid.tabularRows > 0,
         tableWidth: grid.width, tabularRows: grid.tabularRows)
         .frame(width: grid.width)
         .fixedSize(horizontal: false, vertical: true)
@@ -639,17 +635,15 @@ struct RichReply: View {
                 } else if line.isEmpty {
                   Color.clear.frame(height: 1)
                 } else {
-                  // Keep the ink effect on short lines. Animating a whole
-                  // screenful of glyphs per delta stalls long single paragraphs.
-                  let live = streaming && i == parts.count - 1 && j == lines.count - 1
-                  if live && line.utf8.count < 1024 && !Formula.possible(line) && !line.contains("](") {
-                    StreamLine(line)
-                  } else {
-                    SelectableRun(value: ReplyTypography.prose(line, live: live, width: proseWidth),
-                      project: project, appending: live,
-                      buffer: i == parts.count - 1 && j == lines.count - 1 ? paragraphBuffer : nil,
-                      position: position(lines, j, section: i, final: i == parts.count - 1))
-                  }
+                  let last = i == parts.count - 1 && j == lines.count - 1
+                  let live = streaming && last
+                  let value = ReplyTypography.prose(line, live: live, width: proseWidth)
+                  let animate = live && !reduceMotion && line.utf8.count < 1024
+                  StreamLine(run: SelectableRun(value: value, project: project, appending: live,
+                    buffer: last ? paragraphBuffer : nil,
+                    position: position(lines, j, section: i, final: i == parts.count - 1)),
+                    animatableData: Double(value.length))
+                    .animation(animate ? .easeOut(duration: 0.15) : nil, value: value.length)
                 }
               }
             }
@@ -768,6 +762,7 @@ struct PhotoStrip: View {
   var remove: ((UUID) -> Void)?
   var onDismiss: (() -> Void)?
   @State private var selected: PhotoSelection?
+  private var motion = InterfaceMotion()
   private var thumbnails: some View {
     HStack(spacing: 8) {
       ForEach(Array(items.enumerated()), id: \.element.id) { index, photo in
@@ -788,16 +783,19 @@ struct PhotoStrip: View {
                 Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette)
                   .foregroundStyle(.white, .black.opacity(0.7))
                   .frame(width: 24, height: 24).contentShape(Rectangle())
-              }.buttonStyle(.plain).help("移除图片").accessibilityLabel("移除" + position)
+              }.buttonStyle(ComposerActionStyle()).help("移除图片").accessibilityLabel("移除" + position)
             }
           }
+          .transition(remove == nil || motion.reduced ? .identity : .scale(scale: 0.94).combined(with: .opacity))
       }
     }
   }
   var body: some View {
     Group {
       if remove != nil {
-        ScrollView(.horizontal) { thumbnails }.frame(height: 64)
+        ScrollView(.horizontal) {
+          thumbnails.animation(motion.movement, value: items.count)
+        }.frame(height: 64)
       } else {
         ViewThatFits(in: .horizontal) {
           thumbnails.fixedSize()
@@ -1093,10 +1091,10 @@ struct OutgoingBubble: View {
   let arriving: Bool
   var width: CGFloat?
   let hover: MessageHover
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion = InterfaceMotion()
   @State private var landed = false
   var body: some View {
-    let moving = arriving && !landed && !reduceMotion
+    let moving = arriving && !landed && !motion.reduced
     Bubble(tail: tail, row: row, width: width, hover: hover)
       // Scaling about the tail moves the first line of a tall message by
       // a fraction of its entire height. Keep text and photos at native size.
@@ -1104,7 +1102,7 @@ struct OutgoingBubble: View {
       .opacity(moving ? 0.64 : 1)
       .onAppear {
         guard arriving, !landed else { return }
-        withAnimation(moving ? .smooth(duration: 0.22) : nil) { landed = true }
+        withAnimation(motion.movement) { landed = true }
       }
   }
 }
@@ -1409,13 +1407,13 @@ private struct ComposerLayout: Layout {
 }
 
 private struct ComposerActionStyle: ButtonStyle {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion = InterfaceMotion()
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .opacity(configuration.isPressed ? 0.82 : 1)
-      .scaleEffect(configuration.isPressed && !reduceMotion ? 0.90 : 1)
-      .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.16), value: configuration.isPressed)
+      .scaleEffect(configuration.isPressed && !motion.reduced ? 0.92 : 1)
+      .animation(motion.feedback, value: configuration.isPressed)
   }
 }
 
@@ -1504,22 +1502,29 @@ private struct RunningActions: View {
 }
 #endif
 
-// Only animate the plate. TextKit keeps its original hit targets during a click or drag.
 private struct ComposerSurface: View {
   let sender: ComposerSender
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion = InterfaceMotion()
   @State private var pulse = 0
 
   var body: some View {
-    ChromeSurface(RoundedRectangle(cornerRadius: 22, style: .continuous))
-      .keyframeAnimator(initialValue: CGFloat.zero, trigger: pulse) { surface, amount in
-        surface.scaleEffect(x: 1 + amount * 0.006, y: 1 + amount * 0.035)
-      } keyframes: { _ in
-        CubicKeyframe(1, duration: 0.09)
-        SpringKeyframe(0, duration: 0.28, spring: .snappy)
+    // Anchor the animated glass to the bottom. The editor, selection and
+    // transcript inset get their final geometry in a single layout pass.
+    GeometryReader { proxy in
+      Color.clear.overlay(alignment: .bottom) {
+        ChromeSurface(RoundedRectangle(cornerRadius: 22, style: .continuous))
+          .frame(height: proxy.size.height)
+          .animation(motion.movement, value: proxy.size.height)
       }
-      .onReceive(sender.presses) { if !reduceMotion { pulse &+= 1 } }
-      .allowsHitTesting(false)
+    }
+    .keyframeAnimator(initialValue: CGFloat.zero, trigger: pulse) { surface, amount in
+      surface.scaleEffect(x: 1 + amount * 0.006, y: 1 + amount * 0.035)
+    } keyframes: { _ in
+      CubicKeyframe(1, duration: 0.09)
+      SpringKeyframe(0, duration: 0.28, spring: .snappy)
+    }
+    .onReceive(sender.presses) { if !motion.reduced { pulse &+= 1 } }
+    .allowsHitTesting(false)
   }
 }
 
@@ -1720,7 +1725,7 @@ struct Conversation: View {
   @State var follow = true
   @State private var returnControl = ReturnControl()
   @State private var sender = ComposerSender()
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion = InterfaceMotion()
   @State private var outgoing: Outgoing?
   @State private var arrivingIndex: Int?
   private func sendMessage() {
@@ -1988,13 +1993,14 @@ struct Conversation: View {
           PhotoStrip(items: chat.photos, remove: { id in
             if chat.acceptsComposerInput { sender.removePhoto(id, in: chat) }
           }, onDismiss: { sender.resumeTyping(in: chat) })
+          .transition(motion.reveal)
         }
         ComposerLayout(hasLineBreak: chat.draft.utf8.contains(10)) {
           Button(action: addImage) {
             Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(
               width: 25, height: 30
             ).contentShape(Rectangle())
-          }.buttonStyle(.plain).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
+          }.buttonStyle(ComposerActionStyle()).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
             "添加图片，也可拖到输入框或按 ⌘V 粘贴").accessibilityLabel("添加图片")
           Composer(chat: chat, draft: chat.draft, firstPhoto: chat.photos.first?.id,
             commandReturn: commandReturn, sender: sender, send: sendMessage)
@@ -2025,16 +2031,17 @@ struct Conversation: View {
                 Image(systemName: "stop.circle.fill").font(.system(size: 27))
               }.buttonStyle(ComposerActionStyle()).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")
             } else {
+              let canSend = chat.canSend
               Button { if !chat.running { sender.submit(chat) } } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
               }.buttonStyle(ComposerActionStyle()).foregroundStyle(
-                chat.canSend ? Color.accentColor : Color.secondary.opacity(0.5)
-              ).disabled(
-                !chat.canSend
-              ).help(commandReturn ? "发送  ⌘↩  ·  换行  ↩" : "发送  ↩  ·  换行  ⇧↩ 或 ⌥↩")
+                canSend ? Color.accentColor : Color.secondary.opacity(0.5)
+              ).disabled(!canSend)
+                .animation(motion.feedback, value: canSend)
+                .help(commandReturn ? "发送  ⌘↩  ·  换行  ↩" : "发送  ↩  ·  换行  ⇧↩ 或 ⌥↩")
                 .accessibilityLabel("发送")
             }
-          }
+          }.animation(motion.movement, value: chat.running)
         }
         #if !LEGACY_MESSAGE_QUEUE
           if chat.codex && chat.running && !chat.automaticCompaction && !SlashCommands.matches(chat.draft)
@@ -2048,7 +2055,6 @@ struct Conversation: View {
           SlashPanel(chat: chat, commands: sender.commands, sender: sender)
             .alignmentGuide(.top) { $0[.bottom] + 8 }
         }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: chat.running)
       UsageStrip(chat: chat, meter: meter)
     }.frame(maxWidth: reading.style.column).padding(.horizontal, 24).padding(.bottom, 13)
   }
@@ -2121,7 +2127,7 @@ struct Conversation: View {
             .transition(.move(edge: .trailing).combined(with: .opacity))
         }
       }
-      .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: inspector)
+      .animation(motion.movement, value: inspector)
       .overlay(alignment: .top) {
         Rectangle().fill(Color(nsColor: .textBackgroundColor)).frame(height: 60)
           .softWindowEdges()

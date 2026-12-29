@@ -1095,6 +1095,7 @@ struct SelectableRun: NSViewRepresentable {
   var outgoing = false
   var project: String?
   var appending = false
+  var ink: Double?
   var buffer: ParagraphBuffer?
   var position: ReplyPosition?
   var tableWidth: CGFloat?
@@ -1103,6 +1104,7 @@ struct SelectableRun: NSViewRepresentable {
   // shaping. Compare immutable inputs, never the resulting text storage.
   @MainActor final class Coordinator {
     var source: NSAttributedString?
+    var fading: NSRange?
   }
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> NSView {
@@ -1148,10 +1150,23 @@ struct SelectableRun: NSViewRepresentable {
       view.layoutManager?.backgroundLayoutEnabled = tabularRows == 0
     }
     guard let store = view.textStorage else { return }
-    let previous = context.coordinator.source
-    if let previous, previous.length == value.length, value.hasSamePrefix(previous) { return }
-    context.coordinator.source = value
-    value.apply(to: store, appendingTo: appending ? previous : nil, prose: tableWidth == nil)
+    let coordinator = context.coordinator
+    let previous = coordinator.source
+    let fading = coordinator.fading
+    if let fading {
+      view.layoutManager?.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fading)
+      coordinator.fading = nil
+    }
+    let unchanged = previous.map { $0.length == value.length && value.hasSamePrefix($0) } ?? false
+    if !unchanged {
+      coordinator.source = value
+      value.apply(to: store, appendingTo: appending ? previous : nil, prose: tableWidth == nil)
+    }
+    if let ink, let previous, !context.environment.accessibilityReduceMotion,
+      unchanged ? fading != nil : (appending && value.length > previous.length
+        && SourceText.starts(value.string, with: previous.string)) {
+      coordinator.fading = StreamLine.fade(view, from: fading?.location ?? previous.length, visible: ink)
+    }
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView host: NSView, context: Context)
     -> CGSize?
@@ -1510,9 +1525,47 @@ struct CodeDocument: NSViewRepresentable {
   }
   private static let tables = RenderMemo<Table>(count: 48, bytes: 2 << 20)
 
-  // One selectable TextKit document per table. Keep the existing column
-  // widths, alignment, padding and stripes without laying out a view per cell.
-  static func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column], streaming: Bool = false) -> Table {
+  // Each live table owns just its latest snapshot. Never put successive
+  // versions of a growing document in the history cache.
+  @MainActor final class TableBuffer {
+    fileprivate var rows = [[String]]()
+    fileprivate var alignment = [NSTextAlignment]()
+    fileprivate var style = ReadingStyle()
+    fileprivate var last: Table?
+    fileprivate var tailStart = 0
+    fileprivate var widths = [CGFloat]()
+    fileprivate var beforeTail = [CGFloat]()
+    fileprivate var cells = [[(text: NSAttributedString, width: CGFloat)]]()
+    fileprivate var grid: NSTextTable?
+    #if MARKDOWN_TEST
+      fileprivate(set) var measurements = 0
+    #endif
+
+    // The last row may still be changing. A correction further back,
+    // a font change or crossing the block/tab threshold starts a new layout.
+    fileprivate func prefix(_ next: [[String]], _ columns: [NSTextAlignment]) -> Int {
+      guard let last, style == reading, alignment == columns, next.count >= rows.count,
+        (last.tabularRows > 0) == (next.count * columns.count > 128)
+      else { return 0 }
+      for r in rows.indices where !rows[r].elementsEqual(next[r], by: SourceText.identical) {
+        return r == rows.count - 1 ? r : 0
+      }
+      return rows.count
+    }
+
+    fileprivate func prefixLength(_ count: Int) -> Int {
+      count == rows.count ? last?.text.length ?? 0 : tailStart
+    }
+  }
+
+  // Reserve room for the next few characters. Fixed-pitch rows must always
+  // fit their text. The settled document returns to its exact natural widths.
+  private static func liveWidth(_ width: CGFloat) -> CGFloat {
+    100 + ceil((width - 100) / 32) * 32
+  }
+
+  static func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column], streaming: Bool = false,
+    buffer: TableBuffer? = nil) -> Table {
     checkStyle()
     let alignment: [NSTextAlignment] = columns.map {
       switch $0 {
@@ -1521,9 +1574,27 @@ struct CodeDocument: NSViewRepresentable {
       case .trailing: .right
       }
     }
+    if streaming {
+      let live = buffer ?? TableBuffer()
+      let prefix = live.prefix(rows, alignment)
+      if prefix > 0, prefix == rows.count, let last = live.last { return last }
+      let table: Table
+      if rows.count * columns.count > 128 {
+        live.cells = []
+        live.grid = nil
+        table = tabbedTable(rows, alignment, live: live, prefix: prefix)
+      } else {
+        table = wrappingTable(rows, alignment, live: live, prefix: prefix)
+      }
+      live.rows = rows
+      live.alignment = alignment
+      live.style = reading
+      live.last = table
+      return table
+    }
     // Include alignments and cell boundaries. Count actual cells only
     // when building the cache key, even if most of the table is empty.
-    var key = (streaming ? "live/" : "") + alignment.map { String($0.rawValue) }.joined(separator: ",")
+    var key = alignment.map { String($0.rawValue) }.joined(separator: ",")
     for row in rows {
       key += "/"
       for cell in row { key += String(cell.utf8.count) + ":" + cell }
@@ -1539,7 +1610,7 @@ struct CodeDocument: NSViewRepresentable {
     // during a fling doesn't lay out a separate NSTextTableBlock per cell.
     // Keep incomplete tables, inline formatting and empty cells on TextKit's
     // block path. The contents of a streaming cell can still change width.
-    if !streaming, !columns.isEmpty, !rows.isEmpty, rows.allSatisfy({ row in
+    if !columns.isEmpty, !rows.isEmpty, rows.allSatisfy({ row in
       row.count == columns.count && row.allSatisfy { cell in
         !cell.isEmpty && cell.utf8.count <= 64 && !needsInlineParsing(cell)
           && cell.rangeOfCharacter(from: separators) == nil
@@ -1551,25 +1622,54 @@ struct CodeDocument: NSViewRepresentable {
         return table
       }
     }
-    // Size the displayed label rather than the hidden link destination or
-    // Markdown syntax. Reuse the parsed cells when constructing the grid.
-    let rendered = rows.map { row in row.map { tableCell($0) } }
-    let widths = columns.indices.map { c in
-      let longest = rendered.reduce(CGFloat(0)) {
-        guard c < $1.count else { return $0 }
-        return max($0, $1[c].size().width)
+    let table = wrappingTable(rows, alignment)
+    tables[key] = table
+    return table
+  }
+
+  private static func wrappingTable(_ rows: [[String]], _ alignment: [NSTextAlignment],
+    live: TableBuffer? = nil, prefix: Int = 0) -> Table {
+    var widths = Array(repeating: CGFloat(100), count: alignment.count)
+    // Only the wrapping path retains individual cells (at most 128).
+    let rendered = rows.enumerated().map { r, row in
+      row.prefix(alignment.count).enumerated().map { c, source -> (text: NSAttributedString, width: CGFloat) in
+        if let live, prefix > 0, r < live.rows.count, c < live.rows[r].count,
+          r < prefix || SourceText.identical(source, live.rows[r][c]) {
+          return live.cells[r][c]
+        }
+        #if MARKDOWN_TEST
+          live?.measurements += 1
+        #endif
+        let text = tableCell(source)
+        return (text, ceil(text.size().width) + 32)
       }
-      return min(320, max(100, ceil(longest) + 32))
     }
-    let grid = NSTextTable()
-    grid.numberOfColumns = columns.count
-    grid.layoutAlgorithm = .fixed
+    live?.cells = rendered
+    for row in rendered {
+      for c in row.indices { widths[c] = max(widths[c], row[c].width) }
+    }
+    widths = widths.map { min(320, live == nil ? $0 : liveWidth($0)) }
     let width = widths.reduce(0, +)
-    grid.setContentWidth(width, type: .absolute)
     let text = NSMutableAttributedString()
-    for (r, row) in rendered.enumerated() {
+    let grid: NSTextTable
+    var startRow = 0
+    if let live, prefix > 0, let last = live.last, let old = live.grid, live.widths == widths {
+      grid = old
+      startRow = prefix
+      text.append(last.text.attributedSubstring(from: NSRange(location: 0, length: live.prefixLength(prefix))))
+    } else {
+      grid = NSTextTable()
+      grid.numberOfColumns = alignment.count
+      grid.layoutAlgorithm = .fixed
+      grid.setContentWidth(width, type: .absolute)
+    }
+    live?.grid = grid
+    live?.widths = widths
+    for r in startRow..<rendered.count {
+      if r == rendered.count - 1 { live?.tailStart = text.length }
+      let row = rendered[r]
       let font = reading.font(r == 0 ? .semibold : .regular)
-      for c in columns.indices {
+      for c in alignment.indices {
         let block = NSTextTableBlock(table: grid, startingRow: r, rowSpan: 1,
           startingColumn: c, columnSpan: 1)
         block.setContentWidth(widths[c] - 24, type: .absolute)
@@ -1587,16 +1687,14 @@ struct CodeDocument: NSViewRepresentable {
         style.textBlocks = [block]
         style.alignment = alignment[c]
         let start = text.length
-        if c < row.count { text.append(row[c]) }
+        if c < row.count { text.append(row[c].text) }
         text.append(NSAttributedString(string: "\n", attributes: [.font: font]))
         let range = NSRange(location: start, length: text.length - start)
         if r == 0 { text.applyFontTraits(.boldFontMask, range: range) }
         text.addAttribute(.paragraphStyle, value: style, range: range)
       }
     }
-    let table = Table(width: width, text: text)
-    tables[key] = table
-    return table
+    return Table(width: width, text: text)
   }
   private static let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: "\t"))
   // A decoded tab or paragraph break is data, not a new table cell.
@@ -1633,14 +1731,33 @@ struct CodeDocument: NSViewRepresentable {
   }
   // TextKit lays out text blocks eagerly, including empty cells. Larger
   // tables use one paragraph per actual row and share aligned tab stops.
-  private static func tabbedTable(_ rows: [[String]], _ alignment: [NSTextAlignment]) -> Table {
+  private static func tabbedTable(_ rows: [[String]], _ alignment: [NSTextAlignment],
+    live: TableBuffer? = nil, prefix: Int = 0) -> Table {
     let body = reading.font()
     let header = reading.font(.semibold)
     var widths = Array(repeating: CGFloat(100), count: alignment.count)
+    var prefixLength = 0
+    if let live, prefix > 0 {
+      widths = prefix == live.rows.count ? live.widths : live.beforeTail
+      prefixLength = live.prefixLength(prefix)
+    }
+    // Keep the final row separate so closing a Markdown link can discard
+    // the width of the unfinished URL without reshaping earlier rows.
+    var tail = [(Int, CGFloat)]()
+    var tailStart = 0
+    func measure(_ c: Int, _ w: CGFloat, last: Bool) {
+      #if MARKDOWN_TEST
+        live?.measurements += 1
+      #endif
+      if live != nil && last { tail.append((c, ceil(w) + 32)) }
+      else { widths[c] = max(widths[c], ceil(w) + 32) }
+    }
     let text = NSMutableAttributedString()
     var spans = [(column: Int, range: CFRange)]()
     text.beginEditing()
-    for (r, row) in rows.enumerated() {
+    for r in prefix..<rows.count {
+      let row = rows[r]
+      if r == rows.count - 1 { tailStart = text.length }
       let font = r == 0 ? header : body
       var plain = r == 0 ? "" : "\n"
       var offset = text.length + plain.utf16.count
@@ -1666,7 +1783,7 @@ struct CodeDocument: NSViewRepresentable {
           flush()
           let rich = tableCell(value, compact: true)
           text.append(rich)
-          widths[c] = max(widths[c], ceil(rich.size().width) + 32)
+          measure(c, rich.size().width, last: r == rows.count - 1)
           offset = text.length
         } else {
           let cell = ReplyMarkdown.singleLineCell(value)
@@ -1678,13 +1795,30 @@ struct CodeDocument: NSViewRepresentable {
       }
       flush()
     }
-    // Shape the document once. Creating a new layout stack for every
-    // plain cell took longer than drawing the rest of the visible page.
+    // Shape only the new rows, in one typesetter for all plain cells.
     let typesetter = CTTypesetterCreateWithAttributedString(text)
     for (column, range) in spans {
       let line = CTTypesetterCreateLine(typesetter, range)
       let w = CTLineGetTypographicBounds(line, nil, nil, nil)
-      widths[column] = max(widths[column], ceil(w) + 32)
+      measure(column, w, last: range.location >= tailStart)
+    }
+    if let live {
+      live.beforeTail = widths
+      for (c, w) in tail { widths[c] = max(widths[c], w) }
+      widths = widths.map(liveWidth)
+      live.tailStart = prefixLength + tailStart
+      if let last = live.last, prefixLength > 0 {
+        // Keep existing tab stops and style runs when the new row fits.
+        if live.widths == widths, let style = last.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) {
+          text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
+          text.endEditing()
+          let result = NSMutableAttributedString(attributedString: last.text)
+          result.replaceCharacters(in: NSRange(location: prefixLength, length: result.length - prefixLength), with: text)
+          return Table(width: last.width, text: result, tabularRows: rows.count)
+        }
+        text.insert(last.text.attributedSubstring(from: NSRange(location: 0, length: prefixLength)), at: 0)
+      }
+      live.widths = widths
     }
     let style = NSMutableParagraphStyle()
     style.minimumLineHeight = reading.tableLineHeight

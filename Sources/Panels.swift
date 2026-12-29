@@ -703,6 +703,7 @@ struct SlashPanel: View {
   @ObservedObject var commands: SlashCommands
   let sender: ComposerSender
   @State private var hovered: Item?
+  private var motion = InterfaceMotion()
 
   var body: some View {
     if let items = commands.items(chat) {
@@ -733,6 +734,7 @@ struct SlashPanel: View {
           .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
       }
       .accessibilityIdentifier("composer.commands")
+      .transition(motion.reveal)
     }
   }
 
@@ -764,6 +766,7 @@ struct SlashPanel: View {
           .background {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
               .fill(selected ? Color.accentColor.opacity(0.14) : .primary.opacity(hovered == item ? 0.06 : 0))
+              .animation(motion.feedback, value: hovered == item)
           }
           .contentShape(Rectangle())
         }

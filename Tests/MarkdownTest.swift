@@ -15,6 +15,7 @@ import WebKit
     copyLinks()
     checkReadingStyle()
     checkSpacing()
+    checkStreamingTables()
     checkCodeSelection()
     checkInterruptedCode()
     try await checkDocumentPreviews(in: dir)
@@ -130,6 +131,7 @@ import WebKit
     let preferences = ReadingPreferences.shared
     let saved = preferences.style
     defer { preferences.set(saved) }
+    let liveTable = ReplyTypography.TableBuffer()
     func verify(_ style: ReadingStyle) {
       preferences.set(style)
       func font(_ string: NSAttributedString) -> NSFont {
@@ -139,7 +141,10 @@ import WebKit
       precondition(font(ReplyTypography.prose("Hello", live: true)).pointSize == style.size)
       precondition(font(ReplyTypography.prose("`let`")).pointSize == CGFloat(style.codeSize))
       precondition(font(ReplyTypography.code("let", RichReply.highlight("let"))).pointSize == CGFloat(style.codeSize))
-      precondition(font(ReplyTypography.table([["Key"], ["Value"]], [.leading]).text).pointSize == style.size)
+      let rows = [["Key"], ["Value"]]
+      precondition(font(ReplyTypography.table(rows, [.leading]).text).pointSize == style.size)
+      let live = ReplyTypography.table(rows, [.leading], streaming: true, buffer: liveTable)
+      precondition(font(live.text).pointSize == style.size)
     }
     verify(initial)
     verify(other)
@@ -1206,6 +1211,69 @@ import WebKit
     coordinator.update("", closed: false, view: v)
     precondition(v.string.isEmpty && coordinator.size(in: v)!.width <= 2)
     print("PASS CRLF splits, byte-exact corrections, stable code measurements and syntax cancellation")
+  }
+
+  @MainActor static func checkStreamingTables() {
+    let live = ReplyTypography.TableBuffer()
+    let columns: [ReplyMarkdown.Column] = [.center, .trailing]
+    var rows = [["名称", "数量"], ["第一行", "2"]]
+    func render() -> ReplyTypography.Table {
+      ReplyTypography.table(rows, columns, streaming: true, buffer: live)
+    }
+    let view = SelectableRun.makeTextView()
+    func copied(_ grid: ReplyTypography.Table) -> String {
+      view.tabularRows = grid.tabularRows
+      view.textStorage!.setAttributedString(grid.text)
+      let box = view.textContainer!, layout = view.layoutManager!
+      box.containerSize = CGSize(width: grid.width, height: .greatestFiniteMagnitude)
+      layout.ensureLayout(for: box)
+      let bounds = layout.boundingRect(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs), in: box)
+      precondition(bounds.maxX <= grid.width + 1 && bounds.height > 0)
+      return view.quotedText(in: NSRange(location: 0, length: grid.text.length))
+    }
+    let first = render()
+    precondition(render().text === first.text && live.measurements == 4)
+    rows[1][1] = "21"
+    let changed = render()
+    precondition(live.measurements == 5 && copied(changed) == ReplyMarkdown.tsv(rows, columnCount: 2))
+    precondition(copied(first) == "名称\t数量\n第一行\t2")
+    var widths = Set<CGFloat>()
+    for n in 1...14 {
+      rows[1][1] = String(repeating: "宽", count: n)
+      widths.insert(render().width)
+    }
+    precondition(widths.count > 1 && widths.count <= 7 && live.measurements == 19)
+    rows[1][1] = "2"
+    rows += (2..<64).map { ["行\($0)", "\($0)"] }
+    let small = render()
+    precondition(small.tabularRows == 0 && copied(small) == ReplyMarkdown.tsv(rows, columnCount: 2))
+    rows.append(["行64", "64"])
+    let large = render()
+    precondition(large.tabularRows == 65 && copied(large) == ReplyMarkdown.tsv(rows, columnCount: 2))
+    let before = live.measurements
+    rows.append(["é", "[详情](https://example.org/" + String(repeating: "path/", count: 32)])
+    let open = render()
+    rows[65][1] += ")"
+    let closed = render()
+    precondition(live.measurements == before + 4 && open.width > closed.width && closed.width == large.width)
+    precondition(copied(closed).hasSuffix("\né\t详情"))
+    let label = (closed.text.string as NSString).range(of: "详情")
+    precondition(closed.text.attribute(.link, at: label.location, effectiveRange: nil) != nil)
+    rows.append(["末行", "67"])
+    let appended = render()
+    precondition(live.measurements == before + 6 && copied(appended).hasSuffix("\n末行\t67"))
+    let fresh = ReplyTypography.table(rows, columns, streaming: true)
+    precondition(appended.width == fresh.width && appended.text.isEqual(to: fresh.text))
+    rows[65][0] = "e\u{301}"
+    let corrected = render()
+    precondition(corrected.text.length == appended.text.length + 1)
+    let shifted = ReplyTypography.table(rows, [.leading, .center], streaming: true, buffer: live)
+    precondition(!shifted.text.string.hasPrefix("\t") && copied(shifted) == copied(corrected))
+    let sparse = Array(repeating: ["甲"], count: 140)
+    let wide = ReplyTypography.table(sparse, Array(repeating: .leading, count: 140),
+      streaming: true, buffer: live)
+    precondition(wide.text.length == 279 && wide.width == 14_000)
+    print("PASS live table measurement reuse, immutable snapshots, width changes, links, TSV and sparse rows")
   }
 
   @MainActor static func tables(in window: NSWindow, output: URL) async throws {

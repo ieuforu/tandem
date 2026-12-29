@@ -29,19 +29,10 @@ import SwiftUI
 
   @MainActor static func checkStreamLine() {
     let prefix = "稳定文字🙂"
-    for (markdown, visible) in [("**粗体**", "粗体"), ("`Swift`", "Swift"), ("👩‍💻", "👩‍💻")] {
-      precondition(StreamLine(prefix + markdown).length - StreamLine(prefix).length == visible.count)
-    }
-
-    // Exercise the same host on each side of the live text cutover.
-    let bounds = NSRect(x: 0, y: 0, width: 540, height: 400)
-    let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    let bounds = NSRect(x: 0, y: 0, width: 340, height: 400)
     let host = NSHostingView(rootView: RichReply(text: prefix, streaming: true, columnWidth: bounds.width))
     host.sizingOptions = []
-    window.contentView = host
-    window.alphaValue = 0
-    window.orderFront(nil)
-    defer { window.orderOut(nil) }
+    host.frame = bounds
     func selectedText(_ view: NSView) -> SelectionView? {
       if let text = view as? SelectionView { return text }
       for child in view.subviews {
@@ -54,25 +45,71 @@ import SwiftUI
       host.layoutSubtreeIfNeeded()
       return selectedText(host)
     }
-    let start = String(repeating: "文", count: 341)
-    precondition(start.utf8.count == 1023 && show(start, live: true) == nil)
-    let full = start + "字"
-    guard let native = show(full, live: true) else { preconditionFailure("missing long paragraph") }
-    precondition(native.string == full && native.isSelectable)
-    let range = NSRange(location: 2, length: 3)
+    let short = prefix + String(repeating: "第3个PNG文件，**粗体**和`Swift`👩‍💻。", count: 3)
+    guard let native = show(short, live: true) else { preconditionFailure("missing live text") }
+    let rendered = prefix + String(repeating: "第3个PNG文件，粗体和Swift👩‍💻。", count: 3)
+    precondition(native.string == rendered && native.isSelectable)
+    let range = NSRange(location: 2, length: 2)
     native.setSelectedRange(range)
-    let width = native.bounds.width
-    precondition(width > 0)
+    let manager = native.layoutManager!, container = native.textContainer!
+    func fragments() -> [NSRect] {
+      manager.ensureLayout(for: container)
+      var lines = [NSRect]()
+      manager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs)) {
+        _, used, _, _, _ in lines.append(used)
+      }
+      return lines
+    }
+    let before = fragments(), size = native.bounds.size
+    precondition(before.count > 1 && size.width > 0)
+    precondition(show(short, live: false) === native && fragments() == before && native.bounds.size == size)
+    precondition(native.selectedRange() == range)
+    let start = String(repeating: "文", count: 341)
+    precondition(start.utf8.count == 1023 && show(start, live: true) === native)
+    native.setSelectedRange(range)
     for live in [true, false] {
-      let text = full + "继续"
+      let text = start + "字继续"
       precondition(show(text, live: live) === native && native.string == text)
-      precondition(native.selectedRange() == range && native.bounds.width == width)
+      precondition(native.selectedRange() == range && native.bounds.width == size.width)
       let font = native.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
       precondition(font?.pointSize == ReadingPreferences.shared.style.size)
     }
-    precondition(show(prefix, live: true) == nil)
-    precondition(show(prefix, live: false)?.string == prefix)
-    print("PASS rendered Markdown length, short/long handoff and native selection")
+    // Drive intermediate animation positions in an unattached host so these
+    // checks do not depend on display availability, timing or the frame rate.
+    let begin = prefix.utf16.count
+    func line(_ text: String, _ visible: Int, live: Bool = true) -> some View {
+      StreamLine(run: SelectableRun(value: ReplyTypography.prose(text), appending: live),
+        animatableData: Double(visible))
+    }
+    let inkHost = NSHostingView(rootView: line(prefix, begin))
+    inkHost.frame = bounds
+    inkHost.layoutSubtreeIfNeeded()
+    let view = selectedText(inkHost)!, layout = view.layoutManager!
+    func color(_ offset: Int) -> NSColor? {
+      layout.temporaryAttribute(.foregroundColor, atCharacterIndex: offset, effectiveRange: nil) as? NSColor
+    }
+    let linked = prefix + "👩‍💻[链接](https://example.org)结束"
+    inkHost.rootView = line(linked, begin + 1)
+    inkHost.layoutSubtreeIfNeeded()
+    let link = (view.string as NSString).range(of: "链接")
+    precondition(view.textStorage!.attribute(.link, at: link.location, effectiveRange: nil) != nil)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      precondition(color(begin - 1) == nil && color(begin) == color(begin + 4) && color(begin)!.alphaComponent < 1)
+      precondition(color(link.location) == nil && color(NSMaxRange(link)) != nil)
+    }
+    let ink = NSRange(location: begin, length: view.string.utf16.count - begin)
+    view.setSelectedRange(ink)
+    inkHost.rootView = line(linked, begin + 2, live: false)
+    inkHost.layoutSubtreeIfNeeded()
+    precondition(color(begin) == nil && view.quotedText(in: view.selectedRange()) == "👩‍💻链接结束")
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    inkHost.rootView = line(linked + String(repeating: "字", count: 128), begin + 4)
+    inkHost.layoutSubtreeIfNeeded()
+    precondition(color(view.string.utf16.count - 49) == nil)
+    inkHost.rootView = line(prefix + "修订", begin)
+    inkHost.layoutSubtreeIfNeeded()
+    precondition(view.string == prefix + "修订" && color(begin) == nil)
+    print("PASS identical live/static fragments, selection through cutoff, grapheme-safe ink and links")
   }
 
   @MainActor static func checkWaitingDots() async {
