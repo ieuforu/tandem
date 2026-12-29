@@ -1832,6 +1832,7 @@ private struct DiffReview: View {
 struct InspectorPane: View {
   @ObservedObject var chat: Chat
   @Binding var selection: InspectorTab?
+  var coversMessages = false
   var tab: InspectorTab { selection ?? .files }
   func close() { selection = nil }
   @State private var revision = 0
@@ -1893,6 +1894,20 @@ struct InspectorPane: View {
       }
       Spacer(minLength: 0)
     }.padding(15).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .background {
+        // On a narrow window the panel floats over selectable code, links
+        // and message bubbles. Give the text its own reading surface while
+        // keeping the native material at the edges and on wide layouts.
+        if coversMessages {
+          RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .fill(Color(nsColor: .windowBackgroundColor).opacity(0.95))
+            .overlay {
+              RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
+            }
+            .shadow(color: .black.opacity(0.13), radius: 12, y: 3)
+        }
+      }
       .chrome(20)
       .onChange(of: chat.running) { _, running in if !running { revision += 1 } }
   }

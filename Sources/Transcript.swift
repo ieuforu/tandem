@@ -1796,7 +1796,7 @@ struct Conversation: View {
       }
       .overlay(alignment: .trailing) {
         if inspector != nil {
-          InspectorPane(chat: chat, selection: panel)
+          InspectorPane(chat: chat, selection: panel, coversMessages: available <= 920)
             .frame(width: inspectorWidth).padding(.trailing, 10).padding(.bottom, 10).padding(
               .top, 53 + (finding ? Self.findSpace : 0)
             )
