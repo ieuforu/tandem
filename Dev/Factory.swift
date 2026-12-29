@@ -59,6 +59,17 @@ import SwiftUI
 @MainActor @_cdecl("tandem_create_view")
 public func makeView(_ raw: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer {
   let model = Unmanaged<Model>.fromOpaque(raw).takeUnretainedValue()
+  #if !LEGACY_PROJECT_TABS && !LEGACY_WORKSPACE
+    // The running host owns these shortcuts across UI swaps. Update only
+    // the original bindings and preserve any custom user equivalents.
+    for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] {
+      for item in menu.items where item.keyEquivalentModifierMask == [.command, .shift] {
+        guard let command = item.representedObject as? Model.Command,
+          case .adjacentTab(let forward) = command, item.keyEquivalent == (forward ? "]" : "[") else { continue }
+        item.keyEquivalent = forward ? "}" : "{"
+      }
+    }
+  #endif
   #if LEGACY_SETTINGS
     let preferences = LivePreferences(model)
     let workspace = Desk(model: model)
