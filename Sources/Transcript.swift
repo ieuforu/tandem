@@ -1277,6 +1277,9 @@ struct Conversation: View {
     #if !LEGACY_SUPPLEMENT
       if chat.awaitingSupplement { return "正在确认补充消息…" }
     #endif
+    #if !LIVE || !LEGACY_COMPACTION
+      if chat.automaticCompaction { return "正在压缩上下文，可继续输入…" }
+    #endif
     return chat.running && chat.codex ? "补充当前任务…" : "输入任务…"
   }
   private func approvalCard(_ ask: Consent) -> some View {

@@ -940,13 +940,16 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var contextUsed: Int?
   @Published var contextMax: Int?
   @Published var tokenTotal: Int?
+  // A maintenance turn uses the same transport and stop path, but it
+  // must not clear the last task's patch or send another completion alert.
+  var automaticCompaction = false
   @Published var running = false {
     didSet {
       if running && !oldValue {
-        turnDiff.replace("")
+        if !automaticCompaction { turnDiff.replace("") }
         activePage = nil
         flushClock.prepare()
-      } else if !running && lastStatus != "completed" {
+      } else if !running && !automaticCompaction && lastStatus != "completed" {
         turnDiff.replace("")
         activePage = nil
       }
@@ -1898,8 +1901,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
       lastChecked = Date()
       lastStatus = result.status
       error = result.message
+      let maintenance = automaticCompaction
       clearTurn()
-      changed?(result.label)
+      if !maintenance { changed?(result.label) }
     case .disconnected(let reason):
       flushText()
       syncing?.cancel()
@@ -1963,7 +1967,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   var hasDraft: Bool { importingImages || !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty }
   var awaitingSupplement: Bool { supplements.contains { !$0.failed } }
   var canSupplement: Bool {
-    codex && !requiresAccountConfirmation && running && !stopping && !ended && ready && !importingImages && !activeTurn.isEmpty
+    codex && !automaticCompaction && !requiresAccountConfirmation && running && !stopping && !ended && ready && !importingImages && !activeTurn.isEmpty
       && !sessionID.isEmpty && photos.isEmpty && !supplements.contains { $0.ticket == submission }
       && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
@@ -2046,6 +2050,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     activeTurn = ""
     agyStream = ""
     running = false
+    automaticCompaction = false
     stopping = false
     sent = false
     pendingUser = nil
@@ -2364,6 +2369,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
     meter?.receive(method, p)
     if method == "thread/tokenUsage/updated", p.str("threadId") == sessionID {
+      let turn = p.str("turnId")
+      if running && !turn.isEmpty && !activeTurn.isEmpty && turn != activeTurn { return }
       usage(p)
       return
     }

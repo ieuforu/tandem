@@ -8,6 +8,7 @@ import SwiftUI
   private var preferences: NSWindow?
   private let updates = TandemUpdater()
   private let sampler = SessionSampler()
+  private var compaction: ContextCompaction?
   private var closing = false
   private var installing = false
   private var folderQueue = [URL]()
@@ -138,6 +139,7 @@ import SwiftUI
   }
   let model = Model()
   func applicationDidFinishLaunching(_ notification: Notification) {
+    compaction = ContextCompaction(model)
     _ = SharedCodexHost.enabled  // Freeze the connection mode before Settings can change it.
     TandemAppearance.apply(UserDefaults.standard.string(forKey: "Tandem.appearance") ?? "system")
     NotificationCenter.default.addObserver(self, selector: #selector(preferencesAction(_:)),

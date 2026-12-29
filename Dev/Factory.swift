@@ -15,7 +15,12 @@ import SwiftUI
   private var observation: AnyCancellable?
   var page = PreferencesPane.Page.general
 
-  init(_ model: Model) { self.model = model }
+
+  private let compaction: ContextCompaction
+  init(_ model: Model) {
+    self.model = model
+    compaction = ContextCompaction(model)
+  }
 
   func attach(_ panel: NSWindow) {
     guard panel.title == "Tandem 设置", panel.contentView !== content else { return }

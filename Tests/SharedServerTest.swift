@@ -96,5 +96,60 @@ import Foundation
       try await until(peer, "approval resolution") { !peer.running && peer.requests.isEmpty }
     }
     print("PASS joining client can decline an outstanding approval")
+    #if canImport(AppKit)
+      let model = Model()
+      let domain = "Tandem.Tests." + UUID().uuidString
+      let defaults = UserDefaults(suiteName: domain)!
+      defer { defaults.removePersistentDomain(forName: domain) }
+      func above(_ n: Int?, _ max: Int? = 1000) -> Bool {
+        CompactionPolicy.reached(used: n, capacity: max, defaults: defaults)
+      }
+      precondition(!above(749) && above(750) && above(1001))
+      precondition(!above(nil) && !above(900, nil) && !above(900, 0))
+      defaults.set(90, forKey: CompactionPolicy.key)
+      precondition(!above(899) && above(900))
+      defaults.set(0, forKey: CompactionPolicy.key)
+      precondition(!above(1000))
+      defaults.removeObject(forKey: CompactionPolicy.key)
+      print("PASS 75% default, exact threshold, override, unknown capacity and native mode")
+      let compaction = ContextCompaction(model, defaults: defaults)
+      defer { withExtendedLifetime(compaction) {} }
+      model.tabs = [c, d]
+      c.draft = "long task"
+      c.submit()
+      try await until(c, "local task") { !c.running && c.lines.last?.text == "long reply" }
+      precondition(above(c.contextUsed, c.contextMax))
+      let previous = c.lastTurnID
+      try await until(c, "compact") { !c.running && c.lastTurnID != previous }
+      precondition(c.lastStatus == "completed" && c.sessionID == session.id && !c.automaticCompaction)
+      precondition(c.lines.last?.label == "contextCompaction" && !above(c.contextUsed, c.contextMax))
+      try await until(d, "remote maintenance") { !d.running && d.lastTurnID == c.lastTurnID }
+      print("PASS one compaction on the shared thread after a high-usage local turn")
+      for mode in ["native", "draft", "handoff"] {
+        c.draft = mode
+        c.submit()
+        try await until(c, mode) { !c.running && c.lines.last?.text == mode }
+        precondition(above(c.contextUsed, c.contextMax))
+        switch mode {
+        case "native": defaults.set(0, forKey: CompactionPolicy.key)
+        case "draft": c.draft = "保留草稿"
+        default:
+          d.draft = "phone"
+          d.submit()
+          try await until(c, "phone turn") { c.running && c.lines.last?.text == "phone" }
+        }
+        try await Task.sleep(for: .milliseconds(1300))
+        if mode == "handoff" {
+          precondition(c.running && d.running && !c.automaticCompaction)
+          try gate("phoneDone")
+          try await until(d, "phone done") { !c.running && !d.running }
+        } else {
+          precondition(!c.running && c.lines.last?.text == mode)
+          if mode == "draft" { precondition(c.draft == "保留草稿") }
+        }
+        defaults.removeObject(forKey: CompactionPolicy.key)
+      }
+      print("PASS disabling before dispatch, draft preservation and phone handoff")
+    #endif
   }
 }

@@ -9,7 +9,7 @@ core=(Sources/{Chat,RPC,CodexWire,Features,Bridge,Attachment,Runtime,Streaming,A
 if [[ $(uname -s) == Linux ]]; then
   core+=(Tests/HistoryHeadless.swift)
 else
-  core+=(Sources/{Model,Usage}.swift)
+  core+=(Sources/{Model,Usage,ContextCompaction}.swift)
 fi
 swiftc -swift-version 6 -whole-module-optimization -D SHARED_SERVER_TEST \
   ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} "${core[@]}" Tests/SharedServerTest.swift \

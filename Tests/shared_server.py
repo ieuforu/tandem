@@ -39,6 +39,12 @@ class Model(BaseHTTPRequestHandler):
                 1: [("", "第一段"), ("middle", " / 第二段"), ("finish", " / 第三段")],
                 2: [("", "interrupt me"), ("stopped", "")],
                 4: [("", "declined")],
+                5: [("", "long reply")],
+                6: [("", "compacted")],
+                7: [("", "native")],
+                8: [("", "draft")],
+                9: [("", "handoff")],
+                10: [("", "phone"), ("phoneDone", " done")],
             }[n]
             for gate, part in parts:
                 deadline = time.monotonic() + 30
@@ -51,7 +57,10 @@ class Model(BaseHTTPRequestHandler):
                 text += part
             event("output_item.done", item={
                 **item, "content": [{"type": "output_text", "text": text}]})
-        event("completed", response={"id": rid, "status": "completed", "output": []})
+        response = {"id": rid, "status": "completed", "output": []}
+        if n in (5, 7, 8, 9):
+            response["usage"] = {"input_tokens": 204000, "output_tokens": 10, "total_tokens": 204010}
+        event("completed", response=response)
 
 
 calls = []
@@ -80,7 +89,7 @@ wire_api="responses"
                 assert server.poll() is None and time.monotonic() < deadline
                 time.sleep(.025)
             subprocess.run([sys.argv[2]], check=True, cwd=home, env=env, timeout=70)
-            assert len(calls) == 4
+            assert len(calls) == (10 if sys.platform == "darwin" else 4)
             assert "保留草稿" not in json.dumps(calls, ensure_ascii=False)
             assert server.poll() is None
         finally:

@@ -590,7 +590,7 @@ import SwiftUI
     try await wait("local project row") { visibleRow(host, local.id) != nil }
     print("PASS sidebar follows tab changes across a long list and respects manual scroll")
     for (term, target) in [("glass", PreferencesPane.Page.appearance), ("磨砂", .appearance), ("字号", .appearance), ("归档", .reading),
-                           ("采样", .display), ("GitHub", .updates)] {
+                           ("采样", .display), ("压缩", .display), ("上下文", .display), ("GitHub", .updates)] {
       guard PreferencesPane.Page.allCases.filter({ $0.matches(term) }) == [target] else {
         throw Issue("Wrong settings search result for " + term)
       }

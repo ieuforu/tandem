@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 flags=(-DLIVE)
+if [[ ! -f "$1/context-compaction" ]]; then flags+=(-DLEGACY_COMPACTION); fi
 if [[ ! -f "$1/session-writer" ]]; then flags+=(-DLEGACY_SESSION_WRITER); fi
 if [[ ! -f "$1/workspace-recovery" ]]; then flags+=(-DLEGACY_WORKSPACE_RECOVERY); fi
 if [[ ! -f "$1/chat-find" ]]; then flags+=(-DLEGACY_CHAT_FIND); fi
@@ -52,10 +53,9 @@ if [[ ! -f "$1/runtime" ]]; then flags+=(-DLEGACY_RUNTIME); fi
 if [[ ! -f "$1/account-month" ]]; then flags+=(-DLEGACY_MONTH); fi
 if [[ ! -f "$1/usage" ]]; then flags+=(-DLEGACY_USAGE); fi
 if [[ ! -f "$1/paged" ]]; then flags+=(-DLEGACY_CORE); fi
-# Older live hosts own a settings window with the previous glass toggle.
-# Use the same hot-reload bridge for them until their next host build.
-if [[ ! -f "$1/frosted-glass" && -f "$1/account-month" ]]; then
+# Reuse the settings window of hosts that predate the context compaction setting.
+if [[ ! -f "$1/context-compaction" && -f "$1/account-month" ]]; then
   if [[ ! -f "$1/shared-codex" ]]; then flags+=(-DLEGACY_SHARED_CODEX); fi
-  flags+=(-DLEGACY_SETTINGS Sources/{Settings,DisplaySampling,Updates}.swift)
+  flags+=(-DLEGACY_SETTINGS Sources/{Settings,ContextCompaction,DisplaySampling,Updates}.swift)
 fi
 swiftc -swift-version 6 "${flags[@]}" -emit-library -module-name "UI$2" -I "$1" -L "$1" -lTandemCore Sources/{Glass,Desk,Sessions,HistorySearch,ReplyMarkdown,Formula,Transcript,Composer,Panels,Workspace,Selection,Typography,ActivityRows,TimelinePolicy,Timeline}.swift Dev/Factory.swift -o "$1/UI$2.dylib"

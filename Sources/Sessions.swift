@@ -2296,6 +2296,10 @@ struct TitleExcerpt {
       #endif
       c.$running.removeDuplicates().dropFirst().sink { [weak self, weak c] running in
         guard let self, let c else { return }
+        #if !LIVE || !LEGACY_COMPACTION
+          if c.automaticCompaction { return }
+        #endif
+        if !running, c.pendingUser == nil, c.lines.last?.label == "contextCompaction" { return }
         self.observeTitle(c, running: running)
         self.notices.removeAll { $0.chatID == c.id }
         let result = TurnResult(status: c.lastStatus)

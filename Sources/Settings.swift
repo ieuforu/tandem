@@ -49,7 +49,7 @@ struct PreferencesPane: View {
       case .general: "管理侧栏、消息发送方式和任务提醒。"
       case .appearance: "调整主题、对话字体与阅读间距。"
       case .reading: "管理代码行号、阅读位置和会话搜索范围。"
-      case .display: "调整流式回复的更新频率，测量会话滚动时的表现。"
+      case .display: "管理上下文压缩、流式回复频率和滚动性能。"
       case .updates: "查看 Tandem 版本，管理更新检查与安装方式。"
       }
     }
@@ -63,7 +63,7 @@ struct PreferencesPane: View {
       case .reading:
         keywords = "显示代码行号 恢复阅读位置 清除 历史会话正文 全文搜索 已归档 本机存储 草稿 附件 工作区 访达"
       case .display:
-        keywords = "更新频率上限 120 Hz 60 Hz 30 Hz 刷新率 采样 报告 CPU 内存"
+        keywords = "自动压缩 压缩阈值 context compact token 更新频率上限 120 Hz 60 Hz 30 Hz 刷新率 采样 报告 CPU 内存"
       case .updates:
         keywords = "版本 自动检查 下载 退出 安装 更新来源 GitHub"
       }
@@ -85,6 +85,7 @@ struct PreferencesPane: View {
   @AppStorage("Tandem.restoreReading") private var restore = true
   @AppStorage("Tandem.search.fullText") private var fullText = true
   @AppStorage("Tandem.search.archived") private var archived = true
+  @AppStorage(CompactionPolicy.key) private var compactPercent = CompactionPolicy.standard
   @AppStorage("Tandem.streamRate") private var rate = 0
   @AppStorage("Tandem.autoUpdate") private var automatic = false
   @AppStorage("Tandem.installOnQuit") private var onQuit = false
@@ -358,6 +359,18 @@ struct PreferencesPane: View {
     }
   }
   @ViewBuilder private var performance: some View {
+    Section("上下文") {
+      Picker("自动压缩", selection: $compactPercent) {
+        Text("跟随 Codex").tag(0)
+        ForEach(CompactionPolicy.thresholds, id: \.self) { value in
+          Text(value == CompactionPolicy.standard ? "\(value)%（默认）" : "\(value)%").tag(value)
+        }
+      }
+      Text(compactPercent == 0
+        ? "由 Codex 决定何时压缩，Tandem 不会提前触发。"
+        : "在 Tandem 发起的任务完成后，若上下文用量达到 \(compactPercent)% 且会话空闲，自动请求 Codex 压缩。压缩会消耗用量。")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
     Section("流式回复") {
       Picker("更新频率上限", selection: $rate) {
         Text("自动，最高 120 Hz").tag(0)
