@@ -612,20 +612,71 @@ import Foundation
       chat.draft = "\t补充 e\u{301}\r\n"
       return chat
     }
-    enum Outcome: CaseIterable { case stop, lost, wrongID, acceptedLate, rejectFirst, rejectLast }
+    do {
+      let chat = fixture(), text = chat.draft, photo = Attachment(data: Data([1]))
+      defer { chat.close() }
+      chat.photos = [photo]
+      chat.enqueueImageImport {}
+      precondition(!chat.canSupplement)
+      chat.cancelImageImports()
+      chat.choices = [Choice(id: "text", name: "text", acceptsImages: false)]
+      chat.select("text")
+      precondition(!chat.canSupplement)
+      chat.supplement()
+      precondition(!chat.awaitingSupplement && chat.draft == text && chat.photos.map(\.id) == [photo.id])
+      chat.photos = []
+      precondition(chat.canSupplement)
+    }
+    for accepted in [false, true] {
+      let chat = fixture(), photo = Attachment(data: Data([1])), next = Attachment(data: Data([2]))
+      defer { chat.close() }
+      chat.draft = ""
+      chat.photos = [photo]
+      var reply: CheckedContinuation<Void, Error>?
+      chat.rpc.read = { method, params in
+        precondition(method == "turn/steer" && params.str("threadId") == "demo" && params.str("expectedTurnId") == "t")
+        let input = params.rows("input")
+        precondition(input.count == 1 && input[0].str("type") == "image")
+        precondition(input[0].str("url") == "data:image/png;base64,AQ==")
+        try await withCheckedThrowingContinuation { reply = $0 }
+        return ["turnId": "t"]
+      }
+      precondition(chat.canSupplement && !chat.canQueue)
+      chat.supplement()
+      precondition(chat.photos.isEmpty && chat.hasDraft && chat.workspaceDraft.photos.map(\.id) == [photo.id])
+      chat.photos = [next]
+      chat.supplement()
+      precondition(!chat.canSupplement && chat.photos.map(\.id) == [next.id])
+      try await waitFor("image steer") { reply != nil }
+      precondition(chat.workspaceDraft.text.isEmpty && chat.workspaceDraft.photos.map(\.id) == [photo.id, next.id])
+      if accepted { reply?.resume() } else { reply?.resume(throwing: Issue("rejected")) }
+      try await waitFor("image receipt") { !chat.awaitingSupplement }
+      let ids = accepted ? [next.id] : [photo.id, next.id]
+      precondition(chat.draft.isEmpty && chat.photos.map(\.id) == ids && chat.workspaceDraft.photos.map(\.id) == ids)
+      precondition(chat.running && chat.canSupplement && chat.supplementNotice.isEmpty == accepted)
+      chat.photos = []
+      precondition(chat.supplementNotice.isEmpty && !chat.hasDraft)
+    }
+    enum Outcome: CaseIterable { case stop, lost, unsupported, wrongID, acceptedLate, rejectFirst, rejectLast }
     for outcome in Outcome.allCases {
       let chat = fixture(), first = chat.draft, rpc = chat.rpc
       defer { chat.close() }
+      let original = [Attachment(data: Data([1])), Attachment(data: Data([2]))]
+      let next = Attachment(data: Data([5]))
+      chat.photos = original
       var replies = [String: CheckedContinuation<String, Error>]()
       var sent = [String](), preparing: CheckedContinuation<Void, Never>?
-      if outcome == .stop {
+      if outcome == .stop || outcome == .unsupported {
         rpc.duringPreparation = { await withCheckedContinuation { preparing = $0 } }
       }
       rpc.read = { method, params in
         if method == "turn/interrupt" { return [:] }
         precondition(method == "turn/steer" && params.str("threadId") == "demo")
         let id = params.str("expectedTurnId")
-        let text = params.rows("input").first?.str("text") ?? ""
+        let input = params.rows("input"), photos = id == "t" ? original : [next]
+        precondition(input.map { $0.str("type") } == photos.map { _ in "image" } + ["text"])
+        precondition(input.dropLast().map { $0.str("url") } == photos.map { $0.input(codex: true).str("url") })
+        let text = input.last?.str("text") ?? ""
         precondition(!sent.contains(id) && text.utf8.elementsEqual((id == "t" ? first : "next").utf8))
         sent.append(id)
         let reply: String = try await withCheckedThrowingContinuation { replies[id] = $0 }
@@ -633,22 +684,25 @@ import Foundation
       }
       chat.supplement()
       try await waitFor("steer") { replies["t"] != nil || preparing != nil }
-      precondition(chat.draft.isEmpty && chat.hasDraft && chat.awaitingSupplement)
+      precondition(chat.draft.isEmpty && chat.photos.isEmpty && chat.hasDraft && chat.awaitingSupplement)
       #if canImport(AppKit)
         // Discarding an inactive timeline must not reset in-flight ownership.
         Timeline.trim([])
       #endif
       chat.draft = "next"
-      chat.supplement()
-      precondition(chat.draft == "next" && !chat.canSupplement)
-      let next = Attachment(data: Data([5]))
       chat.photos = [next]
+      chat.supplement()
+      precondition(chat.draft == "next" && chat.photos.map(\.id) == [next.id] && !chat.canSupplement)
+      var expectedPhotos = original + [next]
       precondition(chat.workspaceDraft.text.utf8.elementsEqual((first + "\nnext").utf8))
-      precondition(chat.workspaceDraft.photos.map(\.id) == [next.id])
+      precondition(chat.workspaceDraft.photos.map(\.id) == expectedPhotos.map(\.id))
       var expected = first + "\nnext"
       switch outcome {
       case .stop:
         chat.stop()
+        preparing?.resume()
+      case .unsupported:
+        chat.choices = [Choice(id: chat.selected, name: "text", acceptsImages: false)]
         preparing?.resume()
       case .lost:
         rpc.onLoss?("offline")
@@ -660,19 +714,22 @@ import Foundation
         precondition(!chat.running && chat.awaitingSupplement)
         if outcome == .acceptedLate {
           expected = "next"
+          expectedPhotos = [next]
           replies["t"]?.resume(returning: "t")
         } else {
           chat.running = true
           chat.activeTurn = "new"
           chat.error = "new warning"
-          chat.photos = []
           precondition(chat.canSupplement)
           chat.supplement()
           try await waitFor("next steer") { replies["new"] != nil }
           chat.draft = "third"
-          chat.photos = [next]
+          let third = Attachment(data: next.data)
+          chat.photos = [third]
+          expectedPhotos.append(third)
           expected += "\nthird"
           precondition(chat.workspaceDraft.text.utf8.elementsEqual(expected.utf8))
+          precondition(chat.workspaceDraft.photos.map(\.id) == expectedPhotos.map(\.id))
           let order = outcome == .rejectFirst ? ["t", "new"] : ["new", "t"]
           replies[order[0]]?.resume(throwing: Issue("late rejection"))
           await Task.yield()
@@ -680,10 +737,11 @@ import Foundation
         }
       }
       try await waitFor("settle supplements") { !chat.awaitingSupplement }
-      precondition(chat.draft.utf8.elementsEqual(expected.utf8) && chat.photos.map(\.id) == [next.id])
+      precondition(chat.draft.utf8.elementsEqual(expected.utf8) && chat.photos.map(\.id) == expectedPhotos.map(\.id))
       precondition(chat.supplementNotice.isEmpty == (outcome == .acceptedLate))
       switch outcome {
       case .stop: precondition(sent.isEmpty && chat.stopping)
+      case .unsupported: precondition(sent.isEmpty && chat.running && !chat.canSupplement)
       case .lost: precondition(chat.lastStatus == "unknown" && chat.error.contains("offline"))
       case .acceptedLate: precondition(chat.lastStatus == "completed" && chat.error.isEmpty)
       case .wrongID: precondition(sent == ["t"] && chat.error.isEmpty && chat.running)
@@ -691,8 +749,9 @@ import Foundation
         precondition(sent == ["t", "new"] && chat.error == "new warning" && chat.activeTurn == "new")
       }
     }
+    print("PASS image-only and mixed steers, capability checks, snapshots and ordered attachment recovery")
     func echo(_ rpc: RPC, _ id: String, _ text: String, photo: Attachment? = nil, late: Bool = false) {
-      var body: [JSON] = [["type": "text", "text": text]]
+      var body: [JSON] = text.isEmpty ? [] : [["type": "text", "text": text]]
       var item: JSON = ["type": "userMessage", "id": id, "content": body]
       if let photo {
         body.insert(photo.input(codex: true), at: 0)
@@ -702,6 +761,41 @@ import Foundation
       item["content"] = body
       rpc.emit("item/completed", ["item": item])
       rpc.emit("item/completed", ["item": item])
+    }
+    // A supplement can echo before both its receipt and the question.
+    // Neither matching text nor identical image bytes alone identify the prompt.
+    let image = Attachment(data: Data([1])), other = Attachment(data: Data([2]))
+    let pairs: [(String, Attachment?, String, Attachment)] = [
+      ("base", nil, "base", other), ("base", image, "base", other),
+      ("", image, "", other), ("base", image, "", Attachment(data: image.data)),
+    ]
+    for (question, original, text, extra) in pairs {
+      let chat = fixture(), rpc = chat.rpc
+      defer { chat.close() }
+      chat.running = false
+      chat.activeTurn = ""
+      chat.draft = question
+      if let original { chat.photos = [original] }
+      rpc.read = { [unowned rpc] method, _ in
+        if method == "turn/start" { return ["turn": ["id": "t", "status": "inProgress"]] }
+        precondition(method == "turn/steer")
+        echo(rpc, "extra", text, photo: extra, late: original != nil && !text.isEmpty)
+        return ["turnId": "t"]
+      }
+      chat.submit()
+      try await waitFor("initial question") { chat.activeTurn == "t" && !chat.promptID.isEmpty }
+      let local = chat.promptID
+      chat.draft = text
+      chat.photos = [extra]
+      chat.supplement()
+      try await waitFor("early image echo") { !chat.awaitingSupplement }
+      precondition(chat.promptID == local && chat.lines.map(\.id) == [local, "t/extra"])
+      echo(rpc, "q", question, photo: original)
+      rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+      precondition(chat.promptReceipt?.echo?.id == "t/q" && chat.lines.map(\.id) == ["t/q", "t/extra"])
+      precondition(chat.lines.map(\.text) == [question, text])
+      precondition(chat.lines[0].photos.map(\.id) == (original.map { [$0.id] } ?? []))
+      precondition(chat.lines[1].photos.map(\.data) == [extra.data])
     }
     enum Echo: CaseIterable {
       case additional, delayedOriginal, sameOnly, sameThenPhoto, photoOnCompletion, sameNoPhoto
@@ -888,10 +982,12 @@ import Foundation
       let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
       defer { chat.close() }
       let earlier = "  A e\u{301}\r\n", question = "  B 🗒️\n", next = "\tC"
+      let a = Attachment(data: Data([1])), b = Attachment(data: Data([2])), c = Attachment(data: Data([3]))
       chat.ready = true
       chat.running = true
       chat.activeTurn = "t"
       chat.draft = earlier
+      chat.photos = [a]
       var steer: CheckedContinuation<Void, Error>?, resume: CheckedContinuation<Void, Never>?
       chat.rpc.read = { method, params in
         switch method {
@@ -912,18 +1008,22 @@ import Foundation
       try await waitFor("outstanding supplement") { steer != nil }
       chat.rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
       chat.draft = question
+      chat.photos = [b]
       chat.submit()
       try await waitFor("second resume") { resume != nil }
       chat.draft = next
+      chat.photos = [c]
       steer?.resume(throwing: Issue("earlier rejection"))
       try await waitFor("earlier reply") { !chat.awaitingSupplement }
       let all = [earlier, question, next].joined(separator: "\n")
       precondition(chat.workspaceDraft.text.utf8.elementsEqual(all.utf8))
+      precondition(chat.workspaceDraft.photos.map(\.id) == [a.id, b.id, c.id])
       if outcome == .stop { chat.stop() }
       resume?.resume()
       try await waitFor("new result") { !chat.running || chat.activeTurn == "new" }
       let expected = outcome == .begin ? earlier + "\n" + next : all
       precondition(chat.draft.utf8.elementsEqual(expected.utf8) && !chat.supplementNotice.isEmpty)
+      precondition(chat.photos.map(\.id) == (outcome == .begin ? [a.id, c.id] : [a.id, b.id, c.id]))
       if outcome == .reject { precondition(chat.error == "new rejection") }
     }
     print("PASS old supplement and newer pending question retain order on cancel, rejection and start")
@@ -1715,18 +1815,19 @@ import Foundation
     chat.changed = nil
     chat.ready = true
     chat.attached = true
-    var starts = [String](), extras = [String]()
+    var starts = [String](), extras = [String](), images = [[Data]]()
     chat.rpc.read = { method, params in
       if method == "thread/read" {
         return ["thread": ["id": "demo", "cwd": root, "status": ["type": "idle"]] as JSON]
       }
-      let text = params.rows("input").first?.str("text") ?? ""
+      let message = WireUserMessage(params.rows("input"))
       if method == "turn/steer" {
-        extras.append(text)
+        extras.append(message.text)
+        images.append(message.images)
         return ["turnId": params.str("expectedTurnId")]
       }
       precondition(method == "turn/start")
-      starts.append(text)
+      starts.append(message.text)
       return ["turn": ["id": "t\(starts.count)", "status": "inProgress"]]
     }
     chat.draft = "检查改动"
@@ -1797,6 +1898,32 @@ import Foundation
     try await capture("queue-actions")
     try await press("补充当前任务")
     try await waitFor("steer") { !chat.awaitingSupplement && extras == ["只检查关键路径"] }
+    // Reuse the fixture screenshot, never the user's pasteboard or files.
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let png = try Data(contentsOf: URL(fileURLWithPath: root).appendingPathComponent("queue-actions.png"))
+    precondition(board.setData(png, forType: .png))
+    for caption in ["", "请看这张图"] {
+      if !caption.isEmpty { type(caption) }
+      precondition(input.attach(board))
+      try await waitFor("paste during reply") { !chat.importingImages && chat.photos.count == 1 }
+      let picture = chat.photos[0].data
+      precondition(chat.canSupplement && !chat.canQueue)
+      if caption.isEmpty {
+        try await capture("supplement-image")
+        try await press("补充当前任务")
+      } else {
+        let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+          windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+          isARepeat: false, keyCode: 36)!
+        precondition(window.makeFirstResponder(input) && input.performKeyEquivalent(with: key))
+      }
+      try await waitFor("native image steer") { !chat.awaitingSupplement && extras.last == caption }
+      precondition(images.last == [picture] && chat.photos.isEmpty && input.string.isEmpty)
+      precondition(chat.activeTurn == "t1" && starts.count == 1 && input.undoManager?.canUndo != true)
+    }
+    precondition(extras == ["只检查关键路径", "", "请看这张图"] && chat.error.isEmpty)
+    print("PASS native image paste, image-only steer button and captioned Command-Return")
     type("补充测试")
     try await press("本轮结束后发送")
     try await waitFor("queue") { input.string.isEmpty && chat.queuedMessages.count == 1 }
@@ -1872,6 +1999,8 @@ import Foundation
     chat.activeTurn = "t"
     let text = "  这一条补充\r\n"
     chat.draft = text
+    let image = Attachment(data: Data([42]))
+    chat.photos = [image]
     var waiting: CheckedContinuation<Void, Never>?
     chat.rpc.read = { method, _ in
       precondition(method == "turn/steer")
@@ -1884,7 +2013,7 @@ import Foundation
     precondition(!chat.running && chat.draft.isEmpty && model.save())
     var file = WorkspaceFile(model.storage)
     let rows = file.read()
-    precondition(rows.count == 1 && rows[0].restoredDraft.utf8.elementsEqual(text.utf8))
+    precondition(rows.count == 1 && rows[0].restoredDraft.utf8.elementsEqual(text.utf8) && rows[0].images == [image.data])
     waiting?.resume()
     try await waitFor("clear confirmed supplement") { !chat.hasDraft }
     precondition(model.pendingSave != nil && model.save() && file.read().isEmpty)
@@ -2005,7 +2134,10 @@ import Foundation
   }
   @MainActor static func checkRestoredPhotoUndo(_ window: NSWindow) async throws {
     let caption = "> 图 e\u{301} 📸\n\n"
-    for (original, addition, rebound) in [("", "", false), ("", caption, true), ("\t上次\r\n", caption, false)] {
+    for (original, addition, rebound, steer) in [
+      ("", "", false, false), ("", caption, true, false), ("\t上次\r\n", caption, false, false),
+      ("", caption, true, true), ("\t上次\r\n", caption, false, true),
+    ] {
       let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
       defer { chat.close() }
       chat.ready = true
@@ -2014,7 +2146,16 @@ import Foundation
       editor.chat = chat
       editor.isRichText = false
       editor.allowsUndo = true
-      editor.send = { chat.submit() }
+      if steer {
+        chat.running = true
+        chat.activeTurn = "active"
+        chat.rpc.read = { [unowned chat] method, _ in
+          precondition(method == "turn/steer")
+          try await withCheckedThrowingContinuation { chat.rpc.start = $0 }
+          return ["turnId": "active"]
+        }
+      }
+      editor.send = { if steer { chat.supplement() } else { chat.submit() } }
       window.contentView = editor
       precondition(window.makeFirstResponder(editor))
       let undo = editor.undoManager!
@@ -2037,7 +2178,7 @@ import Foundation
       precondition(chat.photos.isEmpty && chat.draft.isEmpty && undo.canRedo)
       chat.rpc.start?.resume(throwing: Issue("rejected"))
       chat.rpc.start = nil
-      try await waitFor("photo restoration") { !chat.running }
+      try await waitFor("photo restoration") { !chat.awaitingSupplement && chat.running == steer }
       precondition(chat.photos.map(\.id) == first.map(\.id) && chat.draft == original)
       // Rebinding clears the double-submit guard. Redo must work on
       // either side of that update, without splitting text and images.
@@ -2053,7 +2194,7 @@ import Foundation
       editor.syncDraft(chat.draft)
       precondition(editor.string.utf8.elementsEqual(expected.utf8) && chat.draft.utf8.elementsEqual(expected.utf8))
     }
-    print("PASS rejected photo send, repeated paste and grouped quote redo around editor sync")
+    print("PASS rejected photo sends and supplements, repeated paste and grouped quote redo around editor sync")
   }
   #endif
   #if canImport(AppKit)

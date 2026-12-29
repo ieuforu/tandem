@@ -1614,8 +1614,7 @@ struct Conversation: View {
   private func sendMessage() {
     guard chat.acceptsComposerInput else { return }
     if chat.running {
-      if chat.canSupplement { chat.supplement() }
-      else if chat.codex && !chat.photos.isEmpty { chat.error = "本轮只支持补充文字，请先移除图片。" }
+      chat.supplement()
       return
     }
     guard chat.canSend else { return }
@@ -1819,6 +1818,17 @@ struct Conversation: View {
             .font(.callout).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).modifier(ComposerHint())
         }
       #endif
+      if chat.codex && chat.running && !chat.photos.isEmpty {
+        #if LEGACY_SUPPLEMENT_IMAGES
+          Text("当前窗口仍在使用旧核心。任务结束后退出并重新打开 Tandem，即可在生成中补充图片。")
+            .font(.callout).foregroundStyle(.secondary).modifier(ComposerHint())
+        #else
+          if chat.choice?.acceptsImages == false {
+            Text("当前模型不支持图片。可移除图片补充文字，或等本轮结束后切换模型。")
+              .font(.callout).foregroundStyle(.orange).modifier(ComposerHint())
+          }
+        #endif
+      }
       if !chat.error.isEmpty || chat.requests.first != nil {
         VStack(spacing: 5) {
           if !chat.error.isEmpty {
@@ -1920,7 +1930,7 @@ struct Conversation: View {
           }
         }
         #if !LEGACY_MESSAGE_QUEUE
-          if chat.codex && chat.running && !chat.automaticCompaction && !chat.draft.isEmpty {
+          if chat.codex && chat.running && !chat.automaticCompaction && (!chat.draft.isEmpty || !chat.photos.isEmpty) {
             RunningActions(chat: chat, sender: sender, commandReturn: commandReturn)
           }
         #endif

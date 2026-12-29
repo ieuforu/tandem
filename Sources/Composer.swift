@@ -479,8 +479,10 @@ final class MessageView: NSTextView {
       // follow a rejection only if the entire pending batch came back.
       #if LEGACY_PROMPT
         let pending = [UUID]()
-      #else
+      #elseif LEGACY_SUPPLEMENT_IMAGES
         let pending = expected.isEmpty ? chat.pendingUser?.photos.map(\.id) ?? [] : []
+      #else
+        let pending = expected.isEmpty ? chat.pendingPhotoIDs : []
       #endif
       let inverse = range.lowerBound..<(range.lowerBound + added.count)
       edits.registerUndo(withTarget: self) { [weak chat] input in

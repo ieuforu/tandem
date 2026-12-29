@@ -1,4 +1,5 @@
 """Two real Tandem Chat clients and a real Codex server. Local scripted model only."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -39,12 +40,16 @@ class Model(BaseHTTPRequestHandler):
                 1: [("", "第一段"), ("middle", " / 第二段"), ("finish", " / 第三段")],
                 2: [("", "interrupt me"), ("stopped", "")],
                 4: [("", "declined")],
-                5: [("", "long reply")],
-                6: [("", "compacted")],
-                7: [("", "native")],
-                8: [("", "draft")],
-                9: [("", "handoff")],
-                10: [("", "phone"), ("phoneDone", " done")],
+                # A steer can start another response before its receipt arrives.
+                5: [("", "ready"), ("red", ".")],
+                6: [("red", "one"), ("blue", ".")],
+                7: [("blue", "two")],
+                8: [("", "long reply")],
+                9: [("", "compacted")],
+                10: [("", "native")],
+                11: [("", "draft")],
+                12: [("", "handoff")],
+                13: [("", "phone"), ("phoneDone", " done")],
             }[n]
             for gate, part in parts:
                 deadline = time.monotonic() + 30
@@ -58,7 +63,7 @@ class Model(BaseHTTPRequestHandler):
             event("output_item.done", item={
                 **item, "content": [{"type": "output_text", "text": text}]})
         response = {"id": rid, "status": "completed", "output": []}
-        if n in (5, 7, 8, 9):
+        if n in (8, 10, 11, 12):
             response["usage"] = {"input_tokens": 204000, "output_tokens": 10, "total_tokens": 204010}
         event("completed", response=response)
 
@@ -89,8 +94,21 @@ wire_api="responses"
                 assert server.poll() is None and time.monotonic() < deadline
                 time.sleep(.025)
             subprocess.run([sys.argv[2]], check=True, cwd=home, env=env, timeout=70)
-            assert len(calls) == (10 if sys.platform == "darwin" else 4)
+            assert len(calls) == (13 if sys.platform == "darwin" else 7)
             assert "保留草稿" not in json.dumps(calls, ensure_ascii=False)
+            red, blue = ("data:image/png;base64," + base64.b64encode((home / gate).read_bytes()).decode()
+                         for gate in ("red", "blue"))
+            expected = {6: [[red]], 7: [[red], [blue, "第二张"]]}
+            for n, call in enumerate(calls, 1):
+                images = []
+                for item in call["input"]:
+                    if item.get("role") != "user":
+                        continue
+                    parts = item["content"]
+                    if any(p["type"] == "input_image" for p in parts):
+                        images.append([p["image_url"] if p["type"] == "input_image" else p["text"]
+                                       for p in parts])
+                assert images == expected.get(n, []), f"Unexpected image input on request {n}"
             assert server.poll() is None
         finally:
             server.terminate()

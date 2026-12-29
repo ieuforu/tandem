@@ -41,7 +41,7 @@ swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name 
 touch "$run/workspace-suspension" "$run/workspace-commands" "$run/bookmarks" "$run/scoped-search" "$run/fence-boundary" "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend" "$run/transcript" "$run/command-output" "$run/source-text"
 touch "$run/chat-find" "$run/navigation" "$run/reply-batches" "$run/tool-replies" "$run/reply-revisions" "$run/inspector-menu"
 touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/active-page" "$run/tool-page" "$run/tail-page"
-touch "$run/supplement" "$run/session-writer"
+touch "$run/supplement" "$run/supplement-images" "$run/session-writer"
 touch "$run/workspace-recovery"
 touch "$run/finder-folders" "$run/project-tabs" "$run/image-import-notice"
 touch "$run/project-check" "$run/image-import-queue"

@@ -967,10 +967,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
 
   @Published var draft = "" {
-    didSet {
-      if draft.isEmpty && !supplementNotice.isEmpty { supplementNotice = "" }
-      clearImageErrorIfEmpty()
-    }
+    didSet { clearDraftNoticesIfEmpty() }
   }
   @Published var ready = false
   var opened = false
@@ -1010,12 +1007,14 @@ enum InspectorTab: String, CaseIterable, Sendable {
     didSet { if !SourceText.identical(oldValue, selected) { pauseQueue() } }
   }
   @Published var photos: [Attachment] = [] {
-    didSet { clearImageErrorIfEmpty() }
+    didSet { clearDraftNoticesIfEmpty() }
   }
   // A failed paste must not replace a send error or hide Reconnect.
   @Published var imageImportError = ""
-  private func clearImageErrorIfEmpty() {
-    if !imageImportError.isEmpty && draft.isEmpty && photos.isEmpty { imageImportError = "" }
+  private func clearDraftNoticesIfEmpty() {
+    guard draft.isEmpty && photos.isEmpty else { return }
+    if !supplementNotice.isEmpty { supplementNotice = "" }
+    if !imageImportError.isEmpty { imageImportError = "" }
   }
   // Keep paste order local to the draft, even if its editor is unmounted.
   @Published private(set) var importingImages = false
@@ -1051,9 +1050,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
     didSet { if !SourceText.identical(oldValue, effort) { pauseQueue() } }
   }
   var choice: Choice? { choices.first { $0.id == selected } }
+  private var hasMessageContent: Bool {
+    !photos.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
   var canSend: Bool {
-    ready && !requiresAccountConfirmation && !archiving && !running && !importingImages
-      && (!photos.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    ready && !requiresAccountConfirmation && !archiving && !running && !importingImages && hasMessageContent
   }
   var manualModel = false
   var manualEffort = false
@@ -1133,7 +1134,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     willSet {
       // A user may already have typed a supplement by the time the CLI
       // supplies the first turn ID. No other view update is guaranteed.
-      if activeTurn.isEmpty && !newValue.isEmpty && !draft.isEmpty { objectWillChange.send() }
+      if activeTurn.isEmpty && !newValue.isEmpty && (!draft.isEmpty || !photos.isEmpty) { objectWillChange.send() }
     }
     didSet {
       if oldValue != activeTurn, turnPlan != nil { updatePlan(nil) }
@@ -1837,6 +1838,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private struct PromptSteers {
     var sent = false
     var matching = 0
+    var matchingImages = false
   }
   private var promptSteers = PromptSteers()
 
@@ -1851,24 +1853,28 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private func confirmsPrompt(_ row: inout Line, at index: Int) -> Bool {
     guard promptSteers.sent else { return true }
     let existing = ((index + 1)..<lines.endIndex).first { lines[$0].kind == .user && lines[$0].id == row.id }
-    if row.photos.isEmpty {
-      let original = lines[index].text
+    let original = lines[index].text
+    // A picture is no longer proof that this is the initial question.
+    // A pure-image steer and a pure-image question even share the same empty text.
+    if row.photos.isEmpty || !row.photos.elementsEqual(lines[index].photos, by: { $0.data == $1.data }) {
       if promptSteers.matching > 0 {
         guard row.text.trimmingCharacters(in: .whitespacesAndNewlines) == original else { return false }
         let others = possibleEchoes(after: index, turn: activeTurn, excluding: row.id)
         guard others.count >= promptSteers.matching else { return false }
-        // Only the question can acquire images on completion.
-        guard lines[index].photos.isEmpty || (finalized.contains(row.id)
+        // Either item can acquire its images only on completion.
+        guard (lines[index].photos.isEmpty && !promptSteers.matchingImages) || (finalized.contains(row.id)
           && others.allSatisfy({ finalized.contains(lines[$0].id) })) else { return false }
-        // Keep arrival order when all the echoes are text-only.
-        if let first = others.first(where: { SourceText.identical(lines[$0].text, original) }),
-          first < (existing ?? lines.endIndex) || !SourceText.identical(row.text, original) {
+        // Only a text-only echo may inherit the question's missing images.
+        if let first = others.first(where: { lines[$0].photos.isEmpty && SourceText.identical(lines[$0].text, original) }),
+          !row.photos.isEmpty || first < (existing ?? lines.endIndex) || !SourceText.identical(row.text, original) {
           if let existing { lines[existing] = row } else { lines.append(row) }
           row = lines.remove(at: first)
           return true
         }
       }
-      guard SourceText.identical(row.text, original) else { return false }
+      guard row.photos.isEmpty && SourceText.identical(row.text, original) else { return false }
+    } else if !SourceText.identical(row.text, original) {
+      return false
     }
     if let existing { lines.remove(at: existing) }
     return true
@@ -1882,11 +1888,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
     let key = receipt.surrogate ?? local
     guard let i = lines.lastIndex(where: { $0.id == key && $0.kind == .user }) else { return }
     let later = possibleEchoes(after: i, turn: turn)
-    if previous.matching > 0, promptID == local, !lines[i].photos.isEmpty,
+    if previous.matching > 0, promptID == local, !lines[i].photos.isEmpty || previous.matchingImages,
       later.contains(where: { !finalized.contains(lines[$0].id) }) { return }
     guard later.count > previous.matching,
-      let j = later.first(where: { SourceText.identical(lines[$0].text, lines[i].text) }),
-      lines[j].photos.isEmpty else { return }
+      let j = later.first(where: { lines[$0].photos.isEmpty && SourceText.identical(lines[$0].text, lines[i].text) })
+    else { return }
     let id = lines.remove(at: j).id
     promptReceipt?.echo = (id, revision &+ 1, false)
     lines[i].id = id
@@ -2137,6 +2143,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if !supplements.isEmpty {
       snapshot.text = (supplements.map(\.text) + [snapshot.text]).filter { !$0.isEmpty }
         .joined(separator: "\n")
+      snapshot.photos = supplements.flatMap(\.photos) + snapshot.photos
     }
     return snapshot
   }
@@ -2146,41 +2153,55 @@ enum InspectorTab: String, CaseIterable, Sendable {
   private struct Supplement {
     let ticket: Int
     let text: String
+    let photos: [Attachment]
     var failed = false
   }
   @Published private var supplements = [Supplement]()
   @Published private(set) var supplementNotice = ""
+  // Redo can follow a failed upload. Only an unconfirmed prompt or a
+  // supplement can return its original photo IDs to the editor.
+  var pendingPhotoIDs: [UUID] {
+    var ids = supplements.flatMap { $0.photos.map(\.id) }
+    if activeTurn.isEmpty, let pendingUser { ids += pendingUser.photos.map(\.id) }
+    return ids
+  }
   var hasDraft: Bool {
     importingImages || !draft.isEmpty || !photos.isEmpty || !supplements.isEmpty || !queuedMessages.isEmpty
   }
   var awaitingSupplement: Bool { supplements.contains { !$0.failed } }
   var canSupplement: Bool {
-    codex && !automaticCompaction && !requiresAccountConfirmation && running && !stopping && !ended && ready && !importingImages && !activeTurn.isEmpty
-      && !sessionID.isEmpty && photos.isEmpty && !supplements.contains { $0.ticket == submission }
-      && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    codex && !automaticCompaction && !requiresAccountConfirmation && running && !stopping && !ended
+      && ready && !importingImages && !activeTurn.isEmpty && !sessionID.isEmpty
+      && !supplements.contains { $0.ticket == submission } && hasMessageContent
+      && (photos.isEmpty || choice?.acceptsImages != false)
   }
 
   func supplement() {
     guard canSupplement else { return }
-    let turn = activeTurn, thread = sessionID, source = rpc, text = draft, ticket = submission
+    let turn = activeTurn, thread = sessionID, source = rpc, text = draft, pics = photos, ticket = submission
     let local = promptID, previous = promptSteers
     let matching = !local.isEmpty && pendingUser?.text == text.trimmingCharacters(in: .whitespacesAndNewlines)
-    supplements.append(Supplement(ticket: ticket, text: text))
+    supplements.append(Supplement(ticket: ticket, text: text, photos: pics))
+    if !pics.isEmpty { photos = [] }
     draft = ""
     Task {
       @MainActor func checkTurn() throws {
         guard !requiresAccountConfirmation, !ended, ready, running, !stopping, ticket == submission,
+          pics.isEmpty || choice?.acceptsImages != false,
           turn == activeTurn, thread == sessionID, rpc === source else { throw CancellationError() }
       }
       do {
         try checkTurn()
         let response = try await source.call("turn/steer", timeout: 15, prepare: {
-          ["threadId": thread, "expectedTurnId": turn, "input": Self.payload(text, [], codex: true)]
+          ["threadId": thread, "expectedTurnId": turn, "input": Self.payload(text, pics, codex: true)]
         }, willSend: {
           try checkTurn()
           if !promptID.isEmpty {
             promptSteers.sent = true
-            if matching { promptSteers.matching += 1 }
+            if matching {
+              promptSteers.matching += 1
+              if !pics.isEmpty { promptSteers.matchingImages = true }
+            }
           }
         })
         settleSupplement(ticket, accepted: response.str("turnId") == turn)
@@ -2210,9 +2231,12 @@ enum InspectorTab: String, CaseIterable, Sendable {
     guard supplements.last?.failed == true, pendingUser == nil || !activeTurn.isEmpty else { return }
     // Prepend failures from newest to oldest even if replies arrive out
     // of order. Never replace the current turn's error or recovery status.
-    var recovered = [String]()
-    while supplements.last?.failed == true { recovered.append(supplements.removeLast().text) }
-    draft = (recovered.reversed() + [draft]).filter { !$0.isEmpty }.joined(separator: "\n")
+    let first = supplements.lastIndex(where: { !$0.failed }).map { $0 + 1 } ?? 0
+    let recovered = supplements[first...]
+    supplements.removeSubrange(first...)
+    draft = (recovered.map(\.text) + [draft]).filter { !$0.isEmpty }.joined(separator: "\n")
+    let attachments = recovered.flatMap(\.photos)
+    if !attachments.isEmpty { photos = attachments + photos }
     supplementNotice = "补充消息未获确认，已放回草稿。请核对会话记录后再发送。"
   }
 

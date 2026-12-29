@@ -20,6 +20,7 @@ if [[ ! -f "$1/image-import-notice" ]]; then flags+=(-DLEGACY_IMAGE_IMPORT_NOTIC
 if [[ ! -f "$1/image-import-queue" ]]; then flags+=(-DLEGACY_IMAGE_IMPORT_QUEUE); fi
 if [[ ! -f "$1/navigation" ]]; then flags+=(-DLEGACY_NAVIGATION); fi
 if [[ ! -f "$1/supplement" ]]; then flags+=(-DLEGACY_SUPPLEMENT); fi
+if [[ ! -f "$1/supplement-images" ]]; then flags+=(-DLEGACY_SUPPLEMENT_IMAGES); fi
 if [[ ! -f "$1/workspace-suspension" ]]; then flags+=(-DLEGACY_SUSPENSION); fi
 if [[ ! -f "$1/workspace-commands" ]]; then flags+=(-DLEGACY_WORKSPACE); fi
 if [[ ! -f "$1/bookmarks" ]]; then flags+=(-DLEGACY_BOOKMARKS); fi

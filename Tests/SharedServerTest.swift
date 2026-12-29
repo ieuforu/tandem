@@ -2,8 +2,8 @@ import Foundation
 
 @main @MainActor struct SharedServerTest {
   static let cwd = ProcessInfo.processInfo.environment["CODEX_HOME"]!
-  static func gate(_ name: String) throws {
-    try Data().write(to: URL(fileURLWithPath: cwd + "/" + name))
+  static func gate(_ name: String, _ data: Data = Data()) throws {
+    try data.write(to: URL(fileURLWithPath: cwd + "/" + name))
   }
   static func until(_ chat: Chat, _ label: String, _ test: () -> Bool) async throws {
     for _ in 0..<600 {
@@ -121,6 +121,7 @@ import Foundation
       try await until(peer, "approval resolution") { !peer.running && peer.requests.isEmpty }
     }
     print("PASS joining client can decline an outstanding approval")
+    try await imageSteers()
     #if canImport(AppKit)
       let model = Model()
       let domain = "Tandem.Tests." + UUID().uuidString
@@ -176,5 +177,48 @@ import Foundation
       }
       print("PASS disabling before dispatch, draft preservation and phone handoff")
     #endif
+  }
+
+  static func imageSteers() async throws {
+    let chat = Chat(.codex, nil, cwd)
+    defer { chat.close() }
+    await chat.open()
+    guard chat.ready, chat.rpc.shared else { throw Issue("open image chat: " + chat.error) }
+    chat.draft = "Compare these"
+    chat.submit()
+    try await until(chat, "image turn") { chat.lines.last?.text == "ready" }
+    let turn = chat.activeTurn
+    let red = Data(base64Encoded:
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")!
+    let blue = Data(base64Encoded:
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC")!
+    for (data, text, name, reply) in [(red, "", "red", "one"), (blue, "第二张", "blue", "two")] {
+      chat.draft = text
+      chat.photos = [Attachment(data: data)]
+      guard chat.canSupplement else { throw Issue("Cannot steer with \(name) image") }
+      chat.supplement()
+      precondition(chat.draft.isEmpty && chat.photos.isEmpty)
+      // Edit again before the asynchronous write can read the composer.
+      let unsent = Attachment(data: data == red ? blue : red)
+      chat.draft = "保留草稿"
+      chat.photos = [unsent]
+      try await until(chat, "steer receipt") { !chat.awaitingSupplement }
+      guard chat.activeTurn == turn, chat.supplementNotice.isEmpty else {
+        throw Issue("Image steer failed for \(name): " + chat.supplementNotice)
+      }
+      precondition(chat.draft == "保留草稿" && chat.photos.map(\.id) == [unsent.id])
+      try gate(name, data)
+      try await until(chat, "image reply") { chat.lines.last?.text == reply }
+    }
+    try await until(chat, "image completion") { !chat.running }
+    let page = try await HistoryPage.read(chat.rpc, id: chat.sessionID)
+    precondition(page.turnIDs == [turn] && chat.lastTurnID == turn && chat.lastStatus == "completed")
+    for lines in [chat.lines, page.lines] {
+      let users = lines.filter { $0.kind == .user }
+      precondition(users.allSatisfy { $0.id.hasPrefix(turn + "/") })
+      precondition(users.map(\.text) == ["Compare these", "", "第二张"])
+      precondition(users.map { $0.photos.map(\.data) } == [[], [red], [blue]])
+    }
+    print("PASS image-only and captioned steers stay in one shared turn")
   }
 }
