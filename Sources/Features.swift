@@ -354,6 +354,40 @@ struct WorkspaceFile {
   }
 }
 
+#if canImport(AppKit)
+extension SourceText {
+  // AppKit can publish two distinct UTF-16 snapshots for an IME edit of
+  // unchanged length. Compare the original code units without making
+  // UTF-8 copies. Most edits touch the end, but also check the beginning
+  // early when an unsent prompt is restored ahead of a long draft.
+  static func identicalDraft(_ left: String, _ right: String) -> Bool {
+    if left.isContiguousUTF8 && right.isContiguousUTF8 { return identical(left, right) }
+    let lhs = left as NSString, rhs = right as NSString
+    if lhs === rhs { return true }
+    let length = lhs.length
+    guard length == rhs.length else { return false }
+    let capacity = 1024
+    guard length > capacity, !left.isContiguousUTF8, !right.isContiguousUTF8 else {
+      return lhs.isEqual(to: right)
+    }
+    return withUnsafeTemporaryAllocation(of: UInt16.self, capacity: 2 * capacity) { buffer in
+      let a = buffer.baseAddress!, b = a + capacity
+      var start = 0, end = length, fromEnd = true
+      while start < end {
+        let count = min(capacity, end - start)
+        let range = NSRange(location: fromEnd ? end - count : start, length: count)
+        lhs.getCharacters(a, range: range)
+        rhs.getCharacters(b, range: range)
+        if memcmp(a, b, count * MemoryLayout<UInt16>.stride) != 0 { return false }
+        if fromEnd { end -= count } else { start += count }
+        fromEnd.toggle()
+      }
+      return true
+    }
+  }
+}
+#endif
+
 #if !WORKSPACE_TEST && !USAGE_LOG_TEST && canImport(AppKit)
 extension Model {
   func register(_ c: Chat) {
@@ -370,7 +404,7 @@ extension Model {
       }
       self.scheduleSave()
     }
-    watchers[c.id] = c.$draft.removeDuplicates(by: SourceText.identical).map { _ in () }.merge(
+    watchers[c.id] = c.$draft.removeDuplicates(by: SourceText.identicalDraft).map { _ in () }.merge(
       with: c.$photos.map { _ in () }, c.$sessionID.map { _ in () }, c.$title.map { _ in () }
     ).sink { [weak self] _ in self?.scheduleSave() }
   }

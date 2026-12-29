@@ -971,7 +971,7 @@ struct Conversation: View {
           }, onDismiss: { sender.resumeTyping(in: chat) })
           .transition(motion.reveal)
         }
-        ComposerLayout(hasLineBreak: chat.draft.utf8.contains(10)) {
+        ComposerLayout(hasLineBreak: DraftHeight.hasLineBreak(chat.draft)) {
           Button(action: addImage) {
             Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(
               width: 25, height: 30

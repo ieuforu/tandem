@@ -28,7 +28,7 @@ rust_job=$!
 flags=(-swift-version 6 -Onone -whole-module-optimization)
 swiftc "${flags[@]}" -D WORKSPACE_TEST Sources/{Features,Model,Streaming}.swift Tests/{WorkspaceFileTest,ReadingStoreChecks}.swift -o "$tmp/workspace"
 "$tmp/workspace"
-swiftc "${flags[@]}" -D DRAFT_TEST Sources/Composer.swift Tests/DraftTest.swift -o "$tmp/draft"
+swiftc "${flags[@]}" -D DRAFT_TEST -D WORKSPACE_TEST Sources/{Composer,Features,Streaming}.swift Tests/DraftTest.swift -o "$tmp/draft"
 "$tmp/draft"
 bash Tests/usage.sh --logs
 bash Tests/project-reader.sh

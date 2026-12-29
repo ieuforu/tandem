@@ -114,6 +114,51 @@ import UniformTypeIdentifiers
     print("PASS native draft snapshots, literal edits and height after typing, resizing, font changes and deletion")
   }
 
+  @MainActor static func checkLayoutReuse() {
+    let font = NSFont.systemFont(ofSize: 15)
+    let maximum = 6 * NSLayoutManager().defaultLineHeight(for: font)
+    let paragraph = String(repeating: "输入 abc 👩🏾‍💻 e\u{301} ", count: 260)
+    let storage = NSTextStorage(string: paragraph)
+    var height = DraftHeight()
+    // Inline and full-row proposals recur during placement and on content
+    // updates. Replacing an IME candidate after the prefix needs no layout.
+    for suffix in ["z", "zh", "zhong", "中", "钟", "种", "", "🙂"] {
+      storage.replaceCharacters(in: NSRange(location: paragraph.utf16.count,
+        length: storage.length - paragraph.utf16.count), with: suffix)
+      let draft = storage.string
+      precondition(!DraftHeight.hasLineBreak(draft))
+      for width: CGFloat in [320, 750, 320, 750] {
+        precondition(height.measure(draft, width: width, font: font) == maximum)
+      }
+    }
+    precondition(height.layouts == 2)
+    for short in ["a\u{340}", "a\u{300}", "换行\n", ""] {
+      let before = height.layouts
+      for width: CGFloat in [320, 750, 320, 750] {
+        precondition(height.measure(short, width: width, font: font) < maximum)
+      }
+      precondition(height.layouts == before + 2)
+    }
+    // A literal change must survive even in the middle of an otherwise
+    // identical snapshot, including a surrogate pair across a block edge.
+    let pad = String(repeating: "字", count: 1023) + "🙂" + String(repeating: "a", count: 3072)
+    for index in [0, 1023, 1025, 2048, pad.utf16.count] {
+      func snapshot(_ insert: String) -> String {
+        let text = NSTextStorage(string: pad)
+        text.replaceCharacters(in: NSRange(location: index, length: 0), with: insert)
+        return text.string
+      }
+      let a = snapshot("a\u{340}"), b = snapshot("a\u{300}")
+      precondition(DraftRecovery.identical(a, snapshot("a\u{340}")))
+      precondition(!DraftRecovery.identical(a, b))
+      for insert in ["\n", "\r\n", "\r", "\u{2028}", "\u{FEFF}", "\0"] {
+        let text = snapshot(insert)
+        precondition(DraftHeight.hasLineBreak(text) == insert.utf8.contains(10))
+      }
+    }
+    print("PASS two layouts across 32 long draft proposals, exact short drafts and UTF-16 block boundaries")
+  }
+
   @MainActor static func checkHeight() {
     var height = DraftHeight()
     let samples = ["", "单行", "行尾\n", "行尾\r\n", "第一行\u{2028}", "a\nb\nc\nd\ne\nf",
@@ -144,6 +189,7 @@ import UniformTypeIdentifiers
     try await Task.detached { try checkPhotos() }.value
     checkHeight()
     checkEditorSnapshots()
+    checkLayoutReuse()
     #endif
     // Some input methods publish intermediate candidates before the
     // rejection arrives. Others publish only after the user confirms.

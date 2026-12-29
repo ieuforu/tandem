@@ -198,26 +198,70 @@ extension DraftPNG {
 }
 
 extension DraftRecovery {
-  // NSString's literal comparison preserves the exact source, including
-  // canonically equivalent spellings. Avoid transcoding both TextKit
-  // snapshots to UTF-8 on every SwiftUI update and text change.
   static func identical(_ left: String, _ right: String) -> Bool {
-    let lhs = left as NSString, rhs = right as NSString
-    return lhs === rhs || (lhs.length == rhs.length && lhs.compare(right, options: .literal) == .orderedSame)
+    #if LIVE || (DRAFT_TEST && !WORKSPACE_TEST)
+      // Older hosts and standalone composer fixtures lack the workspace helper.
+      let lhs = left as NSString, rhs = right as NSString
+      return lhs === rhs || (lhs.length == rhs.length && lhs.compare(right, options: .literal) == .orderedSame)
+    #else
+      return SourceText.identicalDraft(left, right)
+    #endif
   }
 }
 
 @MainActor struct DraftHeight {
-  private var capped: (prefix: String, width: CGFloat, font: NSFont, height: CGFloat)?
+  // Preserve the LF-only layout rule, including CRLF. TextKit snapshots
+  // may have no contiguous UTF-8. Never transcode a whole paste to scan it.
+  static func hasLineBreak(_ draft: String) -> Bool {
+    if let found = draft.utf8.withContiguousStorageIfAvailable({ $0.contains(10) }) { return found }
+    let text = draft as NSString
+    let capacity = 1024
+    return withUnsafeTemporaryAllocation(of: UInt16.self, capacity: capacity) { buffer in
+      for start in stride(from: 0, to: text.length, by: capacity) {
+        let count = min(capacity, text.length - start)
+        text.getCharacters(buffer.baseAddress!, range: NSRange(location: start, length: count))
+        if buffer.prefix(count).contains(10) { return true }
+      }
+      return false
+    }
+  }
+
+  // ComposerLayout tries the inline width, then the full row if necessary.
+  // Keep both answers through sizing and placement. A short draft must
+  // match in full, a proven six-line prefix can survive further typing.
+  private struct Fit {
+    let text: String
+    let prefix: Bool
+    let width: CGFloat
+    let font: NSFont
+    let height: CGFloat
+
+    func matches(_ draft: String, width: CGFloat, font: NSFont) -> Bool {
+      guard width == self.width, font == self.font else { return false }
+      return prefix ? draft.utf16.starts(with: text.utf16) : DraftRecovery.identical(text, draft)
+    }
+  }
+  private var recent: Fit?
+  private var alternate: Fit?
+  #if DRAFT_TEST
+    private(set) var layouts = 0
+  #endif
 
   mutating func measure(_ draft: String, width: CGFloat, font: NSFont) -> CGFloat {
-    if let capped, capped.width == width, capped.font == font,
-      draft.utf16.starts(with: capped.prefix.utf16) { return capped.height }
-    capped = nil
+    if let recent, recent.matches(draft, width: width, font: font) { return recent.height }
+    if let hit = alternate, hit.matches(draft, width: width, font: font) {
+      swap(&recent, &alternate)
+      return hit.height
+    }
+    if recent?.width != width { alternate = recent }
+    recent = nil
     let line = NSLayoutManager().defaultLineHeight(for: font)
     let maximum = 6 * line
     func height(_ text: String, limit: CGFloat) -> CGFloat {
-      (text as NSString).boundingRect(
+      #if DRAFT_TEST
+        layouts += 1
+      #endif
+      return (text as NSString).boundingRect(
         with: NSSize(width: width - 10, height: limit),
         options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height
     }
@@ -236,14 +280,18 @@ extension DraftRecovery {
           // retain the entire draft or an unbounded combining sequence.
           if sample.utf8.count <= 16_384 {
             sample.unicodeScalars.append(draft.unicodeScalars[probe.endIndex])
-            capped = (sample, width, font, maximum)
+            recent = Fit(text: sample, prefix: true, width: width, font: font, height: maximum)
           }
           return maximum
         }
       }
     }
     let text = draft.last?.isNewline == true ? draft + " " : draft
-    return min(maximum, max(22, ceil(height(text, limit: .greatestFiniteMagnitude)) + 3))
+    let result = min(maximum, max(22, ceil(height(text, limit: .greatestFiniteMagnitude)) + 3))
+    if units <= 1024 {
+      recent = Fit(text: draft, prefix: false, width: width, font: font, height: result)
+    }
+    return result
   }
 }
 #endif
