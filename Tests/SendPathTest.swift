@@ -2295,6 +2295,74 @@ import Foundation
   }
   #endif
 
+  #if canImport(AppKit)
+  @MainActor static func checkComposerChoices(_ root: String) async throws {
+    let chat = Chat(.codex, nil, root)
+    let prefs = UserDefaults.standard
+    let key = ProjectMode.key(root)!
+    defer {
+      chat.close()
+      prefs.removeObject(forKey: key)
+      prefs.removeObject(forKey: key + ".demo")
+    }
+    chat.ready = true
+    chat.draft = "保留草稿"
+    chat.choices = [
+      Choice(id: "a", name: "A", levels: ["low", "high"]),
+      Choice(id: "b", name: "B", levels: ["high", "max"]),
+      Choice(id: "c", name: "C", levels: ["low"]),
+      Choice(id: "d", name: "D")
+    ]
+    chat.selected = "a"
+    chat.effort = "low"
+    let control = ModelControl(chat: chat)
+    let stale = control.effortBinding("low")
+    control.effortBinding("low").wrappedValue = true
+    precondition(!chat.manualEffort)
+    control.effortBinding("high").wrappedValue = true
+    precondition(chat.selected == "a" && chat.effort == "high")
+    control.modelBinding("b").wrappedValue = true
+    stale.wrappedValue = true
+    precondition(chat.selected == "b" && chat.effort == "high")
+    control.effortBinding("max").wrappedValue = true
+    control.modelBinding("c").wrappedValue = true
+    precondition(chat.effort.isEmpty && chat.overrides()["effort"] == nil)
+    control.modelBinding("d").wrappedValue = true
+    control.effortBinding("high").wrappedValue = true
+    precondition(chat.selected == "d" && chat.effort.isEmpty)
+    control.modelBinding("a").wrappedValue = true
+    control.effortBinding("high").wrappedValue = true
+    print("PASS separate model and effort actions, stale and unsupported choices")
+
+    // A changed directory default cannot silently elevate an existing draft.
+    prefs.set(CodexMode.fullAccess.rawValue, forKey: key)
+    ProjectMode.submit(chat)
+    precondition(!chat.running && chat.draft == "保留草稿" && !chat.error.isEmpty)
+    precondition(ProjectMode.choose(.workspace, for: chat, target: ProjectMode.Target(chat)!))
+    var calls = [String]()
+    chat.rpc.read = { method, params in
+      calls.append(method)
+      if method == "thread/start" {
+        precondition(params.str("sandbox") == "workspace-write")
+        return ["thread": ["id": "demo", "status": ["type": "idle"]] as JSON]
+      }
+      precondition(method == "turn/start" && params.str("approvalPolicy") == "on-request")
+      precondition(params.obj("sandboxPolicy").str("type") == "workspaceWrite")
+      precondition(params.str("model") == "a" && params.str("effort") == "high")
+      precondition(ProjectMode.saved(key, session: "demo") == .workspace)
+      precondition(ProjectMode.saved(key, session: "other") == .fullAccess)
+      return ["turn": ["id": "first", "status": "inProgress"]]
+    }
+    ProjectMode.submit(chat)
+    try await waitFor("first scoped send") { chat.activeTurn == "first" }
+    control.modelBinding("b").wrappedValue = true
+    control.effortBinding("low").wrappedValue = true
+    precondition(chat.selected == "a" && chat.effort == "high" && ProjectMode.Target(chat) == nil)
+    precondition(calls == ["thread/start", "turn/start"])
+    print("PASS scoped first send, no silent escalation or changes during a turn")
+  }
+  #endif
+
   @MainActor static func run() async throws {
     try await checkQueueAfterObservedStart(CommandLine.arguments[1])
     try await checkPrivateQueueReceipt()
@@ -2306,7 +2374,9 @@ import Foundation
     try await checkSupplementDuringResume()
     #if canImport(AppKit)
       let root = CommandLine.arguments[1]
-      try await checkQueueEditor(root)
+      let headless = CommandLine.arguments.contains("--headless")
+      try await checkComposerChoices(root)
+      if !headless { try await checkQueueEditor(root) }
       try await checkAutomaticTitles(root)
       try await checkSupplementSave(root)
       try await checkWriterSave(root)
@@ -2322,6 +2392,10 @@ import Foundation
     try await checkConnections()
     #if canImport(AppKit)
     checkWorkspaceBytes(root)
+    if headless {
+      precondition(NSApp.windows.allSatisfy { !$0.isVisible })
+      return
+    }
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: root), root)
     checkDraftImages(chat)
     let rpc = chat.rpc

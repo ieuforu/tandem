@@ -1901,7 +1901,7 @@ struct Conversation: View {
               }
             }
           HStack(spacing: 5) {
-            ChatControls(chat: chat)
+            ChatControls(chat: chat) { sender.resumeTyping(in: chat) }
             ModelControl(chat: chat) { sender.resumeTyping(in: chat) }
             if chat.running {
               #if LEGACY_MESSAGE_QUEUE

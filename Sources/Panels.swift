@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 #if LIVE
@@ -242,94 +243,353 @@ struct WeekPanel: View {
 }
 #endif
 extension ProjectMode {
-  static func choose(_ value: CodexMode, for chat: Chat, defaults: UserDefaults = .standard) {
-    guard chat.codex, !chat.running else { return }
-    guard let key = key(chat.cwd) else {
-      chat.mode = .readOnly
-      chat.error = "无法确认工作目录，已使用只读模式。"
-      return
+  // A permission sheet may outlive the directory or the tab that presented it.
+  struct Target: Equatable, Identifiable {
+    let id: UUID
+    let session: String
+    let project: String
+    let mode: CodexMode
+    let account: Int?
+
+    @MainActor init?(_ chat: Chat) {
+      guard chat.codex, chat.acceptsComposerInput, !chat.running,
+        let key = ProjectMode.key(chat.cwd) else { return nil }
+      #if !LEGACY_SESSION_WRITER
+        guard !chat.requiresAccountConfirmation, !chat.archiving else { return nil }
+      #endif
+      id = chat.id
+      session = chat.sessionID
+      project = key
+      mode = chat.mode
+      #if LEGACY_MESSAGE_QUEUE
+        account = nil
+      #else
+        account = chat.meter?.account
+      #endif
     }
-    defaults.set(value.rawValue, forKey: key)
-    if !chat.sessionID.isEmpty { defaults.set(value.rawValue, forKey: key + "." + chat.sessionID) }
-    chat.mode = value
   }
+
+  #if LEGACY_MESSAGE_QUEUE
+    static func saved(_ key: String, session: String, defaults: UserDefaults = .standard) -> CodexMode {
+      if !session.isEmpty, let value = defaults.string(forKey: key + "." + session) {
+        return CodexMode(rawValue: value) ?? .readOnly
+      }
+      if let value = defaults.object(forKey: key) as? String {
+        return CodexMode(rawValue: value) ?? .readOnly
+      }
+      return defaults.bool(forKey: key) ? .workspace : .readOnly
+    }
+  #endif
+
+  // First drafts have no server ID. Observe the tab, not the visible composer:
+  // thread/start can finish after its view is evicted. The queue checks the
+  // per-thread preference before dispatching even the first follow-up.
+  // Only the live UI is replaced on reload. Keep the weak map with the host
+  // and use Foundation values so a new UI module can read an old selection.
+  private typealias Drafts = NSMapTable<Chat, NSMutableDictionary>
+  private static let drafts: Drafts = {
+    #if LIVE
+      let slot = "Tandem.live.draftAccess.v1"
+      if let map = Thread.main.threadDictionary[slot] as? Drafts { return map }
+    #endif
+    let map = Drafts(keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+    #if LIVE
+      Thread.main.threadDictionary[slot] = map
+    #endif
+    return map
+  }()
+
+  private static func trackDraft(_ chat: Chat, project: String, mode: CodexMode, defaults: UserDefaults) {
+    let draft: NSMutableDictionary = ["project": project, "mode": mode.rawValue]
+    drafts.setObject(draft, forKey: chat)
+    let assigned = chat.$sessionID.filter { !$0.isEmpty }
+    #if LEGACY_SESSION_WRITER
+      let changes = assigned
+    #else
+      let changes = assigned.merge(with: chat.$requiresAccountConfirmation.filter { $0 }.map { _ in "" })
+    #endif
+    draft["subscription"] = changes.sink { [weak chat, weak draft] session in
+      guard let chat, let draft, drafts.object(forKey: chat) === draft else { return }
+      if session.isEmpty {
+        // A new login must not inherit an unsent draft's grant or silently
+        // lift a read-only restriction via the directory's default.
+        draft["mode"] = CodexMode.readOnly.rawValue
+        if !chat.running { chat.mode = .readOnly }
+        return
+      }
+      drafts.removeObject(forKey: chat)
+      // @Published emits before the original property is set.
+      guard !chat.ended, draft["mode"] as? String == chat.mode.rawValue,
+        key(chat.cwd) == project else { return }
+      defaults.set(chat.mode.rawValue, forKey: project + "." + session)
+    }
+  }
+
+  @discardableResult
+  static func choose(_ value: CodexMode, for chat: Chat, target: Target, remember: Bool = false,
+                     defaults: UserDefaults = .standard) -> Bool {
+    guard Target(chat) == target else { return false }
+    let key = target.project
+    if chat.sessionID.isEmpty {
+      trackDraft(chat, project: key, mode: value, defaults: defaults)
+    } else {
+      defaults.set(value.rawValue, forKey: key + "." + chat.sessionID)
+    }
+    if remember { defaults.set(value.rawValue, forKey: key) }
+    chat.mode = value
+    return true
+  }
+
   static func restore(_ chat: Chat, defaults: UserDefaults = .standard) {
     guard chat.codex, !chat.running else { return }
-    var mode: CodexMode = .readOnly
-    if let key = key(chat.cwd) {
-      #if LEGACY_MESSAGE_QUEUE
-      if !chat.sessionID.isEmpty, let value = defaults.string(forKey: key + "." + chat.sessionID) {
-        mode = CodexMode(rawValue: value) ?? .readOnly
-      } else if let value = defaults.object(forKey: key) as? String {
-        mode = CodexMode(rawValue: value) ?? .readOnly
-      } else if defaults.bool(forKey: key) {
-        mode = .workspace
+    let key = key(chat.cwd)
+    let mode: CodexMode
+    if let draft = drafts.object(forKey: chat), chat.sessionID.isEmpty {
+      if draft["project"] as? String == key {
+        mode = (draft["mode"] as? String).flatMap(CodexMode.init(rawValue:)) ?? .readOnly
+      } else {
+        mode = .readOnly
+        if let key { trackDraft(chat, project: key, mode: mode, defaults: defaults) }
       }
-      #else
-        mode = saved(key, session: chat.sessionID, defaults: defaults)
-      #endif
+    } else {
+      drafts.removeObject(forKey: chat)
+      mode = key.map { saved($0, session: chat.sessionID, defaults: defaults) } ?? .readOnly
     }
     if chat.mode != mode { chat.mode = mode }
   }
+
   static func submit(_ chat: Chat) {
+    let displayed = chat.mode
     restore(chat)
+    if chat.codex, chat.mode != displayed, chat.mode != .readOnly, displayed != .fullAccess {
+      chat.error = "目录权限已变化，请核对当前访问权限后再发送。"
+      return
+    }
     chat.submit()
+  }
+}
+
+private extension CodexMode {
+  var accessName: String { self == .workspace ? "目录内可写" : label }
+  var accessIcon: String {
+    switch self {
+    case .readOnly: "lock"
+    case .workspace: "folder"
+    case .fullAccess: "lock.open"
+    }
+  }
+  var accessTint: Color {
+    switch self {
+    case .readOnly: .secondary
+    case .workspace: .accentColor
+    case .fullAccess: .orange
+    }
+  }
+  var accessDetail: String {
+    switch self {
+    case .readOnly: "修改文件前需批准"
+    case .workspace: "联网或写入目录外需批准"
+    case .fullAccess: "可联网、修改目录外的文件"
+    }
+  }
+}
+
+private struct AccessRow: View {
+  let mode: CodexMode
+  let selected: Bool
+  let action: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 9) {
+        Image(systemName: mode.accessIcon).font(.system(size: 15, weight: .medium))
+          .foregroundStyle(mode.accessTint).frame(width: 20)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(mode.accessName).font(.body.weight(.medium))
+          Text(mode.accessDetail).font(.callout).foregroundStyle(.secondary)
+        }
+        Spacer(minLength: 3)
+        if selected {
+          Image(systemName: "checkmark").font(.body.bold()).foregroundStyle(Color.accentColor)
+        }
+      }.padding(8).contentShape(Rectangle())
+        .background(.primary.opacity(hover ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 11))
+    }.buttonStyle(.plain).onHover { hover = $0 }
+      .accessibilityLabel(mode.accessName).accessibilityHint(mode.accessDetail)
+      .accessibilityAddTraits(selected ? .isSelected : [])
+      .accessibilityIdentifier("composer.access." + mode.rawValue)
+  }
+}
+
+// Keep a confirmation local to a single presentation. Dismissing it
+// must also discard the optional directory grant.
+@MainActor @Observable final class AccessRequest: Identifiable {
+  let target: ProjectMode.Target
+  private(set) var pending: CodexMode?
+  var remember = false
+
+  init(_ target: ProjectMode.Target) { self.target = target }
+
+  func select(_ mode: CodexMode, for chat: Chat, defaults: UserDefaults = .standard) {
+    guard pending == nil, mode != target.mode, ProjectMode.Target(chat) == target else { return }
+    if mode == .readOnly || target.mode == .fullAccess {
+      ProjectMode.choose(mode, for: chat, target: target, defaults: defaults)
+    } else {
+      pending = mode
+    }
+  }
+
+  func confirm(for chat: Chat, defaults: UserDefaults = .standard) {
+    guard let pending else { return }
+    if !ProjectMode.choose(pending, for: chat, target: target, remember: remember, defaults: defaults) {
+      ProjectMode.restore(chat, defaults: defaults)
+    }
+    self.pending = nil
+  }
+}
+
+struct AccessPanel: View {
+  @ObservedObject var chat: Chat
+  @Bindable var request: AccessRequest
+  let defaults: UserDefaults
+  let close: () -> Void
+  private var target: ProjectMode.Target { request.target }
+
+  private var directory: String {
+    let path = (chat.cwd as NSString).abbreviatingWithTildeInPath
+    return path == "~" ? "主目录（~）" : path
+  }
+
+  private var options: some View {
+    let saved = ProjectMode.saved(target.project, session: "", defaults: defaults)
+    return VStack(spacing: 0) {
+      HStack {
+        Text("访问权限").fontWeight(.medium).fixedSize()
+        Spacer()
+        Label(directory, systemImage: "folder").lineLimit(1).truncationMode(.middle).help(chat.cwd)
+      }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 9).padding(.vertical, 5)
+      ForEach(CodexMode.allCases) { mode in
+        AccessRow(mode: mode, selected: mode == target.mode) {
+          request.select(mode, for: chat, defaults: defaults)
+          if request.pending == nil { close() }
+        }
+      }
+      if saved != .readOnly {
+        Divider().padding(.horizontal, 8).padding(.vertical, 5)
+        HStack {
+          Text("目录默认 · \(saved.accessName)").foregroundStyle(.secondary)
+          Spacer()
+          Button("恢复只读") {
+            guard ProjectMode.Target(chat) == target else { close(); return }
+            defaults.set(CodexMode.readOnly.rawValue, forKey: target.project)
+            ProjectMode.restore(chat, defaults: defaults)
+            close()
+          }.buttonStyle(.link).help("将此目录的默认权限恢复为只读，保留单独设置过的会话权限")
+        }.font(.callout).padding(.horizontal, 8).padding(.vertical, 4)
+      }
+    }.padding(7)
+  }
+
+  private func confirmation(_ mode: CodexMode) -> some View {
+    VStack(alignment: .leading, spacing: 11) {
+      HStack(spacing: 8) {
+        Image(systemName: mode.accessIcon).foregroundStyle(mode.accessTint)
+        Text("开启\(mode.accessName)？")
+      }.font(.headline)
+      Text(mode == .fullAccess
+        ? "Codex 可使用你的系统权限执行命令、联网，也能修改或删除当前目录外的文件。常规命令无需审批。"
+        : "Codex 可在当前目录内执行命令、修改或删除文件。联网或写入目录外仍需审批。")
+        .fixedSize(horizontal: false, vertical: true)
+      Toggle(isOn: $request.remember) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("同时设为此目录的默认权限")
+          Text(verbatim: directory).font(.caption).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle).help(chat.cwd)
+        }
+      }.toggleStyle(.checkbox).accessibilityIdentifier("composer.access.remember")
+      if request.remember {
+        Text("适用于该目录下未单独设置权限的会话。").font(.caption).foregroundStyle(.secondary)
+      }
+      HStack {
+        Spacer()
+        Button("取消", action: close).buttonStyle(AccessAction())
+          .keyboardShortcut(.cancelAction)
+        Button(request.remember ? "开启并记住" : "仅此会话开启", role: mode == .fullAccess ? .destructive : nil) {
+          request.confirm(for: chat, defaults: defaults)
+          close()
+        }.buttonStyle(AccessAction(tint: mode == .fullAccess ? Color(red: 0.78, green: 0.22, blue: 0.19) : .accentColor))
+          .accessibilityIdentifier("composer.access.confirm")
+      }
+    }.padding(15)
+  }
+
+  var body: some View {
+    Group {
+      if let pending = request.pending { confirmation(pending) } else { options }
+    }.frame(width: 302).fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+private struct AccessAction: ButtonStyle {
+  var tint: Color?
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.font(.callout.weight(.medium)).padding(.horizontal, 15).frame(height: 29)
+      .foregroundStyle(tint == nil ? Color.primary : .white)
+      .background(tint ?? Color.primary.opacity(0.09), in: Capsule())
+      .contentShape(Capsule()).opacity(configuration.isPressed ? 0.7 : 1)
   }
 }
 
 struct ChatControls: View {
   @ObservedObject var chat: Chat
-  @State private var pending: CodexMode?
+  var defaults: UserDefaults = .standard
+  var onSelection: () -> Void = {}
+  @State private var target: AccessRequest?
+  @State private var hovered = false
+
   var body: some View {
     if chat.codex {
-      Menu {
-        ForEach(CodexMode.allCases) { mode in
-          Button {
-            if mode == .readOnly || (mode == .workspace && chat.mode == .fullAccess) {
-              ProjectMode.choose(mode, for: chat)
-            } else if mode != chat.mode {
-              pending = mode
-            }
-          } label: {
-            if mode == chat.mode {
-              Label(mode.label, systemImage: "checkmark")
-            } else {
-              Text(mode.label)
-            }
-          }
+      let mode = chat.mode
+      Button {
+        if let current = ProjectMode.Target(chat) { target = AccessRequest(current) }
+        else if ProjectMode.key(chat.cwd) == nil {
+          chat.error = "无法确认工作目录，已使用只读模式。"
+          ProjectMode.restore(chat, defaults: defaults)
         }
       } label: {
-        HStack(spacing: 4) {
-          Image(
-            systemName: chat.mode == .fullAccess
-              ? "lock.open.fill" : chat.mode == .workspace ? "folder.badge.gearshape" : "lock")
-          Text(chat.mode.label).font(.callout.weight(.medium))
-        }.foregroundStyle(
-          chat.mode == .fullAccess
-            ? Color.orange : chat.mode == .workspace ? Color.accentColor : Color.secondary)
-      }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(chat.running)
-      .help(
-        chat.mode == .fullAccess
-          ? "完全访问 · 可读写项目外文件和联网" : chat.mode == .workspace ? "自动 · 项目内可写" : "只读 · 按需审批"
-      )
-      .onAppear { ProjectMode.restore(chat) }
-      .onChange(of: chat.cwd) { _, _ in
-        pending = nil
-        ProjectMode.restore(chat)
-      }
-      .onChange(of: chat.running) { _, running in if !running { ProjectMode.restore(chat) } }
-      .alert(item: $pending) { mode in
-        let scope =
-          mode == .fullAccess
-          ? "Codex 可在本机用户权限范围内联网、执行命令及修改或删除项目外的文件，不再请求常规命令审批。"
-          : "允许在项目沙盒内运行命令、修改和删除文件。越界操作仍需审批。"
-        return Alert(
-          title: Text("为此项目开启并记住\(mode.label)？"),
-          message: Text("\(chat.cwd)\n\(scope)\n此选择将保存在当前会话，并作为此目录未单独设置权限的会话的默认值。可随时切回只读，运行中的任务不受影响。"),
-          primaryButton: .destructive(Text("开启并记住")) { ProjectMode.choose(mode, for: chat) },
-          secondaryButton: .cancel(Text("取消")))
-      }
+        HStack(spacing: 5) {
+          Image(systemName: mode.accessIcon).font(.system(size: 13, weight: .medium))
+            .foregroundStyle(mode.accessTint)
+          Text(mode.accessName).font(.callout.weight(.medium))
+        }.padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
+          .background((mode == .fullAccess ? Color.orange : .primary)
+            .opacity(hovered || target != nil ? 0.10 : 0), in: RoundedRectangle(cornerRadius: 9))
+      }.fixedSize().buttonStyle(.plain).disabled(chat.running)
+        .onHover { hovered = $0 }.help("\(mode.accessName) · \(mode.accessDetail)")
+        .accessibilityLabel("访问权限").accessibilityValue(mode.accessName)
+        .accessibilityIdentifier("composer.access")
+        .popover(item: $target, arrowEdge: .top) { current in
+          AccessPanel(chat: chat, request: current, defaults: defaults) {
+            target = nil
+            onSelection()
+          }
+        }
+        .onAppear { ProjectMode.restore(chat, defaults: defaults) }
+        .onChange(of: chat.cwd) { _, _ in
+          target = nil
+          ProjectMode.restore(chat, defaults: defaults)
+        }
+        .onChange(of: chat.sessionID) { _, _ in target = nil }
+        .onChange(of: chat.running) { _, running in
+          target = nil
+          if !running { ProjectMode.restore(chat, defaults: defaults) }
+        }
+        #if !LEGACY_SESSION_WRITER
+          .onChange(of: chat.requiresAccountConfirmation) { _, _ in target = nil }
+          .disabled(chat.requiresAccountConfirmation || chat.archiving)
+        #endif
     } else {
       Image(systemName: "lock").help("终端沙盒")
     }

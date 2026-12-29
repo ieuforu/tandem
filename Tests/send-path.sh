@@ -19,4 +19,5 @@ fi
 swiftc -DSTREAM_TEST -whole-module-optimization -swift-version 6 \
   Sources/{Features,Chat,Bridge,Attachment,Composer,Glass,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
   "$d/Wire.swift" Tests/SendPathTest.swift -o "$d/test"
-"$d/test" "$d"
+mkdir -p "$d/home"
+HOME="$d/home" CFFIXED_USER_HOME="$d/home" "$d/test" "$d" "$@"
