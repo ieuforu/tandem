@@ -2,8 +2,6 @@
 import json
 import os
 from pathlib import Path
-import secrets
-import socket
 import subprocess
 import sys
 import tempfile
@@ -57,10 +55,11 @@ class Model(BaseHTTPRequestHandler):
 
 
 calls = []
-with tempfile.TemporaryDirectory() as folder:
+with tempfile.TemporaryDirectory(dir="/tmp") as folder:
     home = Path(folder).resolve()
-    token = home / "test-token"
-    token.write_text(secrets.token_hex(32))
+    control = home / "app-server-control"
+    control.mkdir(mode=0o700)
+    endpoint = control / "app-server-control.sock"
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as api:
         threading.Thread(target=api.serve_forever, daemon=True).start()
         (home / "config.toml").write_text(f'''model="gpt-5.4"
@@ -70,17 +69,16 @@ name="fixture"
 base_url="http://127.0.0.1:{api.server_port}/v1"
 wire_api="responses"
 ''')
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
         env = dict(HOME=str(home), CODEX_HOME=str(home), CFFIXED_USER_HOME=str(home),
-                   PATH=os.environ["PATH"], TANDEM_TEST_PORT=str(port),
-                   CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
+                   PATH=os.environ["PATH"], CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
         server = subprocess.Popen(
-            [sys.argv[1], "app-server", "--listen", f"ws://127.0.0.1:{port}",
-             "--ws-auth", "capability-token", "--ws-token-file", str(token)],
-            cwd=home, env=env, stderr=subprocess.DEVNULL)
+            [sys.argv[1], "app-server", "--listen", f"unix://{endpoint}"],
+            cwd=home, env=env)
         try:
+            deadline = time.monotonic() + 8
+            while not endpoint.exists():
+                assert server.poll() is None and time.monotonic() < deadline
+                time.sleep(.025)
             subprocess.run([sys.argv[2]], check=True, cwd=home, env=env, timeout=70)
             assert len(calls) == 4
             assert "保留草稿" not in json.dumps(calls, ensure_ascii=False)

@@ -17,16 +17,19 @@ import Foundation
     catch { print("FAIL", error); exit(1) }
   }
   static func exercise() async throws {
-    let executable = AgentExecutable(url: URL(fileURLWithPath: "/bin/codex"), path: "/bin")
-    let endpoint = SharedCodexHost.Endpoint(port: 47831, token: "secret")
-    let spec = SharedCodexHost.specification(executable, endpoint.url,
-      environment: ["HOME": cwd, "OPENAI_API_KEY": "secret", "https_proxy": "http://localhost:1234"])
-    let env = spec["EnvironmentVariables"] as! [String: String]
-    precondition(env["OPENAI_API_KEY"] == nil && env["HTTPS_PROXY"] == "http://localhost:1234")
-    precondition(env["CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"] == "1")
-    precondition(spec["ProgramArguments"] as? [String] == ["/bin/codex", "app-server", "--listen",
-      "ws://127.0.0.1:47831", "--ws-auth", "capability-token", "--ws-token-file", SharedCodexHost.tokenFile.path])
-    print("PASS launch configuration, loopback, credential and proxy handling")
+    precondition(SharedCodexHost.socketPath == cwd + "/app-server-control/app-server-control.sock")
+    let observer = RPC()
+    try await observer.connect(.codex, cwd: cwd)
+    defer { observer.close() }
+    guard observer.shared, !observer.process.isRunning else { throw Issue("Spawned a private writer") }
+    let status = try await observer.call("remoteControl/status/read", [:])
+    precondition(status.str("status") == "disabled")
+    print("PASS official Unix socket handshake without changing Remote or spawning a writer")
+    // Force the 64-bit frame length for a request on this connection.
+    let large = String(repeating: "测试", count: 12_000)
+    let empty = try await observer.call("thread/list", ["limit": 1, "cwd": "/" + large])
+    precondition((empty["data"] as? [JSON])?.isEmpty == true)
+    print("PASS large UTF-8 request on shared transport")
     let a = Chat(.codex, nil, cwd)
     defer { a.close() }
     await a.open()
@@ -35,6 +38,9 @@ import Foundation
     a.submit()
     try await until(a, "first delta") { a.lines.last?.text == "第一段" }
     let session = Session(id: a.sessionID, title: "handoff", cwd: cwd, updated: nil)
+    let loaded = try await observer.call("thread/loaded/list", [:])
+    precondition((loaded["data"] as? [String])?.contains(a.sessionID) == true)
+    observer.close()
     let b = Chat(.codex, session, cwd)
     defer { b.close() }
     b.draft = "保留草稿"

@@ -368,6 +368,9 @@ import SwiftUI
     if importing {
       alert.messageText = running ? "退出会断开任务连接并取消图片导入" : "图片还在导入，确定退出吗？"
       alert.informativeText = "尚未导入的图片不会保存到草稿。按 ⌘W 可以收起窗口，让导入在后台继续。"
+    } else if model.tabs.filter({ $0.running }).allSatisfy({ $0.rpc.shared && !$0.activeTurn.isEmpty }) {
+      alert.messageText = "已提交的任务将继续在 Codex 后台运行"
+      alert.informativeText = "退出只会断开 Tandem。请保持 Mac 唤醒，等待审批的任务仍需确认。"
     } else {
       alert.messageText = "还有任务执行中，退出会断开连接。"
       alert.informativeText = "只想收起主窗口时，可以按 ⌘W 保留后台任务。"

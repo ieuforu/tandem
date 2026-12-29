@@ -1,6 +1,6 @@
 import Foundation
-#if canImport(FoundationNetworking)
-  import FoundationNetworking
+#if canImport(CryptoKit)
+  import CryptoKit
 #endif
 #if canImport(Darwin)
   import Darwin
@@ -59,6 +59,14 @@ struct WireUserMessage: Sendable {
   // This filter is available on ordinary connections starting in 0.171.
   private(set) var supportsIncludedThreadIDs = false
 
+  // A daemon can report its first client's name (e.g. codex_chatgpt_ios_remote)
+  // to every subsequent client. Only normalize the leading daemon product token.
+  static func daemonAgent(_ agent: String) -> String {
+    let parts = agent.prefix { !$0.isWhitespace }.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count == 2, !parts[0].isEmpty else { return "" }
+    return "tandem/" + parts[1]
+  }
+
   static func supportsScopedSearch(_ userAgent: String) -> Bool {
     cliVersion(userAgent, atLeast: (0, 168, 0))
   }
@@ -92,7 +100,7 @@ struct WireUserMessage: Sendable {
   isolated deinit { close() }
   private var pending = [Int: (Result<JSON, Error>) -> Void]()
   private var closed = false
-  var connected: Bool { !closed && (shared ? socket?.state == .running : process.isRunning) }
+  var connected: Bool { !closed && (shared ? socket != nil : process.isRunning) }
   var onEvent: ((String, JSON, Any?) -> Void)?
   // Opt in before starting the reader. Plain text, server requests and
   // clients needing only the original JSON still use onEvent.
@@ -102,88 +110,70 @@ struct WireUserMessage: Sendable {
   #endif
   var onLoss: ((String) -> Void)?
 
-  private var socket: URLSessionWebSocketTask?
-  private var socketSession: URLSession?
-  private var writer: Task<Void, Never>?
+  private var socket: DaemonSocket?
   private(set) var shared = false
 
-  // Never send a local capability token through a system proxy or a redirect.
-  private final class LocalOnly: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-      willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-      completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-      completionHandler(nil)
-    }
-  }
-
   private func connectShared() async throws {
-    let address = try await SharedCodexHost.shared.address()
+    try await SharedCodexHost.shared.ensureRunning()
+    try Task.checkCancellation()
     guard !closed, reader == nil else { throw Issue("连接已关闭或正在使用。") }
-    let config = URLSessionConfiguration.ephemeral
-    config.connectionProxyDictionary = [:]
-    config.httpShouldSetCookies = false
-    config.urlCredentialStorage = nil
-    config.timeoutIntervalForRequest = 10
-    let session = URLSession(configuration: config, delegate: LocalOnly(), delegateQueue: nil)
-    socketSession = session
-    var request = URLRequest(url: address.url)
-    request.setValue("Bearer " + address.token, forHTTPHeaderField: "Authorization")
-    #if os(Linux)
-      request.setValue("Upgrade", forHTTPHeaderField: "Connection")
-    #endif
-    // launchctl returns before the listener accepts connections. Retry only
-    // a readiness check, never a submitted user request.
+    let connection = try await Task.detached(priority: .userInitiated) {
+      try DaemonSocket(path: SharedCodexHost.socketPath)
+    }.value
+    try Task.checkCancellation()
+    guard !closed, reader == nil else { throw CancellationError() }
+    socket = connection
+    shared = true
+    let prepareImages = onUserMessage != nil
+    reader = Task.detached { [weak self, requests] in
+      let readiness = PipeReadiness(connection.handle, closeOnStop: false)
+      defer { readiness.stop() }
+      var wake = readiness.events.makeAsyncIterator()
+      var decoder = DaemonSocket.Decoder()
+      var buffer = Data(), bytes = [UInt8](repeating: 0, count: 32768)
+      let fd = connection.handle.fileDescriptor
+      do {
+        while !Task.isCancelled {
+          let count = recv(fd, &bytes, bytes.count, Int32(MSG_DONTWAIT))
+          if count < 0 && errno == EINTR { continue }
+          if count < 0 && (errno == EWOULDBLOCK || errno == EAGAIN) {
+            readiness.arm()
+            guard await wake.next() != nil else { return }
+            continue
+          }
+          guard count > 0 else { break }
+          buffer.append(contentsOf: bytes.prefix(count))
+          while let (opcode, payload) = try decoder.next(&buffer) {
+            switch opcode {
+            case 0, 10: continue
+            case 8: throw Issue("Codex 后台服务已关闭连接。")
+            case 9: await self?.pong(payload)
+            default:
+              guard let packet = Self.decode(payload, requests: requests, prepareImages: prepareImages)
+              else { throw Issue("Codex 后台服务消息解析失败。") }
+              await self?.consume(packet)
+            }
+          }
+        }
+      } catch {}
+      if !Task.isCancelled { await self?.lost() }
+    }
     do {
-      let health = URL(string: "http://127.0.0.1:\(address.port)/readyz")!
-      let probe = URLRequest(url: health, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.5)
-      let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-      while true {
+      try await initialize(.codex)
+      #if os(macOS) && !SHARED_SERVER_TEST
+        _ = await SharedCodexHost.migration.value
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
-        if let (_, response) = try? await session.data(for: probe),
-          (response as? HTTPURLResponse)?.statusCode == 200 { break }
-        guard ContinuousClock.now < deadline else { throw Issue("共享 Codex 尚未就绪。请检查 CLI、端口和共享服务。") }
-        try await Task.sleep(for: .milliseconds(200))
-      }
-      guard !closed else { throw CancellationError() }
-      let ws = session.webSocketTask(with: request)
-      ws.maximumMessageSize = 64 * 1024 * 1024
-      socket = ws
-      ws.resume()
-      shared = true
-      let prepareImages = onUserMessage != nil
-      reader = Task.detached { [weak self, requests] in
-        #if os(Linux)
-          // FoundationNetworking can deliver one message in 4 KiB curl chunks.
-          var fragments = Data()
-        #endif
-        do {
-          while !Task.isCancelled {
-            let bytes: Data
-            switch try await ws.receive() {
-            case .string(let text): bytes = Data(text.utf8)
-            case .data(let data): bytes = data
-            @unknown default: throw Issue("未知的共享服务消息格式。")
-            }
-            #if os(Linux)
-              fragments.append(bytes)
-              guard fragments.count <= ws.maximumMessageSize else { throw Issue("共享服务消息过大。") }
-              guard fragments.last == 125,
-                let packet = Self.decode(fragments, requests: requests, prepareImages: prepareImages)
-              else { continue }
-              fragments = Data()
-            #else
-              guard let packet = Self.decode(bytes, requests: requests, prepareImages: prepareImages)
-              else { throw Issue("共享服务消息解析失败。") }
-            #endif
-            await self?.consume(packet)
-          }
-        } catch { await self?.lost() }
-      }
-      try await initialize(.codex)
-    } catch {
-      close()
-      throw error
+      #endif
+    }
+    catch { close(); throw error }
+  }
+
+  private func pong(_ payload: Data) {
+    guard !closed, let socket else { return }
+    writes.async { [weak self] in
+      do { try socket.frame(payload, opcode: 10) }
+      catch { Task { @MainActor in self?.lost() } }
     }
   }
 
@@ -236,7 +226,7 @@ struct WireUserMessage: Sendable {
       close()
       throw error
     }
-    let userAgent = info.str("userAgent")
+    let userAgent = shared ? Self.daemonAgent(info.str("userAgent")) : info.str("userAgent")
     if shared && !Self.cliVersion(userAgent, atLeast: (0, 180, 0), stable: true) {
       throw Issue("共享接力需要 Codex CLI 0.180.0 或更新的正式版本。")
     }
@@ -424,27 +414,12 @@ struct WireUserMessage: Sendable {
     return data
   }
   private func enqueue(_ data: Data, request: Int?, didWrite: (@MainActor @Sendable () -> Void)? = nil) {
-    if let socket, !closed {
-      // A single ordered chain keeps initialize/initialized and request IDs
-      // in wire order. Check cancellation at the head of the queue.
-      let previous = writer
-      writer = Task.detached { [weak self, requests] in
-        await previous?.value
-        guard !Task.isCancelled, requests.claim(request) else { return }
-        do {
-          try await socket.send(.string(String(decoding: data.dropLast(), as: UTF8.self)))
-          if let didWrite, let request, requests.wrotePrompt(request) {
-            await MainActor.run { [weak self] in if self?.closed == false { didWrite() } }
-          }
-        } catch { await self?.lost() }
-      }
-      return
-    }
-    guard !closed, let handle = input else { return }
-    writes.async { [weak self, data, requests] in
+    guard !closed, socket != nil || input != nil else { return }
+    writes.async { [weak self, data, requests, socket, input] in
       guard requests.claim(request) else { return }
       do {
-        try handle.write(contentsOf: data)
+        if let socket { try socket.frame(data.dropLast()) }
+        else if let input { try input.write(contentsOf: data) }
         if let didWrite, let request, requests.wrotePrompt(request) {
           Task { @MainActor [weak self] in if self?.closed == false { didWrite() } }
         }
@@ -566,7 +541,7 @@ struct WireUserMessage: Sendable {
     guard !closed else { return }
     closed = true
     let child = process
-    if !writers.isEmpty && child.isRunning {
+    if !shared && !writers.isEmpty && child.isRunning {
       Self.retiring[ObjectIdentifier(child)] = (writers, child)
     }
     // Publish retirement before invoking any callbacks or resuming callers.
@@ -577,12 +552,8 @@ struct WireUserMessage: Sendable {
       onDelta = nil
     #endif
     requests.close()
-    writer?.cancel()
-    writer = nil
-    socket?.cancel(with: .goingAway, reason: nil)
+    socket?.disconnect()
     socket = nil
-    socketSession?.invalidateAndCancel()
-    socketSession = nil
     reader?.cancel()
     reader = nil
     let callbacks = pending
@@ -666,7 +637,7 @@ private final class PipeReadiness: @unchecked Sendable {
   private let source: DispatchSourceRead
   private var armed = false
 
-  init(_ handle: FileHandle) {
+  init(_ handle: FileHandle, closeOnStop: Bool = true) {
     let (events, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     self.events = events
     source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: Self.queue)
@@ -678,7 +649,7 @@ private final class PipeReadiness: @unchecked Sendable {
     }
     // Keep the descriptor alive until the source is fully unregistered.
     source.setCancelHandler {
-      try? handle.close()
+      if closeOnStop { try? handle.close() }
       signal.finish()
     }
   }
@@ -693,6 +664,163 @@ private final class PipeReadiness: @unchecked Sendable {
     Self.queue.async {
       self.source.cancel()
       if !self.armed { self.source.resume() }
+    }
+  }
+}
+
+// The control socket speaks RFC 6455, including the HTTP upgrade. The CLI's
+// app-server proxy just forwards bytes, it is not a JSON-lines adapter.
+final class DaemonSocket: Sendable {
+  let handle: FileHandle
+  static let limit = 64 * 1024 * 1024
+  private static let invalid = Issue("Codex 后台服务返回了无效的 WebSocket 数据。")
+
+  init(path: String) throws {
+    var local = sockaddr_un()
+    local.sun_family = sa_family_t(AF_UNIX)
+    guard path.hasPrefix("/"), !path.utf8.contains(0),
+      path.utf8.count < MemoryLayout.size(ofValue: local.sun_path) else {
+      throw Issue("CODEX_HOME 的本机套接字路径无效或过长。")
+    }
+    withUnsafeMutableBytes(of: &local.sun_path) { $0.copyBytes(from: path.utf8) }
+    #if canImport(Darwin)
+      local.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    #else
+      let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+    #endif
+    guard fd >= 0 else { throw Issue("无法创建本机连接。") }
+    handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    var timeout = timeval(tv_sec: 5, tv_usec: 0)
+    let size = socklen_t(MemoryLayout<timeval>.size)
+    guard setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, size) == 0,
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0 else { throw Self.invalid }
+    let status = withUnsafePointer(to: &local) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    guard status == 0 else { throw Issue("无法连接 Codex 官方后台服务，请检查 daemon 是否在运行。") }
+    #if canImport(Darwin)
+      var uid = uid_t(), gid = gid_t(), one: Int32 = 1
+      guard getpeereid(fd, &uid, &gid) == 0, uid == getuid(),
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
+      else { throw Issue("无法验证 Codex 后台服务的用户身份。") }
+    #endif
+    let key = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+    let request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+      + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: \(key)\r\n\r\n"
+    try write(Data(request.utf8))
+    var header = [UInt8]()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while !header.suffix(4).elementsEqual([13, 10, 13, 10]) {
+      var byte: UInt8 = 0
+      guard header.count < 16384, ContinuousClock.now < deadline, recv(fd, &byte, 1, 0) == 1 else {
+        throw Issue("Codex 后台服务握手失败。")
+      }
+      header.append(byte)
+    }
+    let lines = String(decoding: header, as: UTF8.self).components(separatedBy: "\r\n")
+    func field(_ name: String) -> String? {
+      lines.first(where: { $0.lowercased().hasPrefix(name + ":") })?
+        .dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces)
+    }
+    guard lines[0].hasPrefix("HTTP/1.1 101 "), field("upgrade")?.lowercased() == "websocket",
+      field("connection")?.lowercased() == "upgrade",
+      field("sec-websocket-accept") == (try Self.accept(key)) else { throw Self.invalid }
+  }
+
+  private static func accept(_ key: String) throws -> String {
+    let data = Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8)
+    #if canImport(CryptoKit)
+      return Data(Insecure.SHA1.hash(data: data)).base64EncodedString()
+    #else
+      // Linux headless tests have no CryptoKit.
+      let digest = Process(), input = Pipe(), output = Pipe()
+      digest.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+      digest.arguments = ["dgst", "-sha1", "-binary"]
+      digest.standardInput = input
+      digest.standardOutput = output
+      try digest.run()
+      try input.fileHandleForWriting.write(contentsOf: data)
+      try input.fileHandleForWriting.close()
+      digest.waitUntilExit()
+      guard digest.terminationStatus == 0 else { throw invalid }
+      return output.fileHandleForReading.readDataToEndOfFile().base64EncodedString()
+    #endif
+  }
+
+  func disconnect() { _ = shutdown(handle.fileDescriptor, Int32(SHUT_RDWR)) }
+
+  private func write(_ data: Data) throws {
+    try data.withUnsafeBytes { bytes in
+      var sent = 0
+      while sent < bytes.count {
+        #if canImport(Darwin)
+          let flags: Int32 = 0
+        #else
+          let flags = Int32(MSG_NOSIGNAL)
+        #endif
+        let n = send(handle.fileDescriptor, bytes.baseAddress!.advanced(by: sent), bytes.count - sent, flags)
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else { throw Issue("Codex 连接已断开。") }
+        sent += n
+      }
+    }
+  }
+
+  // Invoked exclusively on the RPC's ordered write queue.
+  func frame(_ data: Data, opcode: UInt8 = 1) throws {
+    guard data.count <= Self.limit else { throw Issue("消息过大。") }
+    var bytes = Data([0x80 | opcode])
+    if data.count < 126 { bytes.append(0x80 | UInt8(data.count)) }
+    else if data.count <= 65535 {
+      bytes.append(0xfe)
+      withUnsafeBytes(of: UInt16(data.count).bigEndian) { bytes.append(contentsOf: $0) }
+    } else {
+      bytes.append(0xff)
+      withUnsafeBytes(of: UInt64(data.count).bigEndian) { bytes.append(contentsOf: $0) }
+    }
+    let mask = (0..<4).map { _ in UInt8.random(in: 0...255) }
+    bytes.append(contentsOf: mask)
+    let offset = bytes.count
+    bytes.append(data)
+    bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+      for i in 0..<data.count { raw[offset + i] ^= mask[i & 3] }
+    }
+    try write(bytes)
+  }
+
+  struct Decoder {
+    private var fragment: Data?
+    mutating func next(_ buffer: inout Data) throws -> (UInt8, Data)? {
+      guard buffer.count >= 2 else { return nil }
+      let start = buffer.startIndex
+      let first = buffer[start], second = buffer[start + 1]
+      let opcode = first & 15, fin = first & 0x80 != 0
+      guard first & 0x70 == 0, second & 0x80 == 0, [0,1,2,8,9,10].contains(opcode),
+        opcode < 8 || (fin && second <= 125) else { throw invalid }
+      let extra = second == 126 ? 2 : second == 127 ? 8 : 0
+      let offset = start + 2 + extra
+      guard buffer.endIndex >= offset else { return nil }
+      let length = extra == 0 ? UInt64(second) :
+        buffer[(start + 2)..<offset].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+      guard length <= limit, opcode >= 8 || Int(length) <= limit - (fragment?.count ?? 0) else {
+        throw invalid
+      }
+      let end = offset + Int(length)
+      guard buffer.endIndex >= end else { return nil }
+      let payload = buffer[offset..<end]
+      buffer.removeFirst(end - start)
+      if opcode >= 8 { return (opcode, payload) }
+      guard (opcode == 0) == (fragment != nil) else { throw invalid }
+      if opcode != 0 && fin { return (opcode, payload) }
+      if fragment == nil { fragment = Data() }
+      fragment!.append(payload)
+      guard fin else { return (0, Data()) }
+      defer { fragment = nil }
+      return (1, fragment!)
     }
   }
 }

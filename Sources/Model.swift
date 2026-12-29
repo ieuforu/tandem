@@ -101,7 +101,7 @@ import SwiftUI
           let rpc = RPC()
           defer { rpc.close() }
           try await rpc.connect(.codex, cwd: NSHomeDirectory())
-          snap = Snapshot(info: "Codex 共享服务", canList: true, sessions: nil)
+          snap = Snapshot(info: "Codex 官方后台服务", canList: true, sessions: nil)
           if list {
             let result = try await rpc.call("thread/list", [
               "limit": 50, "sortKey": "updated_at", "currentAccountOnly": true,

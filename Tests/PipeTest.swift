@@ -61,6 +61,9 @@ struct HistoryPage {
       let agent = token + " (tandem; 0.180.0)"
       precondition(!RPC.supportsScopedSearch(agent) && !RPC.supportsIncludedThreadIDs(agent))
     }
+    let iPhone = "codex_chatgpt_ios_remote/0.180.0 (Mac OS; arm64) (tandem; 0.16.0)"
+    precondition(RPC.supportsIncludedThreadIDs(RPC.daemonAgent(iPhone)))
+    precondition(!RPC.supportsIncludedThreadIDs(RPC.daemonAgent("broken (tandem/0.180.0)")))
     print("PASS separate Codex account and thread ID filter version gates")
   }
 

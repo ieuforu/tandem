@@ -68,7 +68,7 @@ struct AgentExecutable: Sendable {
         .contains($0.key)
     }
     env["PATH"] = path
-    // Only Desktop should host Remote. Never change global pairing or the parent environment.
+    // Only the official daemon should host Remote. Never change global pairing or the parent environment.
     if engine == .codex { env["CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"] = "1" }
     guard proxies else { return env }
     // Finder-launched apps may not inherit a shell's proxy variables.
@@ -476,8 +476,8 @@ enum WireJSON {
   }
 }
 
-// A launchd job belongs to the login session, never to an individual tab.
-// Capture the preference once so a settings change cannot split live writers.
+// The official daemon owns the threads and Remote enrollment. Each Tandem
+// client owns only its Unix socket. Never spawn a second writer on failure.
 actor SharedCodexHost {
   static let shared = SharedCodexHost()
   static let preference = "Tandem.sharedCodex"
@@ -486,140 +486,139 @@ actor SharedCodexHost {
   #else
     static let enabled = UserDefaults.standard.bool(forKey: preference)
   #endif
-  static let label = "local.tandem.codex-shared"
-  static let directory = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/Tandem/SharedCodex", isDirectory: true)
-  static let tokenFile = directory.appendingPathComponent("token")
-  private static let job = directory.appendingPathComponent("host.plist")
-  private static let domain = "gui/\(getuid())"
-  private static let target = domain + "/" + label
-  private var endpoint: Endpoint?
-  private var stopped = false
-
-  struct Endpoint: Sendable {
-    let port: Int
-    let token: String
-    var url: URL { URL(string: "ws://127.0.0.1:\(port)")! }
+  static var socketPath: String {
+    let home = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex"
+    return home + "/app-server-control/app-server-control.sock"
   }
 
-  // Keep the bearer credential out of process arguments and the launch plist.
-  static func specification(_ tool: AgentExecutable, _ address: URL, environment: [String: String]) -> [String: Any] {
-    let env = tool.serverEnvironment(environment, engine: .codex)
-    return [
-      "Label": label, "RunAtLoad": true, "KeepAlive": true, "ThrottleInterval": 5,
-      "WorkingDirectory": NSHomeDirectory(),
-      "ProgramArguments": [tool.url.path, "app-server", "--listen", address.absoluteString,
-        "--ws-auth", "capability-token", "--ws-token-file", tokenFile.path],
-      "EnvironmentVariables": env,
-    ]
-  }
-
-  private func launchctl(_ command: String, _ arguments: String...) throws -> Bool {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    process.arguments = [command] + arguments
-    process.standardOutput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
-    try process.run()
-    process.waitUntilExit()
-    return process.terminationStatus == 0
-  }
-
-  func isRegistered() -> Bool {
-    (try? launchctl("print", Self.target)) == true
-  }
-
-  func stop() async throws {
-    if try launchctl("print", Self.target), try !launchctl("bootout", Self.target) {
-      throw Issue("未能停止共享服务，请稍后重试。")
-    }
-    endpoint = nil
-    stopped = true
-    // bootout may return while the old job is still visible to launchd.
-    // Keep its credential until the service is actually gone.
-    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-    while try launchctl("print", Self.target) {
-      guard ContinuousClock.now < deadline else {
-        throw Issue("共享服务仍在退出，请稍后确认状态。")
-      }
-      try await Task.sleep(for: .milliseconds(80))
-    }
-    for url in [Self.job, Self.tokenFile] { try? FileManager.default.removeItem(at: url) }
-  }
-
-  #if canImport(Darwin)
-    // Don't bootstrap a KeepAlive job (or present its credential) over another listener.
-    static func checkPort(_ port: Int) throws {
-      let fd = socket(AF_INET, SOCK_STREAM, 0)
-      guard fd >= 0 else { throw Issue("无法检查本机共享端口。") }
-      defer { Darwin.close(fd) }
-      var local = sockaddr_in()
-      local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-      local.sin_family = sa_family_t(AF_INET)
-      local.sin_port = UInt16(port).bigEndian
-      local.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
-      let status = withUnsafePointer(to: &local) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-        }
-      }
-      guard status == 0 else { throw Issue("无法使用本机端口 \(port)，请检查端口占用。") }
-    }
+  #if os(macOS) && !SHARED_SERVER_TEST
+    static let migration = Task.detached { try? await LegacyCodexService.retireIfIdle() }
   #endif
-
-  func address() throws -> Endpoint {
-    guard !stopped else { throw Issue("共享服务已停止，请重新启动 Tandem。") }
-    if let endpoint {
-      guard try launchctl("print", Self.target) else {
-        throw Issue("共享服务已退出，请重新启动 Tandem。")
-      }
-      return endpoint
-    }
+  private var lastStart: ContinuousClock.Instant?
+  func ensureRunning() throws {
+    try Task.checkCancellation()
+    if FileManager.default.fileExists(atPath: Self.socketPath) { return }
     #if SHARED_SERVER_TEST
-      guard let home = ProcessInfo.processInfo.environment["CODEX_HOME"],
-        let testPort = Int(ProcessInfo.processInfo.environment["TANDEM_TEST_PORT"] ?? ""),
-        (1024...65535).contains(testPort) else { throw Issue("缺少测试端口。") }
-      let test = Endpoint(port: testPort, token: try String(contentsOfFile: home + "/test-token", encoding: .utf8))
-      return test
+      throw Issue("缺少隔离测试服务。")
     #else
-      let fm = FileManager.default
-      let port = 47831
-      let running = try launchctl("print", Self.target)
-      try fm.createDirectory(at: Self.directory, withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
-      let attrs = try fm.attributesOfItem(atPath: Self.directory.path)
-      guard attrs[.type] as? FileAttributeType == .typeDirectory,
-        attrs[.ownerAccountID] as? UInt32 == getuid(), let bits = attrs[.posixPermissions] as? Int,
-        bits & 0o077 == 0 else { throw Issue("共享服务目录必须仅当前用户可访问。") }
-      let token: String
-      if running {
-        token = try String(contentsOf: Self.tokenFile, encoding: .utf8)
-        guard token.count == 64, token.allSatisfy({ $0.isHexDigit }) else {
-          throw Issue("共享服务凭据无效，请在设置中停止服务后重新启动。")
-        }
-      } else {
-        #if canImport(Darwin)
-          try Self.checkPort(port)
-        #endif
-        token = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
-        try Data(token.utf8).write(to: Self.tokenFile, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.tokenFile.path)
+      if let lastStart, lastStart.duration(to: .now) < .seconds(5) {
+        throw Issue("Codex 后台服务尚未就绪，请稍后重试。")
       }
-      let address = Endpoint(port: port, token: token)
-      if !running {
-        let tool = try AgentExecutable.find(.codex)
-        let plist = Self.specification(tool, address.url, environment: ProcessInfo.processInfo.environment)
-        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-          .write(to: Self.job, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.job.path)
-        // launchd retains the job. Don't leave proxy settings in a file.
-        defer { try? fm.removeItem(at: Self.job) }
-        guard try launchctl("bootstrap", Self.domain, Self.job.path) else {
-          throw Issue("无法在当前登录会话启动共享服务。请检查 launchd 和 Codex CLI。")
-        }
+      lastStart = .now
+      let tool = try AgentExecutable.find(.codex)
+      let child = Process()
+      child.executableURL = tool.url
+      // Idempotent startup respects the user's existing Remote setting.
+      // Do not enable, disable, pair, restart or stop the official daemon.
+      child.arguments = ["app-server", "daemon", "start"]
+      child.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+      var environment = tool.serverEnvironment(ProcessInfo.processInfo.environment, engine: .codex)
+      environment.removeValue(forKey: "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED")
+      child.environment = environment
+      child.standardInput = FileHandle.nullDevice
+      child.standardOutput = FileHandle.nullDevice
+      child.standardError = FileHandle.nullDevice
+      try child.run()
+      child.waitUntilExit()
+      guard child.terminationStatus == 0 else {
+        throw Issue("无法启动 Codex 官方后台服务，请检查 CLI 版本及 daemon 状态。")
       }
-      endpoint = address
-      return address
     #endif
   }
 }
+
+#if os(macOS) && !SHARED_SERVER_TEST
+// One-time upgrade from the private 0.16 loopback service. A live writer
+// cannot move between servers. Leave it alone until all tasks and clients
+// are gone. Never boot out the official daemon or change the user's pairing.
+enum LegacyCodexService {
+  private static let target = "gui/\(getuid())/local.tandem.codex-shared"
+  private static let endpoint = "127.0.0.1:47831"
+  private static let token = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Tandem/SharedCodex/token")
+
+  private static func output(_ executable: String, _ args: [String]) throws -> String {
+    let process = Process(), pipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = args
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { throw Issue("旧版服务状态未确认。") }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  private static func owner(clients: Int) throws -> String? {
+    let job = try output("/bin/launchctl", ["print", target])
+    let lines = job.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+    guard lines.contains(token.path), lines.contains("ws://" + endpoint), lines.contains("app-server"),
+      let line = lines.first(where: { $0.hasPrefix("pid = ") }),
+      let pid = Int(line.dropFirst(6)), pid > 1 else { return nil }
+    let sockets = try output("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP:47831", "-Fn"])
+      .components(separatedBy: "\n").filter { $0.hasPrefix("n") }
+    guard sockets.contains("n" + endpoint), sockets.count == clients + 1 else { return nil }
+    return String(pid)
+  }
+
+  private final class LocalOnly: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+      completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
+  }
+
+  static func retireIfIdle() async throws {
+    guard FileManager.default.fileExists(atPath: token.path), let pid = try owner(clients: 0) else { return }
+    let key = try String(contentsOf: token, encoding: .utf8)
+    guard key.count == 64, key.allSatisfy({ $0.isHexDigit }) else { return }
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    config.urlCredentialStorage = nil
+    config.timeoutIntervalForRequest = 3
+    let session = URLSession(configuration: config, delegate: LocalOnly(), delegateQueue: nil)
+    var request = URLRequest(url: URL(string: "ws://" + endpoint)!)
+    request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+    let socket = session.webSocketTask(with: request)
+    socket.resume()
+    defer { socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel() }
+    let timeout = Task {
+      try await Task.sleep(for: .seconds(5))
+      socket.cancel(with: .goingAway, reason: nil)
+    }
+    defer { timeout.cancel() }
+
+    func call(_ id: Int, _ method: String, _ params: Object) async throws -> Object {
+      let data = try JSONSerialization.data(withJSONObject: ["id": id, "method": method, "params": params])
+      try await socket.send(.string(String(decoding: data, as: UTF8.self)))
+      while case .string(let text) = try await socket.receive() {
+        guard let reply = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? Object,
+          reply["id"] as? Int == id, reply["method"] == nil else { continue }
+        if let result = reply["result"] as? Object { return result }
+        break
+      }
+      throw Issue("无法确认旧服务是否空闲。")
+    }
+    _ = try await call(1, "initialize", ["clientInfo": ["name": "tandem", "version": "0.16.0"]])
+    try await socket.send(.string(#"{"method":"initialized"}"#))
+    let loaded = try await call(2, "thread/loaded/list", [:])
+    guard let ids = loaded["data"] as? [String], loaded["nextCursor"] is NSNull else { return }
+    for (index, id) in ids.enumerated() {
+      let result = try await call(index + 3, "thread/read", ["threadId": id, "includeTurns": false])
+      guard let thread = result["thread"] as? Object, thread["id"] as? String == id,
+        let status = thread["status"] as? Object, status["type"] as? String == "idle" else { return }
+    }
+    guard try owner(clients: 1) == pid, socket.state == .running else { return }
+    _ = try output("/bin/launchctl", ["bootout", target])
+    for _ in 0..<40 {
+      if kill(pid_t(pid)!, 0) < 0 && errno == ESRCH {
+        if (try? String(contentsOf: token, encoding: .utf8)) == key {
+          try? FileManager.default.removeItem(at: token)
+        }
+        return
+      }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+  }
+}
+#endif
