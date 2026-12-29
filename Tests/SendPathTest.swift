@@ -2753,6 +2753,78 @@ import Foundation
     precondition(model.save() && file.read().first?.draft == "最后")
     print("PASS original and next draft during upload, delayed receipt and stale writer callback")
   }
+  @MainActor static func checkSidebarKeys(_ root: String) {
+    let model = Model(), index = RecentStore(), sessions = Sessions(), keys = SidebarKeys()
+    model.storage = URL(fileURLWithPath: root).appendingPathComponent("shortcuts.plist")
+    index.start(model, network: false)
+    sessions.recent = index
+    defer {
+      keys.stop()
+      index.stop()
+      model.pendingSave?.cancel()
+      for tab in model.tabs { tab.close() }
+    }
+    let first = RecentEntry(Session(id: "first", title: "第一条", cwd: root))
+    let next = RecentEntry(Session(id: "next", title: "第二条", cwd: root))
+    let tab = Chat(.codex, next.session, root)
+    tab.ready = true
+    tab.opened = true
+    tab.loadingOlder = true
+    tab.draft = "原草稿"
+    model.register(tab)
+    index.rows = [first, next]
+    func slot(_ entry: RecentEntry, tab: Chat? = nil) -> SidebarKeys.Target {
+      .init(id: .recent(entry.id), item: entry, chatID: tab?.id, generation: nil, filter: .all)
+    }
+    func publish(_ rows: [SidebarKeys.Target]?) { keys.update(rows, in: model, sessions: sessions) }
+    let a = slot(first), b = slot(next, tab: tab)
+    publish(nil)
+    precondition(model.numberedSidebar == nil)
+    publish([a, b])
+    var refreshes = 0
+    let observer = keys.objectWillChange.sink { refreshes += 1 }
+    defer { observer.cancel() }
+    keys.modifiersChanged(.command)
+    publish([b, a])
+    keys.modifiersChanged([.command, .shift])
+    precondition(!keys.hints.held && keys.item(1)?.title == first.title)
+    keys.modifiersChanged(.command)
+    precondition(keys.hints.held && keys.displayed([b, a]) == [a, b] && refreshes == 0)
+    index.rows.removeFirst()
+    publish([b])
+    keys.select(1)
+    precondition(model.chat == nil && keys.item(1) == nil && keys.item(2)?.title == next.title)
+    keys.modifiersChanged([])
+    precondition(!keys.hints.held && keys.item(1)?.title == next.title && keys.item(2) == nil && refreshes == 1)
+
+    index.query = "没有匹配项"
+    publish(nil)
+    let stale = RecentRow(item: next, query: "", generation: nil, isSearchResult: false, chat: tab,
+      selected: false, pinned: false, unread: false, store: index, sessions: sessions, model: model)
+    stale.select()
+    precondition(model.chat == nil && model.numberedSidebar === keys)
+    model.numberedSidebar?.select(1)
+    precondition(model.chat === tab && tab.draft == "原草稿" && index.query.isEmpty)
+    tab.archiving = true
+    precondition(keys.item(1) == nil)
+    tab.archiving = false
+    tab.draft = ""
+    precondition(!tab.hasDraft && !tab.running)
+    model.dismiss(tab)
+    keys.select(1)
+    precondition(model.chat == nil && model.tabs.isEmpty && keys.item(1) == nil)
+    publish([])
+    precondition(model.numberedSidebar === keys && keys.item(9) == nil)
+    publish([slot(next)])
+    keys.modifiersChanged(.command)
+    publish([slot(next)])
+    keys.resetAccount()
+    keys.modifiersChanged([])
+    precondition(keys.item(1) == nil && model.numberedSidebar === keys)
+    keys.stop()
+    precondition(model.numberedSidebar == nil)
+    print("PASS sidebar shortcuts keep identity across refresh, modifiers, missing slots, search and account reset")
+  }
   @MainActor static func checkWorkspaceBytes(_ root: String) {
     // This model has no selected tab, so restoring cannot start any agent.
     let model = Model()
@@ -3173,6 +3245,7 @@ import Foundation
     try await checkLegacyHistory()
     try await checkConnections()
     #if canImport(AppKit)
+    checkSidebarKeys(root)
     checkWorkspaceBytes(root)
     if headless {
       precondition(NSApp.windows.allSatisfy { !$0.isVisible })

@@ -229,8 +229,11 @@ import SwiftUI
     else { throw Issue("project shortcuts replaced a draft or duplicated a blank page") }
     print("PASS Command-T reuses a blank project chat and shifted brackets cycle already open tabs")
 
-    guard model.numberedSidebar == nil,
-      let ordered = menu.items.compactMap(\.submenu).first(where: { $0.title == "按编号切换" }),
+    // Simulate launching with the sidebar already hidden. Only a workspace
+    // that has never published a mapping falls back to opening order.
+    let savedSidebar = model.numberedSidebar
+    model.numberedSidebar = nil
+    guard let ordered = menu.items.compactMap(\.submenu).first(where: { $0.title == "按编号切换" }),
       let one = ordered.items.first(where: { $0.keyEquivalent == "1" }),
       let two = ordered.items.first(where: { $0.keyEquivalent == "2" }),
       let empty = ordered.items.first(where: { $0.keyEquivalent == "5" }),
@@ -251,7 +254,8 @@ import SwiftUI
     guard model.tabs.count == count, work.draft == "未完成", image.photos.count == 1 else {
       throw Issue("numbered tab shortcut disturbed a draft")
     }
-    print("PASS direct conversation shortcuts use open order and skip retained tabs from another login")
+    model.numberedSidebar = savedSidebar
+    print("PASS initial shortcuts use open order and skip retained tabs from another login")
 
     // The simulated Dock reopen above can leave the test process in the
     // background. Finish activating the workspace before testing focus transfer.

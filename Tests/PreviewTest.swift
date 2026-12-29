@@ -128,6 +128,7 @@ import SwiftUI
       func select(_ number: Int) -> Bool {
         NSApp.mainMenu?.performKeyEquivalent(with: key(.keyDown, .command, UInt16(17 + number), String(number))) == true
       }
+      try await wait("pinned shortcut") { model.numberedSidebar?.item(1)?.title == pinned.title }
       NSApp.sendEvent(key(.flagsChanged, .command, 55))
       try await capture("shortcuts")
       NSApp.sendEvent(key(.flagsChanged, [], 55))
@@ -149,18 +150,25 @@ import SwiftUI
       guard model.chat === recent, select(2), model.chat === notes, select(1), model.chat === pinned,
         model.tabs.count == 4, chat.draft == "保留草稿"
       else { throw Issue("Collapsed shortcuts fell through to open tabs, duplicated a chat or lost the draft") }
+      model.focus(chat)
+      try await wait("expanded project") { model.numberedSidebar?.item(2)?.title == chat.title }
       model.commands.send(.search)
-      try await wait("search releases sidebar shortcuts") { model.numberedSidebar == nil }
-      guard select(1), model.chat === chat, chat.draft == "保留草稿", model.tabs.count == 4
-      else { throw Issue("Search did not switch back to open order") }
-      try await wait("sidebar shortcuts back") { model.numberedSidebar?.item(1)?.title == pinned.title }
+      try await wait("search field") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+      (window.firstResponder as? NSTextView)?.insertText("无匹配项", replacementRange: NSRange(location: 0, length: 0))
+      try await wait("search query") { store.query == "无匹配项" }
+      guard delegate.validateMenuItem(one), one.title.contains(pinned.title), select(1), model.chat === pinned,
+        chat.draft == "保留草稿", model.tabs.count == 4 else { throw Issue("Search changed sidebar shortcuts") }
+      try await wait("sidebar shortcuts back") { store.query.isEmpty && visibleRow(host, pinned.id) != nil }
       defaults.set(-1, forKey: "Tandem.recents.visibility")
-      try await wait("hidden sidebar") { model.numberedSidebar == nil }
-      guard select(2), model.chat === pinned else { throw Issue("Hidden sidebar did not use open order") }
+      try await wait("hidden sidebar") { visibleRow(host, pinned.id) == nil }
+      guard select(2), model.chat === chat, select(1), model.chat === pinned
+      else { throw Issue("Hidden sidebar changed the last visible order") }
       defaults.set(SidebarStyle.floating.rawValue, forKey: SidebarStyle.key)
       defaults.set(1, forKey: "Tandem.recents.visibility")
       window.appearance = NSAppearance(named: .darkAqua)
-      try await wait("floating sidebar") { model.numberedSidebar?.item(1)?.title == pinned.title }
+      try await wait("floating sidebar") {
+        visibleRow(host, pinned.id) != nil && model.numberedSidebar?.item(1)?.title == pinned.title
+      }
       NSApp.sendEvent(key(.flagsChanged, .command, 55))
       try await capture("shortcuts-floating")
       NSApp.sendEvent(key(.flagsChanged, [], 55))
@@ -855,13 +863,15 @@ import SwiftUI
     guard store.query.isEmpty else { throw Issue("old field editor revived search after an account change") }
     print("PASS account change clears search and history while preserving open drafts")
     defaults.set(-1, forKey: "Tandem.recents.visibility")
-    try await wait("hidden sidebar releases numbered shortcuts") { model.numberedSidebar == nil }
+    try await wait("hidden sidebar keeps numbered shortcuts") {
+      visibleRow(host, other.id) == nil && model.numberedSidebar != nil
+    }
     guard let second = activeFeed(host) else { throw Issue("missing second timeline") }
     try await WindowTest.run(delegate, chat: other, feed: second, root: root)
     guard oldBlank.sessionID.isEmpty, oldBlank.lines.isEmpty, !oldBlank.hasDraft, model.chat !== oldBlank
     else { throw Issue("new project action reused a previous account's connection") }
     defaults.set(1, forKey: "Tandem.recents.visibility")
-    try await wait("visible sidebar restores numbered shortcuts") { model.numberedSidebar != nil }
+    try await wait("visible sidebar updates numbered shortcuts") { model.numberedSidebar?.item(1) != nil }
     try await checkSidebarScroll()
     let settingsWindow = Delegate.makePreferencesWindow()
     settingsWindow.alphaValue = 0

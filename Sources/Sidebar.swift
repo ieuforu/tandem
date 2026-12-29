@@ -201,7 +201,7 @@ private struct RowHitArea: NSViewRepresentable {
 // Only the small glyphs observe modifier changes. Holding Command must
 // not filter the history again or change row measurements under the mouse.
 private struct SidebarKeyHint: ViewModifier {
-  @EnvironmentObject private var keys: SidebarKeys
+  @EnvironmentObject private var keys: SidebarKeys.Hints
   let number: Int?
   func body(content: Content) -> some View {
     let show = number != nil && keys.held
@@ -296,10 +296,13 @@ struct RecentRow: View, Equatable {
   fileprivate var selection: RecentEntry? {
     let results = SessionFilter(term: .init(query), mode: filter, selected: model.chat?.id,
       alerts: model.alerts, store: store)
-    return query == store.query ? current(matching: results) : nil
+    return current(matching: results)
   }
-  func select(focus: Bool = false) {
-    guard let row = selection else { return }
+  func select() {
+    guard query == store.query, let row = selection else { return }
+    select(row)
+  }
+  fileprivate func select(_ row: RecentEntry, focus: Bool = false) {
     guard chat != nil || Self.canOpen(row, in: model) else {
       sessions.operationNotice = Self.invalidDirectory
       return
@@ -610,17 +613,28 @@ private struct ProjectDrag: Codable, Transferable {
   }
 }
 
-// Share the exact rendered order between badges and the native menu. Keep
-// only the nine targets and revalidate them at use time, just like a click.
-@MainActor private final class SidebarKeys: ObservableObject {
+// Desk keeps the last rendered slots while the list is hidden or searching.
+// While Command is down, only the next order changes. The visible badges,
+// native menu and key actions all keep addressing the same conversations.
+@MainActor final class SidebarKeys: ObservableObject {
+  // Retaining a rendered row here would also retain its Chat and transcript
+  // after closing a tab with the sidebar collapsed.
   struct Target: Equatable {
     let id: HistorySearch.Row
-    let row: RecentRow
+    let item: RecentEntry
+    let chatID: UUID?
+    let generation: Int?
+    let filter: SessionScope
   }
-  @Published private(set) var held = false
+  @MainActor final class Hints: ObservableObject {
+    @Published fileprivate(set) var held = false
+  }
+  let hints = Hints()
   private weak var model: Model?
+  private weak var sessions: Sessions?
   private weak var window: NSWindow?
   private var targets = [Target]()
+  private var pending: [Target]?
   private var monitor: Any?
 
   static func eligible(_ chat: Chat?, in model: Model) -> Bool {
@@ -629,15 +643,21 @@ private struct ProjectDrag: Codable, Transferable {
       if model.previousLoginTabs.contains(chat.id) { return false }
     #endif
     #if !LEGACY_SESSION_WRITER
-      if chat.requiresAccountConfirmation { return false }
+      if chat.requiresAccountConfirmation || chat.archiving { return false }
     #endif
     return !chat.ended
   }
   private func resolve(_ number: Int) -> (RecentRow, RecentEntry, Chat?)? {
-    guard (1...9).contains(number), number <= targets.count, let model else { return nil }
-    let row = targets[number - 1].row
+    guard (1...9).contains(number), number <= targets.count, let model, let sessions,
+      let store = sessions.recent else { return nil }
+    let target = targets[number - 1]
+    let chat = target.chatID.flatMap { id in model.tabs.first { $0.id == id } }
+    guard chat?.id == target.chatID else { return nil }
+    let row = RecentRow(item: target.item, query: "", generation: target.generation, isSearchResult: false,
+      chat: chat, selected: false, pinned: false, unread: false, store: store, sessions: sessions,
+      model: model, filter: target.filter)
     guard let entry = row.selection else { return nil }
-    let tab = row.chat ?? model.tabs.first { $0.codex && $0.sessionID == entry.id }
+    let tab = chat ?? model.tabs.first { $0.codex && $0.sessionID == entry.id }
     guard Self.eligible(tab, in: model), tab != nil || RecentRow.canOpen(entry, in: model) else { return nil }
     return (row, entry, tab)
   }
@@ -646,25 +666,47 @@ private struct ProjectDrag: Codable, Transferable {
     return (entry.title, entry.cwd, tab != nil && tab === model?.chat)
   }
   func select(_ number: Int) {
-    guard let (row, _, _) = resolve(number) else { return }
+    guard let (row, entry, _) = resolve(number) else { return }
     model?.cancelProjectCheck()
-    row.select(focus: true)
+    // The saved slot belongs to the normal list, independent of the text
+    // in a search field opened since that list was displayed.
+    row.select(entry, focus: true)
   }
   private func commandOnly(_ flags: NSEvent.ModifierFlags) -> Bool {
     flags.intersection([.command, .option, .control, .shift, .function]) == .command
   }
   func syncModifiers() {
     let active = window?.isKeyWindow == true && NSApp.modalWindow == nil && window?.attachedSheet == nil
-    let show = active && commandOnly(NSEvent.modifierFlags)
-    if held != show { held = show }
+    modifiersChanged(active ? NSEvent.modifierFlags : [])
   }
-  func update(_ rows: [Target]?, in model: Model) {
-    guard let rows else { stop(); return }
+  func modifiersChanged(_ flags: NSEvent.ModifierFlags) {
+    if flags.contains(.command) {
+      if pending == nil { pending = targets }
+    } else if let next = pending {
+      // Only re-render the list if a refresh actually moved its badges.
+      if !targets.elementsEqual(next, by: { $0.id == $1.id }) { objectWillChange.send() }
+      pending = nil
+      targets = next
+    }
+    let show = commandOnly(flags)
+    if hints.held != show { hints.held = show }
+  }
+  func displayed(_ rows: [Target]?) -> [Target]? {
+    guard let rows else { return nil }
+    return pending == nil ? rows : targets
+  }
+  func resetAccount() {
+    targets.removeAll()
+    if pending != nil { pending = [] }
+  }
+  func update(_ rows: [Target]?, in model: Model, sessions: Sessions) {
+    guard let rows else { return }
     #if !LEGACY_WORKSPACE
       window = model.workspaceWindow
     #endif
     self.model = model
-    targets = rows
+    self.sessions = sessions
+    if pending == nil { targets = rows } else { pending = rows }
     guard monitor == nil else { return }
     syncModifiers()
     var events: NSEvent.EventTypeMask = .flagsChanged
@@ -678,12 +720,9 @@ private struct ProjectDrag: Codable, Transferable {
       guard let self, let window = self.window, window === (event.window ?? NSApp.keyWindow),
         NSApp.keyWindow == nil || NSApp.keyWindow === window,
         window.attachedSheet == nil, NSApp.modalWindow == nil else { return event }
-      let command = self.commandOnly(event.modifierFlags)
-      if event.type == .flagsChanged {
-        if self.held != command { self.held = command }
-      }
+      if event.type == .flagsChanged { self.modifiersChanged(event.modifierFlags) }
       #if LEGACY_NUMBERED_SIDEBAR
-        if event.type == .keyDown, command, let key = event.charactersIgnoringModifiers,
+        if event.type == .keyDown, self.commandOnly(event.modifierFlags), let key = event.charactersIgnoringModifiers,
           key.count == 1, let n = Int(key), (1...9).contains(n) {
           if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor && editor.hasMarkedText() {
             return event
@@ -702,9 +741,11 @@ private struct ProjectDrag: Codable, Transferable {
       if model?.numberedSidebar === self { model?.numberedSidebar = nil }
     #endif
     targets.removeAll()
+    pending = nil
     model = nil
+    sessions = nil
     window = nil
-    if held { held = false }
+    if hints.held { hints.held = false }
   }
 }
 #if !LEGACY_NUMBERED_SIDEBAR
@@ -798,7 +839,7 @@ struct Recents: View {
   @State private var choice: (query: String, row: HistorySearch.Row)?
   private var preferred: HistorySearch.Row? { choice?.query == store.query ? choice?.row : nil }
   @State private var showSearch = false
-  @State private var keys = SidebarKeys()
+  @ObservedObject var keys: SidebarKeys
   @State private var filter = SessionScope.all
   @StateObject private var history = HistoryLookup()
   @AppStorage("Tandem.automaticTitles") private var automaticTitles = true
@@ -1231,9 +1272,9 @@ struct Recents: View {
     let groupIDs = groups.map(\.id)
     func shortcuts() -> [SidebarKeys.Target] {
       var targets = [SidebarKeys.Target]()
-      func add(_ entry: RecentEntry, _ tab: Chat?, _ id: HistorySearch.Row, pinned: Bool = false) {
+      func add(_ entry: RecentEntry, _ tab: Chat?, _ id: HistorySearch.Row) {
         guard SidebarKeys.eligible(tab, in: model), tab != nil || RecentRow.canOpen(entry, in: model) else { return }
-        targets.append(.init(id: id, row: recent(entry, tab, pinned: pinned)))
+        targets.append(.init(id: id, item: entry, chatID: tab?.id, generation: generation, filter: filter))
       }
       if !grouped {
         for c in local {
@@ -1242,7 +1283,7 @@ struct Recents: View {
         }
       }
       for r in pinned {
-        add(r, opened[r.id], .recent(r.id), pinned: true)
+        add(r, opened[r.id], .recent(r.id))
         if targets.count == 9 { return targets }
       }
       if grouped {
@@ -1263,9 +1304,10 @@ struct Recents: View {
     #if LEGACY_WORKSPACE
       let targets: [SidebarKeys.Target]? = nil
     #else
-      let targets = showSearch || model.workspaceWindow == nil ? nil : shortcuts()
+      let targets = showSearch || focus > 0 || !store.query.isEmpty || model.workspaceWindow == nil ? nil : shortcuts()
     #endif
-    func number(_ id: HistorySearch.Row) -> Int? { targets?.firstIndex { $0.id == id }.map { $0 + 1 } }
+    let displayed = keys.displayed(targets)
+    func number(_ id: HistorySearch.Row) -> Int? { displayed?.firstIndex { $0.id == id }.map { $0 + 1 } }
     let project = grouped ? tabs.first(where: { $0.id == selected }).map { SidebarProject.key($0.projectDirectory) } : nil
     let anchor = reveal().flatMap { target -> SidebarRowID? in
       let isPin = pinned.contains { titleID($0.id) == target }
@@ -1384,12 +1426,8 @@ struct Recents: View {
       }
       SidebarFooter(meter: model.meter, store: store, sessions: sessions, style: $style)
     }.padding(.horizontal, 10).padding(.top, attached ? 0 : 14).padding(.bottom, 12)
-      .environmentObject(keys)
-      .onChange(of: targets, initial: true) { _, rows in keys.update(rows, in: model) }
-      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)
-        .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification),
-          NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification))) { _ in keys.syncModifiers() }
-      .onDisappear { keys.stop() }
+      .environmentObject(keys.hints)
+      .onChange(of: targets, initial: true) { _, rows in keys.update(rows, in: model, sessions: sessions) }
       .onChange(of: selected) { _, _ in
         if let project { changeLayout { $0.folded.remove(project) } }
       }

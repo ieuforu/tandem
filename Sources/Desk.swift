@@ -482,6 +482,7 @@ extension Model {
 // transaction. View-level onChange can coalesce A → B → C into A → C.
 @MainActor private final class DeskNavigation {
   private(set) var history = ConversationHistory()
+  let sidebarKeys = SidebarKeys()
   private var observers = Set<AnyCancellable>()
 
   func start(_ model: Model, store: RecentStore) {
@@ -504,7 +505,7 @@ extension Model {
       #if !LEGACY_NUMBERED_TABS
         model.numberedTab = { [weak self, weak model, weak store] number in
           guard let self, !self.observers.isEmpty, let model, let store else { return nil }
-          let open = model.tabs.filter { available($0, store) }
+          let open = model.tabs.filter { available($0, store) && SidebarKeys.eligible($0, in: model) }
           guard let id = self.history.numbered(number, in: open.map(\.id)) else { return nil }
           return open.first { $0.id == id }
         }
@@ -519,6 +520,7 @@ extension Model {
       #if !LEGACY_PROJECT_TABS
         model.previousLoginTabs = retained
       #endif
+      self.sidebarKeys.resetAccount()
       self.history.resetAccount(excluding: retained)
       self.updateMenu(model)
       store?.endSearch()
@@ -542,7 +544,10 @@ extension Model {
       self.updateMenu(model)
     }.store(in: &observers)
   }
-  func stop() { observers.removeAll() }
+  func stop() {
+    sidebarKeys.stop()
+    observers.removeAll()
+  }
   private func updateMenu(_ model: Model) {
     #if !LEGACY_NAVIGATION
       model.canGoBack = history.canGoBack
@@ -898,7 +903,7 @@ struct Desk: View {
             model: model, sessions: sessions, store: store, selected: model.chat?.id,
             tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat, chooseFolder: chooseFolder,
             willSearch: dismissFind, collapse: { visibility = -1 }, compact: side < 254, style: $sidebarStyle,
-            layout: projectLayout
+            layout: projectLayout, keys: navigation.sidebarKeys
           )
           .frame(width: attached ? side : side - 20)
           .frame(maxHeight: .infinity)
@@ -1011,6 +1016,11 @@ struct Desk: View {
           model,
           network: model.storage.lastPathComponent == "workspace.plist"
             && !CommandLine.arguments.contains("--check"))
+      }
+      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)
+        .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification),
+          NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification))) { _ in
+        navigation.sidebarKeys.syncModifiers()
       }
       .onDisappear {
         model.cancelProjectCheck()
