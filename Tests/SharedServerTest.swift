@@ -69,8 +69,31 @@ import Foundation
     try await until(b, "reconnect") { b.ready && b.running && b.activeTurn == turn }
     try await until(b, "recovered text") { b.lines.last?.text == "第一段 / 第二段" }
     print("PASS automatic reconnect to the same active turn after both clients disconnect")
+    // Drop only one client's terminal notification, keeping the actual
+    // subscription open. A wake must discover the result without a resend.
+    let sleeping = Chat(.codex, session, cwd)
+    defer { sleeping.close() }
+    sleeping.draft = "未发送"
+    await sleeping.open()
+    precondition(sleeping.activeTurn == turn && sleeping.running)
+    let oldRPC = sleeping.rpc
+    let receive = oldRPC.onEvent
+    var missed = false
+    oldRPC.onEvent = { method, params, request in
+      if method == "turn/completed" { missed = true; return }
+      receive?(method, params, request)
+    }
     try gate("finish")
     try await until(b, "disconnect A") { !b.running }
+    try await until(sleeping, "missed completion") { missed }
+    precondition(sleeping.running && sleeping.activeTurn == turn)
+    oldRPC.onEvent = receive
+    sleeping.recoverSharedConnection()
+    try await until(sleeping, "read-only wake recovery") { !sleeping.running }
+    precondition(sleeping.rpc === oldRPC && sleeping.ready && sleeping.lastStatus == "completed"
+      && sleeping.draft == "未发送" && sleeping.lines.last?.text == "第一段 / 第二段 / 第三段")
+    print("PASS wake recovers a missed final event on the original shared subscription")
+    sleeping.close()
     precondition(b.lines.filter { $0.kind == .agent }.map(\.text) == ["第一段 / 第二段 / 第三段"])
     precondition(b.draft == "保留草稿")
     precondition(b.queuePaused && !b.canConfirmQueued)

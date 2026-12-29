@@ -16,11 +16,13 @@ import Foundation
   var onLoss: ((String) -> Void)?
   typealias Reader = @MainActor (String, JSON) async throws -> JSON
   static var nextReader: Reader?
+  static var nextShared = false
   static weak var lastConnected: RPC?
   var read: Reader?
   func connect(_ engine: Engine, cwd: String) async throws {
     guard let reader = Self.nextReader else { throw Issue("unexpected connect") }
     Self.nextReader = nil
+    if Self.nextShared { shared = true; Self.nextShared = false }
     Self.lastConnected = self
     read = reader
     connected = true
@@ -308,8 +310,8 @@ import Foundation
   #else
   @MainActor static func main() async throws { try await run() }
   #endif
-  @MainActor static func waitFor(_ note: String, _ ready: () -> Bool) async throws {
-    for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(5)) }
+  @MainActor static func waitFor(_ note: String, attempts: Int = 200, _ ready: () -> Bool) async throws {
+    for _ in 0..<attempts where !ready() { try await Task.sleep(for: .milliseconds(5)) }
     guard ready() else { throw Issue("timeout: " + note) }
   }
   @MainActor static func checkFastMode() async throws {
@@ -381,6 +383,58 @@ import Foundation
     precondition(!chat.fastMode && !chat.setFastMode(true) && chat.overrides()["serviceTierForTurn"] == nil)
     print("PASS per-turn Fast, shared thread isolation, steer, queue, model and account changes")
   }
+  #if canImport(AppKit)
+  @MainActor static func checkConnectionEvents() async throws {
+    let model = Model()
+    func tab(_ id: String) -> Chat {
+      let c = Chat(.codex, Session(id: id, title: id, cwd: "/tmp"), "/tmp")
+      c.ready = true
+      c.attached = true
+      c.rpc.shared = true
+      model.tabs.append(c)
+      return c
+    }
+    let selected = tab("selected"), active = tab("active"), idle = tab("idle"), local = tab("local")
+    defer { for c in model.tabs { c.close() } }
+    model.chat = selected
+    local.rpc.shared = false
+    local.running = true
+    local.activeTurn = "private"
+    active.event("turn/started", ["threadId": active.sessionID, "turn": ["id": "running"]], nil)
+    precondition(active.running && local.running)
+    var probes = 0, reads = 0
+    active.rpc.read = { method, params in
+      precondition(method == "thread/turns/list" && params.str("itemsView") == "notLoaded")
+      probes += 1
+      return ["page": HistoryPage([["id": "running", "status": "inProgress"]])]
+    }
+    for c in [local, idle] { c.rpc.read = { _, _ in preconditionFailure("unexpected tab refresh") } }
+    selected.rpc.read = { method, _ in
+      if method == "thread/turns/list" {
+        reads += 1
+        let item: JSON = ["type": "agentMessage", "id": "answer", "text": "done"]
+        return ["page": HistoryPage([["id": "past", "status": "completed", "items": [item]]])]
+      }
+      precondition(method == "thread/read")
+      return ["thread": ["id": "selected"]]
+    }
+    model.connectionChanged(.path(available: true))
+    model.connectionChanged(.path(available: false))
+    try await Task.sleep(for: .milliseconds(650))
+    precondition(probes == 0 && reads == 0)
+    model.setWorkspaceSuspended(true)
+    model.connectionChanged(.wake)
+    for _ in 0..<4 { model.connectionChanged(.path(available: true)) }
+    try await waitFor("background shared turn") { probes == 1 }
+    precondition(reads == 0 && active.running && local.running)
+    model.setWorkspaceSuspended(false)
+    try await waitFor("deferred visible tab") { reads == 1 }
+    model.connectionChanged(.path(available: true))
+    try await waitFor("route change without wake") { probes == 2 && reads == 2 }
+    precondition(active.running && local.running)
+    print("PASS initial/offline path, coalesced wake, running background turns and deferred idle refresh")
+  }
+  #endif
   @MainActor static func checkSharedArrival() async throws {
     let model = Model()
     let session = Session(id: "demo", title: "shared", cwd: "/tmp")
@@ -461,6 +515,210 @@ import Foundation
     chat.invalidateLogin()
     precondition(chat.sharedArrival == nil)
     print("PASS shared arrival, inactive tab/window, replay, pagination, reconnect and account isolation")
+  }
+  @MainActor static func checkSharedRejoin() async throws {
+    let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
+    defer { chat.close() }
+    let old = chat.rpc
+    old.shared = true
+    chat.ready = true
+    chat.attached = true
+    old.emit("turn/started", ["turn": ["id": "t"]])
+    chat.draft = "排队"
+    chat.enqueueDraft(after: "t")
+    let queued = chat.queuedMessages[0].id
+    chat.draft = "输入中"
+    var calls = [String](), resume: CheckedContinuation<Void, Never>?
+    var probe: CheckedContinuation<Void, Never>?, returned = false
+    old.read = { method, params in
+      precondition(method == "thread/turns/list" && params.str("itemsView") == "notLoaded")
+      await withCheckedContinuation { probe = $0 }
+      returned = true
+      return ["page": HistoryPage([["id": "t", "status": "completed"]])]
+    }
+    chat.recoverSharedConnection()
+    try await waitFor("probe before shared connection loss") { probe != nil }
+    RPC.nextShared = true
+    RPC.nextReader = { method, params in
+      calls.append(method)
+      if method == "model/list" { return [:] }
+      precondition(method == "thread/resume" && params.str("threadId") == "demo")
+      await withCheckedContinuation { resume = $0 }
+      let past: JSON = ["id": "t", "status": "completed", "items": [
+        ["id": "a", "type": "agentMessage", "text": "已完成"]]]
+      let live: JSON = ["id": "phone", "status": "inProgress", "items": [
+        ["id": "a", "type": "agentMessage", "text": "手机"]]]
+      return ["thread": ["id": "demo", "status": ["type": "active"]] as JSON,
+        "initialTurnsPage": ["data": [live, past]]]
+    }
+    old.onLoss?("disconnected")
+    for _ in 0..<3 { chat.recoverSharedConnection() }
+    try await waitFor("automatic shared reconnect", attempts: 600) { resume != nil }
+    let fresh = chat.rpc
+    precondition(fresh !== old && !chat.ready && !chat.running && chat.queuePaused)
+    let draft = " \t保留 e\u{301}\r\n"
+    chat.draft = draft
+    chat.submit()
+    chat.retryReading()
+    for _ in 0..<3 { chat.recoverSharedConnection() }
+    let params: JSON = ["threadId": "demo", "turnId": "phone", "command": "review"]
+    fresh.onEvent?("item/commandExecution/requestApproval", params, 1)
+    fresh.onEvent?("item/agentMessage/delta", params.merging(["itemId": "a", "delta": "继续"]) { _, v in v }, nil)
+    resume?.resume()
+    try await waitFor("resume and buffered phone events") { chat.ready && !chat.changingConnection }
+    probe?.resume()
+    try await waitFor("late wake probe on previous socket") { returned }
+    old.onLoss?("obsolete")
+    old.onEvent?("serverRequest/resolved", ["threadId": "demo", "requestId": 1], nil)
+    fresh.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+    chat.flushText()
+    precondition(chat.ready && chat.running && chat.activeTurn == "phone")
+    precondition(chat.requests.map(\.detail) == ["review"] && chat.lines.map(\.text) == ["已完成", "手机继续"])
+    precondition(calls == ["thread/resume", "model/list"] && chat.queuePaused && !chat.canConfirmQueued)
+    precondition(chat.withdrawQueued(queued) == "排队" && chat.draft.utf8.elementsEqual(draft.utf8))
+    fresh.onEvent?("serverRequest/resolved", ["threadId": "demo", "turnId": "phone", "requestId": 1], nil)
+    precondition(chat.requests.isEmpty && chat.canQueue, "the previous completed turn must not block the phone turn")
+    print("PASS shared reconnect isolates stale events, buffers new requests and preserves queued and edited drafts")
+  }
+  @MainActor static func checkUnconfirmedSharedSend() async throws {
+    let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
+    defer { chat.close() }
+    let old = chat.rpc
+    old.shared = true
+    chat.ready = true
+    chat.attached = true
+    let a = Attachment(data: Data([1])), b = Attachment(data: Data([2]))
+    chat.draft = "\t首次\r\n"
+    chat.photos = [a]
+    chat.submit()
+    try await waitFor("shared send without receipt") { old.start != nil }
+    chat.draft = "后写"
+    chat.photos = [b]
+    chat.recoverSharedConnection()
+    await Task.yield()
+    old.onLoss?("lost receipt")
+    RPC.nextShared = true
+    RPC.nextReader = { method, _ in
+      if method == "model/list" { return [:] }
+      precondition(method == "thread/resume")
+      let item: JSON = ["id": "q", "type": "userMessage", "content": [["type": "text", "text": "首次"]]]
+      let turn: JSON = ["id": "old", "status": "completed", "items": [item]]
+      return ["thread": ["id": "demo"], "initialTurnsPage": ["data": [turn]]]
+    }
+    chat.retryReading()
+    chat.recoverSharedConnection()
+    chat.submit()
+    try await waitFor("unconfirmed shared reconnect") { chat.ready && !chat.changingConnection }
+    precondition(chat.lastStatus == "unknown" && chat.error.contains("没有自动重发"))
+    precondition(chat.draft == "\t首次\r\n\n后写" && chat.photos.map(\.id) == [a.id, b.id])
+    let fresh = chat.rpc
+    fresh.read = nil
+    chat.draft = "下一条"
+    chat.submit()
+    try await waitFor("one explicit successor") { fresh.start != nil }
+    old.start?.resume()
+    fresh.onEvent?("turn/completed", ["threadId": "demo", "turn": ["id": "old", "status": "completed"]], nil)
+    try await waitFor("late receipt") { old.returnedStart }
+    precondition(chat.running && chat.activeTurn.isEmpty)
+    fresh.returnedID = "local"
+    fresh.start?.resume()
+    try await waitFor("correct owner of successor") { chat.activeTurn == "local" }
+    precondition(old.submitted == ["首次"] && fresh.submitted == ["下一条"])
+    print("PASS missing shared receipt keeps both drafts and images, late replies cannot claim a new send")
+  }
+  @MainActor static func checkSharedWake() async throws {
+    enum Scenario: CaseIterable {
+      case live, timeout, missing, completed, failed, changedThread, changedLogin, changedTurn
+      case newPrompt, newApproval, question, wrongMetadata, unconfirmed, closed
+    }
+    for scenario in Scenario.allCases {
+      let chat = Chat(.codex, Session(id: "demo", title: "shared", cwd: "/tmp"), "/tmp")
+      defer { chat.close() }
+      let rpc = chat.rpc
+      rpc.shared = true
+      chat.ready = true
+      chat.attached = true
+      rpc.emit("turn/started", ["turn": ["id": "t"]])
+      rpc.emit("item/agentMessage/delta", ["itemId": "a", "delta": "开头"])
+      let draft = "  保留 e\u{301}\r\n", photo = Attachment(data: Data([9]))
+      var reads = [String](), writes = [String](), pending: CheckedContinuation<Void, Never>?
+      var returned = false
+      rpc.read = { method, params in
+        precondition(params.str("threadId") == "demo")
+        if method == "turn/start" {
+          writes.append(params.rows("input")[0].str("text"))
+          return ["turn": ["id": "next", "status": "inProgress"]]
+        }
+        if method == "thread/read" {
+          reads.append(method)
+          let id = scenario == .wrongMetadata ? "other" : "demo"
+          return ["thread": ["id": id, "status": ["type": "idle"]] as JSON]
+        }
+        precondition(method == "thread/turns/list" && params.str("sortDirection") == "desc")
+        let view = params.str("itemsView")
+        reads.append(view)
+        let status = scenario == .failed ? "failed" : "completed"
+        if view == "notLoaded" {
+          precondition(reads.count == 1)
+          await withCheckedContinuation { pending = $0 }
+          returned = true
+          if scenario == .timeout { throw RPCTimeout(method: method) }
+          return ["page": HistoryPage([["id": scenario == .missing ? "other" : "t",
+            "status": scenario == .live ? "inProgress" : status]])]
+        }
+        let reply: JSON = ["id": "a", "type": "agentMessage", "text": "开头和结尾"]
+        return ["page": HistoryPage([["id": "t", "status": scenario == .unconfirmed ? "inProgress" : status,
+          "items": [reply], "error": ["message": "fixture"]]])]
+      }
+      for _ in 0..<4 { chat.recoverSharedConnection() }
+      try await waitFor("single shared wake probe") { pending != nil }
+      switch scenario {
+      case .changedThread: chat.sessionID = "another"
+      case .changedLogin: chat.invalidateLogin()
+      case .changedTurn, .newPrompt:
+        rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+        if scenario == .changedTurn {
+          chat.event("turn/started", ["threadId": "demo", "turn": ["id": "next"]], nil)
+        } else {
+          chat.draft = "发送一次"
+          chat.submit()
+          try await waitFor("next prompt") { chat.activeTurn == "next" }
+        }
+      case .newApproval:
+        chat.event("item/commandExecution/requestApproval", ["threadId": "demo", "turnId": "t", "command": "review"], 1)
+      case .question:
+        chat.event("item/tool/requestUserInput", ["threadId": "demo", "turnId": "t", "questions": [
+          ["id": "q", "header": "问题", "question": "说明", "options": NSNull()] as JSON]], 1)
+        chat.requests[0].form?.answers["q"] = .text("只保留在问题中")
+      case .closed: chat.close()
+      default: break
+      }
+      chat.draft = draft
+      chat.photos = [photo]
+      chat.recoverSharedConnection()
+      pending?.resume()
+      try await waitFor("shared probe return") { returned }
+      await Task.yield()
+      let terminal = scenario == .completed || scenario == .failed
+      let full = terminal || scenario == .wrongMetadata || scenario == .unconfirmed
+      precondition(reads == (full ? ["notLoaded", "full", "thread/read"] : ["notLoaded"]))
+      precondition(writes == (scenario == .newPrompt ? ["发送一次"] : []))
+      precondition(chat.draft.utf8.elementsEqual(draft.utf8) && chat.photos.map(\.id) == [photo.id])
+      if scenario == .closed { continue }
+      precondition(chat.rpc === rpc && rpc.connected && chat.ready && chat.link == .normal)
+      if terminal {
+        precondition(!chat.running && chat.lines.map(\.text) == ["开头和结尾"] && chat.completionTimes["t"] == nil)
+        precondition(chat.lastStatus == (scenario == .failed ? "failed" : "completed"))
+        precondition(chat.error == (scenario == .failed ? "fixture" : ""))
+      } else {
+        let next = scenario == .changedTurn || scenario == .newPrompt
+        precondition(chat.running && chat.activeTurn == (next ? "next" : "t"))
+        precondition(chat.lines.first?.text == "开头")
+        if scenario == .newApproval { precondition(chat.requests.map(\.detail) == ["review"]) }
+        if scenario == .question { precondition(chat.requests.first?.form?.result != nil) }
+      }
+    }
+    print("PASS repeated shared wake probes, missed completions, draft and request isolation, late reads and new prompts")
   }
   @MainActor static func checkMessageQueue() async throws {
     enum Scenario: CaseIterable {
@@ -2781,6 +3039,7 @@ import Foundation
     #if canImport(AppKit)
       try await checkEditorEviction()
       if CommandLine.arguments.contains("--editor") { return }
+      try await checkConnectionEvents()
     #endif
     try await checkFastMode()
     try await checkSharedArrival()
@@ -2789,6 +3048,9 @@ import Foundation
       await checkManualCompaction()
     #endif
     if CommandLine.arguments.contains("--commands") { return }
+    try await checkSharedRejoin()
+    try await checkUnconfirmedSharedSend()
+    try await checkSharedWake()
     try await checkQueueAfterObservedStart(CommandLine.arguments[1])
     try await checkPrivateQueueReceipt()
     try await checkMessageQueue()

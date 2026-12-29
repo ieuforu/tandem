@@ -7,6 +7,7 @@ import Glibc
 #if !WORKSPACE_TEST
 import AppKit
 import Combine
+import Network
 import SwiftUI
 
 // The sidebar can include sessions that do not have a Chat yet. Menu
@@ -65,6 +66,10 @@ import SwiftUI
     }
     workspaceSuspended = suspended
     meter.setSuspended(suspended)
+    if !suspended && checkOnReveal {
+      checkOnReveal = false
+      checkVisibleSession()
+    }
   }
   var workspaceIsFront: Bool {
     guard !workspaceSuspended, let window = workspaceWindow else { return false }
@@ -136,13 +141,51 @@ import SwiftUI
     }
   }
   private var wakeObserver: AnyCancellable?
+  private var pathObserver: AnyCancellable?
+  private var receivedPath = false
+  private var checkOnReveal = false
+  private var connectionCheck: Task<Void, Never>?
+
+  // Never open an idle background tab. A running shared turn can finish
+  // from the phone even while the Mac window is hidden.
+  private func checkVisibleSession() {
+    guard let chat, !chat.running, !previousLoginTabs.contains(chat.id) else { return }
+    if workspaceSuspended { checkOnReveal = true; return }
+    chat.reconcile(force: true)
+  }
+
+  enum ConnectionEvent { case wake, path(available: Bool) }
+  func connectionChanged(_ event: ConnectionEvent) {
+    if case .path(let available) = event {
+      // The monitor always reports its initial path, even at cold launch.
+      defer { receivedPath = true }
+      guard receivedPath, available else { return }
+    }
+    connectionCheck?.cancel()
+    connectionCheck = Task { [weak self] in
+      // Wake, Wi-Fi and VPN callbacks frequently describe a single change.
+      do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+      guard let self, !Task.isCancelled else { return }
+      self.connectionCheck = nil
+      self.checkVisibleSession()
+      for tab in self.tabs where tab.running && !self.previousLoginTabs.contains(tab.id) {
+        tab.recoverSharedConnection()
+      }
+    }
+  }
+
   func start() {
     workspaceRecovery = WorkspaceRecoveryHint(storage).pending
     wakeObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
-      .receive(on: DispatchQueue.main).sink { [weak self] _ in
-        guard let self, !self.workspaceSuspended else { return }
-        self.chat?.reconcile(force: true)
+      .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.connectionChanged(.wake) }
+    if SharedCodexHost.enabled && pathObserver == nil {
+      let monitor = NWPathMonitor()
+      monitor.pathUpdateHandler = { [weak self] path in
+        MainActor.assumeIsolated { self?.connectionChanged(.path(available: path.status == .satisfied)) }
       }
+      pathObserver = AnyCancellable { monitor.cancel() }
+      monitor.start(queue: .main)
+    }
     meter.start()
     restore()
     // The sidebar owns the single read-only index and hover connection.

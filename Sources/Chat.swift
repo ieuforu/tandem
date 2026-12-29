@@ -976,8 +976,23 @@ import Combine
     }
   }
 
-  // Only reconcile idle sessions. A new prompt, another page read or a new
-  // connection makes the outstanding snapshot ineligible to replace live data.
+  // A wake or network change is not proof of a lost Unix socket. For a live
+  // subscription, look only for a missed completion of this exact turn.
+  func recoverSharedConnection() {
+    guard codex, rpc.shared else { return }
+    guard running else { reconcile(force: true); return }
+    guard syncing == nil, canCheckSharedTurn else { return }
+    refreshHistory(checking: activeTurn)
+  }
+
+  private var canCheckSharedTurn: Bool {
+    ready && attached && rpc.connected && !ended && !archiving && !requiresAccountConfirmation
+      && !changingConnection && !loadingOlder && !sessionID.isEmpty && !activeTurn.isEmpty
+      && !stopping && !automaticCompaction && !awaitingSupplement && requests.isEmpty
+      && quotaAccount == meter?.account
+  }
+
+  // Ordinary refreshes only reconcile idle sessions.
   func reconcile(force: Bool = false) {
     guard codex, !requiresAccountConfirmation, !archiving, !ended, !opening, !running, !loadingOlder, recovery == nil,
       syncing == nil
@@ -988,25 +1003,42 @@ import Combine
     }
     guard !sessionID.isEmpty, force || Date().timeIntervalSince(lastChecked ?? .distantPast) >= 45
     else { return }
+    refreshHistory(checking: nil)
+  }
+
+  private func refreshHistory(checking turn: String?) {
     let stamp = generation
     let ticket = submission
     let rev = revision
     let source = rpc
     let sid = sessionID
-    link = .refreshing
+    let account = meter?.account
+    if turn == nil { link = .refreshing }
     syncing = Task { [weak self] in
       guard let self else { return }
       defer {
         self.syncing = nil
-        if self.link == .refreshing { self.link = .normal }
+        if turn == nil, self.link == .refreshing, source === self.rpc, self.recovery == nil {
+          self.link = .normal
+        }
       }
       @MainActor func valid() -> Bool {
-        !Task.isCancelled && !self.ended && !self.archiving && self.ready && !self.running && !self.loadingOlder
-          && source === self.rpc && self.generation == stamp && self.submission == ticket
-          && self.revision == rev && self.sessionID == sid
+        guard !Task.isCancelled, !self.ended, !self.archiving, self.ready, !self.loadingOlder,
+          !self.requiresAccountConfirmation, account == self.meter?.account, source === self.rpc,
+          self.generation == stamp, self.submission == ticket, self.revision == rev,
+          SourceText.identical(self.sessionID, sid) else { return false }
+        guard let turn else { return !self.running }
+        return self.running && self.canCheckSharedTurn && SourceText.identical(self.activeTurn, turn)
       }
       guard valid() else { return }
       do {
+        if let turn {
+          let reply = try await source.call("thread/turns/list", [
+            "threadId": sid, "limit": 8, "sortDirection": "desc", "itemsView": "notLoaded",
+          ], timeout: 8)
+          guard valid(), let summary = reply["page"] as? HistoryPage,
+            self.confirmedResult(turn, in: summary) != nil else { return }
+        }
         let page = try await self.snapshot(source, self.sessionID)
         guard valid() else { return }
         let meta = try await source.call(
@@ -1014,12 +1046,21 @@ import Combine
           ["threadId": self.sessionID, "includeTurns": false], timeout: 10
         ).obj("thread")
         guard valid() else { return }
-        guard meta.str("id") == self.sessionID else {
-          self.link = .stale
+        guard SourceText.identical(meta.str("id"), sid) else {
+          if turn == nil { self.link = .stale }
           return
         }
         let prepared = await self.prepareHistory(page)
         guard valid() else { return }
+        if let turn {
+          // Require confirmation in the full page too. A different active
+          // turn needs the atomic resume snapshot below, never a replay.
+          let status = meta.obj("status").str("type")
+          guard let result = self.confirmedResult(turn, in: page),
+            !page.lines.isEmpty || self.lines.isEmpty,
+            status == (page.status == "inProgress" ? "active" : "idle") else { return }
+          self.receive(.finished(result), fromHistory: true)
+        }
         guard self.applyHistory(page, prepared: prepared) else {
           self.link = .stale
           return
@@ -1043,7 +1084,9 @@ import Combine
         if !self.historyReady { self.historyReady = true }
         self.resolveInterruption(page)
       } catch {
-        guard valid() else { return }
+        // A failed probe cannot establish that a healthy task ended.
+        // Actual transport loss still follows onLoss and scheduleRecovery.
+        guard turn == nil, valid() else { return }
         if error is RPCTimeout {
           self.receive(.disconnected("同步会话超时，已断开连接。"))
           self.releaseUnavailable(source)
@@ -1158,9 +1201,15 @@ import Combine
     return keys
   }
 
+  private func confirmedResult(_ turn: String, in page: HistoryPage) -> TurnResult? {
+    guard !turn.isEmpty, let result = page.results[turn], result.terminal,
+      page.turnIDs.contains(where: { SourceText.identical($0, turn) }) else { return nil }
+    return result
+  }
+
   private func resolveInterruption(_ page: HistoryPage) {
     guard let interrupted = uncertainTurn else { return }
-    guard !interrupted.isEmpty, let result = page.results[interrupted], result.terminal else {
+    guard let result = confirmedResult(interrupted, in: page) else {
       if lastStatus != "unknown" { lastStatus = "unknown" }
       let message = "连接已恢复，但未确认上次任务的结果。请核对记录，任务没有自动重发。"
       if error != message { error = message }
@@ -1297,7 +1346,13 @@ import Combine
             link = .occupied
             throw Issue("会话仍在执行，请完成后重新连接。")
           }
-          if !source.shared || page.status != "inProgress" { resolveInterruption(page) }
+          if !source.shared || page.status != "inProgress" {
+            resolveInterruption(page)
+          } else if let interrupted = uncertainTurn, confirmedResult(interrupted, in: page) != nil {
+            // The phone has already moved on. Do not let the prior turn's
+            // result block its queue or overwrite the new turn's status.
+            uncertainTurn = nil
+          }
           let path = thread.str("path")
           if !path.isEmpty {
             usageTask = Task { [weak self] in
@@ -1585,7 +1640,7 @@ import Combine
   }
 
   // Both protocols feed the same text accumulator and terminal-state handler.
-  private func receive(_ event: AgentEvent, completedTurn: String = "") {
+  private func receive(_ event: AgentEvent, completedTurn: String = "", fromHistory: Bool = false) {
     guard !ended else { return }
     switch event {
     case .item(var row, let final):
@@ -1666,7 +1721,7 @@ import Combine
       guard running else { return }
       // Only a live completion can use receipt time. Reopening history
       // must never stamp old replies with the time the tab was opened.
-      if result.terminal {
+      if result.terminal && !fromHistory {
         if !activeTurn.isEmpty {
           completionTimes[activeTurn] = result.completedAt ?? .now
         } else if !codex, let last = lines.last, last.kind == .agent {
