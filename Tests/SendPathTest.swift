@@ -381,6 +381,87 @@ import Foundation
     precondition(!chat.fastMode && !chat.setFastMode(true) && chat.overrides()["serviceTierForTurn"] == nil)
     print("PASS per-turn Fast, shared thread isolation, steer, queue, model and account changes")
   }
+  @MainActor static func checkSharedArrival() async throws {
+    let model = Model()
+    let session = Session(id: "demo", title: "shared", cwd: "/tmp")
+    let chat = Chat(.codex, session, "/tmp")
+    let other = Chat(.codex, nil, "/tmp")
+    chat.workspace = model
+    model.chat = other
+    let rpc = chat.rpc
+    defer { rpc.read = nil; chat.close(); other.close() }
+    rpc.shared = true
+    func turn(_ id: String, item: String = "q") -> JSON {
+      let prompt: JSON = ["type": "userMessage", "id": item, "content": [["type": "text", "text": id]]]
+      return ["id": id, "status": "completed", "items": [prompt]]
+    }
+    @MainActor final class Snapshot { var turns = [JSON]() }
+    let page = Snapshot()
+    page.turns = [turn("old")]
+    var calls = [String]()
+    RPC.nextReader = { method, _ in
+      calls.append(method)
+      switch method {
+      case "thread/resume":
+        return ["thread": ["id": "demo"], "initialTurnsPage": ["data": Array(page.turns.reversed())]]
+      case "model/list": return [:]
+      case "thread/turns/list": return ["page": HistoryPage(page.turns)]
+      case "thread/read": return ["thread": ["id": "demo"]]
+      default: preconditionFailure("unexpected RPC \(method)")
+      }
+    }
+    await chat.open()
+    precondition(chat.ready && chat.sharedArrival == nil)
+    chat.prepend(HistoryPage([turn("older")]))
+    chat.event("turn/started", ["threadId": "elsewhere", "turn": ["id": "foreign"]], nil)
+    chat.event("turn/started", ["threadId": "demo", "turn": ["id": "old"]], nil)
+    precondition(!chat.running && chat.sharedArrival == nil)
+    rpc.emit("turn/started", ["turn": ["id": "t"]])
+    rpc.emit("item/started", ["item": ["type": "commandExecution", "id": "cmd"]])
+    chat.event("item/started", ["threadId": "elsewhere", "turnId": "t", "item": turn("t").rows("items")[0]], nil)
+    precondition(chat.sharedArrival == nil)
+    let prompt = turn("t").rows("items")[0]
+    rpc.emit("item/started", ["item": prompt])
+    rpc.emit("item/completed", ["item": prompt])
+    rpc.emit("item/agentMessage/delta", ["itemId": "reply", "delta": "new"])
+    precondition(chat.sharedArrival == "t/q" && other.sharedArrival == nil)
+    let backlog = String(repeating: "离开期间收到的回复👩🏽‍💻", count: 64)
+    rpc.emit("item/agentMessage/delta", ["itemId": "reply", "delta": backlog])
+    model.chat = chat
+    chat.clearSharedArrival()
+    rpc.emit("item/agentMessage/delta", ["itemId": "reply", "delta": " suffix"])
+    rpc.emit("turn/completed", ["turn": ["id": "t", "status": "completed"]])
+    precondition(chat.lines.last?.text == "new" + backlog + " suffix")
+    precondition(chat.sharedArrival == nil && calls == ["thread/resume", "model/list"])
+    // A refresh can renumber persisted items, or cover several missed turns.
+    for (expected, snapshot) in [(nil, [turn("t", item: "renumbered")]),
+        ("next/q", [turn("t"), turn("next"), turn("last")]), (nil, [turn("next"), turn("last")]),
+        (nil, [turn("last"), turn("older")])] {
+      page.turns = snapshot
+      chat.reconcile(force: true)
+      try await waitFor("shared arrival snapshot") { chat.link != .refreshing }
+      precondition(chat.link == .normal && chat.sharedArrival == expected)
+      chat.clearSharedArrival()
+    }
+    // Reopening a retired tab uses a descending resume snapshot, not a new read.
+    chat.retireConnection()
+    page.turns = [turn("older"), turn("afterResume")]
+    RPC.nextReader = rpc.read
+    await chat.open()
+    precondition(chat.ready && chat.sharedArrival == "afterResume/q")
+    precondition(calls.suffix(2) == ["thread/resume", "model/list"])
+    chat.clearSharedArrival()
+    chat.event("turn/started", ["threadId": "demo", "turn": ["id": "live"]], nil)
+    chat.event("item/started", ["threadId": "demo", "turnId": "live",
+      "item": ["type": "agentMessage", "id": "r"]], nil)
+    precondition(chat.sharedArrival == nil)
+    chat.event("item/agentMessage/delta", ["threadId": "demo", "turnId": "live",
+      "itemId": "r", "delta": "reply"], nil)
+    precondition(chat.sharedArrival == "live/r")
+    chat.invalidateLogin()
+    precondition(chat.sharedArrival == nil)
+    print("PASS shared arrival, inactive tab/window, replay, pagination, reconnect and account isolation")
+  }
   @MainActor static func checkMessageQueue() async throws {
     enum Scenario: CaseIterable {
       case success, failed, stopped, lost, unscoped, login, thread, shared, newMode
@@ -2702,6 +2783,7 @@ import Foundation
       if CommandLine.arguments.contains("--editor") { return }
     #endif
     try await checkFastMode()
+    try await checkSharedArrival()
     #if canImport(AppKit)
       checkComposerCommands()
       await checkManualCompaction()

@@ -1861,7 +1861,13 @@ struct Conversation: View {
           .accessibilityLabel("会话回顾").accessibilityIdentifier("conversation.recap")
           .help("会话回顾与连接状态")
           .popover(isPresented: $recapOpen, arrowEdge: .bottom) {
-            RecapPanel(chat: chat) { follow = true; jump &+= 1 }
+            RecapPanel(chat: chat) {
+              #if !LEGACY_SHARED_ARRIVAL
+                chat.clearSharedArrival()
+              #endif
+              follow = true
+              jump &+= 1
+            }
           }
           .onDisappear { recapOpen = false }
       }
@@ -2103,7 +2109,7 @@ struct Conversation: View {
       }
     }
     .overlay(alignment: .bottom) {
-      JumpToBottom(follow: $follow, control: returnControl, notices: notices)
+      JumpToBottom(follow: $follow, control: returnControl, chat: chat, notices: notices)
         .padding(.bottom, footerHeight + 10)
     }
     .overlay(alignment: .bottom) {
@@ -2274,12 +2280,42 @@ struct JumpToBottom: View {
   @Binding var follow: Bool
   @Environment(\.colorScheme) private var scheme
   @ObservedObject var control: ReturnControl
+  @ObservedObject var chat: Chat
   var notices: ReplyNotices? = nil
+  private var arrival: String? {
+    #if LEGACY_SHARED_ARRIVAL
+      nil
+    #else
+      chat.sharedArrival
+    #endif
+  }
   var body: some View {
     let hidden = follow && !control.restoring
     ZStack(alignment: .bottom) {
-      jumpButton(hidden: hidden)
-      notices?.padding(.horizontal, 12).padding(.bottom, hidden ? 0 : 37)
+      HStack(spacing: 7) {
+        #if !LEGACY_SHARED_ARRIVAL
+          if let arrival {
+            HStack(spacing: 0) {
+              Button { control.scroll?.revealSharedArrival(arrival) } label: {
+                Label("定位新消息", systemImage: "bookmark.fill")
+                  .padding(.leading, 11).padding(.trailing, 4).frame(height: 29)
+                  .contentShape(Rectangle())
+              }
+              .help("跳到离开期间收到的第一条新消息")
+              .accessibilityIdentifier("conversation.sharedArrival")
+              Button { chat.clearSharedArrival() } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                  .foregroundStyle(.secondary).frame(width: 26, height: 29).contentShape(Rectangle())
+              }
+              .accessibilityLabel("关闭新消息提示")
+            }
+            .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+            .background { ChromeSurface(Capsule(), interactive: true) }
+          }
+        #endif
+        if arrival == nil || !hidden { jumpButton(hidden: hidden) }
+      }
+      notices?.padding(.horizontal, 12).padding(.bottom, hidden && arrival == nil ? 0 : 37)
     }
   }
   private func jumpButton(hidden: Bool) -> some View {
@@ -2288,11 +2324,11 @@ struct JumpToBottom: View {
     } label: {
       HStack(spacing: 5) {
         Image(systemName: "arrow.down").font(.system(size: 14, weight: .semibold))
-        if control.pending {
+        if control.pending && arrival == nil {
           Text("查看新内容").font(.system(size: 12, weight: .medium))
         }
       }
-      .padding(.horizontal, control.pending ? 11 : 0)
+      .padding(.horizontal, control.pending && arrival == nil ? 11 : 0)
       .frame(minWidth: 29, minHeight: 29)
       .contentShape(Capsule())
     }

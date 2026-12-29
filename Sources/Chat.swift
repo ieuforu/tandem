@@ -19,7 +19,7 @@ enum StreamRate {
 // ownership of the text. NSView's link follows the window between displays.
 @MainActor private final class DeltaClock {
   private var fallback: Task<Void, Never>?
-  private var delivery: (() -> Void)?
+  private var delivery: ((Bool) -> Void)?
   weak private(set) var view: NSView?
   #if canImport(AppKit)
   // The run loop retains a display link even while paused. Never let its
@@ -28,7 +28,7 @@ enum StreamRate {
     weak var clock: DeltaClock?
     @MainActor @objc func fire(_ sender: CADisplayLink) {
       guard let clock, sender === clock.link, !sender.isPaused else { return }
-      clock.deliver()
+      clock.deliver(onDisplay: true)
     }
   }
 
@@ -93,7 +93,22 @@ enum StreamRate {
   func prepare() {}
   #endif
 
-  func schedule(suspended: Bool, _ action: @escaping () -> Void) {
+  // Only pace text while the user is following the visible answer. A timer
+  // fallback, a hidden page or a reader scrolling up always drains at once.
+  var visibleRate: Int {
+    #if canImport(AppKit)
+      guard requestedRate > 0, let view, !view.isHiddenOrHasHiddenAncestor,
+        let window = view.window, !window.inLiveResize, window.occlusionState.contains(.visible),
+        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return 0 }
+      if let scroll = view as? NSScrollView, let document = scroll.documentView,
+        document.bounds.maxY - scroll.documentVisibleRect.maxY > 3 { return 0 }
+      return requestedRate
+    #else
+      return 0
+    #endif
+  }
+
+  func schedule(suspended: Bool, _ action: @escaping (Bool) -> Void) {
     guard delivery == nil else { return }
     delivery = action
     // A view may disappear, be occluded or change displays after arming.
@@ -117,10 +132,10 @@ enum StreamRate {
     }
   }
 
-  private func deliver() {
+  private func deliver(onDisplay: Bool = false) {
     let action = delivery
     cancel()
-    action?()
+    action?(onDisplay)
   }
 
   func cancel() {
@@ -508,6 +523,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
     guard codex, !ended else { return }
     pauseQueue()
     speedOverride = nil
+    clearSharedArrival()
+    sharedAnchor = ""
     requiresAccountConfirmation = true
     turnDiff.reset()
     recovery?.cancel()
@@ -562,6 +579,8 @@ enum InspectorTab: String, CaseIterable, Sendable {
       if !SourceText.identical(oldValue, sessionID) {
         pauseQueue()
         if !oldValue.isEmpty { speedOverride = nil }
+        clearSharedArrival()
+        sharedAnchor = ""
         turnDiff.reset()
       }
     }
@@ -757,6 +776,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   let durations = TurnValues<Int>()
   let completionTimes = TurnValues<Date>()
   private var pendingText = [String: String]()
+  private var burst = ReplyBurst()
   private let flushClock = DeltaClock()
   private var usageTask: Task<Void, Never>?
   private var generation = 0
@@ -801,10 +821,37 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   private func enqueue(_ text: String, for key: String) {
     pendingText[key, default: ""] += text
-    flushClock.schedule(suspended: workspace?.workspaceSuspended == true) { [weak self] in self?.flushText() }
+    scheduleText()
+  }
+  private func scheduleText() {
+    // The active workspace can still contain many detached background
+    // conversations. Rebinding a view re-arms the outstanding display tick.
+    let suspended = workspace.map {
+      $0.workspaceSuspended || ($0.chat !== self && flushClock.view == nil)
+    } ?? false
+    flushClock.schedule(suspended: suspended) { [weak self] onDisplay in
+      self?.flushText(onDisplay: onDisplay)
+    }
+  }
+  private func burstCut(_ text: String) -> String.Index? {
+    guard running, !stopping, burst.candidate(text), workspace?.workspaceSuspended != true else { return nil }
+    return burst.cut(text, rate: flushClock.visibleRate)
   }
   func flushText() {
+    flushText(onDisplay: false)
+  }
+  private func flushText(onDisplay: Bool) {
     flushClock.cancel()
+    if onDisplay, pendingText.count == 1, let (key, text) = pendingText.first,
+      let last = lines.indices.last, lines[last].kind == .agent, lines[last].id == key,
+      let cut = burstCut(text) {
+      pendingText[key] = String(text[cut...])
+      scheduleText()
+      nextEdit = .reply(key)
+      lines[last].text.append(contentsOf: text[..<cut])
+      return
+    }
+    burst = ReplyBurst()
     guard !pendingText.isEmpty else { return }
     if pendingText.count == 1, let (key, text) = pendingText.first,
       let last = lines.indices.last, lines[last].kind == .agent, lines[last].id == key {
@@ -862,14 +909,15 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   @discardableResult
   func accept(_ page: HistoryPage) -> Bool {
-    applyHistory(page, prepared: nil)
+    applyHistory(page, prepared: nil, snapshot: false)
   }
   private func prepareHistory(_ page: HistoryPage) async -> HistoryPage.Prepared? {
     guard !page.lines.isEmpty, lines.count >= 4096 || page.lines.count >= 512 else { return nil }
     return await page.preparing(lines, unique: verifiedUniqueRows, revision: revision)
   }
-  private func applyHistory(_ page: HistoryPage, prepared: HistoryPage.Prepared?) -> Bool {
+  private func applyHistory(_ page: HistoryPage, prepared: HistoryPage.Prepared?, snapshot: Bool = true) -> Bool {
     guard !page.lines.isEmpty || lines.isEmpty else { return false }
+    if snapshot { noteSharedSnapshot(page) }
     // Do not move the cursor forward past pages that were already read.
     let keepCursor =
       !lines.isEmpty && !page.next.isEmpty
@@ -1235,6 +1283,49 @@ enum InspectorTab: String, CaseIterable, Sendable {
     title = session?.title ?? "新对话"
     bindRPC()
   }
+  // A per-tab navigation hint, independent of the sidebar's read receipt.
+  // Never retain message content or infer which device sent a shared item.
+  @Published private(set) var sharedArrival: String?
+  private var sharedAnchor = ""
+  func clearSharedArrival() {
+    if sharedArrival != nil { sharedArrival = nil }
+  }
+  private func noteSharedArrival(_ row: Line) {
+    guard rpc.shared, codex, ready, attached, sharedArrival == nil, !ended,
+      !requiresAccountConfirmation, !sessionID.isEmpty, !activeTurn.isEmpty,
+      row.kind != .tool, !row.id.hasSuffix("/"), SourceText.identical(row.turnID, activeTurn),
+      !row.text.isEmpty || !row.photos.isEmpty,
+      let workspace, workspace.chat !== self || !workspace.workspaceIsFront else { return }
+    sharedArrival = row.id
+  }
+
+  // A suspended tab can miss every live event. Only advance beyond a known
+  // turn in an authoritative shared snapshot. Previews, earlier pages,
+  // renumbered items and replays of the same turn do not establish a gap.
+  private func noteSharedSnapshot(_ page: HistoryPage) {
+    guard rpc.shared, !requiresAccountConfirmation, !ended else {
+      clearSharedArrival()
+      sharedAnchor = ""
+      return
+    }
+    defer { sharedAnchor = page.turnIDs.last ?? "" }
+    if let id = sharedArrival, let slash = id.firstIndex(of: "/"),
+      page.results[String(id[..<slash])] != nil,
+      !page.lines.contains(where: { SourceText.identical($0.id, id) }) {
+      clearSharedArrival()
+    }
+    let anchor = uncertainTurn ?? sharedAnchor
+    guard sharedArrival == nil, workspace != nil, !anchor.isEmpty, page.turnIDs.last != anchor,
+      let previous = page.turnIDs.lastIndex(where: { SourceText.identical($0, anchor) })
+    else { return }
+    let newer = Set(page.turnIDs[(previous + 1)...].filter { !retiredTurns.contains($0) })
+    guard !newer.isEmpty, let first = page.lines.first(where: {
+      $0.kind != .tool && !$0.id.hasSuffix("/") && (!$0.text.isEmpty || !$0.photos.isEmpty)
+        && newer.contains($0.turnID)
+    }) else { return }
+    sharedArrival = first.id
+  }
+
   // Approvals and deltas may arrive immediately around the resume response,
   // before history preparation has finished. Drain them only on this connection.
   private typealias SharedEvent = (String, JSON, Any?, WireUserMessage?)
@@ -2034,17 +2125,32 @@ enum InspectorTab: String, CaseIterable, Sendable {
           let reply = final && row.kind == .agent && SourceText.identical(old.id, row.id)
           if (!final || repeated || reply), row.photos.isEmpty, old.sameContent(as: row) { return }
         }
+        if let index {
+          if row.kind == .agent && lines[index].text.isEmpty { noteSharedArrival(row) }
+        } else {
+          noteSharedArrival(row)
+        }
         upsert(row, at: index)
       }
     case .delta(let key, let kind, let text, let command):
       guard !finalized.contains(key), !text.isEmpty else { return }
       // Interleaved stdout usually targets one of the newest tools. Walk
       // from the tail just like flushText, including for non-last commands.
-      if lines.lastIndex(where: { $0.id == key }) != nil {
+      if let index = lines.lastIndex(where: { $0.id == key }) {
+        if kind == .agent, lines[index].kind == .agent, lines[index].text.isEmpty,
+          pendingText[key] == nil {
+          noteSharedArrival(Line(id: key, kind: kind, text: text))
+        }
         enqueue(text, for: key)
       } else {
-        upsert(Line(id: key, kind: kind, commandOutput: command ? .fragment : .none,
-          text: text, label: kind == .tool ? "执行中" : ""), at: nil)
+        var row = Line(id: key, kind: kind, commandOutput: command ? .fragment : .none,
+          text: text, label: kind == .tool ? "执行中" : "")
+        noteSharedArrival(row)
+        if kind == .agent, pendingText.isEmpty, let cut = burstCut(text) {
+          enqueue(String(text[cut...]), for: key)
+          row.text = String(text[..<cut])
+        }
+        upsert(row, at: nil)
       }
     case .finished(let result):
       flushText()
@@ -2060,6 +2166,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
       }
       if !activeTurn.isEmpty {
         lastTurnID = activeTurn
+        if rpc.shared && !requiresAccountConfirmation { sharedAnchor = activeTurn }
         retiredTurns.insert(activeTurn)
         if !promptID.isEmpty, let i = lines.lastIndex(where: { $0.id == promptID }) {
           promptReceipt?.confirm(promptID, as: activeTurn + "/pending", revision: revision &+ 1, synthetic: true)
@@ -2393,6 +2500,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
 
   private func submitPrompt(_ text: String, _ pics: [Attachment], queued: QueuedMessage? = nil) {
+    clearSharedArrival()
     let question = text.trimmingCharacters(in: .whitespacesAndNewlines)
     let requestedModel = selected, access = mode, options = selectedOverrides
     let user = Line(kind: .user, text: question, photos: pics)
@@ -2628,6 +2736,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
   }
   func close() {
     ended = true
+    clearSharedArrival()
     idleWriter?.cancel()
     if !requests.isEmpty { requests = [] }
     turnPlan = nil

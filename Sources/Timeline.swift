@@ -935,7 +935,21 @@ private final class PageCanvas: NSView {
       verified: (line.text, hit.range), localFind: true)
   }
 
-  private func reveal(_ match: String, using locator: TranscriptLocator, byte: Int, hint: Int,
+  #if !LEGACY_SHARED_ARRIVAL
+    func revealSharedArrival(_ id: String) {
+      guard window != nil, !presentationHidden, !committing, !chat.ended,
+        latestState?.returnControl?.scroll === self, chat.workspace?.chat === chat,
+        let current = chat.sharedArrival, SourceText.identical(current, id),
+        let index = chat.lines.lastIndex(where: { SourceText.identical($0.id, id) }) else { return }
+      // A deliberate jump supersedes a pending search or bookmark. The
+      // marker's arrival alone never moves the viewport or first responder.
+      findRevision &+= 1
+      cancelSeek()
+      if reveal(id, using: nil, byte: 0, hint: index) { chat.clearSharedArrival() }
+    }
+  #endif
+
+  private func reveal(_ match: String, using locator: TranscriptLocator?, byte: Int, hint: Int,
     verified: (text: String, range: NSRange)? = nil, localFind: Bool = false) -> Bool {
     // A search can target a Markdown piece added while the reader was
     // above the stream. Catch up only for a hit in that last message.
@@ -997,14 +1011,14 @@ private final class PageCanvas: NSView {
     #endif
     locateRequest = nil
     scannedPages.removeAll()
-    if localFind { returnMomentum.jump(at: CACurrentMediaTime()) }
+    if localFind || locator == nil { returnMomentum.jump(at: CACurrentMediaTime()) }
     pinned = false
     saved = Anchor(id: id, offset: -84, indexHint: index)
     (superview as? FeedContainer)?.accessory.dismiss()
     submit(.viewport)
     // A single Markdown piece can be thousands of lines tall. Refine the
     // vertical offset from TextKit without changing selection or first responder.
-    if let host = mounted[id]?.view, localFind || host.frame.height > viewport.height - footer - 84 {
+    if let locator, let host = mounted[id]?.view, localFind || host.frame.height > viewport.height - footer - 84 {
       host.layoutSubtreeIfNeeded()
       let local: (text: String, range: NSRange)?
       if let verified, let parts, parts.count > 1 {
@@ -1024,6 +1038,10 @@ private final class PageCanvas: NSView {
           hit.view.showFindIndicator(for: hit.range)
         }
       }
+    }
+    if locator == nil {
+      if let entry = mounted[id] { reveal(entry) }
+      if maximum - y < 0.5 { pinned = true }
     }
     notify()
     persistReading()
@@ -3923,6 +3941,9 @@ private final class PageCanvas: NSView {
     guard window != nil, !presentationHidden, !chat.ended,
       let state = latestState, state.chat === chat, state.returnControl?.scroll === self
     else { return false }
+    #if !LEGACY_SHARED_ARRIVAL
+      chat.clearSharedArrival()
+    #endif
     pinToLatest()
     // Apply the latest projection and scroll in the same commit. Avoid
     // invalidating the composer and title bar just to change the viewport.
@@ -3960,6 +3981,16 @@ private final class PageCanvas: NSView {
     let bottom = y >= maximum - (towardsTop ? 0.5 : 3)
     if bottom != pinned {
       pinned = bottom
+      #if !LEGACY_SHARED_ARRIVAL
+        if bottom, let arrival = chat.sharedArrival {
+          DispatchQueue.main.async { [weak self] in
+            guard let self, self.pinned, !self.presentationHidden, self.window != nil,
+              self.chat.workspace?.chat === self.chat, self.chat.workspace?.workspaceIsFront == true,
+              self.chat.sharedArrival == arrival else { return }
+            self.chat.clearSharedArrival()
+          }
+        }
+      #endif
       notify()
     }
     let top = StreamViewport.readingTop(y, maximum: maximum)

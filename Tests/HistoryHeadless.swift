@@ -9,6 +9,8 @@ extension ObservableObject { var objectWillChange: ChangeNotification { .init() 
 final class NSView {}
 final class ReadingStore {}
 @MainActor final class Model {
+  weak var chat: Chat?
+  var workspaceIsFront = false
   let workspaceSuspended = false
   func scheduleSave() {}
 }

@@ -2,6 +2,31 @@ import Foundation
 
 // No AppKit, account or server. Exercise the same slices used for live rows and history.
 @main struct StreamingCoreTest {
+  static func checkReplyBurst() {
+    let start = ContinuousClock.now
+    let text = String(repeating: "试👩🏽‍💻e\u{301}a\r\n", count: 96)
+    for (rate, expected) in [(0, 1), (30, 2), (60, 3), (120, 4)] {
+      var policy = ReplyBurst(), suffix = text
+      var output = "", pieces = 1
+      while let cut = policy.cut(suffix, rate: rate, now: start) {
+        output += suffix[..<cut]
+        precondition(text.indices.contains(output.endIndex))
+        suffix = String(suffix[cut...])
+        pieces += 1
+        precondition(pieces <= expected && !suffix.isEmpty)
+      }
+      precondition(pieces == expected && SourceText.identical(output + suffix, text))
+    }
+    var policy = ReplyBurst()
+    for raw in ["普通增量", text + "|", "```swift\n" + text, String(repeating: "a", count: 8193)] {
+      precondition(policy.cut(raw, rate: 120, now: start) == nil)
+    }
+    precondition(policy.cut(text, rate: 120, now: start) != nil)
+    precondition(policy.cut(text + "| tail |", rate: 120, now: start) == nil)
+    precondition(policy.cut(text, rate: 120, now: start.advanced(by: .milliseconds(46))) == nil)
+    print("PASS bounded display batches, Unicode boundaries, structural skips and stall recovery")
+  }
+
   static func checkHistoryPrefetch() {
     var paging = HistoryPrefetch()
     func distance(_ step: CGFloat, _ time: Double, height: CGFloat = 800) -> CGFloat {
@@ -214,6 +239,7 @@ import Foundation
   }
 
   static func main() throws {
+    checkReplyBurst()
     checkHistoryContext()
     try checkFind()
     let head = String(repeating: "a", count: 481) + "\n\nb\n\nc\n\n"

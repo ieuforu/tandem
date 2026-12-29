@@ -50,6 +50,7 @@ touch "$run/chat-find" "$run/navigation" "$run/reply-batches" "$run/tool-replies
 touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/active-page" "$run/tool-page" "$run/tail-page"
 touch "$run/supplement" "$run/supplement-images" "$run/session-writer"
 touch "$run/workspace-recovery"
+touch "$run/shared-arrival"
 touch "$run/reading-line"
 touch "$run/finder-folders" "$run/project-tabs" "$run/image-import-notice"
 touch "$run/project-check" "$run/image-import-queue"

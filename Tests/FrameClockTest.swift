@@ -120,7 +120,7 @@ import QuartzCore
     if let source = view.source, let screen = window.screen {
       let range = source.preferredFrameRateRange
       precondition(range.maximum <= Float(max(60, screen.maximumFramesPerSecond)) && range.maximum <= 120)
-      print("requested stream Hz", range.preferred, "display maximum", screen.maximumFramesPerSecond)
+      print("requested stream Hz", range.preferred ?? range.maximum, "display maximum", screen.maximumFramesPerSecond)
     }
     let ticks = view.automaticTicks
     let fallback = 10 - view.automaticCommits - view.manualCommits
@@ -148,6 +148,25 @@ import QuartzCore
     print("PASS coalesced 1000 deltas, isolated text updates and structural changes")
 
     view.stalled = true
+    // A simulated first tick leaves the unpainted suffix in the normal
+    // pending queue. An explicit flush must not wait for another refresh.
+    let prefix = chat.lines.last!.text
+    let burst = String(repeating: "写👩🏽‍💻e\u{301}\r\n", count: 100)
+    append(burst)
+    if let source = view.source, !source.isPaused {
+      view.simulate(source)
+      let partial = chat.lines.last!.text
+      precondition(partial != prefix && (prefix + burst).hasPrefix(partial))
+      if unavailable() == nil, source.preferredFrameRateRange.maximum >= 30,
+        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        precondition(partial.count < prefix.count + burst.count)
+      }
+    }
+    append("追加")
+    chat.flushText()
+    precondition(SourceText.identical(chat.lines.last!.text, prefix + burst + "追加"))
+    precondition(view.source?.isPaused != false)
+    print("PASS display burst drains outstanding graphemes and interleaved bytes on flush")
     append("A")
     let links = view.creations
     if canArm { precondition(view.source?.isPaused == false) }

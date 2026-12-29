@@ -1,5 +1,35 @@
 import Foundation
 
+// Only the display clock may spread a burst over more than one refresh.
+// Never let a continuous stream renew the budget for an older suffix.
+struct ReplyBurst {
+  private var deadline: ContinuousClock.Instant?
+  private var remaining = 0
+
+  func candidate(_ text: String) -> Bool {
+    let bytes = text.utf8.count
+    return bytes <= 8192 && bytes >= (deadline == nil ? 384 : 96)
+  }
+
+  mutating func cut(_ text: String, rate: Int, now: ContinuousClock.Instant = .now) -> String.Index? {
+    guard rate >= 30, candidate(text) else { return nil }
+    if let deadline, now >= deadline || remaining <= 1 { return nil }
+    // New bytes may have joined a pending suffix since the previous frame.
+    guard !text.utf8.contains(UInt8(ascii: "|")), !text.contains("```"), !text.contains("~~~") else { return nil }
+    let count = text.count
+    guard count >= 96 else { return nil }
+    if deadline == nil {
+      deadline = now.advanced(by: .milliseconds(45))
+      remaining = min(4, 1 + rate / 30)
+    }
+    remaining = min(remaining, count / 48)
+    let step = (count + remaining - 1) / remaining
+    remaining -= 1
+    // Partition at Character boundaries, including emoji sequences and CRLF.
+    return text.index(text.startIndex, offsetBy: step)
+  }
+}
+
 // An authoritative edit may preserve every grapheme while changing source
 // bytes or UTF-16 offsets. Compare only valid UTF-8 from the two strings.
 enum SourceText {
