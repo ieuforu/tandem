@@ -27,7 +27,7 @@ import AppKit
     let files =
       [
         "Desk", "Sessions", "HistorySearch", "ReplyMarkdown", "Formula", "Transcript", "Composer", "Panels", "Workspace", "Selection",
-        "ActivityRows", "TimelinePolicy", "Timeline",
+        "Typography", "ActivityRows", "TimelinePolicy", "Timeline",
       ].map {
         base.appendingPathComponent("Sources/" + $0 + ".swift")
       } + [base.appendingPathComponent("Dev/Factory.swift")]

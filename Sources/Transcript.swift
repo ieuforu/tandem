@@ -194,7 +194,13 @@ struct RichReply: View {
   static func parsedInline(_ text: String) -> AttributedString {
     inlineMemo.value(text) { ReplyMarkdown.inline(text) }
   }
-  private func inline(_ text: String) -> Text { Text(Self.parsedInline(text)) }
+  private func inline(_ text: String) -> Text {
+    var rendered = Self.parsedInline(text)
+    for run in rendered.runs where run.inlinePresentationIntent?.contains(.code) == true {
+      rendered[run.range].font = Font(ReadingPreferences.shared.style.mono(inline: true))
+    }
+    return Text(ReadingPreferences.shared.style.spaced(rendered))
+  }
   private static func parse(_ text: String) -> [Part] {
     partsMemo.value(text) { ReplyMarkdown.parse(text) }
   }
@@ -385,7 +391,7 @@ struct RichReply: View {
     }
   }
   private func heading(_ line: String, size: CGFloat, position: ReplyPosition) -> some View {
-    SelectableRun(value: ReplyTypography.heading(line, size: size), project: project,
+    SelectableRun(value: ReplyTypography.heading(line, size: size, width: columnWidth), project: project,
       position: position).fixedSize(horizontal: false, vertical: true)
   }
 
@@ -434,9 +440,13 @@ struct RichReply: View {
       last: final && j == lines.count - 1, marker: marker)
   }
   var body: some View {
+    let style = ReadingPreferences.shared.style
+    let proseWidth = min(columnWidth ?? style.column, style.column)
+    let lineGap = style.lineGap(for: proseWidth)
+    let blockGap = style.blockGap
     let parts = streaming ? ReplyMarkdown.sections(text)
       : Self.sectionsMemo.value(text) { ReplyMarkdown.sections(text) }
-    VStack(alignment: .leading, spacing: 9) {
+    VStack(alignment: .leading, spacing: blockGap) {
       ForEach(Array(parts.enumerated()), id: \.offset) { i, s in
         if i % 2 == 1 {
           let end = CodeEnd(last: i == parts.count - 1, streaming: streaming)
@@ -444,7 +454,7 @@ struct RichReply: View {
           CodeBlock(source: s, end: end, marker: marker)
         } else {
           let lines = Self.parse(s)
-          VStack(alignment: .leading, spacing: 8) {
+          VStack(alignment: .leading, spacing: blockGap - 1) {
             ForEach(Array(lines.enumerated()), id: \.offset) { j, part in
               switch part {
               case .formula(let source): equation(source)
@@ -461,13 +471,13 @@ struct RichReply: View {
                     }
                   }
                   .frame(minWidth: 15, alignment: .trailing).padding(.top, 1)
-                  SelectableRun(value: ReplyTypography.prose(item.text), project: project,
+                  SelectableRun(value: ReplyTypography.prose(item.text, width: proseWidth - item.inset - 23), project: project,
                     position: position(lines, j, section: i, final: i == parts.count - 1,
                       marker: item.task.map { $0 ? "- [x] " : "- [ ] " } ?? item.marker + " "))
                     .fixedSize(horizontal: false, vertical: true)
                 }.padding(.leading, item.inset).padding(.vertical, 2)
               case .quote(let text):
-                SelectableRun(value: ReplyTypography.quote(text), project: project,
+                SelectableRun(value: ReplyTypography.quote(text, width: proseWidth - 38), project: project,
                   position: position(lines, j, section: i, final: i == parts.count - 1))
                   .fixedSize(horizontal: false, vertical: true)
                   .frame(maxWidth: .infinity, alignment: .leading)
@@ -488,9 +498,9 @@ struct RichReply: View {
                 } else if ["---", "***", "___"].contains(line) {
                   Divider().padding(.vertical, 5)
                 } else if let prefix = ReplyMarkdown.heading(line) {
-                  heading(String(line.dropFirst(prefix.count)), size: prefix.count == 2 ? 20 : 16,
+                  heading(String(line.dropFirst(prefix.count)), size: style.size + (prefix.count == 2 ? 5 : 2),
                     position: position(lines, j, section: i, final: i == parts.count - 1))
-                    .padding(.top, 5)
+                    .padding(.top, j == 0 ? 0 : blockGap)
                 } else if line.isEmpty {
                   Color.clear.frame(height: 1)
                 } else {
@@ -500,7 +510,7 @@ struct RichReply: View {
                   if live && line.utf8.count < 1024 && !Formula.possible(line) && !line.contains("](") {
                     StreamLine(rendered: inline(line), length: line.count, active: true)
                   } else {
-                    SelectableRun(value: ReplyTypography.prose(line, live: live),
+                    SelectableRun(value: ReplyTypography.prose(line, live: live, width: proseWidth),
                       project: project, appending: live,
                       buffer: i == parts.count - 1 && j == lines.count - 1 ? paragraphBuffer : nil,
                       position: position(lines, j, section: i, final: i == parts.count - 1))
@@ -511,7 +521,7 @@ struct RichReply: View {
           }
         }
       }
-    }.lineSpacing(8).textSelection(.enabled)
+    }.font(Font(style.font())).lineSpacing(lineGap).textSelection(.enabled)
       .environment(\.openURL, OpenURLAction { [project, $linkedImage] url in
         let handled = ReplyLink.open(url, project: project) { file in
           $linkedImage.wrappedValue = LinkedImage(url: file)
@@ -606,6 +616,7 @@ struct PhotoStrip: View {
 }
 struct Bubble: View {
   let row: Line
+  var width: CGFloat?
   @Environment(\.colorSchemeContrast) private var contrast
   var body: some View {
     switch row.kind {
@@ -615,9 +626,18 @@ struct Bubble: View {
         VStack(alignment: .trailing, spacing: 8) {
           if !row.photos.isEmpty { PhotoStrip(items: row.photos) }
           if !row.text.isEmpty {
-            Text(verbatim: row.text).font(.system(size: 14, weight: .regular)).textSelection(
-              .enabled
-            ).lineSpacing(8)
+            let style = ReadingPreferences.shared.style
+            let measure = min(580, (width ?? style.column) - 42) - 32
+            Group {
+              if row.text.utf8.count < 1024 {
+                Text(style.spaced(AttributedString(row.text))).font(Font(style.font()))
+                  .textSelection(.enabled).lineSpacing(style.lineGap(for: measure))
+              } else {
+                // Avoid thousands of SwiftUI attribute edits on a long paste.
+                SelectableRun(value: ReplyTypography.plain(row.text, style: style,
+                  width: measure, color: .white)).fixedSize(horizontal: false, vertical: true)
+              }
+            }
               .padding(.horizontal, 16).padding(.vertical, 14)
               .foregroundStyle(.white)
               .background(
@@ -753,11 +773,12 @@ struct Outgoing {
 struct OutgoingBubble: View {
   let row: Line
   let arriving: Bool
+  var width: CGFloat?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var landed = false
   var body: some View {
     let moving = arriving && !landed && !reduceMotion
-    Bubble(row: row)
+    Bubble(row: row, width: width)
       .scaleEffect(moving ? 0.88 : 1, anchor: .bottomTrailing)
       .offset(x: moving ? -12 : 0, y: moving ? 44 : 0)
       .opacity(moving ? 0.12 : 1)
@@ -1088,7 +1109,7 @@ private struct ComposerLayout: Layout {
   }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let width = min(proposal.width ?? 800, 800)
+    let width = proposal.width ?? 800
     let items = frames(width: width, views: subviews)
     return CGSize(width: width, height: max(items.add.maxY, items.actions.maxY))
   }
@@ -1103,6 +1124,7 @@ private struct ComposerLayout: Layout {
 }
 
 struct Conversation: View {
+  @ObservedObject private var reading = ReadingPreferences.shared
   static let findSpace: CGFloat = 88
   #if LEGACY_INSPECTOR
     @State private var legacyInspector: InspectorTab?
@@ -1378,7 +1400,7 @@ struct Conversation: View {
             commandReturn: commandReturn, sender: sender, send: sendMessage)
             .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
               if chat.draft.isEmpty {
-                Text(placeholder).font(.system(size: 14)).lineLimit(1).foregroundStyle(
+                Text(placeholder).font(Font(reading.style.font())).lineLimit(1).foregroundStyle(
                   Color(nsColor: .placeholderTextColor)
                 )
                 .padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
@@ -1415,7 +1437,7 @@ struct Conversation: View {
       }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7).composerGlass()
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: chat.running)
       UsageStrip(chat: chat, meter: meter)
-    }.frame(maxWidth: 800).padding(.horizontal, 24).padding(.bottom, 13)
+    }.frame(maxWidth: reading.style.column).padding(.horizontal, 24).padding(.bottom, 13)
   }
   private var feed: some View {
     Timeline(

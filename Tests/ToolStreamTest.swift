@@ -375,6 +375,23 @@ import SwiftUI
     feed.contentView.scroll(to: NSPoint(x: 0, y: top + 9))
     feed.reflectScrolledClipView(feed.contentView)
     precondition(feed.reading?.id == id)
+    if !coalesced {
+      let settings = ReadingPreferences.shared
+      let original = settings.style
+      let before = feed.reading!
+      var large = original
+      large.bodySize = 19
+      large.density = .relaxed
+      large.width = .narrow
+      large.tracking = .loose
+      settings.set(large)
+      show(allowDeferred: true)
+      precondition(feed.reading?.id == id && abs((feed.reading?.offset ?? .infinity) - before.offset) < 1)
+      settings.set(original)
+      show(allowDeferred: true)
+      precondition(feed.reading?.id == id && abs((feed.reading?.offset ?? .infinity) - before.offset) < 1)
+      print("PASS changing and restoring reading style while streaming preserves the reading anchor")
+    }
     let initial = feed.renderedText(for: "t/b")
     let suffix = "|段落|\n\n|段落|"
     if coalesced { delta("b", 2) }

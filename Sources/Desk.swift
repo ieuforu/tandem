@@ -328,7 +328,7 @@ struct RecentRow: View, Equatable {
       if query.isEmpty {
         Text(verbatim: item.id.isEmpty && !item.cwd.isEmpty && item.cwd != NSHomeDirectory()
           ? item.title + " · " + URL(fileURLWithPath: item.cwd).lastPathComponent : item.title)
-          .font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
+          .font(.system(size: 14)).lineLimit(1).truncationMode(.tail)
           .frame(maxWidth: .infinity, alignment: .leading)
       } else {
         VStack(alignment: .leading, spacing: 3) {
@@ -1838,6 +1838,11 @@ struct Desk: View {
             Button("新对话") { if acceptsShortcut { newChat() } }.keyboardShortcut("n")
             Button("搜索会话") { if acceptsShortcut { searchConversations() } }.keyboardShortcut("k")
             Button("刷新") { if acceptsShortcut { store.refresh() } }.keyboardShortcut("r")
+            Button("放大文字") { if acceptsShortcut { ReadingPreferences.shared.zoom(1) } }.keyboardShortcut("=")
+            Button("放大文字") { if acceptsShortcut { ReadingPreferences.shared.zoom(1) } }.keyboardShortcut("+")
+            Button("缩小文字") { if acceptsShortcut { ReadingPreferences.shared.zoom(-1) } }.keyboardShortcut("-")
+            Button("还原字号") { if acceptsShortcut { ReadingPreferences.shared.zoom(0) } }
+              .keyboardShortcut("0", modifiers: [.command, .option])
           }.frame(width: 0, height: 0).opacity(0).allowsHitTesting(false).accessibilityHidden(true)
       }
     }.frame(minWidth: 760, minHeight: 480).background(Color(nsColor: .textBackgroundColor))

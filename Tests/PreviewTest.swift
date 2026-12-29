@@ -557,7 +557,7 @@ import SwiftUI
     model.chat = local
     try await wait("local project row") { visibleRow(host, local.id) != nil }
     print("PASS sidebar follows tab changes across a long list and respects manual scroll")
-    for (term, target) in [("glass", PreferencesPane.Page.general), ("归档", .reading),
+    for (term, target) in [("glass", PreferencesPane.Page.appearance), ("字号", .appearance), ("归档", .reading),
                            ("采样", .display), ("GitHub", .updates)] {
       guard PreferencesPane.Page.allCases.filter({ $0.matches(term) }) == [target] else {
         throw Issue("Wrong settings search result for " + term)
@@ -568,7 +568,7 @@ import SwiftUI
     settingsWindow.ignoresMouseEvents = true
     settingsWindow.orderFront(nil)
     defer { settingsWindow.orderOut(nil) }
-    for (name, page) in [("settings", PreferencesPane.Page.general), ("performance", .display),
+    for (name, page) in [("settings", PreferencesPane.Page.general), ("appearance", .appearance), ("performance", .display),
                          ("preferences-reading", .reading), ("updates", .updates)] {
       let content = NSHostingView(rootView: PreferencesPane(page: page,
         updates: updates, sampler: sampler, model: model, startSample: {}))
@@ -579,7 +579,7 @@ import SwiftUI
       content.cacheDisplay(in: content.bounds, to: bitmap)
       try bitmap.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent(name + ".png"))
     }
-    try await checkGlass(PreferencesPane(page: .general, updates: updates, sampler: sampler,
+    try await checkGlass(PreferencesPane(page: .appearance, updates: updates, sampler: sampler,
       model: model, startSample: {}), in: settingsWindow)
     print("PASS native settings and math previews")
     window.styleMask.remove(.fullSizeContentView)
@@ -598,7 +598,7 @@ import SwiftUI
     window.contentView = host
     try await Task.sleep(for: .milliseconds(350))
     host.layoutSubtreeIfNeeded()
-    let point = NSPoint(x: host.bounds.width - 46, y: host.bounds.height - 351)
+    let point = NSPoint(x: host.bounds.width - 46, y: host.bounds.height - 146)
     for expected in [true, false] {
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
         window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],

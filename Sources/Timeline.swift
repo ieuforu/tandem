@@ -45,6 +45,7 @@ import SwiftUI
     entries.countLimit = count
     entries.totalCostLimit = bytes
   }
+  func removeAll() { entries.removeAllObjects() }
   subscript(_ key: String) -> Value? {
     get { entries.object(forKey: Key(key))?.value }
     set {
@@ -190,6 +191,7 @@ private struct RowContent: View {
   let row: TimelineRow
   let chat: Chat
   let width: CGFloat
+  let style: ReadingStyle
   var paragraphBuffer: ParagraphBuffer?
   let toggleWork: () -> Void
   let resized: (CGFloat) -> Void
@@ -212,7 +214,7 @@ private struct RowContent: View {
       #endif
     case .group(let group, let durationTurn, let arriving):
       if let first = group.rows.first, first.kind == .user {
-        OutgoingBubble(row: first, arriving: arriving)
+        OutgoingBubble(row: first, arriving: arriving, width: width)
           .modifier(MessageTools(row: first, questionID: nil, chat: chat, sideCopy: true))
       } else {
         WorkSummary(
@@ -240,7 +242,8 @@ private struct RowContent: View {
     }
   }
   var body: some View {
-    bodyContent.font(.system(size: 14)).frame(width: width + row.copyMargin, alignment: .leading)
+    bodyContent.id(style).font(Font(style.font()))
+      .frame(width: width + row.copyMargin, alignment: .leading)
       .fixedSize(horizontal: false, vertical: true)
       .onGeometryChange(for: CGFloat.self) {
         ceil($0.size.height)
@@ -461,6 +464,8 @@ private final class PageCanvas: NSView {
   private var slices = [String: ReplySlices]()
   private var total: CGFloat = 0
   private var width: CGFloat = 0
+  private var readingStyle = ReadingPreferences.shared.style
+  private var styleObservation: AnyCancellable?
   private var layingOut = false
   private var committing = false
   private var pendingWork: TimelineWork = []
@@ -811,7 +816,10 @@ private final class PageCanvas: NSView {
   }
   fileprivate func findSelection(_ view: SelectionView) -> TranscriptMatches.Selection? {
     let range = view.selectedRange()
-    guard !view.hasExtendedSelection, !presentationHidden, !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty,
+    // Non-clipping AppKit views can inherit the viewport as visibleRect
+    // even when all of their own glyphs have scrolled out of it.
+    guard !view.hasExtendedSelection, !presentationHidden, !view.isHiddenOrHasHiddenAncestor,
+      view.visibleRect.intersects(view.bounds),
       view.selectedRanges.count == 1, (1...4096).contains(range.length), range.location != NSNotFound,
       NSMaxRange(range) <= view.string.utf16.count,
       let entry = mounted.values.first(where: { view.isDescendant(of: $0.view) }),
@@ -1180,13 +1188,16 @@ private final class PageCanvas: NSView {
     self.chat = chat
     self.saved = saved?.owner == chat.id && saved?.bookmarkKey == nil ? saved : nil
     let memo = Timeline.memory(chat.id)
-    if memo.width > 0 {
+    if memo.width > 0, memo.readingStyle == readingStyle {
       width = memo.width
       heights = memo.heights
     }
     pinned = self.saved == nil
     super.init(frame: .zero)
     identifier = NSUserInterfaceItemIdentifier("Tandem.Transcript")
+    styleObservation = ReadingPreferences.shared.$style.dropFirst()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.submit(.viewport) }
     #if !LEGACY_BOOKMARKS
       if self.saved == nil, let key = storageKey, let position = chat.readingStore?.position(key) {
         if let saved, saved.owner == chat.id, saved.bookmarkKey == key,
@@ -1300,6 +1311,7 @@ private final class PageCanvas: NSView {
       releasePresentation()
       let memo = Timeline.memory(chat.id)
       memo.width = width
+      memo.readingStyle = readingStyle
       // Evicted tabs need their local geometry, not tens of thousands of
       // measurements accumulated by scrolling through older history.
       if heights.count <= 2048 {
@@ -1418,7 +1430,9 @@ private final class PageCanvas: NSView {
       let returning = batch.contains(.scroll) && deferredThrough != nil && !shouldDeferTail
       if batch.contains(.content) || returning, let state = latestState { project(state) }
       if batch.contains(.measurement) { applyMeasurements() }
-      if batch.contains(.viewport) { invalidate(anchor: reading) }
+      if batch.contains(.viewport) || readingStyle != ReadingPreferences.shared.style {
+        invalidate(anchor: reading)
+      }
       let moved = needsLayoutPass || !batch.intersection([.scroll, .prefetch]).isEmpty
       if needsLayoutPass {
         let mark = layoutAnchor
@@ -2873,7 +2887,7 @@ private final class PageCanvas: NSView {
     }
   }
   private func gap(_ row: TimelineRow) -> CGFloat {
-    if case .reply(_, _, _, false, _) = row.content { return 9 }
+    if case .reply(_, _, _, false, _) = row.content { return readingStyle.blockGap }
     if case .group(let group, _, _) = row.content {
       return group.rows.first?.kind == .tool ? 17 : 21
     }
@@ -3245,7 +3259,7 @@ private final class PageCanvas: NSView {
       buffer = pending
       paragraphBuffer = nil
     }
-    let content = RowContent(row: row, chat: chat, width: width, paragraphBuffer: buffer,
+    let content = RowContent(row: row, chat: chat, width: width, style: readingStyle, paragraphBuffer: buffer,
       toggleWork: { [weak self] in self?.toggleWork(id) }) { [weak self] h in
       self?.sizeChanged(id, h)
     }
@@ -3303,8 +3317,14 @@ private final class PageCanvas: NSView {
     let resized = viewport != contentView.bounds.size
     viewport = contentView.bounds.size
     let viewH = viewport.height
-    let column = min(800, floor(contentView.bounds.width - 48))
-    if width != column {
+    let next = ReadingPreferences.shared.style
+    let column = min(next.column, floor(contentView.bounds.width - 48))
+    let restyle = readingStyle != next
+    if restyle {
+      readingStyle = next
+      for entry in mounted.values { entry.width = -1 }
+    }
+    if width != column || restyle {
       discardParagraph()
       discardSpares()
       ready = 0..<0
@@ -3314,7 +3334,7 @@ private final class PageCanvas: NSView {
       let measured = !heights.isEmpty
       heights.removeAll()
       pendingSizes.removeAll()
-      if measured || rows.isEmpty || offsets.count != rows.count { rebuildOffsets() }
+      if restyle || measured || rows.isEmpty || offsets.count != rows.count { rebuildOffsets() }
     }
     var anchor = memoryPreview ?? initial
     var previewMark: Anchor?

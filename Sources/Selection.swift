@@ -275,7 +275,7 @@ struct ReplyPosition {
   private var selecting = false
   var isTable = false
   var tabularRows = 0
-  static let rowHeight: CGFloat = 36
+  static var rowHeight: CGFloat { ReadingPreferences.shared.style.tableLineHeight + 18 }
 
   // Line numbers live outside the selectable text. Use the same TextKit
   // fragments as the source so fallback fonts and CRLF stay aligned.
@@ -296,10 +296,9 @@ struct ReplyPosition {
     origin.x += codeGutter
     return origin
   }
-  fileprivate static let numberStyle: [NSAttributedString.Key: Any] = [
-    .font: NSFont.monospacedSystemFont(ofSize: 12.25, weight: .regular),
-    .foregroundColor: NSColor.secondaryLabelColor,
-  ]
+  fileprivate static var numberStyle: [NSAttributedString.Key: Any] {
+    [.font: ReadingPreferences.shared.style.mono(), .foregroundColor: NSColor.secondaryLabelColor]
+  }
   private func drawCodeNumbers(in dirty: NSRect) {
     let region = bounds.intersection(dirty)
     guard !region.isEmpty, region.minX < codeGutter else { return }
@@ -309,12 +308,13 @@ struct ReplyPosition {
       let mid = (lo + hi) / 2
       if origin.y + codeLineStarts[mid] < region.minY { lo = mid + 1 } else { hi = mid }
     }
+    let attributes = Self.numberStyle
     for i in max(0, lo - 1)..<codeLineStarts.count {
       let y = origin.y + codeLineStarts[i]
       if y >= region.maxY { break }
       let label = String(i + 1) as NSString
-      let x = origin.x - 12 - label.size(withAttributes: Self.numberStyle).width
-      label.draw(at: NSPoint(x: x, y: y), withAttributes: Self.numberStyle)
+      let x = origin.x - 12 - label.size(withAttributes: attributes).width
+      label.draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
     }
   }
 
@@ -662,13 +662,29 @@ private extension NSAttributedString {
     }
     return previous.isEqual(to: attributedSubstring(from: NSRange(location: 0, length: previous.length)))
   }
-  func apply(to storage: NSTextStorage, appendingTo previous: NSAttributedString?) {
+  func apply(to storage: NSTextStorage, appendingTo previous: NSAttributedString?, prose: Bool = true) {
     let offset = storage.length
     // Markdown can restyle existing characters when a delimiter closes.
+    storage.beginEditing()
+    defer { storage.endEditing() }
+    // Keep typography out of the immutable source comparison. When the
+    // new suffix starts a new grapheme only its left seam needs revisiting.
     if let previous, previous.length == offset, offset > 0, offset < length, hasSamePrefix(previous) {
-      storage.append(attributedSubstring(from: NSRange(location: offset, length: length - offset)))
+      let seam = (string as NSString).rangeOfComposedCharacterSequence(at: offset).location
+      if seam == offset {
+        storage.append(attributedSubstring(from: NSRange(location: offset, length: length - offset)))
+        if prose { MixedScriptSpacing.apply(to: storage, from: offset) }
+      } else {
+        // A combining mark can turn the last digit into an emoji. Restore
+        // the predecessor's original advance as well as the joined cluster.
+        let start = seam == 0 ? 0 : (string as NSString).rangeOfComposedCharacterSequence(at: seam - 1).location
+        storage.replaceCharacters(in: NSRange(location: start, length: offset - start),
+          with: attributedSubstring(from: NSRange(location: start, length: length - start)))
+        if prose { MixedScriptSpacing.apply(to: storage, from: start) }
+      }
     } else {
       storage.setAttributedString(self)
+      if prose { MixedScriptSpacing.apply(to: storage) }
     }
   }
 }
@@ -684,7 +700,9 @@ private extension NSAttributedString {
     private let manager = NSLayoutManager()
     private(set) var source = NSAttributedString(string: "")
 
-    init(width: CGFloat) {
+    let style: ReadingStyle
+    init(width: CGFloat, style: ReadingStyle) {
+      self.style = style
       manager.backgroundLayoutEnabled = false
       container = NSTextContainer(containerSize: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
       container.widthTracksTextView = false
@@ -698,11 +716,11 @@ private extension NSAttributedString {
     // the emoji font's bitmap data. Rasterize one short sample while the
     // reader is away. Never wait for this work on the main thread.
     private static let warm = OSAllocatedUnfairLock(initialState: false)
-    private static func prepareColorGlyphs(_ line: String) {
-      guard !Task.isCancelled, !warm.withLock({ $0 }) else { return }
+    private func prepareColorGlyphs(_ line: String) {
+      guard !Task.isCancelled, !Self.warm.withLock({ $0 }) else { return }
       let suffix = String(line.suffix(48))
       guard suffix.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }),
-        warm.withLock({ done in
+        Self.warm.withLock({ done in
           if done { return false }
           done = true
           return true
@@ -711,16 +729,16 @@ private extension NSAttributedString {
           bytesPerRow: 0, space: color, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
             | CGImageAlphaInfo.premultipliedFirst.rawValue) else { return }
       ctx.textPosition = CGPoint(x: 0, y: 14)
-      CTLineDraw(CTLineCreateWithAttributedString(ReplyTypography.plain(suffix)), ctx)
+      CTLineDraw(CTLineCreateWithAttributedString(ReplyTypography.plain(suffix, style: style)), ctx)
     }
 
     func update(_ line: String) {
-      let next = ReplyTypography.plain(line)
+      let next = ReplyTypography.plain(line, style: style, width: container.containerSize.width)
       next.apply(to: storage, appendingTo: source)
       source = next
       if !Task.isCancelled {
         manager.ensureLayout(for: container)
-        Self.prepareColorGlyphs(line)
+        prepareColorGlyphs(line)
       }
     }
   }
@@ -749,6 +767,7 @@ private extension NSAttributedString {
     self.item = item
     let (stream, input) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
     self.input = input
+    let style = ReadingPreferences.shared.style
     worker = Task.detached(priority: .utility) { [slot] in
       var spare: Document?
       for await text in stream {
@@ -761,7 +780,7 @@ private extension NSAttributedString {
         guard !ReplyTypography.needsInlineParsing(line) else { continue }
         // Two independent text networks. Keep the last completed prefix
         // available while extending the other one. No views on this worker.
-        if spare == nil { spare = Document(width: width) }
+        if spare == nil { spare = Document(width: width, style: style) }
         spare?.update(line)
         slot.withLockUnchecked { ready in
           if !Task.isCancelled { swap(&ready, &spare) }
@@ -854,7 +873,7 @@ private extension NSAttributedString {
     // check and text view invalidation while the row is being mounted.
     let offset = doc.source.length
     if offset < value.length {
-      doc.storage.append(value.attributedSubstring(from: NSRange(location: offset, length: value.length - offset)))
+      value.apply(to: doc.storage, appendingTo: doc.source)
     }
     let view = SelectionView(frame: .zero, textContainer: doc.container)
     view.preparedStorage = doc.storage
@@ -988,7 +1007,7 @@ struct SelectableRun: NSViewRepresentable {
     let previous = context.coordinator.source
     if let previous, previous.length == value.length, value.hasSamePrefix(previous) { return }
     context.coordinator.source = value
-    value.apply(to: store, appendingTo: appending ? previous : nil)
+    value.apply(to: store, appendingTo: appending ? previous : nil, prose: tableWidth == nil)
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView host: NSView, context: Context)
     -> CGSize?
@@ -1075,9 +1094,9 @@ struct CodeDocument: NSViewRepresentable {
         prepared = false
         let suffix = appending ? String(decoding: bytes.dropFirst(oldCount), as: UTF8.self) : text
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 9
+        style.lineSpacing = ReadingPreferences.shared.style.codeGap
         let fragment = NSAttributedString(string: suffix, attributes: [
-          .font: NSFont.monospacedSystemFont(ofSize: 12.25, weight: .regular),
+          .font: ReadingPreferences.shared.style.mono(),
           .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
         if appending {
           storage.append(fragment)
@@ -1177,24 +1196,44 @@ struct CodeDocument: NSViewRepresentable {
     style.lineSpacing = gap
     return style
   }
-  nonisolated static func plain(_ input: String) -> NSAttributedString {
-    NSAttributedString(string: input, attributes: [.font: NSFont.systemFont(ofSize: 14),
-      .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph(9)])
-  }
-  static func prose(_ input: String, live: Bool = false) -> NSAttributedString {
-    if live && !needsInlineParsing(input) { return plain(input) }
-    return cache.value(input) { formatted(input) }
+  private static var cachedStyle = ReadingStyle()
+  private static var reading: ReadingStyle { ReadingPreferences.shared.style }
+
+  private static func checkStyle() {
+    guard cachedStyle != reading else { return }
+    cachedStyle = reading
+    cache.removeAll()
+    tables.removeAll()
+    source.removeAll()
   }
 
-  static func heading(_ input: String, size: CGFloat) -> NSAttributedString {
-    let text = NSMutableAttributedString(attributedString: prose(input))
-    text.addAttribute(.font, value: NSFont.systemFont(ofSize: size, weight: .semibold),
-      range: NSRange(location: 0, length: text.length))
-    return text
+  static func plain(_ input: String, width: CGFloat? = nil) -> NSAttributedString {
+    plain(input, style: reading, width: width)
   }
 
-  static func quote(_ input: String) -> NSAttributedString {
-    let value = prose(input)
+  nonisolated static func plain(_ input: String, style: ReadingStyle, width: CGFloat? = nil,
+    color: NSColor = .labelColor) -> NSAttributedString {
+    var attrs: [NSAttributedString.Key: Any] = [.font: style.font(),
+      .foregroundColor: color, .paragraphStyle: paragraph(style.lineGap(for: width))]
+    let tracking = style.letterSpacing()
+    if tracking != 0 { attrs[.tracking] = tracking }
+    return NSAttributedString(string: input, attributes: attrs)
+  }
+  static func prose(_ input: String, live: Bool = false, width: CGFloat? = nil) -> NSAttributedString {
+    if live && !needsInlineParsing(input) { return plain(input, width: width) }
+    checkStyle()
+    let gap = reading.lineGap(for: width)
+    return cache.value("p\(gap)/" + input) { formatted(input, gap: gap) }
+  }
+
+  static func heading(_ input: String, size: CGFloat, width: CGFloat? = nil) -> NSAttributedString {
+    checkStyle()
+    let gap = max(2, (reading.lineGap(for: width) * 0.65).rounded())
+    return cache.value("h\(size)/\(gap)/" + input) { formatted(input, gap: gap, heading: size) }
+  }
+
+  static func quote(_ input: String, width: CGFloat? = nil) -> NSAttributedString {
+    let value = prose(input, width: width)
     guard value.string.contains("\n\n") else { return value }
     // Keep real paragraph breaks for selection and copy. Only compress the
     // empty line in TextKit, leaving wrapped lines and attachments untouched.
@@ -1211,7 +1250,8 @@ struct CodeDocument: NSViewRepresentable {
     return text
   }
 
-  private static func formatted(_ input: String, compact: Bool = false) -> NSAttributedString {
+  private static func formatted(_ input: String, compact: Bool = false,
+    gap: CGFloat? = nil, heading: CGFloat? = nil) -> NSAttributedString {
     // Protect TeX from the inline Markdown parser. A single placeholder
     // lets emphasis and links span a formula without losing their styling.
     let spans = Formula.spans(input)
@@ -1230,22 +1270,32 @@ struct CodeDocument: NSViewRepresentable {
     }
     let output = NSMutableAttributedString()
     let parsed = RichReply.parsedInline(markdown)
-    let style = paragraph(9)
+    let reading = Self.reading
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = gap ?? reading.lineGap
+    if heading != nil { style.lineBreakStrategy = .pushOut }
+    let tracking = reading.letterSpacing(heading: heading)
     var lastLink: URL?
     for run in parsed.runs {
       let token = String(parsed[run.range].characters)
       let kind = run.inlinePresentationIntent ?? []
-      let weight: NSFont.Weight = kind.contains(.stronglyEmphasized) ? .bold : .regular
+      let weight: NSFont.Weight = heading != nil ? .semibold
+        : (kind.contains(.stronglyEmphasized) ? .bold : .regular)
       var font =
         kind.contains(.code)
-        ? NSFont.monospacedSystemFont(ofSize: 12.25, weight: weight)
-        : NSFont.systemFont(ofSize: 14, weight: weight)
+        ? reading.mono(weight, inline: true)
+        : reading.font(weight, at: heading)
       if kind.contains(.emphasized) {
         font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
       }
       var attrs: [NSAttributedString.Key: Any] = [
         .font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style,
       ]
+      if kind.contains(.code) {
+        attrs[MixedScriptSpacing.literal] = true
+      } else if tracking != 0 {
+        attrs[.tracking] = tracking
+      }
       if kind.contains(.strikethrough) {
         attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
       }
@@ -1314,6 +1364,7 @@ struct CodeDocument: NSViewRepresentable {
   // One selectable TextKit document per table. Keep the existing column
   // widths, alignment, padding and stripes without laying out a view per cell.
   static func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column], streaming: Bool = false) -> Table {
+    checkStyle()
     let alignment: [NSTextAlignment] = columns.map {
       switch $0 {
       case .leading: .left
@@ -1368,7 +1419,7 @@ struct CodeDocument: NSViewRepresentable {
     grid.setContentWidth(width, type: .absolute)
     let text = NSMutableAttributedString()
     for (r, row) in rendered.enumerated() {
-      let font = NSFont.systemFont(ofSize: 14, weight: r == 0 ? .semibold : .regular)
+      let font = reading.font(r == 0 ? .semibold : .regular)
       for c in columns.indices {
         let block = NSTextTableBlock(table: grid, startingRow: r, rowSpan: 1,
           startingColumn: c, columnSpan: 1)
@@ -1403,8 +1454,9 @@ struct CodeDocument: NSViewRepresentable {
   // Keep attributes intact, including links on either side of the break.
   private static func tableCell(_ value: String, compact: Bool = false) -> NSAttributedString {
     let parsed = compact && Formula.possible(value) ? formatted(value, compact: true) : prose(value)
-    guard parsed.string.rangeOfCharacter(from: separators) != nil else { return parsed }
     let cleaned = NSMutableAttributedString(attributedString: parsed)
+    MixedScriptSpacing.apply(to: cleaned)
+    guard parsed.string.rangeOfCharacter(from: separators) != nil else { return cleaned }
     let source = parsed.string as NSString
     var search = NSRange(location: 0, length: source.length)
     while search.length > 0 {
@@ -1433,8 +1485,8 @@ struct CodeDocument: NSViewRepresentable {
   // TextKit lays out text blocks eagerly, including empty cells. Larger
   // tables use one paragraph per actual row and share aligned tab stops.
   private static func tabbedTable(_ rows: [[String]], _ alignment: [NSTextAlignment]) -> Table {
-    let body = NSFont.systemFont(ofSize: 14)
-    let header = NSFont.systemFont(ofSize: 14, weight: .semibold)
+    let body = reading.font()
+    let header = reading.font(.semibold)
     var widths = Array(repeating: CGFloat(100), count: alignment.count)
     let text = NSMutableAttributedString()
     var spans = [(column: Int, range: CFRange)]()
@@ -1445,8 +1497,14 @@ struct CodeDocument: NSViewRepresentable {
       var offset = text.length + plain.utf16.count
       func flush() {
         guard !plain.isEmpty else { return }
-        text.append(NSAttributedString(string: plain, attributes: [
-          .font: font, .foregroundColor: NSColor.labelColor]))
+        let fragment = NSMutableAttributedString(string: plain, attributes: [
+          .font: font, .foregroundColor: NSColor.labelColor])
+        let tracking = reading.letterSpacing()
+        if tracking != 0 {
+          fragment.addAttribute(.tracking, value: tracking, range: NSRange(location: 0, length: fragment.length))
+        }
+        MixedScriptSpacing.apply(to: fragment)
+        text.append(fragment)
         plain = ""
       }
       for (c, value) in row.enumerated() {
@@ -1480,8 +1538,8 @@ struct CodeDocument: NSViewRepresentable {
       widths[column] = max(widths[column], ceil(w) + 32)
     }
     let style = NSMutableParagraphStyle()
-    style.minimumLineHeight = 18
-    style.maximumLineHeight = 18
+    style.minimumLineHeight = reading.tableLineHeight
+    style.maximumLineHeight = reading.tableLineHeight
     style.paragraphSpacingBefore = 9
     style.paragraphSpacing = 9
     style.firstLineHeadIndent = alignment.first == .left ? 12 : 0
@@ -1502,11 +1560,12 @@ struct CodeDocument: NSViewRepresentable {
   }
 
   static func code(_ key: String, _ highlighted: @autoclosure () -> AttributedString) -> NSAttributedString {
-    source.value(key) {
+    checkStyle()
+    return source.value(key) {
       let value = highlighted()
       let output = NSMutableAttributedString()
-      let font = NSFont.monospacedSystemFont(ofSize: 12.25, weight: .regular)
-      let style = paragraph(9)
+      let font = reading.mono()
+      let style = paragraph(reading.codeGap)
       for run in value.runs {
         let text = String(value[run.range].characters)
         let color: NSColor = run.foregroundColor.map { NSColor($0) } ?? .labelColor

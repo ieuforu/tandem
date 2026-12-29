@@ -806,6 +806,7 @@ struct ActivityStatus: View {
   var expanded = Set<String>()
   var collapsed = Set<String>()
   var details = Set<String>()
+  var readingStyle = ReadingStyle()
   var heights = [String: CGFloat]()
   var width: CGFloat = 0
 }
@@ -877,7 +878,7 @@ struct WorkDisclosure: View {
         Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
           .rotationEffect(.degrees(expanded ? 90 : 0))
       }
-      .font(.system(size: 14)).foregroundStyle(.secondary)
+      .font(.system(size: ReadingPreferences.shared.style.toolSize)).foregroundStyle(.secondary)
       .frame(height: 22).contentShape(Rectangle())
     }.buttonStyle(.plain)
       .accessibilityLabel(title).accessibilityValue(expanded ? "已展开" : "已折叠")
@@ -959,7 +960,7 @@ struct WorkSummary: View {
           Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
             .rotationEffect(.degrees(open ? 90 : 0))
           if let durationTurn { TurnTime(chat: chat, turn: durationTurn) }
-        }.font(.system(size: 14)).foregroundStyle(.secondary).contentShape(Rectangle())
+        }.font(.system(size: ReadingPreferences.shared.style.toolSize)).foregroundStyle(.secondary).contentShape(Rectangle())
       }.buttonStyle(.plain)
       if !digest.title.isEmpty, let live = digest.live {
         HStack(spacing: 7) {

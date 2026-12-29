@@ -663,7 +663,8 @@ struct Composer: NSViewRepresentable {
   let sender: ComposerSender
   let send: () -> Void
   // Cap the viewport at whole text rows when scrolling to the caret.
-  private static let maxHeight = 6 * NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: 15))
+  @ObservedObject private var reading = ReadingPreferences.shared
+  private var maxHeight: CGFloat { 6 * NSLayoutManager().defaultLineHeight(for: reading.style.font()) }
 
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize?
   {
@@ -672,8 +673,8 @@ struct Composer: NSViewRepresentable {
     let bounds = (text as NSString).boundingRect(
       with: NSSize(width: width - 10, height: CGFloat.greatestFiniteMagnitude),
       options: [.usesLineFragmentOrigin, .usesFontLeading],
-      attributes: [.font: NSFont.systemFont(ofSize: 15)])
-    return CGSize(width: width, height: min(Self.maxHeight, max(22, ceil(bounds.height) + 3)))
+      attributes: [.font: reading.style.font()])
+    return CGSize(width: width, height: min(maxHeight, max(22, ceil(bounds.height) + 3)))
   }
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = HoverEditorScroll()
@@ -686,7 +687,7 @@ struct Composer: NSViewRepresentable {
     view.updateDragTypeRegistration()
     view.allowsUndo = true
     view.drawsBackground = false
-    view.font = .systemFont(ofSize: 15)
+    view.font = reading.style.font()
     view.textColor = .labelColor
     view.isAutomaticQuoteSubstitutionEnabled = false
     view.isAutomaticDashSubstitutionEnabled = false
@@ -704,6 +705,9 @@ struct Composer: NSViewRepresentable {
     let help = commandReturn ? "按 Command 和回车发送，按回车换行。"
       : "按回车发送，按 Shift 或 Option 和回车换行。"
     if view.accessibilityHelp() != help { view.setAccessibilityHelp(help) }
+    if !view.hasMarkedText(), view.font != reading.style.font() {
+      view.font = reading.style.font()
+    }
     view.syncDraft(draft)
   }
 }

@@ -12,6 +12,8 @@ import SwiftUI
     let dir = URL(fileURLWithPath: CommandLine.arguments[1])
     try replyLinks(in: dir)
     copyLinks()
+    checkReadingStyle()
+    checkSpacing()
     checkCodeSelection()
     checkInterruptedCode()
     let source = """
@@ -79,12 +81,134 @@ import SwiftUI
     try image.representation(using: .png, properties: [:])!.write(
       to: dir.appendingPathComponent("markdown.png"))
     await codeDocuments()
+    try await longBubble(in: window)
     try await liveParagraph(in: window)
     try await preparedParagraph(in: window)
     try await tables(in: window, output: dir)
     try await checkDrag(output: dir)
     try await checkLinkedPictures(in: dir)
     print("PASS background prefetch, cancellation, cache reuse and Markdown layout")
+  }
+
+  @MainActor static func checkReadingStyle() {
+    let domain = "Tandem.StyleTest." + UUID().uuidString
+    let store = UserDefaults(suiteName: domain)!
+    defer { store.removePersistentDomain(forName: domain) }
+    let writer = ReadingPreferences(defaults: store)
+    let reader = ReadingPreferences(defaults: store)
+    let initial = ReadingStyle()
+    precondition(initial.size == 15 && initial.column == 660 && initial.lineGap == 6)
+    var other = initial
+    other.code = .menlo
+    other.bodySize = 19
+    other.codeSize = 16
+    other.width = .wide
+    other.density = .relaxed
+    other.tracking = .loose
+    writer.set(other)
+    precondition(reader.style == other && ReadingPreferences(defaults: store).style == other)
+    precondition(other.column > initial.column && other.lineGap > initial.lineGap)
+    other.tracking = .automatic
+    writer.set(other)
+    // v1 persisted the six original fields but no tracking override.
+    let stored = try! JSONSerialization.jsonObject(with: store.data(forKey: ReadingPreferences.key)!) as! [String: Any]
+    precondition(stored["trackingOverride"] == nil && ReadingPreferences(defaults: store).style == other)
+    writer.zoom(0)
+    precondition(reader.style.bodySize == 15 && reader.style.codeSize == 13 && reader.style.code == .menlo)
+    store.set(Data([0]), forKey: ReadingPreferences.key)
+    precondition(ReadingPreferences(defaults: store).style == initial)
+
+    let preferences = ReadingPreferences.shared
+    let saved = preferences.style
+    defer { preferences.set(saved) }
+    func verify(_ style: ReadingStyle) {
+      preferences.set(style)
+      func font(_ string: NSAttributedString) -> NSFont {
+        string.attribute(.font, at: 0, effectiveRange: nil) as! NSFont
+      }
+      precondition(font(ReplyTypography.prose("Hello")).pointSize == style.size)
+      precondition(font(ReplyTypography.prose("Hello", live: true)).pointSize == style.size)
+      precondition(font(ReplyTypography.prose("`let`")).pointSize == CGFloat(style.codeSize))
+      precondition(font(ReplyTypography.code("let", RichReply.highlight("let"))).pointSize == CGFloat(style.codeSize))
+      precondition(font(ReplyTypography.table([["Key"], ["Value"]], [.leading]).text).pointSize == style.size)
+    }
+    verify(initial)
+    verify(other)
+    verify(initial)
+    print("PASS typography persistence, zoom, reset, and reply, code and table cache invalidation")
+  }
+
+  @MainActor static func checkSpacing() {
+    let preferences = ReadingPreferences.shared
+    let saved = preferences.style
+    defer { preferences.set(saved) }
+    var style = ReadingStyle()
+    preferences.set(style)
+    func tracking(_ text: NSAttributedString, _ location: Int) -> CGFloat {
+      (text.attribute(.tracking, at: location, effectiveRange: nil) as? NSNumber)?.doubleValue ?? 0
+    }
+    let sample = "已导出3个PNG文件"
+    let value = NSMutableAttributedString(attributedString: ReplyTypography.prose(sample))
+    let unspaced = value.size().width
+    MixedScriptSpacing.apply(to: value)
+    let expected = [2, 3, 4, 7]
+    precondition((0..<value.length).filter { tracking(value, $0) > 0 } == expected)
+    precondition(abs(value.size().width - unspaced - style.size / 8 * 4) < 0.1)
+    let native = style.spaced(AttributedString(sample))
+    for location in 0..<value.length {
+      let range = Range<AttributedString.Index>(NSRange(location: location, length: 1), in: native)!
+      precondition(native[range].tracking ?? 0 == tracking(value, location))
+    }
+    for literal in ["第 3 次", "中文，Swift。", "中１文", "进度1️⃣完成", "图👩‍💻片", "e\u{301} 👍"] {
+      MixedScriptSpacing.boundaries(literal) { _ in preconditionFailure(literal) }
+    }
+    let mixed = "𠮷A文e\u{301}本"
+    var ranges: [NSRange] = []
+    MixedScriptSpacing.boundaries(mixed) { ranges.append($0) }
+    precondition(ranges == [NSRange(location: 0, length: 2), NSRange(location: 2, length: 1),
+      NSRange(location: 3, length: 1), NSRange(location: 4, length: 2)])
+    let marked = "看**API**和[Swift](https://example.org)或`中A文`"
+    let rich = NSMutableAttributedString(attributedString: ReplyTypography.prose(marked))
+    MixedScriptSpacing.apply(to: rich)
+    precondition(rich.string == "看API和Swift或中A文")
+    precondition(tracking(rich, 0) > 0 && tracking(rich, 3) > 0 && tracking(rich, 4) > 0 && tracking(rich, 9) > 0)
+    precondition(tracking(rich, 11) == 0 && tracking(rich, 12) == 0)
+    precondition(rich.attribute(.link, at: 5, effectiveRange: nil) != nil)
+    for rows in [[["中A文"]], [["**中A文**"]], Array(repeating: ["中A文"], count: 130)] {
+      let table = ReplyTypography.table(rows, [.leading]).text
+      precondition(tracking(table, 0) > 0 && tracking(table, 1) > 0)
+    }
+    let view = SelectableRun.makeTextView()
+    view.textStorage!.setAttributedString(value)
+    view.setSelectedRange(NSRange(location: 0, length: value.length))
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    precondition(view.writeSelection(to: board, types: view.writablePasteboardTypes))
+    precondition(board.string(forType: .string) == sample && view.quotedText(in: view.selectedRange()) == sample)
+    style.width = .wide
+    preferences.set(style)
+    for density in ReadingStyle.Density.allCases {
+      style.density = density
+      preferences.set(style)
+      let gaps = [540, 660, 840].map { width -> CGFloat in
+        let line = ReplyTypography.prose("测量", width: CGFloat(width))
+        let paragraph = line.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+        return paragraph.lineSpacing
+      }
+      precondition(gaps[0] < gaps[1] && gaps[1] < gaps[2])
+      precondition(style.lineGap(for: 9999) == gaps[2])
+    }
+    style.tracking = .loose
+    preferences.set(style)
+    let title = ReplyTypography.heading("标题 `API`", size: 20)
+    precondition(tracking(title, 0) < 0 && tracking(title, 3) == 0)
+    precondition((title.attribute(.font, at: 3, effectiveRange: nil) as! NSFont).pointSize == 13)
+    precondition(tracking(ReplyTypography.prose("正文"), 0) > 0)
+    precondition(tracking(ReplyTypography.code("中A文", RichReply.highlight("中A文")), 0) == 0)
+    style.tracking = .tight
+    preferences.set(style)
+    precondition(tracking(ReplyTypography.prose("正文"), 0) < 0)
+    print("PASS mixed-script glyph advances, exact copy, Unicode, code, tables, headings, width and tracking")
   }
 
   @MainActor static func checkLinkedPictures(in dir: URL) async throws {
@@ -551,7 +675,7 @@ import SwiftUI
 
   @MainActor static func preparedParagraph(in window: NSWindow) async throws {
     let width: CGFloat = 520
-    let sample = String(repeating: "中文 👩‍💻 Résumé سلام 123 ", count: 128)
+    let sample = String(repeating: "中文 👩‍💻 Résumé سلام 123个PNG", count: 128)
     func wait(_ cache: ParagraphBuffer, _ text: String) async throws {
       cache.prepare(text)
       for _ in 0..<1000 {
@@ -567,7 +691,7 @@ import SwiftUI
       try await wait(buffer, text)
     }
     text += "未预排的末尾🙂"
-    let value = ReplyTypography.prose(text, live: true)
+    let value = ReplyTypography.prose(text, live: true, width: width)
     let run = SelectableRun(value: value, appending: true, buffer: buffer)
     let host = NSHostingView(rootView: run.frame(width: width).fixedSize(horizontal: false, vertical: true))
     window.contentView = host
@@ -583,6 +707,7 @@ import SwiftUI
     precondition(buffer.take(value, coordinator: .init()) == nil)
     let regular = SelectableRun.makeTextView()
     regular.textStorage!.setAttributedString(value)
+    MixedScriptSpacing.apply(to: regular.textStorage!)
     for w in [width, 348, 800] {
       func positions(_ view: SelectionView) -> [NSRect] {
         let container = view.textContainer!, manager = view.layoutManager!
@@ -616,7 +741,7 @@ import SwiftUI
     paused.prepare(sample + "剩余")
     let suffix = sample + "剩余几个字🙂"
     try await wait(paused, suffix)
-    let exact = ReplyTypography.plain(suffix)
+    let exact = ReplyTypography.plain(suffix, width: width)
     let coordinator = SelectableRun.Coordinator()
     let ready = paused.take(exact, coordinator: coordinator)
     precondition(ready?.string == suffix && coordinator.source === exact)
@@ -653,6 +778,26 @@ import SwiftUI
     print("PASS paragraph handoff, fresh layout equivalence, width changes, copy, correction and cancellation")
   }
 
+  @MainActor static func longBubble(in window: NSWindow) async throws {
+    let sample = String(repeating: "已导出3个PNG文件。", count: 48)
+    let line = Line(id: "q", kind: .user, text: sample)
+    let host = NSHostingView(rootView: Bubble(row: line, width: 480).frame(width: 480)
+      .fixedSize(horizontal: false, vertical: true))
+    window.contentView = host
+    try await Task.sleep(for: .milliseconds(50))
+    host.layoutSubtreeIfNeeded()
+    func find(_ node: NSView) -> SelectionView? {
+      if let view = node as? SelectionView { return view }
+      return node.subviews.lazy.compactMap(find).first
+    }
+    guard let view = find(host), let store = view.textStorage else { preconditionFailure("Missing long bubble") }
+    precondition(store.string.utf8.elementsEqual(sample.utf8))
+    precondition(store.attribute(.tracking, at: 2, effectiveRange: nil) != nil)
+    precondition(store.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .white)
+    precondition(view.frame.width <= 480 - 42 - 32 && view.frame.height > 150)
+    print("PASS long outgoing message wraps within its bubble, retaining text, color and spacing")
+  }
+
   @MainActor static func liveParagraph(in window: NSWindow) async throws {
     let prefix = String(repeating: "长段落🙂 ", count: 120)
     precondition(ReplyTypography.prose(prefix, live: true).isEqual(to: ReplyTypography.prose(prefix)))
@@ -675,6 +820,18 @@ import SwiftUI
       let actual = run(in: host)!
       precondition(actual.string.utf8.elementsEqual(ReplyTypography.prose(source).string.utf8))
       return actual
+    }
+    // Append across both script boundaries, then turn a digit into a keycap.
+    for tail in ["第", "第3", "第3个PNG", "第3个PNG文件", "第1", "第1️⃣", "第1️⃣次", "第e", "第e\u{301}次"] {
+      let fresh = NSMutableAttributedString(attributedString: ReplyTypography.prose(prefix + tail))
+      MixedScriptSpacing.apply(to: fresh)
+      let view = try await render(prefix + tail)
+      for i in prefix.utf16.count..<fresh.length {
+        let actual = view.textStorage!.attribute(.tracking, at: i, effectiveRange: nil) as? NSNumber
+        let expected = fresh.attribute(.tracking, at: i, effectiveRange: nil) as? NSNumber
+        precondition(abs((actual?.doubleValue ?? 0) - (expected?.doubleValue ?? 0)) < 0.001,
+          "incremental tracking mismatch at \(i) for \(tail): \(String(describing: actual)) vs \(String(describing: expected))")
+      }
     }
     let live = try await render(prefix + "**important")
     let updated = try await render(prefix + "**important** 后续🙂")
@@ -881,7 +1038,7 @@ import SwiftUI
     checkCopy(table, range: full, expected: ReplyMarkdown.tsv(regular, columnCount: 3))
     checkCopy(table, range: (table.string as NSString).range(of: "态\n速度\n渲"), expected: "态\t速度\n渲")
     precondition(ReplyMarkdown.tsv([["甲"], ["", "乙"]], columnCount: 3) == "甲\t\t\n\t乙\t")
-    precondition(abs(table.frame.height - 107) <= 2)
+    precondition(abs(table.frame.height - 110) <= 2)
     let first = simple.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
     let other = ReplyTypography.table(regular, [.trailing, .center, .leading], streaming: true)
     let second = other.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle

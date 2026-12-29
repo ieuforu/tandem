@@ -25,10 +25,11 @@ private struct SettingsSidebar: NSViewRepresentable {
 
 struct PreferencesPane: View {
   enum Page: String, CaseIterable {
-    case general = "通用", reading = "阅读与搜索", display = "性能", updates = "关于与更新"
+    case general = "通用", appearance = "外观", reading = "阅读与搜索", display = "性能", updates = "关于与更新"
     var icon: String {
       switch self {
       case .general: "gear"
+      case .appearance: "circle.lefthalf.filled"
       case .reading: "text.magnifyingglass"
       case .display: "speedometer"
       case .updates: "arrow.down.circle"
@@ -37,6 +38,7 @@ struct PreferencesPane: View {
     var tint: Color {
       switch self {
       case .general: .gray
+      case .appearance: .black
       case .reading: .blue
       case .display: .orange
       case .updates: .indigo
@@ -44,7 +46,8 @@ struct PreferencesPane: View {
     }
     var summary: String {
       switch self {
-      case .general: "自定 Tandem 的外观、消息发送方式和任务提醒。"
+      case .general: "管理侧栏、消息发送方式和任务提醒。"
+      case .appearance: "调整主题、对话字体与阅读间距。"
       case .reading: "管理代码行号、阅读位置和会话搜索范围。"
       case .display: "调整流式回复的更新频率，测量会话滚动时的表现。"
       case .updates: "查看 Tandem 版本，管理更新检查与安装方式。"
@@ -54,7 +57,9 @@ struct PreferencesPane: View {
       let keywords: String
       switch self {
       case .general:
-        keywords = "界面 增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知"
+        keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知"
+      case .appearance:
+        keywords = "增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
       case .reading:
         keywords = "显示代码行号 恢复阅读位置 清除 历史会话正文 全文搜索 已归档 本机存储 草稿 附件 工作区 访达"
       case .display:
@@ -237,19 +242,24 @@ struct PreferencesPane: View {
       navigation
       Color.primary.opacity(0.12).frame(width: 0.5)
       VStack(spacing: 0) {
-        toolbar
+        toolbar.overlay {
+          if page == .appearance { Text(page.rawValue).font(.headline).accessibilityAddTraits(.isHeader) }
+        }
         Divider()
         Form {
-          Section {
-            VStack(spacing: 4) {
-              tile(page.icon, page.tint, size: 46).padding(.bottom, 7)
-              Text(page.rawValue).font(.title.bold()).accessibilityAddTraits(.isHeader)
-              Text(page.summary).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-            }.frame(maxWidth: .infinity).padding(.vertical, 13)
+          if page != .appearance {
+            Section {
+              VStack(spacing: 4) {
+                tile(page.icon, page.tint, size: 46).padding(.bottom, 7)
+                Text(page.rawValue).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                Text(page.summary).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                  .fixedSize(horizontal: false, vertical: true)
+              }.frame(maxWidth: .infinity).padding(.vertical, 13)
+            }
           }
           switch page {
           case .general: general
+          case .appearance: appearanceSettings
           case .reading: reading
           case .display: performance
           case .updates: release
@@ -269,15 +279,15 @@ struct PreferencesPane: View {
     }.frame(minHeight: 28)
   }
 
-  @ViewBuilder private var general: some View {
-    Section("界面") {
+  @ViewBuilder private var appearanceSettings: some View {
+    Section {
       LabeledContent {
         Picker("外观", selection: $appearance) {
           Text("跟随系统").tag("system")
           Text("浅色").tag("light")
           Text("深色").tag("dark")
         }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 240)
-      } label: { setting("外观", "circle.lefthalf.filled", .black) }
+      } label: { setting("主题", "circle.lefthalf.filled", .black) }
       .onChange(of: appearance) { _, value in TandemAppearance.apply(value) }
       if #available(macOS 26, *) {
         Toggle(isOn: $enhancedGlass) { setting("增强玻璃效果", "square.on.square", .cyan) }
@@ -288,6 +298,11 @@ struct PreferencesPane: View {
             .font(.caption).foregroundStyle(.secondary)
         }
       }
+    }
+    ReadingSettings()
+  }
+  @ViewBuilder private var general: some View {
+    Section("界面") {
       Picker(selection: $sidebar) {
         Text("按窗口宽度").tag(0)
         Text("展开").tag(1)
@@ -425,5 +440,90 @@ private struct SettingsGlassButton: ButtonStyle {
       }
       .contentShape(Capsule())
       .opacity(enabled ? 1 : 0.45)
+  }
+}
+
+private struct ReadingSettings: View {
+  @ObservedObject private var preferences = ReadingPreferences.shared
+  private var style: ReadingStyle { preferences.style }
+
+  private func binding<Value>(_ key: WritableKeyPath<ReadingStyle, Value>) -> Binding<Value> {
+    Binding(get: { preferences.style[keyPath: key] }, set: { value in
+      var next = preferences.style
+      next[keyPath: key] = value
+      preferences.set(next)
+    })
+  }
+
+  private func size(_ label: String, _ key: WritableKeyPath<ReadingStyle, Int>,
+                    in range: ClosedRange<Int>) -> some View {
+    HStack(spacing: 6) {
+      Text("\(style[keyPath: key]) pt").monospacedDigit().foregroundStyle(.secondary)
+      Stepper(label, value: binding(key), in: range).labelsHidden()
+        .accessibilityLabel(label).accessibilityValue("\(style[keyPath: key]) 点")
+    }.fixedSize()
+  }
+
+  var body: some View {
+    Section("字体与排版") {
+      HStack {
+        Picker("正文", selection: binding(\.body)) {
+          ForEach(ReadingStyle.Body.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        size("正文字号", \.bodySize, in: ReadingStyle.bodyRange)
+      }
+      HStack {
+        Picker("代码", selection: binding(\.code)) {
+          ForEach(ReadingStyle.Code.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        size("代码字号", \.codeSize, in: ReadingStyle.codeRange)
+      }
+      LabeledContent("阅读密度") {
+        Picker("阅读密度", selection: binding(\.density)) {
+          ForEach(ReadingStyle.Density.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 240, alignment: .trailing)
+      }
+      LabeledContent("正文字距") {
+        Picker("正文字距", selection: binding(\.tracking)) {
+          ForEach(ReadingStyle.Tracking.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 240, alignment: .trailing)
+      }
+      LabeledContent("正文宽度") {
+        Picker("正文宽度", selection: binding(\.width)) {
+          ForEach(ReadingStyle.Width.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 240, alignment: .trailing)
+      }
+    }
+    Section {
+      VStack(alignment: .leading, spacing: style.blockGap) {
+        HStack(spacing: 5) {
+          Image(systemName: "terminal")
+          Text("执行了 3 条命令")
+          Image(systemName: "chevron.right").font(.caption)
+        }.font(.system(size: style.toolSize)).foregroundStyle(.secondary)
+        Text(style.spaced(AttributedString("代码检查完成"), heading: style.size + 2))
+          .font(Font(style.font(.semibold, at: style.size + 2)))
+        Text(style.spaced(AttributedString("Tandem已通过3项测试。切换到深色模式后，窗口标题和侧栏会一起更新。")))
+          .font(Font(style.font())).lineSpacing(style.lineGap)
+          .fixedSize(horizontal: false, vertical: true)
+        Text("let title = \"Tandem\"").font(Font(style.mono()))
+          .frame(maxWidth: .infinity, alignment: .leading).padding(9)
+          .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+      }.padding(.horizontal, style.width == .narrow ? 36 : (style.width == .standard ? 12 : 0))
+        .padding(.vertical, 5)
+    } header: {
+      HStack {
+        Text("实时预览")
+        Spacer()
+        Text("每行最多约 \(Int(style.column / style.size)) 个汉字")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+    }
+    HStack {
+      Text("⌘+ / ⌘− 调整字号，⌥⌘0 还原字号").foregroundStyle(.secondary).font(.caption)
+      Spacer()
+      Button("恢复默认排版") { preferences.set(ReadingStyle()) }
+        .disabled(style == ReadingStyle())
+    }
   }
 }

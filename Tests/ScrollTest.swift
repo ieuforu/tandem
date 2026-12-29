@@ -365,7 +365,10 @@ import SwiftUI
         metrics?(y, maximum, height)
       }
       model.setWorkspaceSuspended(true)
-      first.setFrameSize(NSSize(width: frame.width - 120, height: frame.height))
+      // Resize the reading column itself by 120 pt, excluding unused window margins.
+      let column = min(frame.width - 48, ReadingPreferences.shared.style.column)
+      guard width == column + MessageTools.gutter else { throw Issue("Unexpected reply width") }
+      first.setFrameSize(NSSize(width: column + 48 - 120, height: frame.height))
       first.layoutSubtreeIfNeeded()
       guard passes == 0, first.visibleHost(before.id)?.frame.width == width else {
         throw Issue("Resized a suspended transcript")
@@ -594,11 +597,6 @@ import SwiftUI
         if let text = view as? SelectionView { return [text] }
         return view.subviews.filter { !$0.isHidden }.flatMap { runs($0) }
       }
-      // An unclipped AppKit view may report a nonempty visibleRect
-      // entirely outside its bounds. Check the actual paragraph.
-      @MainActor func visible(_ view: SelectionView) -> Bool {
-        view.bounds.intersects(view.visibleRect)
-      }
       for (name, target) in [("line", "目标 sameRun 标记"), ("across", "目标\nsameRun 标记")] {
         let body = "较早 sameRun 示例\n" + String(repeating: "没有命中\n", count: 65)
           + target + "\n" + String(repeating: "后续内容\n", count: 16)
@@ -610,9 +608,18 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(300))
         guard let host = second.visibleHost("a/" + item + "/0") else { throw Issue("Missing paragraph") }
         let views = runs(host)
+        // Verify the actual paragraph position in the clip view. On a
+        // non-clipping NSTextView, visibleRect can extend outside bounds.
+        func visible(_ view: SelectionView) -> Bool {
+          let clip = second.contentView
+          return clip.bounds.intersects(view.convert(view.bounds, to: clip))
+        }
         guard let matching = views.first(where: { $0.string.contains("sameRun 标记") }), visible(matching),
           let earlier = views.first(where: { $0.string.contains("较早 sameRun") }), !visible(earlier)
         else { throw Issue("Earlier literal masked the matching paragraph") }
+        earlier.setSelectedRange((earlier.string as NSString).range(of: "sameRun"))
+        precondition(Timeline.findSelection(earlier, in: reopened) == nil)
+        earlier.setSelectedRange(NSRange(location: 0, length: 0))
         let copies = views.filter { $0.string == "后续内容" }
         guard let i = copies.indices.dropFirst().first(where: { visible(copies[$0]) }) else {
           throw Issue("Missing repeated plain paragraph")
