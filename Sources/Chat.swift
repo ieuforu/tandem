@@ -685,7 +685,9 @@ import Combine
   }
   var choice: Choice? { choices.first { $0.id == selected } }
   private var hasMessageContent: Bool {
-    !photos.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    // Button validation runs on every edit. Stop at the first non-blank
+    // scalar instead of trimming and copying the full TextKit snapshot.
+    !photos.isEmpty || draft.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
   }
   var canSend: Bool {
     ready && !requiresAccountConfirmation && !archiving && !running && !importingImages && hasMessageContent
@@ -1827,7 +1829,7 @@ import Combine
   }
   var canQueue: Bool {
     canContinueQueue && queuedMessages.count < Self.queueLimit && !importingImages && photos.isEmpty
-      && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && hasMessageContent
   }
   private func matchesQueue(_ message: QueuedMessage) -> Bool {
     queueAvailable && message.source == ObjectIdentifier(rpc) && message.shared == rpc.shared

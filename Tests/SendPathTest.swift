@@ -747,9 +747,17 @@ import Foundation
       func finish(_ id: String, status: String = "completed") {
         chat.event("turn/completed", ["threadId": "demo", "turn": ["id": id, "status": status]], nil)
       }
+      let blank = "\t \r\n\u{00a0}\u{2003}\u{3000}"
+      chat.draft = blank
+      precondition(!chat.canSend)
       chat.draft = "initial"
+      precondition(chat.canSend)
       chat.submit()
       try await waitFor("queue initial") { chat.activeTurn == "t1" }
+      chat.draft = blank
+      precondition(!chat.canQueue && !chat.canSupplement)
+      chat.draft += "👩🏽‍💻"
+      precondition(chat.canQueue && chat.canSupplement)
       let first = "\t检查 e\u{301}\r\n", next = "继续", later = "不要发送"
       chat.draft = first
       chat.automaticCompaction = true
