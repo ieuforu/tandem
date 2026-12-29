@@ -324,6 +324,7 @@ private final class PageCanvas: NSView {
   }
   #if SCROLL_TEST
     private var probe = ScrollProbe()
+    var preparedParagraphLength: Int { paragraphBuffer?.preparedLength ?? 0 }
     private(set) var fullOffsetPasses = 0
     private(set) var searchScans = 0
     var afterSearchScan: (@MainActor () -> Void)?
@@ -484,11 +485,17 @@ private final class PageCanvas: NSView {
   private(set) var deferredThrough: Int? {
     didSet {
       guard (oldValue == nil) != (deferredThrough == nil) else { return }
+      if deferredThrough == nil {
+        prepareAfterResize?.cancel()
+        prepareAfterResize = nil
+      }
       // One change per deferral boundary, never one per streaming update.
       latestState?.returnControl?.refreshPending()
     }
   }
   private var paragraphBuffer: ParagraphBuffer?
+  private var prepareAfterResize: Task<Void, Never>?
+  private var resizeDeadline = ContinuousClock.now
   private var lastPrefetch: (index: Int, up: Bool)?
   #if STREAM_TEST
     private(set) var layoutPasses = 0
@@ -1303,9 +1310,30 @@ private final class PageCanvas: NSView {
     preparing = nil
     lastPrefetch = nil
   }
-  private func discardParagraph() {
+  private func discardParagraph(resizing: Bool = false) {
+    guard paragraphBuffer != nil || prepareAfterResize != nil else { return }
     paragraphBuffer?.cancel()
     paragraphBuffer = nil
+    guard resizing, deferredThrough != nil else {
+      prepareAfterResize?.cancel()
+      prepareAfterResize = nil
+      return
+    }
+    // A paused stream might not publish again before the reader returns.
+    // Wait for a stable column, then recheck the latest projection. Reuse
+    // one timer across the drag, without holding any old text or geometry.
+    resizeDeadline = .now.advanced(by: .milliseconds(120))
+    guard prepareAfterResize == nil else { return }
+    prepareAfterResize = Task { [weak self] in
+      while let deadline = self?.resizeDeadline {
+        do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+        guard !Task.isCancelled, let self else { return }
+        if self.resizeDeadline > .now { continue }
+        self.prepareAfterResize = nil
+        if self.deferredThrough != nil, self.window != nil { self.submit(.content) }
+        return
+      }
+    }
   }
   func detach() {
     releasePresentation()
@@ -1610,7 +1638,7 @@ private final class PageCanvas: NSView {
         // pending suffix. A hidden or resized feed can lose its buffer.
         let needsPreparation = deferredThrough != version || paragraphBuffer == nil
         deferredThrough = version
-        if needsPreparation, width > 0, line.text.utf8.count >= ParagraphBuffer.minimum,
+        if needsPreparation, prepareAfterResize == nil, width > 0, line.text.utf8.count >= ParagraphBuffer.minimum,
           paragraphBuffer != nil || !line.text.utf8.suffix(ParagraphBuffer.minimum).contains(10) {
           if paragraphBuffer == nil { paragraphBuffer = ParagraphBuffer(item: line.id, width: width) }
           #if STREAM_TEST
@@ -3403,7 +3431,7 @@ private final class PageCanvas: NSView {
       for entry in mounted.values { entry.width = -1 }
     }
     if width != column || restyle {
-      discardParagraph()
+      discardParagraph(resizing: true)
       discardSpares()
       ready = 0..<0
       width = column
