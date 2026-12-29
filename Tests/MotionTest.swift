@@ -489,11 +489,24 @@ private final class ProbeWindow: NSWindow {
       for id in frames.keys where id.hasPrefix("a/p") {
         let parts = id.split(separator: "/")
         let index = parts[1].dropFirst()
-        guard let host = f.visibleHost(id), let view = find(SelectionView.self, in: host),
-          !view.isHiddenOrHasHiddenAncestor, view.selectedRange().length == 0
-        else { throw Issue("missing or selected text in \(id)") }
-        let expected = view.isCode ? "let value = \(index)\n" : "编号_\(index)_"
-        guard view.string.contains(expected) else { throw Issue("stale text in \(id)") }
+        guard let host = f.visibleHost(id) else { throw Issue("missing host in \(id)") }
+        var verified = false
+        func inspect(_ node: NSView) throws {
+          if let view = node as? SelectionView {
+            guard !view.isHiddenOrHasHiddenAncestor, view.selectedRange().length == 0
+            else { throw Issue("hidden or selected text in \(id)") }
+            // The heading is now selectable too. Check its turn but still
+            // require the marked body, table or code underneath it.
+            if view.string == "第 \(index) 轮测试" { return }
+            let expected = view.isCode ? "let value = \(index)\n" : "编号_\(index)_"
+            guard view.string.contains(expected) else { throw Issue("stale text in \(id)") }
+            verified = true
+            return
+          }
+          for child in node.subviews where !child.isHidden { try inspect(child) }
+        }
+        try inspect(host)
+        guard verified else { throw Issue("missing marked text in \(id)") }
         audited.insert(id)
       }
     }
