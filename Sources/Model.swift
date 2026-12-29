@@ -58,11 +58,15 @@ import SwiftUI
   // An inactive window may still be visible on a second display. Only
   // suspend presentation when the workspace itself has gone away.
   @Published private(set) var workspaceSuspended = false
+  let backgroundDeltas = BackgroundDeltas()
   func setWorkspaceSuspended(_ suspended: Bool) {
     guard workspaceSuspended != suspended else { return }
     if suspended {
       chat?.pauseQueue()
       projectCheck.cancel()
+    } else {
+      // FeedScroll resumes synchronously from the suspension publisher.
+      chat?.revealText()
     }
     workspaceSuspended = suspended
     meter.setSuspended(suspended)
@@ -87,6 +91,7 @@ import SwiftUI
       if newValue !== chat {
         chat?.pauseQueue()
         projectCheck.cancel()
+        if !workspaceSuspended { newValue?.revealText() }
       }
     }
   }

@@ -124,7 +124,7 @@ enum StreamRate {
       }
     #endif
     let deadline = ContinuousClock.now.advanced(by: .milliseconds(delay))
-    fallback = Task { [weak self] in
+    fallback = Task(priority: suspended ? .utility : nil) { [weak self] in
       do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
       guard !Task.isCancelled else { return }
       self?.deliver()
@@ -145,5 +145,32 @@ enum StreamRate {
     #if canImport(AppKit)
       link?.isPaused = true
     #endif
+  }
+}
+
+// All hidden tabs in a workspace share one 100 ms deadline. A selection,
+// approval or final event can drain just its own tab before that deadline.
+@MainActor final class BackgroundDeltas {
+  private let timer = DeltaClock()
+  private var waiting = [Int: () -> Void]()
+  private var ticket = 0
+
+  func schedule(_ action: @escaping () -> Void) -> Int {
+    ticket &+= 1
+    waiting[ticket] = action
+    timer.schedule(suspended: true) { [weak self] _ in self?.flush() }
+    return ticket
+  }
+
+  func cancel(_ ticket: Int) {
+    waiting[ticket] = nil
+    if waiting.isEmpty { timer.cancel() }
+  }
+
+  func flush() {
+    timer.cancel()
+    // A synchronous observer may cancel or reschedule a different tab.
+    // Only consume tickets present when this batch began.
+    for id in Array(waiting.keys) { waiting.removeValue(forKey: id)?() }
   }
 }

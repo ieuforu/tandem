@@ -276,8 +276,17 @@ struct HistoryPage: Sendable {
 // Observe this counter at the timeline boundary. An append to an existing
 // reply does not change the composer, sidebar, toolbar or inspector.
 @MainActor final class TranscriptRevision: ObservableObject {
+  // Model consumers (including pending history reads) always see the latest
+  // revision. Hidden pages can skip publications and catch up in one step.
+  private(set) var current = 0
   @Published private(set) var value = 0
-  func advance() { value &+= 1 }
+  func advance(publish: Bool = true) {
+    current &+= 1
+    if publish { value = current }
+  }
+  func reveal() {
+    if value != current { value = current }
+  }
 }
 
 // Codex replaces the whole patch. Only the inspector observes live updates.

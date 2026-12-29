@@ -9,7 +9,10 @@ extension ObservableObject { var objectWillChange: ChangeNotification { .init() 
 final class NSView {}
 final class ReadingStore {}
 @MainActor final class Model {
-  weak var chat: Chat?
+  weak var chat: Chat? {
+    willSet { if newValue !== chat { newValue?.revealText() } }
+  }
+  let backgroundDeltas = BackgroundDeltas()
   var workspaceIsFront = false
   let workspaceSuspended = false
   func scheduleSave() {}

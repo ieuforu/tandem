@@ -288,6 +288,10 @@ import Foundation
 
   #if canImport(AppKit)
   @MainActor static func main() {
+    if CommandLine.arguments.contains("--background") {
+      checkBackgroundDeltas()
+      return
+    }
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     // Synthetic text edits don't deliver a real AppKit event. Let the
@@ -384,6 +388,87 @@ import Foundation
     print("PASS per-turn Fast, shared thread isolation, steer, queue, model and account changes")
   }
   #if canImport(AppKit)
+  // Advance the production batch synchronously. No display, timer races,
+  // network, account lookup or backing workspace file are needed.
+  @MainActor static func checkBackgroundDeltas() {
+    let model = Model()
+    let tabs = (0..<8).map { i in
+      let chat = Chat(.codex, Session(id: "s\(i)", title: "fixture", cwd: "/tmp"), "/tmp")
+      chat.workspace = model
+      chat.running = true
+      chat.event("turn/started", ["threadId": chat.sessionID, "turn": ["id": "t"]], nil)
+      chat.event("item/started", ["threadId": chat.sessionID, "turnId": "t",
+        "item": ["type": "agentMessage", "id": "a", "text": ""]], nil)
+      return chat
+    }
+    defer { tabs.forEach { $0.close() } }
+    model.chat = tabs[0]
+    var notices = Array(repeating: 0, count: tabs.count)
+    let observers = tabs.enumerated().map { i, chat in
+      chat.transcript.objectWillChange.sink { notices[i] += 1 }
+    }
+    defer { observers.forEach { $0.cancel() } }
+    func append(_ chat: Chat, _ text: String) {
+      chat.event("item/agentMessage/delta", ["threadId": chat.sessionID, "turnId": "t",
+        "itemId": "a", "delta": text], nil)
+    }
+    for round in 0..<32 {
+      for chat in tabs {
+        for part in [chat.sessionID, "中文", "👩🏽", "\u{200D}💻", "e", "\u{301}", "\r", "\n"] {
+          append(chat, part)
+        }
+      }
+      model.backgroundDeltas.flush()
+      precondition(tabs[0].revision == round + 1)
+      tabs[0].flushText()
+      precondition(tabs.allSatisfy { $0.revision == round + 2 })
+    }
+    for chat in tabs {
+      let text = String(repeating: chat.sessionID + "中文👩🏽‍💻e\u{301}\r\n", count: 32)
+      precondition(chat.lines.last?.text.utf8.elementsEqual(text.utf8) == true)
+    }
+    precondition(notices[0] == 32 && notices.dropFirst().allSatisfy { $0 == 0 })
+    print("PASS 8 tabs, 2048 deltas, 32 foreground and 0 background transcript notifications")
+
+    append(tabs[1], "切回")
+    model.chat = tabs[1]
+    precondition(notices[1] == 1 && tabs[1].lines.last!.text.hasSuffix("切回"))
+    model.setWorkspaceSuspended(true)
+    append(tabs[1], "隐藏")
+    model.backgroundDeltas.flush()
+    precondition(notices[1] == 1 && tabs[1].lines.last!.text.hasSuffix("隐藏"))
+    append(tabs[1], "恢复")
+    model.setWorkspaceSuspended(false)
+    precondition(notices[1] == 2 && tabs[1].lines.last!.text.hasSuffix("隐藏恢复"))
+
+    for i in 2...4 { append(tabs[i], "尾\(i)") }
+    tabs[2].event("item/commandExecution/requestApproval",
+      ["threadId": "s2", "turnId": "t", "command": "test"], 1)
+    tabs[3].event("turn/completed", ["threadId": "s3", "turn": ["id": "t", "status": "completed"]], nil)
+    tabs[4].rpc.onLoss?("lost connection")
+    precondition(tabs[2].requests.count == 1 && !tabs[3].running && !tabs[4].running)
+    for i in 2...4 { precondition(tabs[i].lines.last!.text.hasSuffix("尾\(i)")) }
+    let revisions = tabs.map(\.revision)
+    model.backgroundDeltas.flush()
+    precondition(tabs.map(\.revision) == revisions)
+
+    let tool = tabs[5]
+    tool.event("item/started", ["threadId": "s5", "turnId": "t",
+      "item": ["type": "commandExecution", "id": "cmd", "command": "test", "status": "inProgress"]], nil)
+    var output = 0
+    let inspector = tool.commandOutput.objectWillChange.sink { output += 1 }
+    defer { inspector.cancel() }
+    for text in ["一", "二"] {
+      tool.event("item/commandExecution/outputDelta", ["threadId": "s5", "turnId": "t",
+        "itemId": "cmd", "delta": text], nil)
+      model.backgroundDeltas.flush()
+    }
+    precondition(notices[5] == 1 && output == 0 && tool.lines.last?.text == "test\n一二")
+    model.chat = tool
+    precondition(notices[5] == 2 && output == 1 && tool.transcript.value == tool.revision)
+    print("PASS switching, suspension, approval, completion, disconnect and command catch-up")
+  }
+
   @MainActor static func checkConnectionEvents() async throws {
     let model = Model()
     func tab(_ id: String) -> Chat {
@@ -3047,6 +3132,7 @@ import Foundation
     #if canImport(AppKit)
       try await checkEditorEviction()
       if CommandLine.arguments.contains("--editor") { return }
+      checkBackgroundDeltas()
       try await checkConnectionEvents()
     #endif
     try await checkFastMode()

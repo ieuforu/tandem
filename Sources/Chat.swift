@@ -97,7 +97,7 @@ import Combine
   // Publish a scalar so appending to uniquely held storage doesn't copy
   // every historical Line through @Published's get/set accessor.
   let transcript = TranscriptRevision()
-  var revision: Int { transcript.value }
+  var revision: Int { transcript.current }
   private(set) var textAppends = TextAppendRange()
   // A revision barrier, not a boolean "last change": two events may
   // straddle an unrelated replacement before the next display frame.
@@ -234,16 +234,20 @@ import Combine
           liveInsertion = earlierOutput
         }
       }
+      let publish: Bool
       switch edit {
       case .reply(let id):
+        publish = backgroundClock == nil
         textAppends.record(revision: next, appending: id)
         toolBarrier = next
       case .commandOutput:
+        publish = backgroundClock == nil
         overlapBarrier = next
         replyTailBarrier = next
         textAppends.record(revision: next, appending: nil)
-        commandOutput.advance()
+        commandOutput.advance(publish: publish)
       case .structural, .newReply, .toolSuffix, .toolsAndReply, .revisedReply:
+        publish = true
         if !keepIndex {
           loadedTurns = nil
           verifiedUniqueRows = false
@@ -274,7 +278,7 @@ import Combine
         }
         objectWillChange.send()
       }
-      transcript.advance()
+      transcript.advance(publish: publish)
     }
   }
   @Published var earlier = ""
@@ -287,6 +291,11 @@ import Combine
   private var pendingText = [String: String]()
   private var burst = ReplyBurst()
   private let flushClock = DeltaClock()
+  private var backgroundBatch: (BackgroundDeltas, Int)?
+  private var backgroundClock: BackgroundDeltas? {
+    guard let workspace, workspace.workspaceSuspended || workspace.chat !== self else { return nil }
+    return workspace.backgroundDeltas
+  }
   private var usageTask: Task<Void, Never>?
   private var generation = 0
   @Published private var opening = false
@@ -329,27 +338,37 @@ import Combine
     if flushClock.view === view { setStreamingView(nil) }
   }
   private func enqueue(_ text: String, for key: String) {
+    let first = pendingText.isEmpty
     pendingText[key, default: ""] += text
-    scheduleText()
+    if first { scheduleText() }
   }
   private func scheduleText() {
-    // The active workspace can still contain many detached background
-    // conversations. Rebinding a view re-arms the outstanding display tick.
-    let suspended = workspace.map {
-      $0.workspaceSuspended || ($0.chat !== self && flushClock.view == nil)
-    } ?? false
-    flushClock.schedule(suspended: suspended) { [weak self] onDisplay in
+    if let clock = backgroundClock {
+      let ticket = clock.schedule { [weak self] in self?.flushText() }
+      backgroundBatch = (clock, ticket)
+      return
+    }
+    flushClock.schedule(suspended: false) { [weak self] onDisplay in
       self?.flushText(onDisplay: onDisplay)
     }
   }
   private func burstCut(_ text: String) -> String.Index? {
-    guard running, !stopping, burst.candidate(text), workspace?.workspaceSuspended != true else { return nil }
+    guard running, !stopping, burst.candidate(text), backgroundClock == nil else { return nil }
     return burst.cut(text, rate: flushClock.visibleRate)
+  }
+  func revealText() {
+    flushText()
+    transcript.reveal()
+    commandOutput.reveal()
   }
   func flushText() {
     flushText(onDisplay: false)
   }
   private func flushText(onDisplay: Bool) {
+    if let (clock, ticket) = backgroundBatch {
+      backgroundBatch = nil
+      clock.cancel(ticket)
+    }
     flushClock.cancel()
     if onDisplay, pendingText.count == 1, let (key, text) = pendingText.first,
       let last = lines.indices.last, lines[last].kind == .agent, lines[last].id == key,
@@ -2599,6 +2618,7 @@ import Combine
       rpc.send(["id": key, "result": no])
       return
     }
+    flushText()
     let next = Consent(key: key, title: title, detail: detail, yes: yes, no: no, form: form)
     // A replay with the same wire ID replaces the old card. A click
     // already queued for that card cannot answer the replacement.
