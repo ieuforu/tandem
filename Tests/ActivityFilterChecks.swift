@@ -16,6 +16,7 @@ enum ActivityFilterChecks {
     func end(_ id: String, _ status: String) {
       chat.event("turn/completed", ["threadId": "parent", "turn": ["id": id, "status": status]], nil)
     }
+    func patch(_ id: String) -> String? { chat.turnDiff.completedPatch(for: id) }
     chat.running = true
     update("unexpected")
     precondition(chat.activeTurn.isEmpty && chat.turnDiff.text.isEmpty)
@@ -37,29 +38,108 @@ enum ActivityFilterChecks {
     let large = String(repeating: "+0123456789\n", count: 100_000)
     update(large)
     update(large)
+    precondition(patch("t") == nil)
     precondition(chat.lines.isEmpty && chat.revision == revision && chat.commandOutput.value == commands)
     end("t", "completed")
     update("")
     chat.accept(HistoryPage([["id": "t", "status": "completed"]]))
     precondition(chat.turnDiff.text == large && !chat.running)
     chat.accept(HistoryPage([["id": "later", "status": "completed"]]))
-    precondition(chat.turnDiff.text.isEmpty)
+    precondition(chat.turnDiff.text.isEmpty && patch("t") == large && patch("later") == nil)
     begin("second")
-    update("second", turn: "second")
+    update(initial, turn: "second")
+    update(replaced, turn: "second")
     end("second", "completed")
-    precondition(chat.turnDiff.text == "second")
+    precondition(chat.turnDiff.text.utf8.elementsEqual(replaced.utf8))
+    chat.automaticCompaction = true
+    chat.running = true
+    chat.event("turn/started", ["threadId": "parent", "turn": ["id": "compact"]], nil)
+    update("maintenance", turn: "compact")
+    end("compact", "completed")
+    precondition(patch("compact") == nil && chat.turnDiff.text.utf8.elementsEqual(replaced.utf8))
     begin("third")
     update("late", turn: "second")
-    precondition(chat.turnDiff.text.isEmpty)
+    precondition(chat.turnDiff.text.isEmpty && patch("second")?.utf8.elementsEqual(replaced.utf8) == true)
     update("third", turn: "third")
     end("third", "interrupted")
-    precondition(chat.turnDiff.text.isEmpty)
+    precondition(chat.turnDiff.text.isEmpty && patch("third") == nil)
+    begin("empty")
+    update("old", turn: "empty")
+    update("", turn: "empty")
+    end("empty", "completed")
+    begin("missing")
+    end("missing", "completed")
+    precondition(patch("empty") == "" && patch("missing") == nil)
+    begin("Café")
+    update("exact", turn: "Café")
+    update("wrong", turn: "Cafe\u{301}")
+    chat.event("turn/diff/updated", ["threadId": "parent", "turnId": "Café",
+      "turn": ["id": "conflict"], "diff": "conflict"], nil)
+    end("Cafe\u{301}", "completed")
+    precondition(chat.running && chat.turnDiff.text == "exact")
+    end("Café", "completed")
+    precondition(patch("Café") == "exact" && patch("Cafe\u{301}") == nil)
+    for id in ["failed", "stopped", "unscoped", "local"] {
+      begin(id)
+      update("partial", turn: id)
+      switch id {
+      case "failed": end(id, "failed")
+      case "stopped": chat.stopping = true; end(id, "completed")
+      case "unscoped": end("", "completed")
+      default: chat.finish()
+      }
+      precondition(patch(id) == nil && chat.turnDiff.text.isEmpty)
+    }
     begin("fourth")
     update("partial", turn: "fourth")
     chat.rpc.onLoss?("offline")
     precondition(chat.turnDiff.text.isEmpty && chat.draft == "继续")
+    chat.accept(HistoryPage([["id": "fourth", "status": "completed"]]))
+    precondition(patch("fourth") == nil && patch("t") == large)
+    let reopened = Chat(.codex, nil, "/tmp")
+    reopened.sessionID = chat.sessionID
+    precondition(reopened.turnDiff.completedPatch(for: "t") == nil)
+    reopened.close()
+    begin("switch")
+    update("old thread", turn: "switch")
+    chat.sessionID = "other"
+    chat.sessionID = "parent"
+    update("stale", turn: "switch")
+    end("switch", "completed")
+    precondition(patch("switch") == nil && patch("t") == nil && chat.turnDiff.text.isEmpty)
+
+    for i in 0...TurnDiff.turnLimit {
+      let id = "small-\(i)"
+      begin(id)
+      update(id, turn: id)
+      end(id, "completed")
+    }
+    precondition(patch("small-0") == nil && patch("small-1") == "small-1")
+    let half = String(repeating: "é", count: TurnDiff.byteLimit / 4)
+    for id in ["older", "newer", "oversize"] {
+      begin(id)
+      update(id == "oversize" ? half + half + "!" : half, turn: id)
+      end(id, "completed")
+    }
+    precondition(patch("older") == nil && patch("newer") == half)
+    precondition(patch("oversize")?.utf8.count == TurnDiff.byteLimit + 1)
+    begin("account")
+    precondition(patch("oversize") == nil && patch("newer") == half)
+    let staleEvent = chat.rpc.onEvent
+    update("before", turn: "account")
+    chat.invalidateLogin()
+    update("after", turn: "account")
+    end("account", "completed")
+    precondition(patch("account") == nil && patch("newer") == nil && chat.turnDiff.text.isEmpty)
+    chat.confirmLogin()
+    begin("fresh")
+    update("fresh", turn: "fresh")
+    staleEvent?("turn/diff/updated", ["threadId": "parent", "turnId": "fresh", "diff": "stale"], nil)
+    end("fresh", "completed")
+    precondition(patch("fresh") == "fresh")
     chat.close()
-    print("PASS latest turn patch, byte-exact replacement, invalidation, history refresh and late events")
+    precondition(patch("fresh") == nil && chat.turnDiff.text.isEmpty)
+    print("PASS byte-exact live and completed patches, bounded retention, turn and account isolation")
   }
 
   @MainActor private static func checkPlans() {
@@ -365,6 +445,52 @@ enum ActivityFilterChecks {
     print("PASS literal files containing patches, multi-hunk edits, line endings and completed totals")
   }
 
+  private static func checkReplyChanges() throws {
+    let turn = "轮-é", other = "轮-e\u{301}"
+    func change(_ path: String, _ kind: String, _ body: String) -> JSON {
+      ["path": path, "kind": ["type": kind], "diff": body]
+    }
+    func edit(_ id: String, _ changes: [JSON], _ status: String = "completed", in key: String? = nil) -> Line {
+      Chat.line(["type": "fileChange", "id": id, "changes": changes, "status": status], turn: key ?? turn)!
+    }
+    let a = "é.md", b = "e\u{301}.md"
+    // Embedded paths and diff syntax are literal content when adding a file.
+    let raw = b + "\n@@ -1 +1 @@\n-old\r\n+new\r\n"
+    let delta = "@@ -1 +1 @@\r\n--- content\r\n+\u{301}\r\n"
+    let first = edit("one", [change(a, "add", raw), change(b, "update", delta)])
+    let later = edit("two", [change(a, "delete", "-raw\n+raw")])
+    let noise = ["inProgress", "failed", "declined", "unknown"].map {
+      edit($0, [change("ignored", "add", raw)], $0)
+    } + [edit("other", [change("other", "add", raw)], in: other),
+      Chat.line(["id": "cmd", "type": "commandExecution", "command": "git diff",
+        "aggregatedOutput": first.text], turn: turn)!]
+    let lines = noise + [first, later]
+    precondition(ReplyChanges.collect(noise[...], turn: turn, patch: nil) == nil)
+    precondition(ReplyChanges.collect(lines[...], turn: "", patch: nil) == nil)
+    let changes = ReplyChanges.collect(lines[...], turn: turn, patch: "legacy\n+raw")!
+    precondition(changes == ReplyChanges.collect(lines.suffix(2), turn: turn, patch: nil))
+    let index = try changes.index()
+    precondition(index.patch == nil && index.files.count == 2 && index.added == 5 && index.removed == 3)
+    precondition(index.files.map(\.added) == [4, 1] && index.files.map(\.removed) == [2, 1])
+    let all = try index.history(for: -1), one = try index.history(for: 0), two = try index.history(for: 1)
+    precondition(SourceText.identical(all.copyText, first.text + "\n" + later.text))
+    precondition(one.blocks.map(\.kind) == ["add", "delete"])
+    precondition(SourceText.identical(one.copyText, a + "\n" + raw + "\n" + later.text))
+    precondition(SourceText.identical(two.copyText, b + "\n" + delta))
+    let patch = "diff --git a/new b/new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+live\n"
+    let live = try ReplyChanges.collect(lines[...], turn: turn, patch: patch)!.index()
+    precondition(live.files.map(\.path) == ["new"] && live.added == 1 && live.removed == 0)
+    precondition(live.patch?.text(for: 0) == patch)
+    var erased = edit("one", [])
+    erased.text = first.text // A correction can retain obsolete text.
+    precondition(!ReplyChanges.eligible(erased))
+    precondition(!ReplyChanges.eligible(edit("missing", [["path": a], change(b, "update", " \n")])))
+    precondition(ReplyChanges.eligible(edit("empty", [change(a, "add", "")])))
+    let correction = edit("one", [change(a, "add", raw + "!"), change(b, "update", delta)])
+    precondition(changes != ReplyChanges.collect([correction, later][...], turn: turn, patch: nil))
+    print("PASS reply changes isolate turns, preserve raw files, replay edits in order and prefer the live patch")
+  }
+
   @MainActor private static func checkFileHistory() async throws {
     let chat = Chat(.codex, nil, "/tmp")
     let reopened = Chat(.codex, nil, "/tmp")
@@ -558,6 +684,7 @@ enum ActivityFilterChecks {
     try checkExternalTools()
     try checkMCPProgress()
     checkFileChanges()
+    try checkReplyChanges()
     try await checkFileHistory()
     try checkAgents()
     typealias Request = ActivityFilter.Request

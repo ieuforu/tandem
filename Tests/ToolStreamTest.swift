@@ -103,6 +103,52 @@ import SwiftUI
     print("PASS duration fallback, unfinished work, interrupted turns and user steering boundaries")
   }
 
+  @MainActor static func checkReplyChanges() {
+    let chat = Chat(.codex, Session(id: "fixture", title: "fixture", cwd: "/tmp"), "/tmp")
+    defer { chat.close() }
+    chat.ready = true
+    let feed = FeedScroll(chat, saved: nil)
+    func update(_ phase: ReplyState, _ expected: [String]) {
+      let state = Timeline(chat: chat, pending: nil, arriving: nil, phase: phase,
+        jump: 0, footer: 86, follow: .constant(true))
+      feed.update(state) { _ in }
+      let reference = FeedScroll(chat, saved: nil)
+      reference.update(state) { _ in }
+      precondition(feed.replyChangeIDs == expected && feed.matchesProjection(reference))
+    }
+    func edit(_ turn: String, _ status: String) -> Line {
+      let change: JSON = ["path": "file.swift", "kind": ["type": "add"], "diff": "let x = 1\n"]
+      return Chat.line(["type": "fileChange", "id": "change", "status": status, "changes": [change]], turn: turn)!
+    }
+    // The last visible answer can span multiple Markdown slices. Mid-turn
+    // steering must not detach edits from before the second user message.
+    chat.lines = [
+      Line(id: "a/u", kind: .user, text: "问题"), edit("a", "completed"),
+      Line(id: "a/step", kind: .agent, text: "说明"), Line(id: "a/steer", kind: .user, text: "继续"),
+      Line(id: "a/r", kind: .agent, text: "结果\n\n" + String(repeating: "一段文字\n\n", count: 100)),
+      Line(id: "b/u", kind: .user, text: "下一个"), edit("b", "failed"),
+      Line(id: "b/r", kind: .agent, text: "未修改"),
+    ]
+    let replay = chat.lines
+    var scanner = ReplySlices()
+    let last = scanner.render(replay[4].text).count - 1
+    let history = ["a/a/r/\(last)"]
+    update(.done, history)
+    chat.running = true
+    chat.activeTurn = "c"
+    chat.lines += [Line(id: "c/u", kind: .user, text: "新的"), Line(id: "c/r", kind: .agent, text: "完成")]
+    let patch = "diff --git a/example b/example\n--- a/example\n+++ b/example\n@@ -1 +1 @@\n-old\n+new\n"
+    chat.event("turn/diff/updated", ["turnId": "c", "threadId": "fixture", "diff": patch], nil)
+    update(.working, history)
+    chat.event("turn/completed", ["threadId": "fixture", "turn": ["id": "c", "status": "completed"]], nil)
+    update(.done, history + ["a/c/r/0"])
+    chat.running = true
+    chat.activeTurn = "d"
+    chat.lines.append(Line(id: "d/u", kind: .user, text: "继续"))
+    update(.working, history + ["a/c/r/0"])
+    print("PASS one diff per reply through steering, failed edits, streaming, settlement and later prompts")
+  }
+
   @MainActor static func checkFirstReply() {
     let chat = Chat(.codex, Session(id: "fixture", title: "fixture", cwd: "/tmp"), "/tmp")
     chat.ready = true
@@ -145,7 +191,8 @@ import SwiftUI
     update()
     precondition(feed.insertedReplies == 1 && feed.renderedText(for: "t/a") == "a中🙂")
     event("item/completed", ["item": ["id": "a", "type": "agentMessage", "text": "a中🙂"]])
-    event("item/completed", ["item": ["id": "f", "type": "fileChange", "status": "completed"]])
+    let change: JSON = ["path": "example", "kind": ["type": "add"], "diff": "new\n"]
+    event("item/completed", ["item": ["id": "f", "type": "fileChange", "status": "completed", "changes": [change]] as JSON])
     update()
     event("item/agentMessage/delta", ["itemId": "b", "delta": "完成"])
     update()
@@ -159,7 +206,7 @@ import SwiftUI
     feed.resumeDisplay()
     update(.done)
     precondition(feed.settledReplies == 1 && clock.text == "本轮 1 分 5 秒")
-    precondition(feed.replyFooterIDs == ["a/t/b/0"])
+    precondition(feed.replyFooterIDs == ["a/t/b/0"] && feed.replyChangeIDs == ["a/t/b/0"])
     precondition(chat.completionTimes["t"] == Date(timeIntervalSince1970: 1_800_000_123))
     let work = "work/m/t/s"
     precondition(feed.projectedOffset(for: work) != nil)
@@ -169,7 +216,7 @@ import SwiftUI
     update(.done)
     precondition(feed.projectedOffset(for: "m/t/s") != nil && feed.projectedOffset(for: "m/t/f") != nil)
     precondition(feed.renderedText(for: "t/a") == "a中🙂" && feed.renderedText(for: "t/b") == "完成")
-    precondition(feed.replyFooterIDs == ["a/t/b/0"])
+    precondition(feed.replyFooterIDs == ["a/t/b/0"] && feed.replyChangeIDs == ["a/t/b/0"])
     feed.toggleWork(work)
     update(.done)
     precondition(feed.projectedOffset(for: "m/t/s") == nil && feed.renderedText(for: "t/a").isEmpty)
@@ -566,6 +613,7 @@ import SwiftUI
   @MainActor static func main() {
     NSApplication.shared.setActivationPolicy(.prohibited)
     checkTimes()
+    checkReplyChanges()
     checkWorkBoundaries()
     checkFirstReply()
     checkBatchedReply()

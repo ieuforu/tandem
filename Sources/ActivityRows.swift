@@ -1646,6 +1646,36 @@ struct ActivityStatus: View {
 }
 
 @MainActor final class RowMemory {
+  #if LEGACY_FILE_EDITS && !LEGACY_TURN_DIFF && !LEGACY_CORE
+    // A pre-update core only exposes its latest patch. Keep confirmed matches
+    // while this tab is mounted, and fall back to recorded edits on replay.
+    private var patchSession = ""
+    private var patches = [(turn: String, text: String)]()
+    func completedPatch(_ chat: Chat, turn: String) -> String? {
+      if !SourceText.identical(patchSession, chat.sessionID) {
+        patchSession = chat.sessionID
+        patches.removeAll()
+      }
+      #if !LEGACY_SESSION_WRITER
+        if chat.requiresAccountConfirmation { patches.removeAll(); return nil }
+      #endif
+      if !chat.running, chat.lastStatus == "completed", SourceText.identical(turn, chat.lastTurnID),
+        ReplyChanges.eligible(patch: chat.turnDiff.text) {
+        let text = chat.turnDiff.text
+        let size = text.utf8.count + turn.utf8.count
+        if size <= 8 << 20, patches.last.map({ !SourceText.identical($0.turn, turn) }) ?? true {
+          var total = patches.reduce(size) { $0 + $1.turn.utf8.count + $1.text.utf8.count }
+          while patches.count >= 32 || total > 8 << 20 {
+            let entry = patches.removeFirst()
+            total -= entry.turn.utf8.count + entry.text.utf8.count
+          }
+          patches.append((turn, text))
+        }
+        return text
+      }
+      return patches.last { SourceText.identical($0.turn, turn) }?.text
+    }
+  #endif
   #if LEGACY_REPLY_TIME
     var liveCompletionTimes = [String: Date]()
   #endif

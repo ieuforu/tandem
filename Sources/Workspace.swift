@@ -937,6 +937,142 @@ struct FileChangeHistory: Sendable {
     return result
   }
 }
+
+// A mounted reply keeps only its own completed edits. Never retain a slice
+// of the transcript or ask Git about the state of the working directory.
+struct ReplyChanges: Equatable, Sendable {
+  let turn: String
+  let patch: String?
+  private let events: [Line]
+
+  static func eligible(_ row: Line) -> Bool {
+    guard row.kind == .tool, let activity = row.activity,
+      activity.kind == .edit, activity.state == .done else { return false }
+    #if LEGACY_FILE_EDITS || LEGACY_ACTIVITY
+      return !activity.paths.isEmpty && FileChangeHistory.record(row)?.text.isEmpty == false
+    #else
+      return !activity.fileEdits.isEmpty
+    #endif
+  }
+
+  static func eligible(patch: String?) -> Bool {
+    guard let patch else { return false }
+    let marker = "diff --git ".utf8
+    guard patch.utf8.starts(with: marker) else { return false }
+    // Bound the fast check to the first header. Never scan the body while
+    // projecting a transcript or treat a malformed header as a replacement.
+    let header = patch.utf8.dropFirst(marker.count).prefix(16_384).prefix { $0 != 10 && $0 != 13 }
+    return header.split(separator: 32, maxSplits: 1).count == 2
+  }
+
+  static func collect(_ lines: ArraySlice<Line>, turn: String, patch: String?) -> Self? {
+    guard !turn.isEmpty else { return nil }
+    if eligible(patch: patch) { return Self(turn: turn, patch: patch, events: []) }
+    let events = lines.filter { eligible($0) && $0.activityTurn?.utf8.elementsEqual(turn.utf8) == true }
+    return events.isEmpty ? nil : Self(turn: turn, patch: nil, events: events)
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    SourceText.identical(lhs.turn, rhs.turn) && SourceText.identical(lhs.patch ?? "", rhs.patch ?? "")
+      && lhs.events.elementsEqual(rhs.events) {
+        SourceText.identical($0.id, $1.id) && $0.activity == $1.activity && SourceText.identical($0.text, $1.text)
+      }
+  }
+
+  struct Index: Sendable {
+    let id = UUID()
+    let patch: TurnPatch?
+    var files: [TurnPatch.File]
+    var added: Int
+    var removed: Int
+    fileprivate var steps = [Step]()
+
+    init(_ patch: TurnPatch? = nil) {
+      self.patch = patch
+      files = patch?.files ?? []
+      added = patch?.added ?? 0
+      removed = patch?.removed ?? 0
+    }
+
+    fileprivate struct Step: Sendable {
+      let files: [Int]
+      let text: String
+      let path: String?
+      let body: Range<Int>?
+      let kind: String
+    }
+
+    struct Block: Sendable {
+      let title: String
+      let kind: String
+      let lines: DiffLines
+    }
+
+    struct History: Sendable {
+      let selection: Int
+      let blocks: [Block]
+      let copyText: String
+    }
+
+    // Index only the selected records, in execution order. Keep literal
+    // add/delete bodies byte-exact for copying, even when they contain diffs.
+    func history(for selection: Int) throws -> History {
+      var blocks = [Block](), copy = ""
+      for step in steps {
+        try Task.checkCancellation()
+        guard selection < 0 || step.files.contains(selection) else { continue }
+        var body = step.text
+        if let range = step.body {
+          body = body.withUTF8 { String(decoding: $0[range], as: UTF8.self) }
+        }
+        let title = step.files.map { files[$0].path }.joined(separator: "、")
+        blocks.append(Block(title: title, kind: step.kind, lines: try DiffLines(body)))
+        if blocks.count > 1 { copy += "\n" }
+        if let path = step.path { copy += path + "\n" }
+        copy += body
+      }
+      return History(selection: selection, blocks: blocks, copyText: copy)
+    }
+  }
+
+  // Run off the main thread. Live patches are net changes. History is the
+  // sum of completed edits, with one selector per byte-exact filename.
+  func index() throws -> Index {
+    if let patch { return try Index(TurnPatch(patch)) }
+    var result = Index(), positions = [Data: Int]()
+    func position(_ path: String) -> Int {
+      let key = Data(path.utf8)
+      if let i = positions[key] { return i }
+      let i = result.files.count
+      positions[key] = i
+      result.files.append(.init(id: i, path: displayDiffPath(path)))
+      return i
+    }
+    for row in events {
+      try Task.checkCancellation()
+      guard let activity = row.activity else { continue }
+      #if LEGACY_FILE_EDITS || LEGACY_ACTIVITY
+        // Old cores joined all bodies before crossing the UI boundary.
+        // Keep multi-file events whole. Never guess individual line counts.
+        let indices = activity.paths.map(position)
+        result.added += activity.additions
+        result.removed += activity.deletions
+        result.steps.append(.init(files: indices, text: row.text, path: nil, body: nil, kind: ""))
+      #else
+        for edit in activity.fileEdits {
+          guard edit.body.lowerBound >= 0, edit.body.upperBound <= row.text.utf8.count else { continue }
+          let i = position(edit.path)
+          result.files[i].added += edit.additions
+          result.files[i].removed += edit.deletions
+          result.added += edit.additions
+          result.removed += edit.deletions
+          result.steps.append(.init(files: [i], text: row.text, path: edit.path, body: edit.body, kind: edit.kind))
+        }
+      #endif
+    }
+    return result
+  }
+}
 #endif
 
 #if !PROJECT_READER_TEST
@@ -1514,34 +1650,65 @@ struct FileBrowser: View {
 private struct TurnCounts: View {
   let added: Int
   let removed: Int
+  var showZero = false
+  @Environment(\.colorScheme) private var scheme
 
   var body: some View {
-    if added + removed > 0 {
+    if showZero || added + removed > 0 {
       HStack(spacing: 7) {
-        Text("+\(added)").foregroundStyle(.green)
-        Text("−\(removed)").foregroundStyle(.red)
+        Text("+\(added)").foregroundStyle(scheme == .dark ? .green : Color(red: 0.09, green: 0.47, blue: 0.24))
+        Text("−\(removed)").foregroundStyle(scheme == .dark ? .red : Color(red: 0.77, green: 0.19, blue: 0.16))
       }.monospacedDigit().fixedSize()
     }
   }
 }
 
-#if !LEGACY_TURN_DIFF
 private struct TurnDiffPreview: View {
-  let index: TurnPatch
+  let index: ReplyChanges.Index
   @State private var selection = -1
+  @State private var history: ReplyChanges.Index.History?
+  @State private var failedSelection: Int?
   @Environment(\.dismiss) private var dismiss
 
+  private var note: String {
+    if index.patch != nil { return "仅显示 Codex 跟踪的本轮汇总补丁，可能不含命令产生的改动。" }
+    #if LEGACY_FILE_EDITS || LEGACY_ACTIVITY
+      return "按次累计已完成的编辑。选择文件时会显示涉及它的整次记录，可能包含其他文件。"
+    #else
+      return "按编辑顺序显示，增删行数按次累计。可能不含命令产生的改动。"
+    #endif
+  }
+
+  private func record(_ block: ReplyChanges.Index.Block, number: Int) -> some View {
+    let sign = block.kind == "add" ? "+" : block.kind == "delete" ? "-" : ""
+    let action = sign == "+" ? "新增" : sign == "-" ? "删除" : "修改"
+    let rows = block.lines.indices.dropLast(block.lines.source.utf8.last == 10 ? 1 : 0)
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 7) {
+        Text("\(number) · \(action)").monospacedDigit().foregroundStyle(.secondary)
+        Text(verbatim: block.title).fontWeight(.medium)
+      }.font(.callout).padding(.horizontal, 6).textSelection(.enabled)
+      if block.lines.source.isEmpty {
+        Text("空文件").font(.callout).foregroundStyle(.secondary).padding(.horizontal, 6)
+      } else {
+        DiffRows(lines: block.lines, rows: rows, sign: sign)
+      }
+    }
+  }
+
   var body: some View {
+    let current = history?.selection == selection ? history : nil
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Text("Codex 本轮差异").font(.headline)
+        Text(index.patch == nil ? "本轮编辑记录" : "Codex 本轮差异").font(.headline)
+        TurnCounts(added: index.added, removed: index.removed).font(.callout)
         Spacer()
-        ClipboardButton(title: "复制差异") { MessageClipboard.copy(index.text(for: selection), to: .general) }
-          .id(selection)
+        ClipboardButton(title: index.patch == nil ? "复制记录" : "复制差异") {
+          MessageClipboard.copy(index.patch?.text(for: selection) ?? current?.copyText ?? "", to: .general)
+        }.disabled(index.patch == nil && current == nil).id(selection)
         Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
       }
-      Text("仅显示 Codex 跟踪的补丁，可能不含命令或其他来源的改动。")
-        .font(.callout).foregroundStyle(.secondary)
+      Text(note).font(.callout).foregroundStyle(.secondary)
       if index.files.count > 1 {
         ScrollView {
           LazyVStack(spacing: 0) {
@@ -1568,62 +1735,130 @@ private struct TurnDiffPreview: View {
       }
       Divider()
       ScrollView([.horizontal, .vertical]) {
-        DiffRows(lines: index.lines, rows: index.rows(for: selection))
+        if let patch = index.patch {
+          DiffRows(lines: patch.lines, rows: patch.rows(for: selection))
+        } else if let current {
+          LazyVStack(alignment: .leading, spacing: 18) {
+            ForEach(current.blocks.indices, id: \.self) { i in
+              record(current.blocks[i], number: i + 1)
+            }
+          }
+        } else if failedSelection == selection {
+          Text("无法读取编辑记录").foregroundStyle(.secondary)
+        } else {
+          ProgressView().controlSize(.small).accessibilityLabel("正在读取编辑记录")
+        }
       }.id(selection).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }.padding(18).frame(minWidth: 560, idealWidth: 760, minHeight: 340, idealHeight: 520)
+      .task(id: selection) { [selection] in
+        guard index.patch == nil, current == nil else { return }
+        failedSelection = nil
+        let records = try? await readProject { try index.history(for: selection) }
+        guard !Task.isCancelled else { return }
+        if records == nil { failedSelection = selection }
+        history = records
+      }
   }
 }
 
+private struct DiffLoading: View {
+  let failed: Bool
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    VStack(spacing: 16) {
+      if failed {
+        Label("无法读取本轮差异", systemImage: "exclamationmark.triangle")
+      } else {
+        ProgressView().accessibilityLabel("正在读取本轮差异")
+      }
+      Button(failed ? "完成" : "取消") { dismiss() }.keyboardShortcut(.cancelAction)
+    }.frame(width: 560, height: 340)
+  }
+}
+
+struct ReplyChangesButton: View {
+  let changes: ReplyChanges
+  @State private var loaded: (source: ReplyChanges, index: ReplyChanges.Index?)?
+  @State private var showing = false
+  @State private var hovered = false
+
+  var body: some View {
+    let current = loaded?.source == changes
+    let index = current ? loaded?.index : nil
+    let hint = changes.patch == nil ? "查看本轮编辑记录，按次累计" : "查看本轮汇总补丁"
+    Button { showing = true } label: {
+      HStack(spacing: 7) {
+        if let index {
+          let title = Text("\(index.files.count) 个文件").fontWeight(.medium)
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 7) {
+              Image(systemName: "doc.text").foregroundStyle(.secondary)
+              title
+            }.fixedSize()
+            title.minimumScaleFactor(0.8)
+          }
+          TurnCounts(added: index.added, removed: index.removed, showZero: true)
+        } else {
+          Text("查看本轮改动")
+        }
+        Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+      }.font(.callout).lineLimit(1).padding(.horizontal, 9).frame(height: 28)
+        .background(.primary.opacity(hovered ? 0.09 : 0.045), in: RoundedRectangle(cornerRadius: 7))
+        .contentShape(Rectangle())
+    }.buttonStyle(.plain).help(hint)
+      .accessibilityHint(hint)
+      .onHover { hovered = $0 }
+      .sheet(isPresented: $showing) {
+        if let index {
+          TurnDiffPreview(index: index).id(index.id)
+        } else {
+          DiffLoading(failed: current)
+        }
+      }
+      .task(id: changes) {
+        guard !current else { return }
+        let result = try? await readProject { try changes.index() }
+        guard !Task.isCancelled else { return }
+        loaded = (changes, result)
+      }
+      .onChange(of: changes) { showing = false }
+      .onDisappear { showing = false }
+  }
+}
+
+#if !LEGACY_TURN_DIFF
 struct TurnDiffButton: View {
   @ObservedObject var patch: TurnDiff
-  var summary = false
   @State private var showing = false
-  @State private var indexed: TurnPatch?
+  @State private var loaded: (source: DiffRequest, index: TurnPatch?)?
 
   var body: some View {
     if !patch.text.isEmpty {
-      let request = DiffRequest(text: summary || showing ? patch.text : "")
-      let index = indexed.flatMap { SourceText.identical($0.lines.source, patch.text) ? $0 : nil }
+      let request = DiffRequest(text: showing ? patch.text : "")
+      let current = loaded?.source == request
       Button {
         showing = true
       } label: {
-        if summary {
-          HStack(spacing: 7) {
-            Image(systemName: "doc.text.magnifyingglass").foregroundStyle(.secondary)
-            if let index, !index.files.isEmpty {
-              Text("本轮改动 · \(index.files.count) 个文件").fontWeight(.medium).fixedSize()
-              Text(verbatim: index.files.prefix(2).map { ($0.path as NSString).lastPathComponent }
-                .joined(separator: "、") + (index.files.count > 2 ? "…" : ""))
-                .foregroundStyle(.secondary).truncationMode(.middle)
-              Spacer(minLength: 0)
-              TurnCounts(added: index.added, removed: index.removed)
-            } else {
-              Text("查看本轮差异")
-              Spacer()
-            }
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-          }.font(.callout).lineLimit(1).padding(.horizontal, 14).frame(height: 28)
-            .contentShape(Rectangle())
-        } else {
-          HStack {
-            Label("查看本轮差异", systemImage: "doc.text.magnifyingglass")
-            Spacer()
-            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
-          }.foregroundStyle(.tint).contentShape(Rectangle())
-        }
+        HStack {
+          Label("查看本轮差异", systemImage: "doc.text.magnifyingglass")
+          Spacer()
+          Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
+        }.foregroundStyle(.tint).contentShape(Rectangle())
       }.buttonStyle(.plain)
         .help("查看 Codex 本轮跟踪的补丁")
         .sheet(isPresented: $showing) {
-          if let index {
-            TurnDiffPreview(index: index).id(index.id)
+          if current, let index = loaded?.index {
+            TurnDiffPreview(index: .init(index)).id(index.id)
           } else {
-            ProgressView().frame(width: 560, height: 340)
+            DiffLoading(failed: current)
           }
         }
         .task(id: request) {
-          guard !request.text.isEmpty else { indexed = nil; return }
-          guard let result = try? await readProject({ try TurnPatch(request.text) }), !Task.isCancelled else { return }
-          indexed = result
+          guard !request.text.isEmpty else { loaded = nil; return }
+          let result = try? await readProject { try TurnPatch(request.text) }
+          guard !Task.isCancelled else { return }
+          loaded = (request, result)
         }
         .onDisappear { showing = false }
     }

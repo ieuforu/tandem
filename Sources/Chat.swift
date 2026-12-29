@@ -408,14 +408,60 @@ struct HistoryPage: Sendable {
   @Published fileprivate(set) var value = 0
 }
 
-// Codex publishes a replacement patch. It cannot be reconstructed from
-// history or Git. Only the diff inspector subscribes to these updates.
+// Codex replaces the whole patch. Only the inspector observes live updates.
+// Completed replies can look up a bounded, tab-local copy by exact turn ID.
 @MainActor final class TurnDiff: ObservableObject {
   @Published private(set) var text = ""
+  static let byteLimit = 8 << 20
+  static let turnLimit = 32
+  private enum Phase { case waiting, live, completed }
+  private var phase = Phase.waiting
+  private var owner = ""
+  private var history = [(turn: String, patch: String)]()
+  private var bytes = 0
 
-  fileprivate func replace(_ value: String) {
+  // An explicit empty update supersedes any earlier patch. Missing data is nil.
+  func completedPatch(for turn: String) -> String? {
+    if SourceText.identical(turn, owner) { return phase == .completed ? text : nil }
+    return history.last { SourceText.identical($0.turn, turn) }?.patch
+  }
+
+  private func evict(_ index: Int) {
+    let entry = history.remove(at: index)
+    bytes -= entry.turn.utf8.count + entry.patch.utf8.count
+  }
+
+  fileprivate func reset() {
+    history.removeAll()
+    bytes = 0
+    begin()
+  }
+
+  fileprivate func begin(_ turn: String = "") {
+    owner = turn
+    phase = .waiting
+    if !turn.isEmpty, let prior = history.firstIndex(where: { SourceText.identical($0.turn, turn) }) {
+      evict(prior)
+    }
+    if !text.isEmpty { text = "" }
+  }
+
+  fileprivate func replace(_ value: String, for turn: String) {
+    guard !turn.isEmpty, SourceText.identical(owner, turn) else { return }
+    phase = .live
     guard !SourceText.identical(text, value) else { return }
     text = value
+  }
+
+  fileprivate func complete(_ turn: String) {
+    guard phase == .live, SourceText.identical(owner, turn) else { return }
+    phase = .completed
+    // Oversized patches remain readable only while they are the current patch.
+    let size = turn.utf8.count + text.utf8.count
+    guard size <= Self.byteLimit else { return }
+    while history.count >= Self.turnLimit || bytes + size > Self.byteLimit { evict(0) }
+    history.append((turn, text))
+    bytes += size
   }
 }
 
@@ -441,6 +487,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     didSet {
       guard oldValue !== meter else { return }
       pauseQueue()
+      turnDiff.reset()
       quotaAccount = meter?.account
       #if canImport(AppKit)
         accountObserver = meter?.accountInvalidated.sink { [weak self] in self?.invalidateLogin() }
@@ -459,6 +506,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     guard codex, !ended else { return }
     pauseQueue()
     requiresAccountConfirmation = true
+    turnDiff.reset()
     recovery?.cancel()
     recovery = nil
     syncing?.cancel()
@@ -510,7 +558,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     didSet {
       if !SourceText.identical(oldValue, sessionID) {
         pauseQueue()
-        turnDiff.replace("")
+        turnDiff.reset()
       }
     }
   }
@@ -827,7 +875,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     if !olderError.isEmpty { olderError = "" }
     durations.merge(page.durations) { _, fresh in fresh }
     completionTimes.merge(page.results.compactMapValues(\.completedAt)) { _, fresh in fresh }
-    if !running && page.turnIDs.last != lastTurnID { turnDiff.replace("") }
+    if !running && page.turnIDs.last != lastTurnID { turnDiff.begin() }
     lastTurnID = page.turnIDs.last ?? ""
     // A read before turn/start can already include an interrupted request
     // whose ID we never received. Even with an unknown status it cannot
@@ -984,11 +1032,11 @@ enum InspectorTab: String, CaseIterable, Sendable {
   @Published var running = false {
     didSet {
       if running && !oldValue {
-        if !automaticCompaction { turnDiff.replace("") }
+        if !automaticCompaction { turnDiff.begin(activeTurn) }
         activePage = nil
         flushClock.prepare()
       } else if !running && !automaticCompaction && lastStatus != "completed" {
-        turnDiff.replace("")
+        turnDiff.begin()
         activePage = nil
       }
     }
@@ -1138,6 +1186,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
     didSet {
       if oldValue != activeTurn, turnPlan != nil { updatePlan(nil) }
+      if !activeTurn.isEmpty, !automaticCompaction, !SourceText.identical(oldValue, activeTurn) {
+        turnDiff.begin(activeTurn)
+      }
       if oldValue.isEmpty && !activeTurn.isEmpty {
         restoreFailedSupplements()
         if pendingQueued != nil { workspace?.scheduleSave() }
@@ -1986,10 +2037,17 @@ enum InspectorTab: String, CaseIterable, Sendable {
       error = result.message
       let maintenance = automaticCompaction
       // A generic finish, a stop racing a success or an unscoped event
-      // must never authorize another write.
-      let advance = !queuedMessages.isEmpty && result.status == "completed"
+      // cannot confirm the patch or authorize another write.
+      let completed = result.status == "completed" && !stopping
         && !completedTurn.isEmpty && SourceText.identical(completedTurn, activeTurn)
-        && canContinueQueue
+      if !maintenance {
+        if completed && !requiresAccountConfirmation && quotaAccount == meter?.account {
+          turnDiff.complete(completedTurn)
+        } else {
+          turnDiff.begin()
+        }
+      }
+      let advance = !queuedMessages.isEmpty && completed && canContinueQueue
       clearTurn(advanceQueue: advance)
       if !maintenance { changed?(result.label) }
     case .disconnected(let reason):
@@ -2535,7 +2593,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     idleWriter?.cancel()
     if !requests.isEmpty { requests = [] }
     turnPlan = nil
-    turnDiff.replace("")
+    turnDiff.reset()
     cancelImageImports()
     generation &+= 1
     stopDeadline?.cancel()
@@ -2571,6 +2629,12 @@ enum InspectorTab: String, CaseIterable, Sendable {
       command: method == "item/commandExecution/outputDelta"))
   }
   func event(_ method: String, _ p: JSON, _ requestID: Any?, prepared: WireUserMessage? = nil) {
+    if method == "turn/started" || method == "turn/completed" || method == "turn/diff/updated" {
+      // Check both IDs before a shared notification can claim the active turn.
+      let inner = p.obj("turn").str("id"), outer = p.str("turnId")
+      guard SourceText.identical(p.str("threadId"), sessionID),
+        inner.isEmpty || outer.isEmpty || SourceText.identical(inner, outer) else { return }
+    }
     if rpc.shared, !ended, !sessionID.isEmpty, p.str("threadId") == sessionID {
       if joining != nil {
         joining?.append((method, p, requestID, prepared))
@@ -2700,7 +2764,9 @@ enum InspectorTab: String, CaseIterable, Sendable {
       guard !sessionID.isEmpty, !activeTurn.isEmpty, p.str("turnId") == activeTurn else { return }
       if method == "turn/diff/updated" {
         // Empty is authoritative, including when the tracker is invalidated.
-        if let text = p["diff"] as? String { turnDiff.replace(text) }
+        guard !automaticCompaction, !requiresAccountConfirmation, quotaAccount == meter?.account,
+          let text = p["diff"] as? String else { return }
+        turnDiff.replace(text, for: p.str("turnId"))
       } else if let plan = TurnPlan(p) {
         updatePlan(plan.steps.isEmpty ? nil : plan)
       }
@@ -2724,6 +2790,7 @@ enum InspectorTab: String, CaseIterable, Sendable {
     case "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/plan/delta":
       receiveDelta(method, turn: tid, item: p.str("itemId"), text: p.str("delta"))
     case "turn/completed":
+      guard tid.isEmpty || SourceText.identical(tid, activeTurn) else { return }
       if let ms = turn["durationMs"] as? Int { durations[tid] = max(1, ms / 1000) }
       receive(.finished(.codex(turn)), completedTurn: tid)
     case "error":

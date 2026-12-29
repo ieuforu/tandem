@@ -146,6 +146,17 @@ struct ToolActivity: Sendable, Equatable {
   var paths: [String] = []
   var additions = 0
   var deletions = 0
+  // Chat.line joins each path, LF and body with another LF between files.
+  // Keep the original boundaries. Searching that text for the next path
+  // would split a newly added file containing that path on its own line.
+  struct FileEdit: Equatable, Sendable {
+    let path: String
+    let kind: String
+    let body: Range<Int>  // UTF-8 offsets into Line.text
+    let additions: Int
+    let deletions: Int
+  }
+  var fileEdits = [FileEdit]()
   var title = ""
   var exitCode: Int?
   var durationMs: Int?
@@ -277,12 +288,23 @@ struct ToolActivity: Sendable, Equatable {
       if record.actions.isEmpty { record.actions = [.command] }
     case "fileChange":
       record.kind = .edit
+      var offset = 0
       for change in item.rows("changes") {
         let path = change.str("path")
         if !path.isEmpty { record.paths.append(path) }
-        if record.state == .done {
-          record.countDiff(change.str("diff"), kind: change.obj("kind").str("type"))
-        }
+        guard record.state == .done else { continue }
+        let diff = change.str("diff"), kind = change.obj("kind").str("type")
+        let start = offset + path.utf8.count + 1, end = start + diff.utf8.count
+        offset = end + 1
+        let added = record.additions, removed = record.deletions
+        record.countDiff(diff, kind: kind)
+        // A missing body supplies no evidence of an edit. An explicitly
+        // empty file, on the other hand, can be created or removed.
+        guard !path.isEmpty, change["diff"] is String,
+          kind == "add" || kind == "delete" || diff.utf8.contains(where: { $0 > 32 })
+        else { continue }
+        record.fileEdits.append(FileEdit(path: path, kind: kind, body: start..<end,
+          additions: record.additions - added, deletions: record.deletions - removed))
       }
     case "imageView":
       record.kind = .image
