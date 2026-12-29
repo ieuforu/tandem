@@ -2180,6 +2180,17 @@ struct Desk: View {
       }
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
+  private var sidebarMotion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
+  private func sidebar<Content: View>(hidden: Bool, width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
+    // Only the panel moves. Give the transcript and editor their final
+    // width immediately so neither relayouts on every animation frame.
+    ZStack(alignment: .leading) {
+      if !hidden { content().transition(.offset(x: -18).combined(with: .opacity)) }
+    }
+    .animation(sidebarMotion, value: hidden)
+    .frame(width: hidden ? 0 : width, alignment: .leading)
+    .allowsHitTesting(!hidden).zIndex(1)
+  }
   private func expireNotice(_ id: UUID) async {
     var remaining = 5
     while remaining > 0 && !Task.isCancelled {
@@ -2210,7 +2221,7 @@ struct Desk: View {
       let side = min(width, max(216, geo.size.width - 540))
       let attached = sidebarStyle == .attached
       HStack(spacing: 0) {
-        if !hidden {
+        sidebar(hidden: hidden, width: side) {
           Recents(
             model: model, sessions: sessions, store: store, selected: model.chat?.id,
             tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat, chooseFolder: chooseFolder,
@@ -2242,9 +2253,6 @@ struct Desk: View {
                   width = min(340, max(216, (base ?? width) + v.translation.width))
                 }.onEnded { _ in base = nil })
           }
-          .transition(.offset(x: -22).combined(with: .opacity))
-          .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hidden)
-          .zIndex(1)
         }
         VStack(spacing: 0) {
           if let chat = model.chat {
@@ -2323,7 +2331,7 @@ struct Desk: View {
               .padding(.leading, 90).padding(.top, 8)
               .transition(.offset(x: -8).combined(with: .opacity))
           }
-        }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hidden)
+        }.animation(sidebarMotion, value: hidden)
       }
       .background {
           HStack {

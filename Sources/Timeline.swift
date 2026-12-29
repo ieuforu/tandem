@@ -1414,6 +1414,7 @@ private final class PageCanvas: NSView {
   }
   func resumeDisplay() {
     guard !presentationHidden else { return }
+    revealReply(restoring: true)
     bindClock()
     if !pendingSizes.isEmpty { submit(.measurement) }
     defer {
@@ -1455,6 +1456,34 @@ private final class PageCanvas: NSView {
     latestState = state
     guard !presentationHidden else { return }
     submit(.content)
+    revealReply()
+  }
+
+  // Consume an insertion once, even if offscreen. Wait for an empty
+  // start event to get its first text. Restored tabs start settled.
+  private var shownInsertion: Int?
+  private func revealReply(restoring: Bool = false) {
+    #if !LEGACY_STREAM && !LEGACY_CORE && !LEGACY_REPLY_BATCH
+      let inserted = chat.insertedReplyRevision
+      guard shownInsertion != inserted else { return }
+      if !restoring, shownInsertion != nil, pinned, inserted > chat.replyBarrier,
+        let line = chat.lines.last, line.kind == .agent {
+        guard !line.text.isEmpty else { return }
+        if let entry = mounted["a/\(line.id)/0"] { reveal(entry) }
+      }
+      shownInsertion = inserted
+    #endif
+  }
+  private static let revealKey = "Tandem.reveal"
+  private func reveal(_ entry: Mounted) {
+    guard entry.view.frame.intersects(contentView.bounds), let layer = entry.view.layer,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = 0.48
+    fade.toValue = 1
+    fade.duration = 0.16
+    fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    layer.add(fade, forKey: Self.revealKey)
   }
 
   // Serialize list mutations. AppKit can synchronously re-enter via a bounds
@@ -1558,7 +1587,14 @@ private final class PageCanvas: NSView {
     let wasPinned = pinned
     pinned = false
     saved = readingAnchor(at: i, top: y)
+    let answer = rows.dropFirst(i + 1).first?.id
     refreshDisclosure()
+    if !expanded, let header = mounted[id] {
+      for row in rows.dropFirst(header.index + 1) {
+        guard row.id != answer, let entry = mounted[row.id] else { break }
+        reveal(entry)
+      }
+    }
     if abs(maximum - y) < 1 { pinned = true }
     if wasPinned != pinned { notify() }
   }
@@ -3384,6 +3420,7 @@ private final class PageCanvas: NSView {
       if case .group = row.content { remeasure(id) }
     } else if preparing, let kind = row.reuse, let spare = spares.removeValue(forKey: kind) {
       host = spare
+      host.layer?.removeAnimation(forKey: Self.revealKey)
       host.rootView = content
       host.isHidden = false
       mounted[id] = Mounted(row, host, width: width)

@@ -1691,6 +1691,23 @@ struct ActivityStatus: View {
   var heights = [String: CGFloat]()
   var width: CGFloat = 0
 }
+// Animate the glyph and ink only. FeedScroll measures the final row
+// height once, even when the output contains a nested scroll view.
+private struct ToolChevron: View {
+  let open: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  var body: some View {
+    Image(systemName: "chevron.right")
+      .rotationEffect(.degrees(open ? 90 : 0))
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: open)
+  }
+}
+private struct ToolReveal: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  func body(content: Content) -> some View {
+    content.transition(reduceMotion ? .identity : .opacity.animation(.easeOut(duration: 0.16)))
+  }
+}
 struct ActivityDetail: View {
   let memory: RowMemory
   init(row: Line, running: Bool, memory: RowMemory) {
@@ -1710,8 +1727,7 @@ struct ActivityDetail: View {
         if open { memory.details.insert(row.id) } else { memory.details.remove(row.id) }
       } label: {
         HStack(spacing: 7) {
-          Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption2).frame(
-            width: 10)
+          ToolChevron(open: open).font(.caption2).frame(width: 10)
           Image(systemName: row.activityIcon).frame(width: 15)
           Text(row.activityTitle).lineLimit(1).truncationMode(.middle)
           if let ms = a?.durationMs, ms >= 0 {
@@ -1728,6 +1744,7 @@ struct ActivityDetail: View {
             .font(.system(size: 12, design: .monospaced)).textSelection(.enabled).fixedSize()
         }.hoverScroll().frame(maxWidth: .infinity, maxHeight: 196, alignment: .leading).padding(10)
           .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+          .modifier(ToolReveal())
       }
     }
   }
@@ -1756,8 +1773,7 @@ struct WorkDisclosure: View {
     Button(action: toggle) {
       HStack(spacing: 7) {
         Text(verbatim: title)
-        Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
-          .rotationEffect(.degrees(expanded ? 90 : 0))
+        ToolChevron(open: expanded).font(.system(size: 10, weight: .medium))
       }
       .font(.system(size: ReadingPreferences.shared.style.toolSize)).foregroundStyle(.secondary)
       .frame(height: 22).contentShape(Rectangle())
@@ -1837,8 +1853,7 @@ struct WorkSummary: View {
             ProgressView().controlSize(.mini)
             Text(live).lineLimit(1).truncationMode(.middle)
           }
-          Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-            .rotationEffect(.degrees(open ? 90 : 0))
+          ToolChevron(open: open).font(.system(size: 10, weight: .semibold))
           if let durationTurn { TurnTime(chat: chat, turn: durationTurn) }
         }.font(.system(size: ReadingPreferences.shared.style.toolSize)).foregroundStyle(.secondary).contentShape(Rectangle())
       }.buttonStyle(.plain)
@@ -1858,6 +1873,7 @@ struct WorkSummary: View {
           }.padding(.vertical, 1)
         }.scrollIndicators(.hidden).frame(height: 80).padding(.leading, 15)
           .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 1) }
+          .modifier(ToolReveal())
       }
       if (expanded && !gallery)
         || (gallery && showImages && (digest.failures + digest.unresolved + digest.declined > 0))
@@ -1867,6 +1883,7 @@ struct WorkSummary: View {
           }
         }.padding(.leading, 15)
           .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 1) }
+          .modifier(ToolReveal())
       }
     }
   }
