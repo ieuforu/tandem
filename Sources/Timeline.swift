@@ -50,6 +50,7 @@ private final class PageCanvas: NSView {
     // Only populated for a potential replacement, eviction or clipped preview.
     var sourceID: String? = nil
     var wasTool = false
+    var inspectingTool = false
     var promptID: String? = nil
     var neighbors: [Neighbor] = []
     fileprivate var line: ReadingLine?
@@ -270,6 +271,7 @@ private final class PageCanvas: NSView {
   private var jumping: Int?
   private var report: ((Bool) -> Void)?
   private var pinned = true
+  private var inspectedTool: (id: String, beforeExpansion: CGFloat?)?
   private var saved: Anchor?
   private var memoryPreview: Anchor? {
     didSet {
@@ -365,6 +367,7 @@ private final class PageCanvas: NSView {
   #endif
 
   private func cancelSeek() {
+    inspectedTool = nil
     queuedOlder = nil
     historyPrefetch.stop()
     seek?.cancel()
@@ -716,7 +719,8 @@ private final class PageCanvas: NSView {
         return nil
       }
       guard !hidden.isEmpty else { return false }
-      Timeline.memory(chat.id).openWork.formUnion(hidden)
+      let memory = Timeline.memory(chat.id)
+      for id in hidden { memory.workDisclosure[id] = true }
       refreshDisclosure()
       guard let found = rows.indices.first(where: matches) else { return false }
       index = found
@@ -1002,6 +1006,7 @@ private final class PageCanvas: NSView {
       heights = memo.heights
     }
     pinned = self.saved == nil
+    if let mark = self.saved, mark.inspectingTool { inspectedTool = (mark.id, nil) }
     super.init(frame: .zero)
     identifier = NSUserInterfaceItemIdentifier("Tandem.Transcript")
     styleObservation = ReadingPreferences.shared.$style.dropFirst()
@@ -1360,11 +1365,25 @@ private final class PageCanvas: NSView {
     submit(.content)
   }
 
+  // Opening a running command is an explicit reading action, even if
+  // the user was still following the tail when they clicked.
+  private func inspectTool(_ id: String) {
+    guard chat.running, !chat.ended, !presentationHidden, pinned || inspectedTool != nil,
+      let entry = mounted[id], entry.row.isToolSummary else { return }
+    if pinned {
+      cancelSeek()
+      pinned = false
+      notify()
+    }
+    inspectedTool = (id, entry.view.frame.height)
+  }
+
   func toggleWork(_ id: String) {
     guard !committing, let i = rows.firstIndex(where: { $0.id == id }),
       case .work(_, let expanded) = rows[i].content else { return }
     let memory = Timeline.memory(chat.id)
-    if expanded { memory.openWork.remove(id) } else { memory.openWork.insert(id) }
+    inspectedTool = nil
+    memory.workDisclosure[id] = !expanded
     // Keep the disclosure under the pointer even for a screenful of tools.
     let wasPinned = pinned
     pinned = false
@@ -2530,6 +2549,13 @@ private final class PageCanvas: NSView {
   private func anchor() -> Anchor? {
     guard !rows.isEmpty else { return nil }
     let top = StreamViewport.readingTop(y, maximum: maximum)
+    // Inserting Worked above a visible tool should not move it by the
+    // height of the new header, even when the first visible row is older.
+    if let id = inspectedTool?.id, let i = mounted[id]?.index, rows.indices.contains(i), rows[i].id == id {
+      var mark = readingAnchor(at: i, top: top)
+      mark.inspectingTool = true
+      return mark
+    }
     var i = index(at: top)
     if i + 1 < rows.count && (offsets[i + 1] - gap(rows[i]) <= top || rows[i].id == "earlier") {
       i += 1
@@ -2884,9 +2910,12 @@ private final class PageCanvas: NSView {
       buffer = pending
       paragraphBuffer = nil
     }
+    let disclose: () -> Void
+    if row.isToolSummary { disclose = { [weak self] in self?.inspectTool(id) } }
+    else { disclose = { [weak self] in self?.toggleWork(id) } }
     let content = TimelineRowView(row: row, chat: chat, hover: messageHover, width: width,
       style: readingStyle, paragraphBuffer: buffer,
-      toggleWork: { [weak self] in self?.toggleWork(id) }) { [weak self] h in
+      disclose: disclose) { [weak self] h in
       self?.sizeChanged(id, h)
     }
     let host: NSHostingView<TimelineRowView>
@@ -3139,6 +3168,14 @@ private final class PageCanvas: NSView {
       // Measure the anchor itself first, even if the estimate skips past it.
       if !pinned, let target, mount(target) { updateOffsets() }
       var offset = anchor?.offset ?? 0
+      // Reveal newly opened output above the composer once. Later batches
+      // can grow beneath the reader without moving the command again.
+      if let tool = inspectedTool, let before = tool.beforeExpansion, anchor?.id == tool.id,
+        let height = heights[tool.id], height > before {
+        let bottom = StreamViewport.readableHeight(viewH, footer: footer) - 12
+        offset = max(offset, min(-62, height - bottom))
+        inspectedTool?.beforeExpansion = nil
+      }
       if let line, let target, let id = anchor?.id, SourceText.identical(id, rows[target].id),
         let entry = mounted[id], let adjusted = reflowOffset(line, in: entry) {
         offset = adjusted
@@ -3242,7 +3279,18 @@ private final class PageCanvas: NSView {
       #endif
       saved = nil
     }
-    if !rows.isEmpty && !pinned && maximum == 0 {
+    // A short turn can fit until the first reply arrives. Release the
+    // hold on close or completion, following only if still at the end.
+    var resume = maximum == 0
+    if let id = inspectedTool?.id {
+      if chat.running, let key = mounted[id]?.row.sourceID, Timeline.memory(chat.id).expanded.contains(key) {
+        resume = false
+      } else {
+        inspectedTool = nil
+        resume = abs(y - maximum) < 1
+      }
+    }
+    if !rows.isEmpty && !pinned && resume {
       pinned = true
       notify()
     }
@@ -3400,6 +3448,7 @@ private final class PageCanvas: NSView {
   }
   private func applyScroll() {
     guard !rows.isEmpty else { return }
+    inspectedTool = nil
     findRevision &+= 1
     if restorePosition != nil || memoryPreview != nil || locateRequest != nil { cancelSeek() }
     (superview as? FeedContainer)?.accessory.dismiss()
@@ -3668,6 +3717,8 @@ struct Timeline: NSViewRepresentable {
   }
   private static var positions = [UUID: FeedScroll.Anchor]()
   static func remember(_ view: FeedScroll) {
+    // A delayed detach can come after trim has already dropped this tab.
+    if view.chat.ended { states[view.chat.id] = nil }
     positions[view.chat.id] = view.chat.ended ? nil : view.remembered
   }
   static func trim(_ ids: Set<UUID>) {

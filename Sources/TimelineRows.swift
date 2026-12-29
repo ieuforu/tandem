@@ -219,7 +219,7 @@ struct TimelineRowView: View {
   let width: CGFloat
   let style: ReadingStyle
   let paragraphBuffer: ParagraphBuffer?
-  let toggleWork: () -> Void
+  let disclose: () -> Void
   let resized: (CGFloat) -> Void
   @ViewBuilder private var bodyContent: some View {
     switch row.content {
@@ -244,7 +244,7 @@ struct TimelineRowView: View {
           .modifier(MessageTools(row: first, questionID: nil, chat: chat))
       } else {
         WorkSummary(
-          group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id))
+          group: group, durationTurn: durationTurn, chat: chat, memory: Timeline.memory(chat.id), inspect: disclose)
       }
     case .reply(let line, let question, let text, _, let streaming):
       VStack(alignment: .leading, spacing: 8) {
@@ -275,7 +275,7 @@ struct TimelineRowView: View {
       }.font(.system(size: 13)).foregroundStyle(.secondary)
         .help(title).accessibilityElement(children: .combine)
     case .work(let turn, let expanded):
-      WorkDisclosure(chat: chat, turn: turn, expanded: expanded, toggle: toggleWork)
+      WorkDisclosure(chat: chat, turn: turn, expanded: expanded, toggle: disclose)
     case .badge(let phase): ReplyBadge(state: phase)
     }
   }
@@ -552,12 +552,14 @@ struct TimelineRowView: View {
     var start = items.count
     var lastTool: Int?
     var firstTool: Int?
+    var inspecting = false
     scan: while start > 0 {
       let i = start - 1
       switch items[i].content {
       case .reply(let line, _, _, _, _) where line.activityTurn == turn: break
       case .group(let group, _, _) where group.rows[0].kind == .tool && group.rows[0].activityTurn == turn:
         firstTool = i
+        if memory.expanded.contains(group.id) { inspecting = true }
         if lastTool == nil { lastTool = i }
       case .browserCompletion where items[i].id.dropFirst(3).prefix(while: { $0 != "/" }) == turn: break
       default: break scan
@@ -567,7 +569,10 @@ struct TimelineRowView: View {
     guard let firstTool, let lastTool else { return nil }
     guard !memory.unfinishedWork.contains(String(turn)) else { return nil }
     let id = "work/" + items[firstTool].id
-    let expanded = memory.openWork.contains(id)
+    // Promote a manually expanded command in this exact range, including
+    // when the turn settled while its tab was hidden or evicted.
+    if inspecting && memory.workDisclosure[id] == nil { memory.workDisclosure[id] = true }
+    let expanded = memory.workDisclosure[id] == true
     let header = TimelineRow(id: id, content: .work(String(turn), expanded), estimate: 22)
     if expanded {
       if case .group(let group, _, let landing) = items[firstTool].content {

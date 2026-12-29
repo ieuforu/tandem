@@ -1682,7 +1682,9 @@ struct ActivityStatus: View {
   #if LEGACY_SUPPLEMENT
     var steering = false
   #endif
-  var openWork = Set<String>()
+  // No entry means the normal, collapsed default. An explicit close must
+  // win over expanded children without forgetting their disclosure states.
+  var workDisclosure = [String: Bool]()
   var unfinishedWork = Set<String>()
   var expanded = Set<String>()
   var collapsed = Set<String>()
@@ -1710,7 +1712,9 @@ private struct ToolReveal: ViewModifier {
 }
 struct ActivityDetail: View {
   let memory: RowMemory
-  init(row: Line, running: Bool, memory: RowMemory) {
+  let inspect: () -> Void
+  init(row: Line, running: Bool, memory: RowMemory, inspect: @escaping () -> Void) {
+    self.inspect = inspect
     self.row = row
     self.running = running
     self.memory = memory
@@ -1724,7 +1728,10 @@ struct ActivityDetail: View {
     VStack(alignment: .leading, spacing: 5) {
       Button {
         open.toggle()
-        if open { memory.details.insert(row.id) } else { memory.details.remove(row.id) }
+        if open {
+          memory.details.insert(row.id)
+          inspect()
+        } else { memory.details.remove(row.id) }
       } label: {
         HStack(spacing: 7) {
           ToolChevron(open: open).font(.caption2).frame(width: 10)
@@ -1803,7 +1810,9 @@ struct TurnTime: View {
 
 struct WorkSummary: View {
   let memory: RowMemory
-  init(group: RunGroup, durationTurn: String?, chat: Chat, memory: RowMemory) {
+  let inspect: () -> Void
+  init(group: RunGroup, durationTurn: String?, chat: Chat, memory: RowMemory, inspect: @escaping () -> Void) {
+    self.inspect = inspect
     self.group = group
     self.durationTurn = durationTurn
     self.chat = chat
@@ -1832,7 +1841,10 @@ struct WorkSummary: View {
           }
         } else {
           expanded.toggle()
-          if expanded { memory.expanded.insert(group.id) } else { memory.expanded.remove(group.id) }
+          if expanded {
+            memory.expanded.insert(group.id)
+            inspect()
+          } else { memory.expanded.remove(group.id) }
         }
       } label: {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -1879,7 +1891,8 @@ struct WorkSummary: View {
         || (gallery && showImages && (digest.failures + digest.unresolved + digest.declined > 0))
       {
         VStack(alignment: .leading, spacing: 10) {
-          ForEach(group.rows) { row in ActivityDetail(row: row, running: group.live, memory: memory)
+          ForEach(group.rows) { row in
+            ActivityDetail(row: row, running: group.live, memory: memory, inspect: inspect)
           }
         }.padding(.leading, 15)
           .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 1) }

@@ -103,6 +103,69 @@ import SwiftUI
     print("PASS duration fallback, unfinished work, interrupted turns and user steering boundaries")
   }
 
+  @MainActor static func checkInspectedWork() {
+    let session = Session(id: "fixture", title: "fixture", cwd: "/tmp")
+    let chat = Chat(.codex, session, "/tmp"), peer = Chat(.codex, nil, "/tmp")
+    defer { chat.close(); peer.close(); Timeline.trim([]) }
+    chat.ready = true
+    chat.historyReady = true
+    chat.running = true
+    chat.activeTurn = "t"
+    chat.lines = [Line(id: "t/q", kind: .user, text: "问题"),
+      Line(id: "t/start", kind: .tool, text: "准备"),
+      Line(id: "t/note", kind: .agent, text: "开始检查"),
+      Line(id: "t/s", kind: .tool, text: "swift test", activity: .init(kind: .shell, state: .done)),
+      Line(id: "t/log", kind: .tool, text: "swift test\n" + String(repeating: "输出\n", count: 25),
+        activity: .init(kind: .shell, state: .done))]
+    let memory = Timeline.memory(chat.id)
+    memory.expanded.insert("t/s")
+    memory.details.insert("t/log")
+    let id = "m/t/s", header = "work/m/t/start"
+    let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 760, height: 680),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let control = ReturnControl()
+    var feed = FeedScroll(chat, saved: nil)
+    func show(_ phase: ReplyState) {
+      window.contentView = feed
+      feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: phase,
+        jump: 0, footer: 86, follow: .constant(true), returnControl: control)) { _ in }
+      feed.layoutSubtreeIfNeeded()
+      precondition(!window.isVisible)
+    }
+    func command() -> NSHostingView<TimelineRowView> {
+      let hosts = feed.documentView!.subviews.compactMap { $0 as? NSHostingView<TimelineRowView> }
+      return hosts.first { $0.rootView.row.id == id }!
+    }
+    show(.working)
+    command().rootView.disclose()
+    let top = command().frame.minY - feed.y
+    precondition(command().frame.height > 190 && feed.reading?.id == id)
+    // Remount before a short chat has filled its viewport.
+    feed = FeedScroll(chat, saved: feed.reading)
+    show(.working)
+    precondition(feed.reading?.id == id && command().frame.height > 190)
+    let answer = String(repeating: "完成🙂\n\n", count: 60)
+    chat.event("item/completed", ["threadId": "fixture", "turnId": "t",
+      "item": ["type": "agentMessage", "id": "a", "text": answer]], nil)
+    show(.working)
+    chat.event("turn/completed", ["threadId": "fixture",
+      "turn": ["id": "t", "status": "completed", "durationMs": 65000] as JSON], nil)
+    show(.done)
+    precondition(feed.projectedOffset(for: header) != nil && feed.visibleIDs.contains(id))
+    precondition(abs(command().frame.minY - feed.y - top) < 1 && command().frame.height > 190)
+    feed.toggleWork(header)
+    precondition(feed.projectedOffset(for: id) == nil)
+    feed.toggleWork(header)
+    precondition(command().frame.height > 190 && feed.renderedText(for: "t/a") == answer)
+    precondition(feed.returnToLatest() && feed.reading == nil && abs(feed.maximum - feed.y) < 1)
+    peer.lines = chat.lines
+    let other = FeedScroll(peer, saved: nil)
+    other.update(Timeline(chat: peer, pending: nil, arriving: nil, phase: .done,
+      jump: 0, footer: 86, follow: .constant(true))) { _ in }
+    precondition(other.projectedOffset(for: header) != nil && other.projectedOffset(for: id) == nil)
+    print("PASS inspected commands, nested output, remount, settlement, disclosure, return and tab isolation")
+  }
+
   @MainActor static func checkReplyChanges() {
     let chat = Chat(.codex, Session(id: "fixture", title: "fixture", cwd: "/tmp"), "/tmp")
     defer { chat.close() }
@@ -615,6 +678,7 @@ import SwiftUI
     checkTimes()
     checkReplyChanges()
     checkWorkBoundaries()
+    checkInspectedWork()
     checkFirstReply()
     checkBatchedReply()
     checkReplyCorrection()
