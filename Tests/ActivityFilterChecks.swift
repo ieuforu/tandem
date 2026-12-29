@@ -340,7 +340,7 @@ enum ActivityFilterChecks {
     print("PASS literal files containing patches, multi-hunk edits, line endings and completed totals")
   }
 
-  @MainActor private static func checkFileHistory() throws {
+  @MainActor private static func checkFileHistory() async throws {
     let chat = Chat(.codex, nil, "/tmp")
     let reopened = Chat(.codex, nil, "/tmp")
     defer { chat.close(); reopened.close() }
@@ -353,10 +353,7 @@ enum ActivityFilterChecks {
       ["type": "fileChange", "id": id, "changes": changes, "status": status]
     }
     func groups(_ source: Chat, query: String = "") throws -> [FileChangeHistory.Turn] {
-      let records = FileChangeHistory.records(in: source.lines)
-      let filter = ActivityFilter.Request(query: query, records: records)
-      let rows = try filter.visible(query.isEmpty ? nil : filter.scan(after: nil))
-      return FileChangeHistory.turns(rows, in: source.lines)
+      try FileChangeHistory(source.lines).matching(query)
     }
     let raw = "@@ -1 +1 @@\r\n-old\r\n+Cafe\u{301}\r\n"
     let a: JSON = ["path": "a.swift", "diff": raw, "kind": ["type": "update"]]
@@ -379,27 +376,73 @@ enum ActivityFilterChecks {
     chat.running = true
     let previous = try groups(chat)
     precondition(chat.turnDiff.text.isEmpty && previous.map(\.prompt) == ["修复 显示"])
-    precondition(previous[0].events.map(\.id) == ["a/one", "a/two"])
+    precondition(previous[0].events.map(\.row.id) == ["a/one", "a/two"])
     let expected = "a.swift\n" + raw + "\nb.md\na.swift\n+example"
-    precondition(previous[0].events[0].text.utf8.elementsEqual(expected.utf8))
-    precondition(previous[0].events[1].activity?.state == .failed)
+    precondition(previous[0].events[0].row.text.utf8.elementsEqual(expected.utf8))
+    precondition(previous[0].events[1].row.activity?.state == .failed)
     precondition(reopened.accept(page) && reopened.turnDiff.text.isEmpty)
     let history = try groups(reopened)
-    precondition(history.map(\.id) == ["b", "a"] && history[0].events[1].activity?.state == .declined)
-    precondition(Set(history.flatMap(\.keys)).count == 4)
-    precondition(history[1].events.elementsEqual(previous[0].events) { $0.sameContent(as: $1) })
+    precondition(history.map(\.id) == ["b", "a"] && history[0].events[1].row.activity?.state == .declined)
+    precondition(Set(history.flatMap(\.events).map(\.id)).count == 4)
+    precondition(history[1].events.elementsEqual(previous[0].events) { $0.row.sameContent(as: $1.row) })
     let filtered = try groups(reopened, query: "example")
     precondition(filtered.map(\.prompt) == ["重试", "修复 显示"])
-    precondition(filtered.flatMap(\.events).map(\.id) == ["b/denied", "a/one"])
+    precondition(filtered.flatMap(\.events).map(\.row.id) == ["b/denied", "a/one"])
     let missing = [edit("one", []), edit("two", [["path": "a.swift"], ["path": "b.md"]])]
     reopened.accept(HistoryPage([["id": "b", "status": "completed", "items": missing]]))
     let corrected = try groups(reopened)
-    precondition(corrected[0].events.count == 2 && corrected[0].events.allSatisfy(\.text.isEmpty))
+    precondition(corrected[0].events.count == 2 && corrected[0].events.allSatisfy(\.row.text.isEmpty))
     reopened.prepend(HistoryPage([["id": "z", "status": "completed", "items": [edit("one", [b])]]]))
     let earlier = try groups(reopened)
     precondition(earlier.map(\.id) == ["b", "a", "z"] && earlier[2].prompt.isEmpty)
-    precondition(FileChangeHistory.records(in: [Chat.line(shell, turn: "none")!]).isEmpty)
-    print("PASS file event history, next turn, reopen, retries, filtering, missing bodies and pagination")
+    precondition(earlier[0].events[0].id == history[0].events[0].id)
+    precondition(filtered[0].events[0].id == history[0].events[1].id)
+    let pathsOnly = try groups(reopened, query: "b.MD")
+    precondition(pathsOnly.flatMap(\.events).map(\.row.id) == ["b/two", "a/one", "z/one"])
+    let ignored = try FileChangeHistory([Chat.line(shell, turn: "none")!])
+    precondition(ignored.turns.isEmpty)
+
+    let ambiguous = Chat.line(edit("", [b]), turn: "dupe")!
+    let duplicateRow = Chat.line(edit("one", [b]), turn: "dupe")!
+    let duplicate = try FileChangeHistory([ambiguous, duplicateRow, duplicateRow])
+    let replacement = try FileChangeHistory([ambiguous, duplicateRow, duplicateRow])
+    let duplicateIDs = duplicate.turns[0].events.map(\.id)
+    precondition(Set(duplicateIDs).count == 3)
+    precondition(Set(duplicateIDs).isDisjoint(with: replacement.turns[0].events.map(\.id)))
+
+    reopened.running = true
+    reopened.event("turn/started", ["threadId": "history", "turn": ["id": "live"]], nil)
+    reopened.event("item/started", ["threadId": "history", "turnId": "live", "item": shell], nil)
+    reopened.upsert(Line(id: "live/current", kind: .agent, text: "回复"))
+    reopened.upsert(Line(id: "live/current", kind: .agent, text: "回复续写"))
+    let revision = reopened.earlierOutput.base
+    reopened.event("item/commandExecution/outputDelta",
+      ["threadId": "history", "turnId": "live", "itemId": "sh", "delta": "输出"], nil)
+    reopened.event("item/agentMessage/delta",
+      ["threadId": "history", "turnId": "live", "itemId": "current", "delta": "仍在写"], nil)
+    reopened.flushText()
+    precondition(reopened.lines.last?.text.hasSuffix("仍在写") == true)
+    precondition(reopened.lines[reopened.lines.count - 2].text.hasSuffix("输出"))
+    precondition(reopened.earlierOutput.base == revision)
+    reopened.upsert(Chat.line(edit("one", [b]), turn: "b")!)
+    precondition(reopened.earlierOutput.base != revision)
+
+    let largeBody = String(repeating: "+some unchanged content\n", count: 80_000) + "+last unique change"
+    let largeChange: JSON = ["path": "large.txt", "diff": largeBody, "kind": ["type": "add"]]
+    let entries = (0..<20_000).map { Line(id: "\($0)/answer", kind: .agent, text: "答复") }
+    let fixture = entries + [Chat.line(edit("large", [largeChange]), turn: "large")!]
+    let indexed = try await readProject { try FileChangeHistory(fixture) }
+    let exact = try await readProject { try indexed.matching("LAST UNIQUE CHANGE") }
+    precondition(exact.flatMap(\.events).first?.row.text.utf8.elementsEqual(("large.txt\n" + largeBody).utf8) == true)
+    let cancelled = Task.detached {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try indexed.matching("last unique change")
+    }
+    do {
+      _ = try await cancelled.value
+      preconditionFailure("cancelled history search returned a result")
+    } catch is CancellationError {}
+    print("PASS file history, exact large patch, corrections, stable filtering and paging, cancellation and stream isolation")
   }
 
   @MainActor private static func checkAgents() throws {
@@ -489,7 +532,7 @@ enum ActivityFilterChecks {
     try checkExternalTools()
     try checkMCPProgress()
     checkFileChanges()
-    try checkFileHistory()
+    try await checkFileHistory()
     try checkAgents()
     typealias Request = ActivityFilter.Request
     let text = String(repeating: "compile\n", count: 225_000) + "café 🧪\r\n"

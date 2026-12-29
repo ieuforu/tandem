@@ -800,62 +800,94 @@ final class PictureDownload: NSObject, URLSessionDataDelegate, @unchecked Sendab
 // A fileChange item can span several files. The core has already joined
 // their paths and bodies, so preserve the event verbatim. A line in an
 // added file can itself be a filename or even a complete unified diff.
-struct FileChangeHistory {
-  struct Turn: Identifiable {
-    struct EventID: Hashable {
+struct FileChangeHistory: Sendable {
+  struct Event: Identifiable, Sendable {
+    struct ID: Hashable, Sendable {
       let item: String
+      let snapshot: UUID?
       let index: Int
     }
+    let id: ID
+    let row: Line
+  }
+
+  struct Turn: Identifiable, Sendable {
     let id: String
-    var prompt = ""
-    var events = [Line]()
-    // LazyVStack shares item identities across sections. A bare index
-    // collides across turns, while an incomplete item can lack an ID.
-    var keys: [EventID] { events.indices.map { EventID(item: events[$0].id, index: $0) } }
+    let prompt: String
+    var events = [Event]()
   }
 
-  static func records(in lines: [Line]) -> [Line] {
-    lines.compactMap { row in
-      guard row.kind == .tool, row.activityKind == .edit,
-        row.label == "文件变更" || row.label.hasPrefix("文件变更 · ") else { return nil }
-      #if !LEGACY_ACTIVITY
-        // A replay can reuse an item ID and the core may keep older text
-        // when the new payload is empty. Only trust the recorded paths.
-        let paths = row.activity?.paths ?? []
-        // Each path ends in LF and consecutive events within this item
-        // have one extra LF between them. Do not allocate a joined string.
-        let pathBytes = paths.reduce(-1) { $0 + $1.utf8.count + 2 }
-        if paths.isEmpty || row.text.utf8.count == pathBytes {
-          var empty = row
-          empty.text = ""
-          return empty
-        }
-      #endif
-      return row
-    }
-  }
+  let id = UUID()
+  let turns: [Turn]
 
-  // ActivityFilter delivers newest first. Within a turn, show successive
-  // edits in execution order, including retries of the same file.
-  static func turns(_ newest: [Line], in lines: [Line]) -> [Turn] {
-    guard !newest.isEmpty else { return [] }
-    var turns = [Turn](), indices = [String: Int]()
-    for row in newest {
-      let key = String(row.activityTurn ?? "")
-      if indices[key] == nil {
-        indices[key] = turns.count
-        turns.append(Turn(id: key))
+  init(_ lines: [Line]) throws {
+    var prompts = [String: String]()
+    var edits = [(turn: String, row: Line)]()
+    var counts = [String: Int]()
+    for (index, row) in lines.enumerated() {
+      if index.isMultiple(of: 256) { try Task.checkCancellation() }
+      if row.kind == .user, let turn = row.activityTurn, !turn.isEmpty {
+        let key = String(turn)
+        if prompts[key] == nil { prompts[key] = row.text }
+      } else if let edit = Self.record(row) {
+        edits.append((String(row.activityTurn ?? ""), edit))
+        counts[edit.id, default: 0] += 1
       }
-      if let i = indices[key] { turns[i].events.append(row) }
     }
-    for i in turns.indices { turns[i].events.reverse() }
-    for row in lines where row.kind == .user {
-      guard let key = row.activityTurn, !key.isEmpty,
-        let i = indices.removeValue(forKey: String(key)) else { continue }
-      turns[i].prompt = row.text.prefix(96).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-      if indices.isEmpty { break }
+
+    var groups = [Turn]()
+    var indices = [String: Int]()
+    for index in edits.indices.reversed() {
+      if index.isMultiple(of: 256) { try Task.checkCancellation() }
+      let (turn, row) = edits[index]
+      let group = indices[turn] ?? groups.count
+      if group == groups.count {
+        indices[turn] = group
+        let prompt = prompts[turn]?.prefix(96).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        groups.append(Turn(id: turn, prompt: prompt ?? ""))
+      }
+      // Missing or repeated IDs cannot carry selection across a replacement.
+      let ambiguous = counts[row.id] != 1 || row.id.isEmpty || row.id.hasSuffix("/")
+      groups[group].events.append(Event(
+        id: .init(item: row.id, snapshot: ambiguous ? id : nil, index: ambiguous ? index : 0), row: row))
     }
-    return turns
+    // Show the most recent turn first and keep edit execution order within it.
+    for index in groups.indices { groups[index].events.reverse() }
+    turns = groups
+  }
+
+  private static func record(_ row: Line) -> Line? {
+    guard row.kind == .tool, row.activityKind == .edit,
+      row.label == "文件变更" || row.label.hasPrefix("文件变更 · ") else { return nil }
+    #if !LEGACY_ACTIVITY
+      // When an empty change list reuses an item ID, the core may keep the
+      // previous text. A paths-only payload has no diff body of its own.
+      let paths = row.activity?.paths ?? []
+      let pathBytes = paths.reduce(-1) { $0 + $1.utf8.count + 2 }
+      if paths.isEmpty || row.text.utf8.count == pathBytes {
+        var empty = row
+        empty.text = ""
+        return empty
+      }
+    #endif
+    return row
+  }
+
+  func matching(_ query: String) throws -> [Turn] {
+    guard !query.isEmpty else { return turns }
+    var result = [Turn]()
+    for turn in turns {
+      let events = try turn.events.filter { event in
+        try Task.checkCancellation()
+        let row = event.row
+        return row.label.localizedCaseInsensitiveContains(query)
+          || row.activity?.paths.contains { $0.localizedCaseInsensitiveContains(query) } == true
+          || row.activityTitle.localizedCaseInsensitiveContains(query)
+          || row.text.localizedCaseInsensitiveContains(query)
+      }
+      if !events.isEmpty { result.append(Turn(id: turn.id, prompt: turn.prompt, events: events)) }
+    }
+    return result
   }
 }
 #endif
@@ -1646,24 +1678,50 @@ private struct GitChangeList: View {
 
 private struct EditHistory: View {
   @ObservedObject var chat: Chat
-  // Hold only the selection. Every display, including after a correction
-  // or prepend, reads the event body from the current transcript.
-  @State private var expanded: FileChangeHistory.Turn.EventID?
+  private struct FilterRequest: Equatable {
+    let history: UUID?
+    let query: String
+  }
+
+  @State private var indexed: (revision: Int, value: FileChangeHistory)?
+  @State private var search: (request: FilterRequest, turns: [FileChangeHistory.Turn])?
+  @State private var filter = ""
+  @State private var expanded: FileChangeHistory.Event.ID?
   @State private var wrap = true
+
+  private var revision: Int {
+    #if LEGACY_EARLIER_OUTPUT
+      chat.revision
+    #else
+      // Reply and command output can advance the transcript without changing any edit record.
+      chat.earlierOutput.base
+    #endif
+  }
+
+  private func isCurrent(_ source: Int) -> Bool {
+    if source == revision { return true }
+    #if LEGACY_EARLIER_OUTPUT && !LEGACY_STREAM && !LEGACY_CORE
+      // Older hosts can still prove that only the last reply has been appended to.
+      if let last = chat.lines.last, last.kind == .agent {
+        return chat.textAppends.accepts(last.id, since: source)
+      }
+    #endif
+    return false
+  }
 
   private func heading(_ turn: FileChangeHistory.Turn) -> some View {
     let fallback = turn.id.isEmpty ? "轮次未知" : "轮次 " + String(turn.id.suffix(8))
-    return HStack(alignment: .firstTextBaseline, spacing: 6) {
+    return VStack(alignment: .leading, spacing: 3) {
       Text(verbatim: turn.prompt.isEmpty ? fallback : turn.prompt)
-        .fontWeight(.semibold).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+        .fontWeight(.semibold).lineLimit(2)
       if let date = completionTime(turn.id) {
         Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
-          .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+          .font(.caption).monospacedDigit().foregroundStyle(.secondary)
           .help(date.formatted(date: .long, time: .standard))
       } else if !turn.prompt.isEmpty {
-        Text(verbatim: fallback).font(.caption).foregroundStyle(.secondary).fixedSize()
+        Text(verbatim: fallback).font(.caption).foregroundStyle(.secondary)
       }
-    }.help(turn.id)
+    }.frame(maxWidth: .infinity, alignment: .leading).help(turn.id)
   }
 
   private func completionTime(_ turn: String) -> Date? {
@@ -1674,26 +1732,27 @@ private struct EditHistory: View {
     #endif
   }
 
-  private func event(_ row: Line, key: FileChangeHistory.Turn.EventID) -> some View {
-    let open = expanded == key
+  private func event(_ event: FileChangeHistory.Event, revision source: Int) -> some View {
+    let row = event.row
+    let open = expanded == event.id
     let paths = row.activity?.paths ?? []
     let name = paths.first.map(displayDiffPath) ?? "文件变更"
     let title = name + (paths.count > 1 ? " 等 \(paths.count) 项" : "")
     let live = chat.running && !chat.activeTurn.isEmpty && row.activityTurn == chat.activeTurn[...]
     return VStack(alignment: .leading, spacing: 6) {
       Button {
-        expanded = open ? nil : key
+        expanded = open ? nil : event.id
       } label: {
         HStack(spacing: 7) {
           Image(systemName: paths.count > 1 ? "doc.on.doc" : "doc").foregroundStyle(.secondary)
-          Text(verbatim: title).lineLimit(1).truncationMode(.middle)
+          Text(verbatim: title).lineLimit(2).truncationMode(.middle).layoutPriority(1)
           Spacer(minLength: 0)
           if let activity = row.activity, activity.state == .done {
             TurnCounts(added: activity.additions, removed: activity.deletions)
           } else if row.activity?.state == .unspecified {
-            Text("结果未确认").foregroundStyle(.secondary)
+            Text("结果未确认").foregroundStyle(.secondary).fixedSize()
           } else {
-            ActivityStatus(activity: row.activity, running: live).foregroundStyle(.secondary)
+            ActivityStatus(activity: row.activity, running: live).foregroundStyle(.secondary).fixedSize()
           }
           Image(systemName: open ? "chevron.down" : "chevron.right")
             .font(.caption).foregroundStyle(.secondary)
@@ -1707,7 +1766,9 @@ private struct EditHistory: View {
           HStack {
             Toggle("自动换行", isOn: $wrap)
             Spacer()
-            ClipboardButton(title: "复制记录") { MessageClipboard.copy(row.text, to: .general) }
+            ClipboardButton(title: "复制记录") {
+              isCurrent(source) && MessageClipboard.copy(row.text, to: .general)
+            }.labelStyle(.iconOnly)
           }.controlSize(.small)
           DiffText(value: row.text, wrap: wrap, heightLimit: 240)
         }
@@ -1717,26 +1778,68 @@ private struct EditHistory: View {
   }
 
   var body: some View {
-    let records = FileChangeHistory.records(in: chat.lines)
+    let source = indexed.flatMap { isCurrent($0.revision) ? $0.revision : nil } ?? revision
+    let current = indexed?.revision == source ? indexed?.value : nil
+    let request = FilterRequest(history: current?.id, query: filter)
+    let turns = filter.isEmpty ? current?.turns : search.flatMap {
+      $0.request == request ? $0.turns : nil
+    }
+    let previous = filter.isEmpty ? indexed?.value.turns : search?.turns
     VStack(alignment: .leading, spacing: 10) {
       Text("文件变更按次统计，可能不含命令产生的改动。")
         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      if records.isEmpty {
-        ContentUnavailableView("暂无文件变更记录", systemImage: "clock.arrow.circlepath",
-          description: Text("已载入的消息中没有可回看的文件变更事件。"))
-      } else {
-        FilteredActivities(records: records, placeholder: "筛选路径和变更内容") { visible in
-          let turns = FileChangeHistory.turns(visible, in: chat.lines)
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: 6) {
-              ForEach(turns) { turn in
-                heading(turn).padding(.top, 6)
-                ForEach(turn.keys, id: \.self) { key in event(turn.events[key.index], key: key) }
-              }
+      if current?.turns.isEmpty != true {
+        HStack(spacing: 6) {
+          TextField("筛选路径和变更内容", text: $filter).textFieldStyle(.roundedBorder)
+            .onExitCommand { filter = "" }
+          if !filter.isEmpty {
+            Button("清空筛选", systemImage: "xmark.circle.fill") { filter = "" }
+              .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary).help("清空筛选  Esc")
+          }
+        }
+      }
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 6) {
+          ForEach(turns ?? previous ?? []) { turn in
+            Section {
+              ForEach(turn.events) { event($0, revision: source) }
+            } header: {
+              heading(turn).padding(.top, 6)
             }
           }
         }
       }
+      // Keep the scroll layout while refreshing. Old rows cannot receive
+      // clicks or appear to belong to a newer transcript or query.
+      .opacity(turns == nil ? 0 : 1)
+      .disabled(turns == nil).accessibilityHidden(turns == nil)
+      .overlay {
+        if current?.turns.isEmpty == true {
+          ContentUnavailableView("暂无文件变更记录", systemImage: "clock.arrow.circlepath",
+            description: Text("已载入的消息中没有可回看的文件变更事件。"))
+        } else if let turns, turns.isEmpty {
+          ContentUnavailableView("未找到匹配项", systemImage: "magnifyingglass")
+        } else if turns == nil {
+          ProgressView().controlSize(.small).accessibilityLabel(current == nil ? "正在读取文件变更" : "正在筛选")
+        }
+      }
+    }
+    .task(id: source) {
+      guard isCurrent(source), indexed?.revision != source else { return }
+      let lines = chat.lines
+      guard let history = try? await readProject({ try FileChangeHistory(lines) }),
+        !Task.isCancelled, isCurrent(source) else { return }
+      indexed = (source, history)
+    }
+    .task(id: request) {
+      guard !request.query.isEmpty else { search = nil; return }
+      guard let current, search?.request != request else { return }
+      do {
+        try await Task.sleep(for: .milliseconds(90))
+        let turns = try await readProject { try current.matching(request.query) }
+        guard !Task.isCancelled, isCurrent(source), filter == request.query else { return }
+        search = (request, turns)
+      } catch { return }
     }
   }
 }
@@ -1873,14 +1976,13 @@ struct InspectorPane: View {
           TurnDiffButton(patch: chat.turnDiff).id(chat.id)
         #endif
         if chat.codex {
-          HStack {
+          VStack(alignment: .leading, spacing: 6) {
             Picker("差异来源", selection: $history) {
               Text("Git 工作区").tag(false)
               Text("会话历史").tag(true)
             }.labelsHidden().pickerStyle(.segmented)
             #if !LEGACY_CORE
               if history && !chat.earlier.isEmpty {
-                Spacer()
                 Button(chat.loadingOlder ? "正在载入…" : chat.olderError.isEmpty ? "载入更早消息" : "重试载入") {
                   Task { await chat.older() }
                 }.font(.callout).buttonStyle(.link).help(chat.olderError)
