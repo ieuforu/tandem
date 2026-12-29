@@ -27,6 +27,30 @@ import Foundation
     print("PASS bounded display batches, Unicode boundaries, structural skips and stall recovery")
   }
 
+  static func checkElasticLayout() {
+    func moves(_ y: CGFloat, to target: CGFloat, previous: CGFloat = 500, maximum: CGFloat = 500) -> Bool {
+      StreamViewport.needsLayoutScroll(from: y, to: target, previousMaximum: previous, maximum: maximum)
+    }
+    // A measurement can land on any frame, including the reversal.
+    for y: CGFloat in [-12, -62, -45, 0, 512, 548, 501, 500] {
+      precondition(!moves(y, to: StreamViewport.readingTop(y, maximum: 500)))
+      precondition(!moves(y, to: 0, previous: 0, maximum: 0))
+    }
+    precondition(!moves(-32, to: 0, maximum: 560))  // Appending below the top edge.
+    precondition(moves(-32, to: 500) && moves(540, to: 120))  // Return and search.
+    precondition(moves(-32, to: 90, maximum: 590))  // Older rows inserted above.
+    precondition(moves(540, to: 520, maximum: 520))  // A following reply grew.
+    precondition(moves(490, to: 450, maximum: 450))  // The document shrank.
+    precondition(!moves(120.5, to: 120) && moves(121, to: 120))
+
+    func step(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
+      StreamViewport.readingDistance(from: from, to: to, maximum: 500)
+    }
+    precondition(step(548, 498) == 2 && step(4, -62) == 4)
+    precondition(step(-62, 0) == 0 && step(500, 548) == 0 && step(510, -12) == 500)
+    print("PASS native bounce across layout, edge changes, explicit jumps and reversal distance")
+  }
+
   static func checkHistoryPrefetch() {
     var paging = HistoryPrefetch()
     func distance(_ step: CGFloat, _ time: Double, height: CGFloat = 800) -> CGFloat {
@@ -386,6 +410,7 @@ import Foundation
       == [.bounce, .bounce, .bounce, .bounce, .move])
     precondition(actions([500, 512], maximum: 500, canResume: true) == [.move])
     print("PASS elastic scrolling, short preview, top paging and deliberate return")
+    checkElasticLayout()
     checkHistoryPrefetch()
 
     for old: CGFloat in [0, 88, 180] {

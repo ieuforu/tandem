@@ -3018,6 +3018,8 @@ private final class PageCanvas: NSView {
     #endif
     layingOut = true
     defer { layingOut = false }
+    // The projected total may already include a new reply or footer.
+    let previousMaximum = max(0, canvas.frame.height - viewport.height)
     let resized = viewport != contentView.bounds.size
     viewport = contentView.bounds.size
     let viewH = viewport.height
@@ -3213,7 +3215,9 @@ private final class PageCanvas: NSView {
       }
     }
     if largeJump && !retiring.isEmpty { releaseAfterJump() }
-    if abs(top - y) > 0.5 { contentView.scroll(to: NSPoint(x: 0, y: top)) }
+    if StreamViewport.needsLayoutScroll(from: y, to: top, previousMaximum: previousMaximum, maximum: maximum) {
+      contentView.scroll(to: NSPoint(x: 0, y: top))
+    }
     lastY = y
     // Keep the in-memory and disk intentions separate. A nonempty preview
     // may omit a row, or show it but clamp its requested scroll position.
@@ -3251,7 +3255,7 @@ private final class PageCanvas: NSView {
         persistReading()
       }
     #endif
-    onMetrics?(y, maximum, viewH)
+    onMetrics?(StreamViewport.readingTop(y, maximum: maximum), maximum, viewH)
     prepareNearby()
   }
 
@@ -3329,6 +3333,11 @@ private final class PageCanvas: NSView {
     }
   }
   private var returnMomentum = ReturnMomentum()
+  // Overriding scrollWheel opts the class out by default. We only filter
+  // residual momentum after a jump. AppKit still owns all scrolling and
+  // row updates follow the clip bounds, not the number of input events.
+  override class var isCompatibleWithResponsiveScrolling: Bool { true }
+
   override func scrollWheel(with event: NSEvent) {
     if returnMomentum.active {
       let step: ReturnMomentum.Event
@@ -3395,7 +3404,7 @@ private final class PageCanvas: NSView {
     if restorePosition != nil || memoryPreview != nil || locateRequest != nil { cancelSeek() }
     (superview as? FeedContainer)?.accessory.dismiss()
     lastScroll = CACurrentMediaTime()
-    scrollStep = abs(y - lastY)
+    scrollStep = StreamViewport.readingDistance(from: lastY, to: y, maximum: maximum)
     towardsTop = y < lastY
     let bottom = y >= maximum - (towardsTop ? 0.5 : 3)
     if bottom != pinned {

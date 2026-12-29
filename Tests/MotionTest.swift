@@ -308,8 +308,10 @@ private final class ProbeWindow: NSWindow {
       return (moved, laidOut)
     }
     precondition(f.maximum > 20_000)
-    let wheel = CommandLine.arguments.contains("--wheel")
-    if !wheel { move(f.maximum - 4_000) }
+    let discrete = CommandLine.arguments.contains("--pixel-wheel")
+    let wheel = discrete || CommandLine.arguments.contains("--wheel")
+    let actionsOnly = CommandLine.arguments.contains("--actions")
+    if !wheel && !actionsOnly { move(f.maximum - 4_000) }
     try await Task.sleep(for: .milliseconds(350))
     precondition(window.makeFirstResponder(editor))
     reportMemory("before stream")
@@ -329,7 +331,7 @@ private final class ProbeWindow: NSWindow {
       }
     }
 
-    if wheel {
+    if wheel || actionsOnly {
       func display() {
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
@@ -341,8 +343,48 @@ private final class ProbeWindow: NSWindow {
           throw Issue("expected \(expected) pt from bottom, got \(f.maximum - f.y)")
         }
       }
+      func checkActionChanges() async throws {
+        // Interrupt the button transitions before they finish. Only the
+        // supplement row should reserve space, never a fading glyph or menu.
+        guard window.makeFirstResponder(editor), let input = editor.enclosingScrollView else {
+          throw Issue("missing composer after return")
+        }
+        let withActions = f.footer
+        func replaceDraft(_ value: String) {
+          editor.insertText(value, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        }
+        replaceDraft("/")
+        try await wait("hide supplement row") { f.footer < withActions }
+        let compact = f.footer
+        let frame = input.convert(input.bounds, to: host)
+        for (running, draft) in [(false, "/"), (false, "/model "), (false, "/Users/me"), (true, "/")] {
+          chat.running = running
+          replaceDraft(draft)
+          for _ in 0..<3 {
+            try await Task.sleep(for: .milliseconds(16))
+            display()
+            guard window.firstResponder === editor, editor.enclosingScrollView === input,
+              editor.string == draft, chat.draft == draft, input.convert(input.bounds, to: host) == frame,
+              f.footer == compact, f.reading == nil, abs(f.maximum - f.y) < 1
+            else { throw Issue("action change moved editor or lost follow for \(draft)") }
+          }
+        }
+        replaceDraft("周末")
+        try await wait("restore supplement row") { f.footer == withActions }
+        print("PASS rapid command, send and stop changes preserve composer geometry, focus and follow")
+      }
       display()
       try checkOffset(0)
+      if actionsOnly {
+        try checkInput()
+        editor.unmarkText()
+        editor.didChangeText()
+        try await wait("committed draft") { chat.draft == "周末" }
+        try await Task.sleep(for: .milliseconds(120))
+        display()
+        try await checkActionChanges()
+        return
+      }
       var synchronous = [Double](), next = [Double](), delivery = [Double]()
       // Ten short round trips, then stay up to exercise incoming text and the jump button.
       live?.start(f)
@@ -353,9 +395,10 @@ private final class ProbeWindow: NSWindow {
         let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
           wheel1: delta, wheel2: 0, wheel3: 0)!
         cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        // Deliver continuous touch scrolls, not an unphased mouse-wheel
-        // tick that AppKit may animate. Only the fixture receives the event.
-        cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: i == 0 ? 1 : 2)
+        // Keep the continuous gesture and independent precise deltas separate.
+        // A windowless CGEvent has no system touch sequence to advance.
+        cg.timestamp = DispatchTime.now().uptimeNanoseconds
+        if !discrete { cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: i == 0 ? 1 : 2) }
         guard let event = NSEvent(cgEvent: cg), event.hasPreciseScrollingDeltas,
           event.scrollingDeltaY == CGFloat(delta) else { throw Issue("invalid wheel event") }
         let inputY = f.y
@@ -387,11 +430,14 @@ private final class ProbeWindow: NSWindow {
         try checkOffset(distance)
         try await Task.sleep(for: .milliseconds(8))
       }
-      let end = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-        wheel1: 0, wheel2: 0, wheel3: 0)!
-      end.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-      end.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4)
-      f.scrollWheel(with: NSEvent(cgEvent: end)!)
+      if !discrete {
+        let end = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+          wheel1: 0, wheel2: 0, wheel3: 0)!
+        end.timestamp = DispatchTime.now().uptimeNanoseconds
+        end.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        end.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4)
+        f.scrollWheel(with: NSEvent(cgEvent: end)!)
+      }
       live?.report()
       report("wheel through expected offset", delivery)
       print("wheel first step ms event + layout + display", synchronous[0], "next layout + display", next[0])
@@ -424,7 +470,10 @@ private final class ProbeWindow: NSWindow {
       try await append("\n\n回到底部后继续输出。")
       guard f.reading == nil, abs(f.maximum - f.y) < 1, !f.visibleFrames.isEmpty,
         chat.draft == "周末" else { throw Issue("lost follow or draft after click") }
-      print("PASS 168 precise wheel steps, 10 returns, Chinese composition, held anchor, click and follow")
+      print("PASS 168", discrete ? "independent pixel" : "phased touch",
+        "steps, 10 returns, Chinese composition, held anchor, click and follow")
+
+      try await checkActionChanges()
 
       // Outside the timed replay, jump a short distance so the selected
       // source stays mounted. Removing the row would dismiss the pill itself.
@@ -441,6 +490,25 @@ private final class ProbeWindow: NSWindow {
         window.firstResponder === text, text.window === window, chat.draft == "周末",
         f.reading == nil, abs(f.y - f.maximum) < 1
       else { throw Issue("direct return lost selection or retained its old quote pill") }
+
+      if discrete {
+        func scroll(momentum: Bool) {
+          let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+            wheel1: 32, wheel2: 0, wheel3: 0)!
+          cg.timestamp = DispatchTime.now().uptimeNanoseconds
+          cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+          if momentum { cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2) }
+          let event = NSEvent(cgEvent: cg)!
+          precondition(event.momentumPhase.isEmpty != momentum)
+          f.scrollWheel(with: event)
+          display()
+        }
+        scroll(momentum: true)
+        guard f.reading == nil, abs(f.maximum - f.y) < 1 else { throw Issue("old momentum after jump") }
+        scroll(momentum: false)
+        try await wait("new input after jump") { abs(f.maximum - f.y - 32) < 1 && f.reading != nil }
+        print("PASS post-jump inertia blocked, next direct pixel delta delivered")
+      }
 
       move(f.maximum - 2400)
       chat.event("item/agentMessage/delta", ["threadId": "demo", "turnId": "t",

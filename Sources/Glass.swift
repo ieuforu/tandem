@@ -6,8 +6,12 @@ struct InterfaceMotion: DynamicProperty {
   var feedback: Animation? { reduced ? nil : .easeOut(duration: 0.12) }
   var movement: Animation? { reduced ? nil : .smooth(duration: 0.20) }
 
+  var fade: AnyTransition { reduced ? .identity : .opacity.animation(feedback) }
+
   var reveal: AnyTransition {
-    reduced ? .identity : .offset(y: 5).combined(with: .opacity).animation(movement)
+    reduced ? .identity : .asymmetric(
+      insertion: .offset(y: 5).combined(with: .opacity).animation(movement),
+      removal: fade)
   }
 }
 

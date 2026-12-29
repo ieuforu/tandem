@@ -339,6 +339,47 @@ struct ComposerActionStyle: ButtonStyle {
   }
 }
 
+// Keep the editor's proposed width and the hit target stable across symbols.
+private struct ComposerActionIcon: View {
+  let name: String
+  var body: some View {
+    Image(systemName: name).font(.system(size: 27))
+      .frame(width: 30, height: 30).contentShape(Circle())
+  }
+}
+
+// Arrow-key navigation only invalidates this button and the command panel.
+private struct CommandButton: View {
+  @ObservedObject var chat: Chat
+  @ObservedObject var commands: SlashCommands
+  let sender: ComposerSender
+  private var motion = InterfaceMotion()
+
+  var body: some View {
+    let draft = chat.draft
+    let items = commands.items(chat)
+    let selected = items.flatMap { commands.highlighted($0, draft: draft) }
+    let blocked = selected.flatMap { commands.blocked($0, in: chat) }
+    let enabled = chat.canSend && (items == nil || (selected != nil && blocked == nil))
+    let title = if let selected { "执行 \(selected.title)" }
+      else if let items { items.isEmpty ? "没有匹配的模型" : "用 ↑↓ 选择命令" }
+      else { "重新打开命令列表" }
+    Button {
+      guard !chat.running, chat.codex, SlashCommands.matches(draft),
+        SourceText.identical(chat.draft, draft) else { return }
+      sender.submit(chat)
+    } label: {
+      ComposerActionIcon(name: "command.circle.fill")
+    }.buttonStyle(ComposerActionStyle()).foregroundStyle(
+      enabled ? Color.accentColor : Color.secondary.opacity(0.5)
+    ).disabled(!enabled)
+      .animation(motion.feedback, value: enabled)
+      .help(blocked ?? title)
+      .accessibilityLabel(title)
+      .accessibilityHint(blocked ?? "")
+  }
+}
+
 #if !LEGACY_MESSAGE_QUEUE
 private struct QueuedMessages: View {
   @ObservedObject var chat: Chat
@@ -389,6 +430,7 @@ private struct RunningActions: View {
   @ObservedObject var chat: Chat
   let sender: ComposerSender
   let commandReturn: Bool
+  private var motion = InterfaceMotion()
   private var queueHelp: String {
     if chat.queuePaused { return "请先处理已暂停的消息" }
     if chat.queuedMessages.count >= Chat.queueLimit { return "最多排队 \(Chat.queueLimit) 条" }
@@ -400,6 +442,8 @@ private struct RunningActions: View {
   var body: some View {
     let turn = chat.activeTurn
     let queueTitle = chat.rpc.shared ? "本轮后确认发送" : "本轮结束后发送"
+    let canSupplement = chat.canSupplement
+    let canQueue = chat.canQueue
     HStack(spacing: 16) {
       Spacer(minLength: 0)
       Button {
@@ -409,15 +453,17 @@ private struct RunningActions: View {
         HStack(spacing: 4) {
           Text("补充当前任务")
           Text(commandReturn ? "⌘↩" : "↩").foregroundStyle(.secondary)
-        }.foregroundStyle(chat.canSupplement ? Color.accentColor : Color.secondary)
-      }.disabled(!chat.canSupplement).help("补充到当前任务，不中断生成")
+        }.foregroundStyle(canSupplement ? Color.accentColor : Color.secondary)
+          .animation(motion.feedback, value: canSupplement)
+      }.disabled(!canSupplement).help("补充到当前任务，不中断生成")
         .accessibilityLabel("补充当前任务")
       Button {
         sender.enqueue(chat, after: turn)
       } label: {
         Label(queueTitle, systemImage: "clock")
-          .foregroundStyle(chat.canQueue ? Color.accentColor : Color.secondary)
-      }.disabled(!chat.canQueue).help(queueHelp).accessibilityLabel(queueTitle)
+          .foregroundStyle(canQueue ? Color.accentColor : Color.secondary)
+          .animation(motion.feedback, value: canQueue)
+      }.disabled(!canQueue).help(queueHelp).accessibilityLabel(queueTitle)
     }.buttonStyle(.borderless).font(.callout.weight(.medium)).lineLimit(1)
       .padding(.horizontal, 6).padding(.bottom, 2)
   }
@@ -947,7 +993,7 @@ struct Conversation: View {
               #if LEGACY_MESSAGE_QUEUE
               if chat.codex && !chat.draft.isEmpty {
                 Button { sender.submit(chat) } label: {
-                  Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
+                  ComposerActionIcon(name: "arrow.up.circle.fill")
                 }.buttonStyle(ComposerActionStyle()).foregroundStyle(Color.accentColor)
                   .disabled(!chat.canSupplement)
                   .help("补充到当前任务，不中断生成").accessibilityLabel("补充到当前任务")
@@ -956,25 +1002,39 @@ struct Conversation: View {
               Button {
                 if chat.acceptsComposerInput { chat.stop() }
               } label: {
-                Image(systemName: "stop.circle.fill").font(.system(size: 27))
-              }.buttonStyle(ComposerActionStyle()).disabled(chat.stopping).help("停止生成").accessibilityLabel("停止生成")
+                ComposerActionIcon(name: "stop.circle.fill")
+                  .opacity(chat.stopping ? 0.5 : 1)
+                  .animation(motion.feedback, value: chat.stopping)
+              }.buttonStyle(ComposerActionStyle()).disabled(chat.stopping)
+                .help(chat.stopping ? "正在停止…" : "停止生成")
+                .accessibilityLabel(chat.stopping ? "正在停止" : "停止生成")
+                .transition(motion.fade)
+            } else if chat.codex && SlashCommands.matches(chat.draft) {
+              CommandButton(chat: chat, commands: sender.commands, sender: sender)
+                .transition(motion.fade)
             } else {
               let canSend = chat.canSend
-              Button { if !chat.running { sender.submit(chat) } } label: {
-                Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
+              Button {
+                guard !chat.running, !chat.codex || !SlashCommands.matches(chat.draft) else { return }
+                sender.submit(chat)
+              } label: {
+                ComposerActionIcon(name: "arrow.up.circle.fill")
               }.buttonStyle(ComposerActionStyle()).foregroundStyle(
                 canSend ? Color.accentColor : Color.secondary.opacity(0.5)
               ).disabled(!canSend)
                 .animation(motion.feedback, value: canSend)
                 .help(commandReturn ? "发送  ⌘↩  ·  换行  ↩" : "发送  ↩  ·  换行  ⇧↩ 或 ⌥↩")
                 .accessibilityLabel("发送")
+                .transition(motion.fade)
             }
-          }.animation(motion.movement, value: chat.running)
+          }
         }
         #if !LEGACY_MESSAGE_QUEUE
           if chat.codex && chat.running && !chat.automaticCompaction && !SlashCommands.matches(chat.draft)
             && (!chat.draft.isEmpty || !chat.photos.isEmpty) {
             RunningActions(chat: chat, sender: sender, commandReturn: commandReturn)
+              // The editor takes this row's place immediately on dismissal.
+              .transition(.asymmetric(insertion: motion.fade, removal: .identity))
           }
         #endif
       }.padding(.leading, 12).padding(.trailing, 9).padding(.vertical, 7)
@@ -1191,6 +1251,7 @@ private struct WhileReadingHistory<Content: View>: View {
 struct JumpToBottom: View {
   @Binding var follow: Bool
   @Environment(\.colorScheme) private var scheme
+  private var motion = InterfaceMotion()
   @ObservedObject var control: ReturnControl
   @ObservedObject var chat: Chat
   var notices: ReplyNotices? = nil
@@ -1223,6 +1284,7 @@ struct JumpToBottom: View {
             }
             .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
             .background { ChromeSurface(Capsule(), interactive: true) }
+            .transition(motion.fade)
           }
         #endif
         if arrival == nil || !hidden { jumpButton(hidden: hidden) }
@@ -1231,22 +1293,25 @@ struct JumpToBottom: View {
     }
   }
   private func jumpButton(hidden: Bool) -> some View {
-    Button {
+    let expanded = control.pending && arrival == nil
+    return Button {
       control.scroll?.returnToLatest()
     } label: {
       HStack(spacing: 5) {
         Image(systemName: "arrow.down").font(.system(size: 14, weight: .semibold))
-        if control.pending && arrival == nil {
+        if expanded {
           Text("查看新内容").font(.system(size: 12, weight: .medium))
+            .transition(.opacity)
         }
       }
-      .padding(.horizontal, control.pending && arrival == nil ? 11 : 0)
+      .padding(.horizontal, expanded ? 11 : 0)
       .frame(minWidth: 29, minHeight: 29)
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
     .foregroundStyle(scheme == .dark ? Color.white : Color.black.opacity(0.84))
     .background { ChromeSurface(Capsule(), interactive: true) }
+    .animation(hidden ? nil : motion.feedback, value: expanded)
     .help("回到最新消息  ⌥⌘↓")
     .accessibilityLabel(control.pending ? "查看新内容，回到最新消息" : "回到最新消息")
     // Keep the button laid out so that the first scroll doesn't have to
@@ -1254,7 +1319,7 @@ struct JumpToBottom: View {
     .disabled(hidden)
     .allowsHitTesting(!hidden)
     .accessibilityHidden(hidden)
-    .opacity(hidden ? 0 : 1)
+    .animation(motion.feedback) { $0.opacity(hidden ? 0 : 1) }
   }
 }
 

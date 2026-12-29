@@ -12,13 +12,29 @@ enum StreamViewport {
     max(0, min(y, maximum))
   }
 
+  // The elastic part of a step crosses no rows and shouldn't inflate
+  // the velocity estimate when the gesture reverses at an edge.
+  static func readingDistance(from previous: CGFloat, to y: CGFloat, maximum: CGFloat) -> CGFloat {
+    abs(readingTop(y, maximum: maximum) - readingTop(previous, maximum: maximum))
+  }
+
+  // Measuring or prefetching rows during a bounce must leave the native
+  // spring alone. A changed bottom or a different anchor still needs a move.
+  static func needsLayoutScroll(from y: CGFloat, to target: CGFloat,
+    previousMaximum: CGFloat, maximum: CGFloat) -> Bool {
+    guard abs(target - y) > 0.5 else { return false }
+    if y < 0 && target == 0 { return false }
+    if y > maximum && target == maximum && previousMaximum == maximum { return false }
+    return true
+  }
+
   enum ScrollAction { case move, pullEarlier, bounce }
 
   // AppKit reports every step of an elastic overscroll as a bounds change.
   // A short preview can bounce at either end before its bookmark is loaded.
   static func scrollAction(from previous: CGFloat, to y: CGFloat, maximum: CGFloat,
     canResumeFollowing: Bool) -> ScrollAction {
-    if readingTop(previous, maximum: maximum) != readingTop(y, maximum: maximum) { return .move }
+    if readingDistance(from: previous, to: y, maximum: maximum) > 0 { return .move }
     if y < 0 && y < previous { return .pullEarlier }
     // A resize may have clamped an unpinned reader to the bottom. A
     // deliberate push past that edge should still resume following.
