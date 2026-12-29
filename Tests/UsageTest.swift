@@ -268,7 +268,7 @@ import SwiftUI
     let empty = AccountMonth(["dailyUsageBuckets": [JSON]()])!
     precondition(empty.reported == 0 && empty.days.allSatisfy { $0.tokens == nil })
     print("PASS missing month, malformed usage, conflicting dates and overflow")
-    #if !USAGE_LOG_TEST
+    #if !USAGE_LOG_TEST && !USAGE_HEADLESS_TEST
       _ = NSApplication.shared
     #endif
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -497,6 +497,14 @@ import SwiftUI
     precondition(f.calls == 3)
     print("PASS FSEvents append without opening panel or fetching account")
     let reads = f.calls
+    #if USAGE_HEADLESS_TEST
+    for _ in 0..<3 { await m.readMonth() }
+    push(11)
+    precondition(f.calls == reads)
+    precondition(usage.calls == 3 && m.month?.reported == 0)
+    precondition(NSApp == nil || NSApp.windows.allSatisfy { !$0.isVisible })
+    print("PASS 3 fixture month reads and 0 extra quota requests without AppKit windows")
+    #else
     for i in 0..<3 {
       let host = NSHostingView(
         rootView: WeekPanel(meter: m).background(Color.white).environment(\.colorScheme, .light)
@@ -522,6 +530,7 @@ import SwiftUI
     precondition(f.calls == reads)
     precondition(usage.calls == 3 && m.month?.reported == 0)
     print("PASS 3 panel mounts, 3 monthly reads, 0 extra quota requests")
+    #endif
     f.fail = false
     m.reconcile(now: Date().addingTimeInterval(300))
     try await Task.sleep(for: .milliseconds(180))

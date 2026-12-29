@@ -1,6 +1,6 @@
 ## macOS 日用回归
 
-在有人使用的 Mac 上，优先用 `bash Tests/send-path.sh --headless` 和 `bash Tests/project-mode.sh` 检查输入框选项、发送参数和权限。两者使用临时目录，不显示测试窗口。仅验证构建时在独立副本运行 `bash dev.sh --stage`，它会在签名检查后结束。完整窗口、菜单和键盘回归应放在独立的图形登录会话或虚拟机中。单独启动另一个应用实例仍可能抢占焦点。
+在有人使用的 Mac 上，优先用 `bash Tests/send-path.sh --headless`、`bash Tests/project-mode.sh` 和 `bash Tests/usage.sh --headless` 检查输入框选项、发送参数、权限和用量。三者使用临时目录，不显示测试窗口。仅验证构建时在独立副本运行 `bash dev.sh --stage`，它会在签名检查后结束。完整窗口、菜单和键盘回归应放在独立的图形登录会话或虚拟机中。单独启动另一个应用实例仍可能抢占焦点。
 
 先跑 `bash Dev/quick.sh`。工作区用例在独立目录覆盖首次启动、损坏文件、未知引擎、多个实例交错保存、备份权限和无变化时跳过写入。草稿用例同时模拟输入法逐次发布候选文字和确认后才发布两种情况。还会检查阅读位置的合并、清除与重试，以及本地用量日志的时区、轮换和截断。单测日志可运行 `bash Tests/usage.sh --logs`。这些检查可以在 Linux 运行。
 

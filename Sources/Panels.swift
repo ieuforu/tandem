@@ -788,7 +788,6 @@ struct ModelControl: View {
 struct UsageStrip: View {
   @ObservedObject var chat: Chat
   @ObservedObject var meter: Meter
-  @State private var show = false
   static func durationLabel(_ minutes: Int) -> String {
     if minutes.isMultiple(of: 1440) { return "\(minutes / 1440)d" }
     if minutes.isMultiple(of: 60) { return "\(minutes / 60)h" }
@@ -816,28 +815,20 @@ struct UsageStrip: View {
       }
     }.frame(width: 38, height: 7).accessibilityHidden(true)
   }
-  private var quotaHelp: String {
-    meter.limits.isEmpty ? "查看 Codex 账号与本机用量" : meter.limits.map { limit in
-      let reset = limit.reset.map { " · " + $0.formatted(date: .abbreviated, time: .shortened) + " 重置" } ?? ""
-      return "\(limit.label)已用 \(limit.used)%，剩余 \(100 - limit.used)%" + reset
-    }.joined(separator: "\n")
+  private var sessionTotal: String {
+    chat.tokenTotal.map { "\n本会话累计 " + $0.formatted() + " tokens" } ?? ""
   }
-  @ViewBuilder private func limits(compact: Bool) -> some View {
+  private func limits(compact: Bool) -> some View {
     HStack(spacing: 6) {
-      if meter.limits.isEmpty {
-        Label("Codex 用量", systemImage: "chart.bar")
-      } else {
-        ForEach(meter.limits) { limit in
-          let remaining = max(0, min(100, 100 - limit.used))
-          HStack(spacing: 6) {
-            Text("\(Self.durationLabel(limit.minutes)) 剩余")
-            if !compact { segments(Double(remaining) / 100, warning: remaining < 10) }
-            Text("\(remaining)%").fontWeight(.medium)
-              .foregroundStyle(remaining < 10 ? Color.orange : Color.secondary)
-          }
+      ForEach(meter.limits) { limit in
+        let remaining = 100 - min(100, max(0, limit.used))
+        HStack(spacing: 6) {
+          Text("\(Self.durationLabel(limit.minutes)) 剩余")
+          if !compact { segments(Double(remaining) / 100, warning: remaining < 10) }
+          Text("\(remaining)%").fontWeight(.medium)
+            .foregroundStyle(remaining < 10 ? Color.orange : Color.secondary)
         }
       }
-      Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
     }.fixedSize()
   }
   var body: some View {
@@ -850,28 +841,23 @@ struct UsageStrip: View {
           segments(fraction, warning: fraction > 0.8)
           Text("\(percent)%").fontWeight(.medium)
             .foregroundStyle(fraction > 0.8 ? Color.orange : Color.secondary)
-        }.fixedSize().help("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens")
+        }.fixedSize().help("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens\(sessionTotal)")
       } else {
-        Text("上下文 —").help("等待引擎返回用量")
+        Text("上下文 —").help("等待引擎返回用量\(sessionTotal)")
       }
       Spacer(minLength: 3)
       if chat.codex {
-        Button {
-          show = true
-        } label: {
+        if let preferred = meter.limits.first(where: { $0.minutes == 10080 }) ?? meter.limits.first {
           ViewThatFits(in: .horizontal) {
             limits(compact: false)
             limits(compact: true)
-            Image(systemName: "chart.bar")
-          }
-        }.buttonStyle(.plain).help(quotaHelp).popover(isPresented: $show, arrowEdge: .top) {
-          WeekPanel(meter: meter)
+            Text("\(Self.durationLabel(preferred.minutes)) 剩余 \(100 - min(100, max(0, preferred.used)))%")
+          }.accessibilityElement(children: .combine).allowsHitTesting(false)
         }
       } else {
         Text("Antigravity")
       }
     }.font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
       .padding(.horizontal, 16).frame(height: 17)
-      .help(chat.tokenTotal.map { "本会话累计 " + $0.formatted() + " tokens" } ?? "用量")
   }
 }
