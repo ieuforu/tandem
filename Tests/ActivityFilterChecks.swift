@@ -340,6 +340,68 @@ enum ActivityFilterChecks {
     print("PASS literal files containing patches, multi-hunk edits, line endings and completed totals")
   }
 
+  @MainActor private static func checkFileHistory() throws {
+    let chat = Chat(.codex, nil, "/tmp")
+    let reopened = Chat(.codex, nil, "/tmp")
+    defer { chat.close(); reopened.close() }
+    chat.sessionID = "history"
+    reopened.sessionID = chat.sessionID
+    func prompt(_ id: String, _ text: String) -> JSON {
+      ["type": "userMessage", "id": id, "content": [["type": "text", "text": text]]]
+    }
+    func edit(_ id: String, _ changes: [JSON], _ status: String = "completed") -> JSON {
+      ["type": "fileChange", "id": id, "changes": changes, "status": status]
+    }
+    func groups(_ source: Chat, query: String = "") throws -> [FileChangeHistory.Turn] {
+      let records = FileChangeHistory.records(in: source.lines)
+      let filter = ActivityFilter.Request(query: query, records: records)
+      let rows = try filter.visible(query.isEmpty ? nil : filter.scan(after: nil))
+      return FileChangeHistory.turns(rows, in: source.lines)
+    }
+    let raw = "@@ -1 +1 @@\r\n-old\r\n+Cafe\u{301}\r\n"
+    let a: JSON = ["path": "a.swift", "diff": raw, "kind": ["type": "update"]]
+    let b: JSON = ["path": "b.md", "diff": "a.swift\n+example", "kind": ["type": "add"]]
+    let shell: JSON = ["type": "commandExecution", "id": "sh", "command": "git diff",
+      "aggregatedOutput": "文件变更 · completed\n+stdout"]
+    let first = [prompt("q", "修复\n显示"), edit("one", [a, b]), shell, prompt("steer", "继续"),
+      edit("two", [a], "failed")]
+    let second = [prompt("q", "重试"), edit("one", [a]), edit("denied", [b], "declined")]
+    let page = HistoryPage([["id": "a", "status": "completed", "items": first],
+      ["id": "b", "status": "completed", "items": second]])
+    chat.running = true
+    chat.event("turn/started", ["threadId": "history", "turn": ["id": "a"]], nil)
+    chat.event("turn/diff/updated", ["threadId": "history", "turnId": "a", "diff": "raw patch"], nil)
+    for item in first {
+      chat.event("item/completed", ["threadId": "history", "turnId": "a", "item": item], nil)
+    }
+    chat.event("turn/completed", ["threadId": "history", "turn": ["id": "a", "status": "completed"]], nil)
+    precondition(chat.turnDiff.text == "raw patch")
+    chat.running = true
+    let previous = try groups(chat)
+    precondition(chat.turnDiff.text.isEmpty && previous.map(\.prompt) == ["修复 显示"])
+    precondition(previous[0].events.map(\.id) == ["a/one", "a/two"])
+    let expected = "a.swift\n" + raw + "\nb.md\na.swift\n+example"
+    precondition(previous[0].events[0].text.utf8.elementsEqual(expected.utf8))
+    precondition(previous[0].events[1].activity?.state == .failed)
+    precondition(reopened.accept(page) && reopened.turnDiff.text.isEmpty)
+    let history = try groups(reopened)
+    precondition(history.map(\.id) == ["b", "a"] && history[0].events[1].activity?.state == .declined)
+    precondition(Set(history.flatMap(\.keys)).count == 4)
+    precondition(history[1].events.elementsEqual(previous[0].events) { $0.sameContent(as: $1) })
+    let filtered = try groups(reopened, query: "example")
+    precondition(filtered.map(\.prompt) == ["重试", "修复 显示"])
+    precondition(filtered.flatMap(\.events).map(\.id) == ["b/denied", "a/one"])
+    let missing = [edit("one", []), edit("two", [["path": "a.swift"], ["path": "b.md"]])]
+    reopened.accept(HistoryPage([["id": "b", "status": "completed", "items": missing]]))
+    let corrected = try groups(reopened)
+    precondition(corrected[0].events.count == 2 && corrected[0].events.allSatisfy(\.text.isEmpty))
+    reopened.prepend(HistoryPage([["id": "z", "status": "completed", "items": [edit("one", [b])]]]))
+    let earlier = try groups(reopened)
+    precondition(earlier.map(\.id) == ["b", "a", "z"] && earlier[2].prompt.isEmpty)
+    precondition(FileChangeHistory.records(in: [Chat.line(shell, turn: "none")!]).isEmpty)
+    print("PASS file event history, next turn, reopen, retries, filtering, missing bodies and pagination")
+  }
+
   @MainActor private static func checkAgents() throws {
     let chat = Chat(.codex, nil, "/tmp")
     defer { chat.close() }
@@ -427,6 +489,7 @@ enum ActivityFilterChecks {
     try checkExternalTools()
     try checkMCPProgress()
     checkFileChanges()
+    try checkFileHistory()
     try checkAgents()
     typealias Request = ActivityFilter.Request
     let text = String(repeating: "compile\n", count: 225_000) + "café 🧪\r\n"

@@ -796,6 +796,70 @@ final class PictureDownload: NSObject, URLSessionDataDelegate, @unchecked Sendab
   }
 }
 
+#if !PROJECT_READER_TEST || HISTORY_OFFLINE
+// A fileChange item can span several files. The core has already joined
+// their paths and bodies, so preserve the event verbatim. A line in an
+// added file can itself be a filename or even a complete unified diff.
+struct FileChangeHistory {
+  struct Turn: Identifiable {
+    struct EventID: Hashable {
+      let item: String
+      let index: Int
+    }
+    let id: String
+    var prompt = ""
+    var events = [Line]()
+    // LazyVStack shares item identities across sections. A bare index
+    // collides across turns, while an incomplete item can lack an ID.
+    var keys: [EventID] { events.indices.map { EventID(item: events[$0].id, index: $0) } }
+  }
+
+  static func records(in lines: [Line]) -> [Line] {
+    lines.compactMap { row in
+      guard row.kind == .tool, row.activityKind == .edit,
+        row.label == "文件变更" || row.label.hasPrefix("文件变更 · ") else { return nil }
+      #if !LEGACY_ACTIVITY
+        // A replay can reuse an item ID and the core may keep older text
+        // when the new payload is empty. Only trust the recorded paths.
+        let paths = row.activity?.paths ?? []
+        // Each path ends in LF and consecutive events within this item
+        // have one extra LF between them. Do not allocate a joined string.
+        let pathBytes = paths.reduce(-1) { $0 + $1.utf8.count + 2 }
+        if paths.isEmpty || row.text.utf8.count == pathBytes {
+          var empty = row
+          empty.text = ""
+          return empty
+        }
+      #endif
+      return row
+    }
+  }
+
+  // ActivityFilter delivers newest first. Within a turn, show successive
+  // edits in execution order, including retries of the same file.
+  static func turns(_ newest: [Line], in lines: [Line]) -> [Turn] {
+    guard !newest.isEmpty else { return [] }
+    var turns = [Turn](), indices = [String: Int]()
+    for row in newest {
+      let key = String(row.activityTurn ?? "")
+      if indices[key] == nil {
+        indices[key] = turns.count
+        turns.append(Turn(id: key))
+      }
+      if let i = indices[key] { turns[i].events.append(row) }
+    }
+    for i in turns.indices { turns[i].events.reverse() }
+    for row in lines where row.kind == .user {
+      guard let key = row.activityTurn, !key.isEmpty,
+        let i = indices.removeValue(forKey: String(key)) else { continue }
+      turns[i].prompt = row.text.prefix(96).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+      if indices.isEmpty { break }
+    }
+    return turns
+  }
+}
+#endif
+
 #if !PROJECT_READER_TEST
 struct ImageReference {
   let alt: String, path: String
@@ -992,6 +1056,7 @@ private struct DiffRequest: Equatable, Sendable {
 private struct DiffRows: View {
   let lines: DiffLines
   let rows: Range<Int>
+  var wrap = false
   var body: some View {
     LazyVStack(alignment: .leading, spacing: 0) {
       ForEach(rows, id: \.self) { i in
@@ -999,8 +1064,9 @@ private struct DiffRows: View {
         let tint: Color =
           line.hasPrefix("+")
           ? .green : line.hasPrefix("-") ? .red : line.hasPrefix("@@") ? .blue : .clear
-        Text(line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
-          .fixedSize().padding(.horizontal, 6).padding(.vertical, 2)
+        Text(verbatim: line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
+          .fixedSize(horizontal: !wrap, vertical: true).padding(.horizontal, 6).padding(.vertical, 2)
+          .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
           .background(tint.opacity(0.16))
       }
     }.textSelection(.enabled)
@@ -1009,17 +1075,24 @@ private struct DiffRows: View {
 
 struct DiffText: View {
   let value: String
+  var wrap = false
+  var heightLimit: CGFloat?
   @State private var indexed: DiffLines?
+  @State private var measured: CGFloat?
 
   var body: some View {
     let request = DiffRequest(text: value)
-    ScrollView([.horizontal, .vertical]) {
+    ScrollView(wrap ? .vertical : [.horizontal, .vertical]) {
       if let lines = indexed, SourceText.identical(lines.source, value) {
-        DiffRows(lines: lines, rows: lines.indices)
+        DiffRows(lines: lines, rows: lines.indices, wrap: wrap)
+          .onGeometryChange(for: CGFloat?.self) { proxy in
+            heightLimit.map { min($0, ceil(proxy.size.height)) }
+          } action: { measured = $0 }
       } else if !value.isEmpty {
         ProgressView().controlSize(.small)
       }
-    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }.frame(height: measured ?? heightLimit)
+      .frame(maxWidth: .infinity, maxHeight: heightLimit == nil ? .infinity : nil, alignment: .topLeading)
       .task(id: request) {
         guard !Task.isCancelled else { return }
         if let indexed, SourceText.identical(indexed.source, request.text) { return }
@@ -1109,11 +1182,11 @@ private struct LiveActivityFeed: View {
   }
 }
 
-struct ActivityFeed: View {
+private struct FilteredActivities<Content: View>: View {
   let records: [Line]
-  let running: Bool
+  let placeholder: String
+  @ViewBuilder let content: ([Line]) -> Content
   @State private var filter = ""
-  @State private var expanded = Set<String>()
   @State private var search = ActivityFilter()
   var body: some View {
     let request = ActivityFilter.Request(query: filter, records: records)
@@ -1121,7 +1194,7 @@ struct ActivityFeed: View {
     let visible = request.visible(search.matches)
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 6) {
-        TextField("筛选命令和输出", text: $filter).textFieldStyle(.roundedBorder)
+        TextField(placeholder, text: $filter).textFieldStyle(.roundedBorder)
           .onExitCommand { filter = "" }
         if !filter.isEmpty {
           Button("清空筛选", systemImage: "xmark.circle.fill") { filter = "" }
@@ -1129,48 +1202,12 @@ struct ActivityFeed: View {
         }
       }
       if visible.isEmpty && !filter.isEmpty && search.matches?.request.query != filter {
-        ProgressView().controlSize(.small).accessibilityLabel("正在筛选命令和输出")
+        ProgressView().controlSize(.small).accessibilityLabel("正在筛选")
       } else if visible.isEmpty {
-        ContentUnavailableView(filter.isEmpty ? "暂无工具调用" : "未找到匹配项", systemImage: "terminal")
+        ContentUnavailableView(filter.isEmpty ? "暂无工具调用" : "未找到匹配项",
+          systemImage: filter.isEmpty ? "terminal" : "magnifyingglass")
       } else {
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 10) {
-            ForEach(visible) { row in
-              let open = expanded.contains(row.id)
-              VStack(alignment: .leading, spacing: 6) {
-                Button {
-                  if open { expanded.remove(row.id) } else { expanded.insert(row.id) }
-                } label: {
-                  HStack {
-                    Image(systemName: row.activityIcon)
-                    Text(row.activityTitle).lineLimit(2).font(.callout.bold())
-                    ActivityStatus(activity: row.activity, running: running).font(.caption)
-                      .foregroundStyle(.secondary)
-                    Spacer()
-                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption)
-                  }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                if open {
-                  if row.label.hasPrefix("文件变更") {
-                    DiffText(value: row.text).frame(height: 260)
-                  } else {
-                    ScrollView {
-                      Text(row.text.isEmpty ? "暂无输出" : row.text).font(
-                        .system(size: 12, design: .monospaced)
-                      ).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(maxHeight: 280)
-                  }
-                  ClipboardButton(title: "复制内容") { MessageClipboard.copy(row.text, to: .general) }
-                    .controlSize(.small).disabled(row.text.isEmpty)
-                } else if !row.text.isEmpty {
-                  Text(String(row.text.prefix(240))).font(.system(size: 12, design: .monospaced))
-                    .lineLimit(2).foregroundStyle(.secondary)
-                }
-              }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(
-                .primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 11))
-            }
-          }
-        }
+        content(visible)
       }
     }
     .onChange(of: request, initial: true) { _, value in search.submit(value) }
@@ -1184,6 +1221,54 @@ struct ActivityFeed: View {
           }
           search.receive(result, generation: generation)
         } catch { return }
+      }
+    }
+  }
+}
+
+struct ActivityFeed: View {
+  let records: [Line]
+  let running: Bool
+  @State private var expanded = Set<String>()
+  var body: some View {
+    FilteredActivities(records: records, placeholder: "筛选命令和输出") { visible in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 10) {
+          ForEach(visible) { row in
+            let open = expanded.contains(row.id)
+            VStack(alignment: .leading, spacing: 6) {
+              Button {
+                if open { expanded.remove(row.id) } else { expanded.insert(row.id) }
+              } label: {
+                HStack {
+                  Image(systemName: row.activityIcon)
+                  Text(row.activityTitle).lineLimit(2).font(.callout.bold())
+                  ActivityStatus(activity: row.activity, running: running).font(.caption)
+                    .foregroundStyle(.secondary)
+                  Spacer()
+                  Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption)
+                }.contentShape(Rectangle())
+              }.buttonStyle(.plain)
+              if open {
+                if row.label.hasPrefix("文件变更") {
+                  DiffText(value: row.text).frame(height: 260)
+                } else {
+                  ScrollView {
+                    Text(row.text.isEmpty ? "暂无输出" : row.text).font(
+                      .system(size: 12, design: .monospaced)
+                    ).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                  }.frame(maxHeight: 280)
+                }
+                ClipboardButton(title: "复制内容") { MessageClipboard.copy(row.text, to: .general) }
+                  .controlSize(.small).disabled(row.text.isEmpty)
+              } else if !row.text.isEmpty {
+                Text(String(row.text.prefix(240))).font(.system(size: 12, design: .monospaced))
+                  .lineLimit(2).foregroundStyle(.secondary)
+              }
+            }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(
+              .primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 11))
+          }
+        }
       }
     }
   }
@@ -1328,7 +1413,6 @@ struct FileBrowser: View {
     }
   }
 }
-#if !LEGACY_TURN_DIFF
 private struct TurnCounts: View {
   let added: Int
   let removed: Int
@@ -1343,6 +1427,7 @@ private struct TurnCounts: View {
   }
 }
 
+#if !LEGACY_TURN_DIFF
 private struct TurnDiffPreview: View {
   let index: TurnPatch
   @State private var selection = -1
@@ -1559,11 +1644,108 @@ private struct GitChangeList: View {
   }
 }
 
-struct GitReview: View {
-  let running: Bool
+private struct EditHistory: View {
+  @ObservedObject var chat: Chat
+  // Hold only the selection. Every display, including after a correction
+  // or prepend, reads the event body from the current transcript.
+  @State private var expanded: FileChangeHistory.Turn.EventID?
+  @State private var wrap = true
+
+  private func heading(_ turn: FileChangeHistory.Turn) -> some View {
+    let fallback = turn.id.isEmpty ? "轮次未知" : "轮次 " + String(turn.id.suffix(8))
+    return HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Text(verbatim: turn.prompt.isEmpty ? fallback : turn.prompt)
+        .fontWeight(.semibold).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+      if let date = completionTime(turn.id) {
+        Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
+          .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+          .help(date.formatted(date: .long, time: .standard))
+      } else if !turn.prompt.isEmpty {
+        Text(verbatim: fallback).font(.caption).foregroundStyle(.secondary).fixedSize()
+      }
+    }.help(turn.id)
+  }
+
+  private func completionTime(_ turn: String) -> Date? {
+    #if LEGACY_REPLY_TIME
+      nil
+    #else
+      chat.completionTimes[turn]
+    #endif
+  }
+
+  private func event(_ row: Line, key: FileChangeHistory.Turn.EventID) -> some View {
+    let open = expanded == key
+    let paths = row.activity?.paths ?? []
+    let name = paths.first.map(displayDiffPath) ?? "文件变更"
+    let title = name + (paths.count > 1 ? " 等 \(paths.count) 项" : "")
+    let live = chat.running && !chat.activeTurn.isEmpty && row.activityTurn == chat.activeTurn[...]
+    return VStack(alignment: .leading, spacing: 6) {
+      Button {
+        expanded = open ? nil : key
+      } label: {
+        HStack(spacing: 7) {
+          Image(systemName: paths.count > 1 ? "doc.on.doc" : "doc").foregroundStyle(.secondary)
+          Text(verbatim: title).lineLimit(1).truncationMode(.middle)
+          Spacer(minLength: 0)
+          if let activity = row.activity, activity.state == .done {
+            TurnCounts(added: activity.additions, removed: activity.deletions)
+          } else if row.activity?.state == .unspecified {
+            Text("结果未确认").foregroundStyle(.secondary)
+          } else {
+            ActivityStatus(activity: row.activity, running: live).foregroundStyle(.secondary)
+          }
+          Image(systemName: open ? "chevron.down" : "chevron.right")
+            .font(.caption).foregroundStyle(.secondary)
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain).help(paths.prefix(8).map(displayDiffPath).joined(separator: "\n"))
+        .accessibilityValue(open ? "已展开" : "已收起")
+      if open {
+        if row.text.isEmpty {
+          Text("记录中没有差异正文。").foregroundStyle(.secondary)
+        } else {
+          HStack {
+            Toggle("自动换行", isOn: $wrap)
+            Spacer()
+            ClipboardButton(title: "复制记录") { MessageClipboard.copy(row.text, to: .general) }
+          }.controlSize(.small)
+          DiffText(value: row.text, wrap: wrap, heightLimit: 240)
+        }
+      }
+    }.font(.callout).padding(8).background(
+      .primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+  }
+
+  var body: some View {
+    let records = FileChangeHistory.records(in: chat.lines)
+    VStack(alignment: .leading, spacing: 10) {
+      Text("文件变更按次统计，可能不含命令产生的改动。")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      if records.isEmpty {
+        ContentUnavailableView("暂无文件变更记录", systemImage: "clock.arrow.circlepath",
+          description: Text("已载入的消息中没有可回看的文件变更事件。"))
+      } else {
+        FilteredActivities(records: records, placeholder: "筛选路径和变更内容") { visible in
+          let turns = FileChangeHistory.turns(visible, in: chat.lines)
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 6) {
+              ForEach(turns) { turn in
+                heading(turn).padding(.top, 6)
+                ForEach(turn.keys, id: \.self) { key in event(turn.events[key.index], key: key) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+private struct DiffReview: View {
+  let chat: Chat
+  let history: Bool
   let root: URL
   let revision: Int
-  let records: [Line]
   private struct Source: Hashable {
     let directory: URL
     let revision: Int
@@ -1575,6 +1757,14 @@ struct GitReview: View {
   @State private var filter = GitChangeFilter()
   private var directory: URL { repo ?? root }
   var body: some View {
+    if history {
+      EditHistory(chat: chat).id(chat.sessionID)
+    } else {
+      workspace
+    }
+  }
+
+  @ViewBuilder private var workspace: some View {
     let request = Source(directory: directory, revision: revision)
     VStack(alignment: .leading, spacing: 10) {
       HStack {
@@ -1614,11 +1804,6 @@ struct GitReview: View {
       } else {
         ProgressView().controlSize(.small).accessibilityLabel("正在读取工作区改动")
       }
-      if selected == nil && !records.isEmpty && repo == nil {
-        Divider()
-        Text("本会话报告的文件变更").font(.headline)
-        ActivityFeed(records: records, running: running)
-      }
       Spacer(minLength: 0)
     }.onChange(of: filter) { _, _ in returningTo = nil }
     .task(id: request) {
@@ -1650,6 +1835,7 @@ struct InspectorPane: View {
   var tab: InspectorTab { selection ?? .files }
   func close() { selection = nil }
   @State private var revision = 0
+  @State private var history = false
   var body: some View {
     let root = URL(fileURLWithPath: chat.projectDirectory, isDirectory: true).resolvingSymlinksInPath()
     VStack(alignment: .leading, spacing: 14) {
@@ -1660,10 +1846,10 @@ struct InspectorPane: View {
           Picker("文件视图", selection: $selection) {
             Text("文件").tag(Optional(InspectorTab.files))
             Text("差异").tag(Optional(InspectorTab.diff))
-          }.labelsHidden().pickerStyle(.segmented).frame(width: 148)
+          }.labelsHidden().pickerStyle(.segmented)
         }
         Spacer()
-        if tab != .activity {
+        if tab == .files || (tab == .diff && !(chat.codex && history)) {
           Button {
             revision += 1
           } label: {
@@ -1685,11 +1871,25 @@ struct InspectorPane: View {
         #if !LEGACY_TURN_DIFF
           TurnDiffButton(patch: chat.turnDiff).id(chat.id)
         #endif
-        GitReview(
-          running: chat.running,
-          root: root, revision: revision,
-          records: chat.lines.filter { $0.kind == .tool && $0.label.hasPrefix("文件变更") })
-          .id(root)
+        if chat.codex {
+          HStack {
+            Picker("差异来源", selection: $history) {
+              Text("Git 工作区").tag(false)
+              Text("会话历史").tag(true)
+            }.labelsHidden().pickerStyle(.segmented)
+            #if !LEGACY_CORE
+              if history && !chat.earlier.isEmpty {
+                Spacer()
+                Button(chat.loadingOlder ? "正在载入…" : chat.olderError.isEmpty ? "载入更早消息" : "重试载入") {
+                  Task { await chat.older() }
+                }.font(.callout).buttonStyle(.link).help(chat.olderError)
+                  .disabled(!chat.ready || chat.loadingOlder || !chat.historyReady)
+              }
+            #endif
+          }
+        }
+        DiffReview(chat: chat, history: chat.codex && history, root: root, revision: revision)
+          .id(root).id(chat.id)
       }
       Spacer(minLength: 0)
     }.padding(15).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
