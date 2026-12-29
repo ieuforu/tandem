@@ -1091,11 +1091,12 @@ struct OutgoingBubble: View {
 
     var body: some View {
       HoverRegion(inside: $hover.animation(reduce ? nil : .easeOut(duration: 0.12)), message: true)
-        .overlay(alignment: .trailing) {
+        .overlay(alignment: .bottomTrailing) {
           if hover || voiceOver {
             ClipboardButton(title: "复制消息", write: write)
               .id(id)
               .buttonStyle(CopyIconStyle())
+              .accessibilityIdentifier("user.copy")
               .transition(.opacity)
           }
         }
