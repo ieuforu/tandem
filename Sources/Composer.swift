@@ -23,7 +23,9 @@ enum DraftRecovery {
   }
 
   static func prompt(in draft: String, before text: String) -> String? {
-    guard draft.utf8.count > text.utf8.count else { return nil }
+    // TextKit hands us UTF-16 snapshots. A prepended prompt necessarily
+    // adds code units, so ordinary keystrokes need no UTF-8 conversion.
+    guard draft.utf16.count > text.utf16.count else { return nil }
     if text.isEmpty { return draft }
     let suffix = "\n" + text
     guard draft.utf8.count > suffix.utf8.count,
@@ -195,8 +197,23 @@ extension DraftPNG {
   }
 }
 
-@MainActor enum DraftHeight {
-  static func measure(_ draft: String, width: CGFloat, font: NSFont) -> CGFloat {
+extension DraftRecovery {
+  // NSString's literal comparison preserves the exact source, including
+  // canonically equivalent spellings. Avoid transcoding both TextKit
+  // snapshots to UTF-8 on every SwiftUI update and text change.
+  static func identical(_ left: String, _ right: String) -> Bool {
+    let lhs = left as NSString, rhs = right as NSString
+    return lhs === rhs || (lhs.length == rhs.length && lhs.compare(right, options: .literal) == .orderedSame)
+  }
+}
+
+@MainActor struct DraftHeight {
+  private var capped: (prefix: String, width: CGFloat, font: NSFont, height: CGFloat)?
+
+  mutating func measure(_ draft: String, width: CGFloat, font: NSFont) -> CGFloat {
+    if let capped, capped.width == width, capped.font == font,
+      draft.utf16.starts(with: capped.prefix.utf16) { return capped.height }
+    capped = nil
     let line = NSLayoutManager().defaultLineHeight(for: font)
     let maximum = 6 * line
     func height(_ text: String, limit: CGFloat) -> CGFloat {
@@ -208,10 +225,21 @@ extension DraftPNG {
     // A large paste normally fills all six rows very early. Require a spare
     // row so a word cut at the probe boundary cannot decide the final height.
     // Narrow glyphs, whitespace and zero-width text still get an exact fit.
-    if draft.utf8.count > 1024 {
+    let units = draft.utf8.withContiguousStorageIfAvailable { $0.count } ?? draft.utf16.count
+    if units > 1024 {
       let probe = draft.prefix(1024)
-      if probe.endIndex != draft.endIndex, height(String(probe), limit: 9 * line) >= maximum + line {
-        return maximum
+      if probe.endIndex != draft.endIndex {
+        var sample = String(probe)
+        if height(sample, limit: 9 * line) >= maximum + line {
+          // Reuse only this proven prefix while typing further down. Keep
+          // the next scalar to protect the grapheme boundary, and never
+          // retain the entire draft or an unbounded combining sequence.
+          if sample.utf8.count <= 16_384 {
+            sample.unicodeScalars.append(draft.unicodeScalars[probe.endIndex])
+            capped = (sample, width, font, maximum)
+          }
+          return maximum
+        }
       }
     }
     let text = draft.last?.isNewline == true ? draft + " " : draft
@@ -596,6 +624,7 @@ extension Chat {
 }
 
 final class MessageView: NSTextView {
+  fileprivate var draftHeight = DraftHeight()
   weak var commands: SlashCommands?
   weak var chat: Chat?
   var send: (() -> Void)?
@@ -639,7 +668,7 @@ final class MessageView: NSTextView {
       offset = view.pendingPosition?.offset ?? view.enclosingScrollView?.contentView.bounds.minY ?? 0
       // An edit followed by a reset to the very same bytes is a new
       // draft too. Never replay a submitted draft's undo history.
-      watch = chat.$draft.removeDuplicates(by: SourceText.identical).dropFirst().sink { [weak self] _ in
+      watch = chat.$draft.removeDuplicates(by: DraftRecovery.identical).dropFirst().sink { [weak self] _ in
         MessageView.saved.removeAll { $0 === self }
       }
     }
@@ -663,9 +692,10 @@ final class MessageView: NSTextView {
     if !chat.ended { finishComposition() }
     else if hasMarkedText() { unmarkText() }
     self.chat = nil
+    draftHeight = DraftHeight()
     breakUndoCoalescing()
     Self.saved.removeAll { $0.chat?.ended != false || $0.chat === chat }
-    if !chat.ended, !hasMarkedText(), SourceText.identical(chat.draft, string),
+    if !chat.ended, !hasMarkedText(), DraftRecovery.identical(chat.draft, string),
       !chat.draft.isEmpty || edits.canUndo || edits.canRedo {
       let position = Position(self, chat)
       if allowsUndo, edits.canUndo || edits.canRedo,
@@ -700,7 +730,7 @@ final class MessageView: NSTextView {
     let position = Self.saved.remove(at: index)
     position.watch = nil
     if let (prior, storage) = position.undo, let manager = layoutManager,
-      SourceText.identical(storage.string, next.draft) {
+      DraftRecovery.identical(storage.string, next.draft) {
       history = prior
       history.editor = self
       manager.replaceTextStorage(storage)
@@ -722,7 +752,7 @@ final class MessageView: NSTextView {
       scroll.contentView.bounds.height > 0, scroll.contentView.bounds.width > 0 else { return }
     pendingPosition = nil
     guard let chat, chat === position.chat, !hasMarkedText(), selectedRanges == position.ranges,
-      SourceText.identical(chat.draft, lastText) else { return }
+      DraftRecovery.identical(chat.draft, lastText) else { return }
     let clip = scroll.contentView
     if let textContainer {
       layoutManager?.ensureLayout(forBoundingRect: NSRect(x: 0, y: position.offset,
@@ -735,7 +765,7 @@ final class MessageView: NSTextView {
   // An undo group can restore the backing store without going through the
   // normal typing path. Publish only after the entire group has been applied.
   private func historyChanged() {
-    if !SourceText.identical(string, lastText) { publishDraft() }
+    if !DraftRecovery.identical(string, lastText) { publishDraft() }
   }
   // While the IME owns the marked range we cannot replace the NSTextView.
   private var lastText = ""
@@ -745,7 +775,7 @@ final class MessageView: NSTextView {
     let merged = DraftRecovery.merge(value, replacing: lastText, in: chat.draft)
     lastText = value
     if let merged {
-      if !SourceText.identical(chat.draft, merged) { chat.draft = merged }
+      if !DraftRecovery.identical(chat.draft, merged) { chat.draft = merged }
       // Confirming a candidate can leave the model unchanged. Synchronize
       // once AppKit finishes the edit even if SwiftUI has no work to do.
       if !hasMarkedText() {
@@ -754,7 +784,7 @@ final class MessageView: NSTextView {
           self.syncDraft(chat.draft)
         }
       }
-    } else if !SourceText.identical(chat.draft, value) { chat.draft = value }
+    } else if !DraftRecovery.identical(chat.draft, value) { chat.draft = value }
   }
   override var undoManager: UndoManager? { edits }
   // Retain only removed images for the inverse operation. In particular,
@@ -819,7 +849,7 @@ final class MessageView: NSTextView {
     guard !hasMarkedText() else { return }
     lastText = draft
     let old = string
-    guard !SourceText.identical(old, draft) else { return }
+    guard !DraftRecovery.identical(old, draft) else { return }
     pendingPosition = nil
     let range = selectedRange()
     breakUndoCoalescing()
@@ -1022,8 +1052,9 @@ struct Composer: NSViewRepresentable {
 
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize?
   {
-    guard let width = proposal.width, width > 12, width.isFinite else { return nil }
-    return CGSize(width: width, height: DraftHeight.measure(draft, width: width, font: reading.style.font()))
+    guard let width = proposal.width, width > 12, width.isFinite,
+      let view = nsView.documentView as? MessageView else { return nil }
+    return CGSize(width: width, height: view.draftHeight.measure(draft, width: width, font: reading.style.font()))
   }
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = HoverEditorScroll()

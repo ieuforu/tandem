@@ -77,7 +77,45 @@ import UniformTypeIdentifiers
     print("PASS background JPEG/HEIC/TIFF/PNG, EXIF transforms, P3, DPI, metadata, versions and multi-page fallback")
   }
 
+  @MainActor static func checkEditorSnapshots() {
+    let text = String(repeating: "中文输入 👩🏾‍💻 e\u{301}\n", count: 400)
+    let storage = NSTextStorage(string: text)
+    let font = NSFont.systemFont(ofSize: 15)
+    let maximum = 6 * NSLayoutManager().defaultLineHeight(for: font)
+    var height = DraftHeight()
+    var typed = text
+    for suffix in ["z", "h", "中", "👩🏾‍💻", "\r\n", "e\u{301}", "\0", "\u{FEFF}"] {
+      storage.append(NSAttributedString(string: suffix))
+      typed += suffix
+      let draft = storage.string
+      precondition(DraftRecovery.identical(draft, typed))
+      precondition(DraftRecovery.identical(draft, storage.string))
+      precondition(height.measure(draft, width: 612, font: font) == maximum)
+    }
+    for (a, b) in [("a\u{340}", "a\u{300}"), ("é", "e\u{301}"), ("\0x", "\0y"), ("👩🏾‍💻", "👩🏼‍💻")] {
+      let first = NSTextStorage(string: typed + a).string
+      let next = NSTextStorage(string: typed + b).string
+      precondition(!DraftRecovery.identical(first, next) && !DraftRecovery.identical(first, typed + b))
+    }
+
+    // A previously overflowing prefix must not keep a resized, replaced
+    // or shortened draft at six rows.
+    let narrow = String(repeating: "i", count: 1_040)
+    precondition(height.measure(narrow, width: 282, font: font) == maximum)
+    precondition(height.measure(narrow, width: 1_120, font: font) < maximum)
+    precondition(height.measure(typed, width: 612, font: font) == maximum)
+    let large = NSFont.systemFont(ofSize: 22)
+    let raised = 6 * NSLayoutManager().defaultLineHeight(for: large)
+    precondition(height.measure(typed, width: 612, font: large) == raised)
+    precondition(height.measure(String(repeating: "\u{200B}", count: typed.utf16.count),
+      width: 612, font: large) < raised)
+    precondition(height.measure(typed, width: 612, font: font) == maximum)
+    precondition(height.measure("短稿", width: 612, font: font) < maximum)
+    print("PASS native draft snapshots, literal edits and height after typing, resizing, font changes and deletion")
+  }
+
   @MainActor static func checkHeight() {
+    var height = DraftHeight()
     let samples = ["", "单行", "行尾\n", "行尾\r\n", "第一行\u{2028}", "a\nb\nc\nd\ne\nf",
       String(repeating: "中文输入👩🏾‍💻 e\u{301}\t第二段 \n", count: 200),
       String(repeating: "a", count: 12_000),
@@ -94,7 +132,7 @@ import UniformTypeIdentifiers
             with: NSSize(width: width - 10, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
           let expected = min(maximum, max(22, ceil(full.height) + 3))
-          precondition(DraftHeight.measure(draft, width: width, font: font) == expected)
+          precondition(height.measure(draft, width: width, font: font) == expected)
         }
       }
     }
@@ -105,6 +143,7 @@ import UniformTypeIdentifiers
     #if canImport(AppKit)
     try await Task.detached { try checkPhotos() }.value
     checkHeight()
+    checkEditorSnapshots()
     #endif
     // Some input methods publish intermediate candidates before the
     // rejection arrives. Others publish only after the user confirms.
