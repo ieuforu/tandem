@@ -4,14 +4,38 @@ struct InterfaceMotion: DynamicProperty {
   @Environment(\.accessibilityReduceMotion) var reduced
 
   var feedback: Animation? { reduced ? nil : .easeOut(duration: 0.12) }
+  var panel: Animation? { reduced ? nil : .easeOut(duration: 0.18) }
   var movement: Animation? { reduced ? nil : .smooth(duration: 0.20) }
 
   var fade: AnyTransition { reduced ? .identity : .opacity.animation(feedback) }
 
+  func slide(x: CGFloat = 0, y: CGFloat = 0) -> AnyTransition {
+    reduced ? .identity : .offset(x: x, y: y).combined(with: .opacity)
+  }
+
   var reveal: AnyTransition {
     reduced ? .identity : .asymmetric(
-      insertion: .offset(y: 5).combined(with: .opacity).animation(movement),
+      insertion: slide(y: 5).animation(movement),
       removal: fade)
+  }
+}
+
+// Animate the background alone so a hover never moves the hit target or label.
+struct ControlHighlight<S: Shape>: ViewModifier {
+  let shape: S
+  var tint = Color.primary
+  var selected = false
+  @Environment(\.isEnabled) private var enabled
+  @State private var hovered = false
+  private var motion = InterfaceMotion()
+
+  func body(content: Content) -> some View {
+    let opacity = !enabled ? 0 : selected ? 0.13 : hovered ? 0.08 : 0
+    content.background {
+      shape.fill(tint.opacity(opacity))
+        .animation(motion.feedback, value: opacity)
+    }
+    .onHover { hovered = $0 }
   }
 }
 

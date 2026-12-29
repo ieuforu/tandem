@@ -581,20 +581,25 @@ struct ReplyNotices: View {
   let model: Model
   let store: RecentStore
   let page: UUID?
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var group: [RecentStore.Notice] = []
+  private var motion = InterfaceMotion()
+  // nil is an unmounted or inactive page. An empty group is a visible page
+  // waiting for a new reply.
+  @State private var group: [RecentStore.Notice]?
 
   var body: some View {
     ZStack {
-      if let first = group.first {
+      if let group, let first = group.first {
         NoticePill(store: store, first: first, group: group, current: page)
-          .transition(reduceMotion ? .opacity : .offset(y: 8).combined(with: .opacity))
+          .transition(motion.slide(y: 5))
       }
     }
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: group.isEmpty)
     .onReceive(model.$chat.map { $0?.id }.removeDuplicates().combineLatest(store.$notices)) { id, notes in
-      let next = id == page ? RecentStore.noticeGroup(notes) : []
-      if next.map(\.id) != group.map(\.id) { group = next }
+      let next = id == page ? RecentStore.noticeGroup(notes) : nil
+      guard next?.map(\.id) != group?.map(\.id) else { return }
+      // Changing pages or updating a batch in place should not replay its entrance.
+      if let next, let group, next.isEmpty != group.isEmpty {
+        withAnimation(next.isEmpty ? motion.feedback : motion.movement) { self.group = next }
+      } else { group = next }
     }
   }
 }
@@ -666,6 +671,7 @@ private struct NoticePill: View {
       Button { store.dismissNotices(group) } label: {
         Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
           .foregroundStyle(.secondary).frame(width: 26, height: 30).contentShape(Rectangle())
+          .modifier(ControlHighlight(shape: Circle()))
       }.help("关闭提示").accessibilityLabel("关闭提示").accessibilityIdentifier("notice.close")
     }
     .buttonStyle(.plain).font(.system(size: 13, weight: .medium))
@@ -708,7 +714,7 @@ struct Desk: View {
   @AppStorage(SidebarStyle.key) private var sidebarStyle = SidebarStyle.attached
   @AppStorage("Tandem.recents.width") private var width = 290.0
   @AppStorage("Tandem.recents.visibility") private var visibility = 0
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion = InterfaceMotion()
   @State private var base: Double?
   @State private var search = 0
   @State private var navigation = DeskNavigation()
@@ -882,14 +888,13 @@ struct Desk: View {
       }
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
-  private var sidebarMotion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
   private func sidebar<Content: View>(hidden: Bool, width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
     // Only the panel moves. Give the transcript and editor their final
     // width immediately so neither relayouts on every animation frame.
     ZStack(alignment: .leading) {
-      if !hidden { content().transition(.offset(x: -18).combined(with: .opacity)) }
+      if !hidden { content().transition(motion.slide(x: -18)) }
     }
-    .animation(sidebarMotion, value: hidden)
+    .animation(motion.panel, value: hidden)
     .frame(width: hidden ? 0 : width, alignment: .leading)
     .allowsHitTesting(!hidden).zIndex(1)
   }
@@ -982,9 +987,9 @@ struct Desk: View {
             SidebarToggle(hidden: true) { visibility = 1 }
               .background { ChromeSurface(Circle(), interactive: true) }
               .padding(.leading, 90).padding(.top, 8)
-              .transition(.offset(x: -8).combined(with: .opacity))
+              .transition(motion.slide(x: -8))
           }
-        }.animation(sidebarMotion, value: hidden)
+        }.animation(motion.panel, value: hidden)
       }
       .background {
           HStack {

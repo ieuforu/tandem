@@ -571,7 +571,6 @@ struct ChatControls: View {
   var defaults: UserDefaults = .standard
   var onSelection: () -> Void = {}
   @State private var target: AccessRequest?
-  @State private var hovered = false
 
   var body: some View {
     if chat.codex {
@@ -588,10 +587,10 @@ struct ChatControls: View {
             .foregroundStyle(mode.accessTint)
           Text(mode.accessName).font(.callout.weight(.medium))
         }.padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
-          .background((mode == .fullAccess ? Color.orange : .primary)
-            .opacity(hovered || target != nil ? 0.10 : 0), in: RoundedRectangle(cornerRadius: 9))
+          .modifier(ControlHighlight(shape: RoundedRectangle(cornerRadius: 9),
+            tint: mode == .fullAccess ? .orange : .primary, selected: target != nil))
       }.fixedSize().buttonStyle(.plain).disabled(chat.running)
-        .onHover { hovered = $0 }.help("\(mode.accessName) · \(mode.accessDetail)")
+        .help("\(mode.accessName) · \(mode.accessDetail)")
         .accessibilityLabel("访问权限").accessibilityValue(mode.accessName)
         .accessibilityIdentifier("composer.access")
         .popover(item: $target, arrowEdge: .top) { current in
@@ -663,8 +662,6 @@ private struct ComposerMenu<Items: View>: View {
   let help: String
   var gptName: String?
   @ViewBuilder let items: () -> Items
-  @State private var hovered = false
-  @Environment(\.isEnabled) private var enabled
 
   var body: some View {
     if let gptName {
@@ -690,8 +687,7 @@ private struct ComposerMenu<Items: View>: View {
     }
     .menuStyle(.borderlessButton).menuIndicator(.hidden)
     .fixedSize(horizontal: false, vertical: true)
-    .background(.primary.opacity(hovered && enabled ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 9))
-    .onHover { hovered = $0 }
+    .modifier(ControlHighlight(shape: RoundedRectangle(cornerRadius: 9)))
     .help(help)
     .accessibilityLabel(title).accessibilityValue(label)
   }

@@ -209,9 +209,8 @@ extension InspectorTab {
 
 struct InspectorButtons: View {
   @Binding var selection: InspectorTab?
-  @State private var hover: InspectorTab?
   private var glass = GlassMode()
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion = InterfaceMotion()
   var body: some View {
     Group {
       if #available(macOS 26, *), glass.active {
@@ -224,7 +223,7 @@ struct InspectorButtons: View {
           .padding(.horizontal, selection == nil ? 4 : 0)
         }
         .padding(.vertical, 3)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: selection == nil)
+        .animation(motion.panel, value: selection == nil)
       } else {
         HStack(spacing: 2) {
           button(.activity)
@@ -250,14 +249,10 @@ struct InspectorButtons: View {
       .font(.system(size: 13, weight: .medium))
       .padding(.horizontal, 11).frame(height: 30)
       .foregroundStyle(selected ? Color.accentColor : Color(nsColor: .labelColor))
-      .background(selected ? Color.accentColor.opacity(0.13)
-        : Color.primary.opacity(hover == tab ? 0.06 : 0), in: Capsule())
       .contentShape(Capsule())
+      .modifier(ControlHighlight(shape: Capsule(), tint: selected ? .accentColor : .primary, selected: selected))
     }
     .buttonStyle(.plain)
-    .onHover { inside in
-      if inside { hover = tab } else if hover == tab { hover = nil }
-    }
     .accessibilityLabel(tab.rawValue)
     #if !LEGACY_INSPECTOR
       .help("\(tab.rawValue)  ⌥⌘\(tab.key)")

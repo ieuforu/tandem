@@ -332,10 +332,12 @@ struct ComposerActionStyle: ButtonStyle {
   private var motion = InterfaceMotion()
 
   func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .opacity(configuration.isPressed ? 0.82 : 1)
-      .scaleEffect(configuration.isPressed && !motion.reduced ? 0.92 : 1)
-      .animation(motion.feedback, value: configuration.isPressed)
+    let pressed = configuration.isPressed
+    configuration.label.animation(pressed ? nil : motion.feedback) {
+      $0.opacity(pressed ? 0.82 : 1)
+        .scaleEffect(pressed && !motion.reduced ? 0.92 : 1)
+    }
+    .modifier(ControlHighlight(shape: Circle()))
   }
 }
 
@@ -1107,15 +1109,20 @@ struct Conversation: View {
         if active && available <= 920 { panel.wrappedValue = nil }
       }
       .overlay(alignment: .trailing) {
-        if inspector != nil {
-          InspectorPane(chat: chat, selection: panel, coversMessages: available <= 920)
-            .frame(width: inspectorWidth).padding(.trailing, 10).padding(.bottom, 10).padding(
-              .top, 53 + (finding ? Self.findSpace : 0)
-            )
-            .transition(.move(edge: .trailing).combined(with: .opacity))
+        // Only the panel moves. Give TextKit and the editor their final
+        // column width immediately, including on rapid open/close.
+        ZStack(alignment: .trailing) {
+          if inspector != nil {
+            InspectorPane(chat: chat, selection: panel, coversMessages: available <= 920)
+              .frame(width: inspectorWidth).padding(.trailing, 10).padding(.bottom, 10).padding(
+                .top, 53 + (finding ? Self.findSpace : 0)
+              )
+              .transition(motion.slide(x: 18))
+          }
         }
+        .animation(motion.panel, value: inspector != nil)
+        .allowsHitTesting(inspector != nil)
       }
-      .animation(motion.movement, value: inspector)
       .overlay(alignment: .top) {
         Rectangle().fill(Color(nsColor: .textBackgroundColor)).frame(height: 60)
           .softWindowEdges()
