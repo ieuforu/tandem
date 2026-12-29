@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 developer="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 compiler="$developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
 sdk="$developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
@@ -15,7 +16,7 @@ flags+=(${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"})
 "$compiler" "${flags[@]}" -D LIVE -parse Sources/*.swift Dev/{Factory,LiveSources,Live}.swift
 for test in Tests/*.swift; do "$compiler" "${flags[@]}" -parse "$test"; done
 echo "脚本及 Swift 语法检查通过"
-"$compiler" "${flags[@]}" -typecheck Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift
+"$compiler" "${flags[@]}" -typecheck "${CORE_SOURCES[@]}" Sources/CodexWire.swift
 echo "核心模块类型检查通过。未运行界面测试或发送模型请求。"
 ios="$developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
 if [[ -d "$ios" ]]; then

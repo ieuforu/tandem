@@ -1,11 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 export TANDEM_RUST="${TANDEM_RUST:-0}"
 source Dev/rust.sh
-core=(Sources/{Chat,RPC,CodexWire,Features,Bridge,Attachment,Runtime,Streaming,Activity}.swift)
+core=("${CHAT_SOURCES[@]}" Sources/{RPC,CodexWire}.swift)
 if [[ $(uname -s) == Linux ]]; then
   core+=(Tests/HistoryHeadless.swift)
 else

@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 export CODEX_HOME="$d/fixture"
@@ -16,7 +17,7 @@ if [[ ${TANDEM_CI_SUITE:-} != performance && $probe == 0 ]]; then
   cargo test --manifest-path RustCore/Cargo.toml --locked --release
   bash Tests/pipe.sh
 fi
-core=(Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift)
+core=("${CORE_SOURCES[@]}" Sources/CodexWire.swift)
 swiftc -swift-version 6 -O -whole-module-optimization "${WIRE_FLAGS[@]}" "${core[@]}" \
   Tests/WireIntegrationTest.swift "${WIRE_LINK[@]}" -o "$d/wire"
 "$d/wire" "$@"

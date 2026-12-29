@@ -2,6 +2,7 @@
 # Build the standalone test application without the user's installed Tandem.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 case "${1:-}" in ""|--self-test) ;; *) echo "Usage: bash Tests/display-check.sh [--self-test]" >&2; exit 2 ;; esac
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
@@ -13,7 +14,7 @@ mkdir -p "$d/home/.codex" "$app/Contents/MacOS" "$app/Contents/Resources"
 # Reuse wire types only. The process-backed RPC is never compiled into this tool.
 sed '/^@MainActor final class RPC/,$d' Sources/RPC.swift > "$d/Wire.swift"
 swiftc -O -whole-module-optimization -swift-version 6 -target "$arch-apple-macos14.0" \
-  Sources/{DisplaySampling,Features,Chat,Bridge,Attachment,Composer,Glass,ContextCompaction,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  "${VIEW_SOURCES[@]}" "${MAC_CHAT_SOURCES[@]}" Sources/DisplaySampling.swift \
   "$d/Wire.swift" Tests/DisplayCheck.swift -o "$bin"
 cp Assets/Tandem.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'PLIST'

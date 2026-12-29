@@ -1,6 +1,7 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
+source Dev/sources.sh
 source Dev/rust.sh
 if [[ ${1:-} == --check ]]; then
   temp=$(mktemp -d)
@@ -43,7 +44,7 @@ if [[ ${#WIRE_LINK[@]} -gt 0 ]]; then
 fi
 swiftc -swift-version 6 -enable-testing -emit-library -emit-module -module-name TandemCore \
   -emit-module-path "$run/TandemCore.swiftmodule" ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
-  Sources/{Model,Features,Chat,Attachment,Bridge,RPC,CodexWire,Usage,Runtime,Streaming,Activity}.swift \
+  "${CORE_SOURCES[@]}" Sources/CodexWire.swift \
   ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$run/libTandemCore.dylib"
 touch "$run/workspace-suspension" "$run/workspace-commands" "$run/bookmarks" "$run/scoped-search" "$run/fence-boundary" "$run/activity" "$run/paged" "$run/usage" "$run/runtime" "$run/stream" "$run/pipeline" "$run/prepend" "$run/transcript" "$run/command-output" "$run/source-text"
 touch "$run/chat-find" "$run/navigation" "$run/reply-batches" "$run/tool-replies" "$run/reply-revisions" "$run/inspector-menu"
@@ -61,7 +62,12 @@ touch "$run/review" "$run/included-ids" "$run/reply-time"
 touch "$run/project-message-queue" "$run/file-edits" "$run/fast-mode"
 touch "$run/account-month" "$run/system-settings" "$run/reading-style" "$run/shared-codex" "$run/shared-cwd" "$run/frosted-glass" "$run/sidebar-style" "$run/context-compaction"
 bash Dev/ui.sh "$run" 1
-printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n' > "$run/Build.swift"
+{
+  printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n'
+  printf 'let liveViewInputs = [\n'
+  printf '  "%s",\n' "${VIEW_SOURCES[@]}" Dev/Factory.swift Assets/OpenAI-Blossom.svg
+  printf ']\n'
+} > "$run/Build.swift"
 swiftc -swift-version 6 -DLIVE -parse-as-library "$run/Build.swift"  -I "$run" -L "$run" -lTandemCore "$PWD/Sources/Tandem.swift" "$PWD/Sources/Glass.swift" "$PWD/Sources/Settings.swift" "$PWD/Sources/ContextCompaction.swift" "$PWD/Sources/Typography.swift" "$PWD/Sources/DisplaySampling.swift" "$PWD/Sources/Updates.swift" "$PWD/Dev/LiveSources.swift" "$PWD/Dev/Live.swift" -o "$app/Contents/MacOS/Tandem"
 codesign --force --sign - "$app"
 if [[ ${1:-} == --check ]]; then

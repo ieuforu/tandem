@@ -1,12 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 export CODEX_HOME="$d/fixture"
 mkdir -p "$CODEX_HOME" "$d/shots"
 swiftc -D WINDOW_TEST -whole-module-optimization -swift-version 6 \
-  Sources/{DisplaySampling,Settings,ContextCompaction,Updates,Features,Chat,Bridge,RPC,Attachment,Composer,Glass,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  "${VIEW_SOURCES[@]}" "${CORE_SOURCES[@]}" Sources/{DisplaySampling,Settings,Updates}.swift \
   Sources/Tandem.swift Tests/{PreviewTest,WindowTest}.swift -o "$d/test"
 if [[ ${1:-} == --shortcuts ]]; then
   "$d/test" "$d/shots" --shortcuts -Tandem.recents.width 290

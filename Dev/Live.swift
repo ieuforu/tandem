@@ -24,13 +24,7 @@ import AppKit
     let status = sub.addItem(withTitle: "加载中", action: nil, keyEquivalent: "")
     menu.submenu = sub
     NSApp.mainMenu?.addItem(menu)
-    let files =
-      [
-        "Glass", "ContextCompaction", "Desk", "Sessions", "HistorySearch", "ReplyMarkdown", "Formula", "Transcript", "Composer", "Panels", "Workspace", "Selection",
-        "Typography", "ActivityRows", "TimelinePolicy", "Timeline",
-      ].map {
-        base.appendingPathComponent("Sources/" + $0 + ".swift")
-      } + [base.appendingPathComponent("Dev/Factory.swift"), base.appendingPathComponent("Assets/OpenAI-Blossom.svg")]
+    let files = liveViewInputs.map { base.appendingPathComponent($0) }
     Task {
       let inputs = LiveSources(files)
       reload: for await _ in inputs.events {

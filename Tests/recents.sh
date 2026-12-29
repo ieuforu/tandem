@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 if [[ $# -gt 1 || ( $# == 1 && ${1:-} != --search ) ]]; then
   echo "Usage: bash Tests/recents.sh [--search]" >&2
   exit 2
@@ -12,11 +13,11 @@ if [[ $(uname -s) == Linux ]]; then
   fi
   export TANDEM_RUST="${TANDEM_RUST:-0}"
   sources=(-D HISTORY_OFFLINE -D PROJECT_READER_TEST
-    Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Workspace,Sessions,HistorySearch,ActivityRows,Runtime,Streaming,Activity}.swift
+    "${CHAT_SOURCES[@]}" Sources/{RPC,CodexWire,Workspace,Sessions,HistorySearch,ActivityRows}.swift
     Tests/HistoryHeadless.swift)
 else
   sources=(-O
-    Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Glass,ContextCompaction,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift)
+    "${VIEW_SOURCES[@]}" "${CORE_SOURCES[@]}" Sources/CodexWire.swift)
 fi
 
 d=$(mktemp -d)

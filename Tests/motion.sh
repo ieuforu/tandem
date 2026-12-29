@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 d=$(mktemp -d)
 echo "Test artifacts: $d"
 export CODEX_HOME="$d/fixture"
@@ -8,7 +9,7 @@ mkdir -p "$CODEX_HOME"
 source Dev/rust.sh
 swiftc -O -whole-module-optimization -swift-version 6 -D SCROLL_TEST \
   ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} \
-  Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Glass,ContextCompaction,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift \
+  "${VIEW_SOURCES[@]}" "${CORE_SOURCES[@]}" Sources/CodexWire.swift \
   Tests/{MotionTest,ScrollProbe}.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/test"
 if [[ "${TANDEM_LIVE_MOTION:-0}" == 1 ]]; then
   echo "Live display-link sampling requested. Keep the test windows visible on an awake screen."

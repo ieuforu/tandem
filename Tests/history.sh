@@ -2,6 +2,7 @@
 # CLI recovery and native timeline correctness. --paginated exercises Codex 0.180 cold indexes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Dev/sources.sh
 if [[ $# -gt 1 || ( $# == 1 && ${1:-} != --cli && ${1:-} != --paginated && ${1:-} != --offline ) ]]; then
   echo "Usage: bash Tests/history.sh [--cli|--paginated|--offline]" >&2
   exit 2
@@ -22,7 +23,7 @@ mkdir -p "$CODEX_HOME"
 source Dev/rust.sh
 # The release profile only measures the synthetic timeline, without a CLI.
 if [[ ${TANDEM_CI_SUITE:-} != performance || $# == 1 ]]; then
-  core=(Sources/{Chat,RPC,CodexWire,Features,Bridge,Attachment,Runtime,Streaming,Activity}.swift)
+  core=("${CHAT_SOURCES[@]}" Sources/{RPC,CodexWire}.swift)
   if (( native )); then core+=(Sources/{Model,Usage}.swift)
   else core+=(Tests/HistoryHeadless.swift); fi
   if [[ ${1:-} == --offline ]]; then
@@ -53,6 +54,6 @@ if [[ ${TANDEM_CI_SUITE:-} != performance || $# == 1 ]]; then
     "$d/history" "$d"
 fi
 if [[ $native == 0 || ${1:-} == --cli || ${1:-} == --paginated ]]; then exit 0; fi
-swiftc -swift-version 6 ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} Sources/{Features,Chat,Bridge,RPC,CodexWire,Attachment,Composer,Glass,ContextCompaction,Desk,Model,Panels,ReplyMarkdown,Formula,Transcript,Workspace,Sessions,HistorySearch,Selection,Typography,ActivityRows,TimelinePolicy,Timeline,Usage,Runtime,Streaming,Activity}.swift Tests/TimelineTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/timeline"
+swiftc -swift-version 6 ${WIRE_FLAGS[@]+"${WIRE_FLAGS[@]}"} "${VIEW_SOURCES[@]}" "${CORE_SOURCES[@]}" Sources/CodexWire.swift Tests/TimelineTest.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/timeline"
 mkdir -p "$d/home" "$d/xdg"
 HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg" "$d/timeline" "$d"
