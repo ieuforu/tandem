@@ -2949,7 +2949,7 @@ struct InspectorPane: View {
               Text("会话历史").tag(true)
             }.labelsHidden().pickerStyle(.segmented)
             #if !LEGACY_CORE
-              if history && !chat.earlier.isEmpty {
+              if history && !chat.historyCursor.isEmpty {
                 Button(chat.loadingOlder ? "正在载入…" : chat.olderError.isEmpty ? "载入更早消息" : "重试载入") {
                   Task { await chat.older() }
                 }.font(.callout).buttonStyle(.link).help(chat.olderError)

@@ -246,6 +246,34 @@ extension EnvironmentValues {
   }
 }
 
+#if LEGACY_HISTORY_WINDOW && !LEGACY_CORE
+  extension Chat {
+    var historyCursor: String { earlier }
+  }
+#endif
+
+#if !LEGACY_HISTORY_WINDOW && !LEGACY_CORE
+  private struct HistoryPager: View {
+    @ObservedObject var chat: Chat
+    let restore: Bool
+    let load: () -> Void
+    var body: some View {
+      let error = restore ? chat.gapError : chat.olderError
+      HStack {
+        Spacer()
+        if chat.loadingOlder {
+          ProgressView().controlSize(.small)
+        } else {
+          let title = restore ? "载入后续消息" : "载入更早的消息"
+          Button(error.isEmpty ? title : "载入失败，点此重试", action: load)
+            .buttonStyle(.plain).foregroundStyle(.secondary).help(error)
+        }
+        Spacer()
+      }.frame(height: 24)
+    }
+  }
+#endif
+
 struct TimelineRowView: View {
   let priority: ScrollPriority
   let row: TimelineRow
@@ -259,7 +287,9 @@ struct TimelineRowView: View {
   @ViewBuilder private var bodyContent: some View {
     switch row.content {
     case .earlier(let loading, let error):
-      #if !LEGACY_CORE
+      #if !LEGACY_CORE && !LEGACY_HISTORY_WINDOW
+        HistoryPager(chat: chat, restore: row.id == "history-gap", load: disclose)
+      #elseif !LEGACY_CORE
         HStack {
           Spacer()
           if loading {
@@ -438,6 +468,11 @@ struct TimelineRowView: View {
           flushOutputs()
         }
       }
+      #if !LEGACY_CORE && !LEGACY_HISTORY_WINDOW
+        if prepend == 0, first.kind == .user, first.id == chat.historyWindow.gap {
+          next.append(TimelineRow(id: "history-gap", content: .earlier(false, ""), estimate: 24))
+        }
+      #endif
       if prepend == 0 && index == firstTool && outputs.isEmpty {
         // A later tool correction can turn any member into a group
         // leader. Don't splice a suffix that may reuse a prefix ID.

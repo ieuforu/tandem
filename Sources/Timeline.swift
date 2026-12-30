@@ -510,7 +510,7 @@ private final class PageCanvas: NSView {
           // Appends preserve earlier byte positions unless the previous
           // end now falls inside a grapheme. Recheck that case off main.
           #if !LEGACY_CORE && !LEGACY_STREAM
-            if let i = match.index, let id, match.preferredRange != nil || chat.running || chat.earlier.isEmpty,
+            if let i = match.index, let id, match.preferredRange != nil || chat.running || chat.historyCursor.isEmpty,
               let last = chat.lines.last, chat.textAppends.accepts(last.id, since: revision) {
               let bytes = last.text.utf8
               if last.id != id || bytes.index(bytes.startIndex, offsetBy: lines[i].text.utf8.count,
@@ -556,14 +556,14 @@ private final class PageCanvas: NSView {
           if chat.error.isEmpty { return }
           break
         }
-        let cursor = chat.earlier
+        let cursor = chat.historyCursor
         guard !cursor.isEmpty, chat.codex, chat.historyReady, !chat.running, chat.olderError.isEmpty,
           scannedPages.count < 64, !scannedPages.contains(cursor) else { break }
         #if LEGACY_REPLY_BATCH
           // Older live hosts returned Void. Keep an explicit Bool when
           // available, otherwise require the cursor to have progressed.
           let outcome = await chat.older() as Any
-          let accepted = outcome as? Bool ?? (chat.ready && chat.olderError.isEmpty && chat.earlier != cursor)
+          let accepted = outcome as? Bool ?? (chat.ready && chat.olderError.isEmpty && chat.historyCursor != cursor)
         #else
           let accepted = await chat.older()
         #endif
@@ -589,7 +589,7 @@ private final class PageCanvas: NSView {
         }
         scannedPages.insert(cursor)
         submit(.content)
-        guard chat.earlier != cursor else { break }
+        guard chat.historyCursor != cursor else { break }
         await Task.yield()
       #else
         break
@@ -600,7 +600,7 @@ private final class PageCanvas: NSView {
       reveal(nearest.id, using: request.locator, byte: nearest.byte, hint: nearest.hint) { return }
     let failed = locateRequest?.failed
     #if !LEGACY_BOOKMARKS && !LEGACY_CORE
-      if let mark = restorePosition, currentBookmark(mark), chat.ready && chat.earlier.isEmpty,
+      if let mark = restorePosition, currentBookmark(mark), chat.ready && chat.historyCursor.isEmpty,
         let key = storageKey {
         chat.readingStore?.set(nil, for: key)
       }
@@ -1802,6 +1802,13 @@ private final class PageCanvas: NSView {
       preserveReading(replacingFrom: 0, with: projection.rows, footer: previousFooter, seen: projection.seen)
       rows = projection.rows
     }
+    #if !LEGACY_CORE && !LEGACY_HISTORY_WINDOW
+      if prepend == 0 {
+        historyGapIndex = chat.historyWindow.gap == nil ? nil : rows.firstIndex { $0.id == "history-gap" }
+      } else {
+        historyGapIndex? += projection.rows.count - 1
+      }
+    #endif
     if prepend == 0 || !prependOffsets(projection.rows.count) { rebuildOffsets(pruning: prepend == 0) }
     if prepend == 0 { resolvePreview(using: projection.seen) }
   }
@@ -2600,7 +2607,7 @@ private final class PageCanvas: NSView {
       return mark
     }
     var i = index(at: top)
-    if i + 1 < rows.count && (offsets[i + 1] - gap(rows[i]) <= top || rows[i].id == "earlier") {
+    if i + 1 < rows.count && (offsets[i + 1] - gap(rows[i]) <= top || rows[i].id == "earlier" || rows[i].id == "history-gap") {
       i += 1
     }
     return readingAnchor(at: i, top: top)
@@ -2957,9 +2964,25 @@ private final class PageCanvas: NSView {
     let disclose: () -> Void
     if row.isToolSummary { disclose = { [weak self] in self?.inspectTool(id) } }
     else { disclose = { [weak self] in self?.toggleWork(id) } }
+    #if !LEGACY_CORE && !LEGACY_HISTORY_WINDOW
+      let action: () -> Void
+      if case .earlier = row.content {
+        action = { [weak self] in
+          Task { [weak self] in
+            guard let owner = self?.chat, self?.browsingHistory == true else { return }
+            let restore = id == "history-gap"
+            await owner.readHistoryPage(restore: restore) { [weak self] in
+              self?.canTrimHistory(restoring: restore) == true
+            }
+          }
+        }
+      } else { action = disclose }
+    #else
+      let action = disclose
+    #endif
     let content = TimelineRowView(priority: scrollPriority, row: row, chat: chat, hover: messageHover, width: width,
       style: readingStyle, paragraphBuffer: buffer,
-      disclose: disclose) { [weak self] h in
+      disclose: action) { [weak self] h in
       self?.sizeChanged(id, h)
     }
     let host: NSHostingView<TimelineRowView>
@@ -3424,6 +3447,9 @@ private final class PageCanvas: NSView {
       }
     #endif
     onMetrics?(StreamViewport.readingTop(y, maximum: maximum), maximum, viewH)
+    #if !LEGACY_CORE && !LEGACY_HISTORY_WINDOW
+      approachHistoryGap()
+    #endif
     prepareNearby()
   }
 
@@ -3608,8 +3634,56 @@ private final class PageCanvas: NSView {
         height: viewport.height, at: lastScroll)
       if pinned || !towardsTop || y >= distance { queuedOlder = nil }
       else { queueOlder(within: distance) }
+      #if !LEGACY_HISTORY_WINDOW
+        approachHistoryGap()
+      #endif
     #endif
   }
+
+  #if !LEGACY_CORE && !LEGACY_HISTORY_WINDOW
+    private var historyGapIndex: Int?
+    private var gapScheduled = false
+
+    private var browsingHistory: Bool {
+      window != nil && !presentationHidden && latestState != nil && !chat.ended
+        && locateRequest == nil && restorePosition == nil && memoryPreview == nil
+    }
+
+    private func canTrimHistory(restoring: Bool) -> Bool {
+      guard browsingHistory, !pinned else { return false }
+      let pages = chat.historyWindow
+      guard let first = restoring ? pages.lastPage : pages.secondPage,
+        let i = rows.firstIndex(where: { $0.id == "m/" + first }), i < offsets.count else { return false }
+      return restoring ? y >= offsets[i] : y + viewport.height <= offsets[i]
+    }
+
+    private var distanceToGap: CGFloat? {
+      guard let i = historyGapIndex, rows.indices.contains(i), rows[i].id == "history-gap",
+        i < offsets.count, chat.historyWindow.gap != nil, !chat.loadingOlder, browsingHistory
+      else { return nil }
+      return offsets[i] - y
+    }
+
+    // Do not mutate the model during layout. Revalidate after a jump,
+    // tab switch, search, or change of direction in the same event loop.
+    private func approachHistoryGap() {
+      guard !gapScheduled, let distance = distanceToGap,
+        pinned || distance <= viewport.height * 2 else { return }
+      gapScheduled = true
+      Task { [weak self] in
+        guard let self else { return }
+        gapScheduled = false
+        guard let distance = distanceToGap else { return }
+        if pinned || distance < -44 {
+          chat.returnToRecentHistory()
+        } else if distance <= viewport.height * 2, chat.gapError.isEmpty, !towardsTop || distance <= viewport.height {
+          await chat.readHistoryPage(restore: true) { [weak self] in
+            self?.canTrimHistory(restoring: true) == true
+          }
+        }
+      }
+    }
+  #endif
 
   #if !LEGACY_CORE
     private func queueOlder(within distance: CGFloat = HistoryPrefetch.edge) {
@@ -3628,8 +3702,12 @@ private final class PageCanvas: NSView {
             let cursor = owner.earlier
             _ = await owner.older()
             guard owner.olderError.isEmpty, !SourceText.identical(cursor, owner.earlier) else { return }
-          #else
+          #elseif LEGACY_HISTORY_WINDOW
             guard await owner.older() else { return }
+          #else
+            guard await owner.readHistoryPage(restore: false, mayTrim: { [weak self] in
+              self?.canTrimHistory(restoring: false) == true
+            }) else { return }
           #endif
           self?.historyPrefetch.recordLoad(CACurrentMediaTime() - start)
         }

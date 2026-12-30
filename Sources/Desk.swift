@@ -348,7 +348,7 @@ private struct ChatFindBar: View {
           Spacer(minLength: 0)
         }.font(.caption).lineLimit(1).accessibilityElement(children: .combine)
       }
-      if !chat.earlier.isEmpty && !finder.query.isEmpty {
+      if !chat.historyCursor.isEmpty && !finder.query.isEmpty {
         HStack(spacing: 6) {
           if chat.loadingOlder { ProgressView().controlSize(.mini) }
           Button(chat.loadingOlder ? "正在载入…" : chat.olderError.isEmpty ? "载入更早消息" : "重试载入更早消息") {
