@@ -527,6 +527,7 @@ import SwiftUI
 
   @MainActor static func checkInteraction(_ root: URL) async throws {
     #if SCROLL_TEST
+      try await checkParagraphPrefetch()
       try await checkResources(root)
       try await checkReflow(root)
     #endif
@@ -540,6 +541,47 @@ import SwiftUI
   }
 
   #if SCROLL_TEST
+    @MainActor private static func checkParagraphPrefetch() async throws {
+      let cache = ParagraphPrefetch()
+      let width: CGFloat = 560
+      let style = ReadingPreferences.shared.style
+      let body = String(repeating: "下一屏 Swift 文字与数字 123。", count: 54) + "é"
+      let candidates = (0..<7).map { (id: "p\($0)", text: body) }
+      cache.prepare(candidates, width: width)
+      await cache.waitForHistoryLayouts()
+      guard cache.preparedCount == 5,
+        let ready = cache.take("p0", text: body, width: width, style: style) else {
+        throw Issue("Missing prepared history paragraph")
+      }
+      let value = ReplyTypography.prose(body, width: width)
+      let coordinator = SelectableRun.Coordinator()
+      guard let view = ready.take(value, coordinator: coordinator),
+        view.usedPreparedStorage, view.preparedLength == value.length,
+        view.textContainer?.containerSize.width == width, coordinator.source === value,
+        SourceText.identical(view.string, body) else {
+        throw Issue("History text storage was not handed off intact")
+      }
+      var changed = style
+      changed.bodySize += 1
+      precondition(ready.take(value, coordinator: coordinator) == nil)
+      precondition(cache.take("p0", text: body, width: width, style: style) == nil)
+      precondition(cache.take("p1", text: String(body.dropLast()) + "e\u{301}", width: width, style: style) == nil)
+      precondition(cache.take("p2", text: body, width: width + 1, style: style) == nil)
+      precondition(cache.take("p3", text: body, width: width, style: changed) == nil)
+      precondition(cache.preparedCount == 1)
+      cache.prepare([("quote", "  > " + body), ("list", "1. " + body), ("multiline", body + "\n" + body),
+        ("rich", "**" + body + "**"), ("other", body)], width: width)
+      precondition(cache.take("p4", text: body, width: width, style: style) == nil)
+      await cache.waitForHistoryLayouts()
+      precondition(cache.preparedCount == 1 && cache.take("other", text: body, width: width, style: style) != nil)
+      let large = String(repeating: "a", count: 32 * 1024)
+      cache.prepare([("large", large), ("over", large), ("small", "x"), ("oversize", large + "x")], width: width)
+      precondition(cache.count == 1)
+      cache.reset()
+      precondition(cache.count == 0 && cache.preparedCount == 0)
+      print("PASS history prelayout: 5 ready / \(view.preparedLength) UTF16 handed off / \(view.handoffMS) ms / replay, edit, width, style, reversal rejected")
+    }
+
     @MainActor private static func checkShortJump(_ feed: FeedScroll, chat: Chat) async throws {
       // Use the same TextKit search hits as the find bar. Keep the window
       // unordered so its display link falls back to the normal timer.

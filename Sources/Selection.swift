@@ -957,7 +957,7 @@ private extension NSAttributedString {
   }
 }
 
-// A single-use head start for a reader returning to a long streaming paragraph.
+// A single-use head start for a long paragraph in history or the streaming tail.
 // This object belongs to one feed, item and column width. It never waits for a
 // worker on the display path, even if the user jumps during preparation.
 @MainActor final class ParagraphBuffer {
@@ -1031,8 +1031,15 @@ private extension NSAttributedString {
     var preparedLength: Int { slot.withLockUnchecked { $0?.source.length ?? 0 } }
   #endif
 
-  init(item: String, width: CGFloat) {
+  #if SCROLL_TEST
+    fileprivate func waitForHistoryLayout() async { await worker.value }
+  #endif
+  fileprivate var isPrepared: Bool { slot.withLockUnchecked { $0 != nil } }
+
+  init(item: String, width: CGFloat, settled: String? = nil) {
     self.item = item
+    let history = settled != nil
+    let minimum = history ? ParagraphPrefetch.minimum : Self.minimum
     let (stream, input) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
     self.input = input
     let style = ReadingPreferences.shared.style
@@ -1043,9 +1050,17 @@ private extension NSAttributedString {
         let limit = Self.limit
         let bytes = text.utf8.suffix(limit + 1)
         let start = bytes.lastIndex(of: 10).map { bytes.index(after: $0) } ?? bytes.startIndex
-        guard (Self.minimum...limit).contains(bytes[start...].count) else { continue }
+        guard (minimum...limit).contains(bytes[start...].count) else { continue }
         let line = start == text.startIndex ? text : String(text[start...])
         guard !ReplyTypography.needsInlineParsing(line) else { continue }
+        if history {
+          // Only a single prose block takes the full column. Verify the
+          // block on the worker, including indented quotes and ordered lists.
+          guard start == text.startIndex, !line.utf8.contains(13),
+            ReplyMarkdown.heading(line) == nil,
+            case .line(let parsed) = ReplyMarkdown.parse(line).first,
+            SourceText.identical(parsed, text) else { continue }
+        }
         // Two independent text networks. Keep the last completed prefix
         // available while extending the other one. No views on this worker.
         if spare == nil { spare = Document(width: width, style: style) }
@@ -1054,6 +1069,10 @@ private extension NSAttributedString {
           if !Task.isCancelled { swap(&ready, &spare) }
         }
       }
+    }
+    if let settled {
+      input.yield(settled)
+      input.finish()
     }
   }
   deinit { trailing?.cancel(); worker.cancel(); input.finish() }
@@ -1152,6 +1171,58 @@ private extension NSAttributedString {
     #endif
     return view
   }
+}
+
+// Keep only the next few settled paragraphs in scroll order. A change of
+// direction drops the old workers. Their slots are private, so late results
+// cannot replace a newer document. No hosting views live in this cache.
+@MainActor final class ParagraphPrefetch {
+  fileprivate static let minimum = 768
+  private struct Entry {
+    let text: String
+    let width: CGFloat
+    let style: ReadingStyle
+    let buffer: ParagraphBuffer
+
+    func matches(_ id: String, _ source: String, _ column: CGFloat, _ reading: ReadingStyle) -> Bool {
+      width == column && style == reading && SourceText.identical(buffer.item, id)
+        && SourceText.identical(text, source)
+    }
+  }
+  private var entries = [String: Entry]()
+  #if SCROLL_TEST
+    var count: Int { entries.count }
+    func waitForHistoryLayouts() async {
+      for entry in entries.values { await entry.buffer.waitForHistoryLayout() }
+    }
+    var preparedCount: Int { entries.values.filter { $0.buffer.isPrepared }.count }
+  #endif
+
+  func prepare(_ candidates: [(id: String, text: String)], width: CGFloat) {
+    let style = ReadingPreferences.shared.style
+    var next = [String: Entry]()
+    var remaining = 48 * 1024
+    for (id, text) in candidates.prefix(5) {
+      let bytes = text.utf8.count
+      guard (Self.minimum...32768).contains(bytes), bytes <= remaining else { continue }
+      if let entry = entries[id], entry.matches(id, text, width, style) {
+        next[id] = entry
+      } else {
+        next[id] = Entry(text: text, width: width, style: style,
+          buffer: ParagraphBuffer(item: id, width: width, settled: text))
+      }
+      remaining -= bytes
+    }
+    entries = next
+  }
+
+  func take(_ id: String, text: String, width: CGFloat, style: ReadingStyle) -> ParagraphBuffer? {
+    guard let entry = entries.removeValue(forKey: id),
+      entry.matches(id, text, width, style), entry.buffer.isPrepared else { return nil }
+    return entry.buffer
+  }
+
+  func reset() { entries.removeAll() }
 }
 
 // Preserve a single text storage, layout manager and selection across a tall

@@ -255,6 +255,7 @@ private final class PageCanvas: NSView {
     }
   }
   private var paragraphBuffer: ParagraphBuffer?
+  private let paragraphPrefetch = ParagraphPrefetch()
   private var prepareAfterResize: Task<Void, Never>?
   private var resizeDeadline = ContinuousClock.now
   private var lastPrefetch: (index: Int, up: Bool)?
@@ -1336,6 +1337,7 @@ private final class PageCanvas: NSView {
     discardSpares()
     resizingWindow = false
     RichReply.cancelPrefetch(for: self)
+    paragraphPrefetch.reset()
     #if !LEGACY_FRAME
       chat.clearStreamingView(self)
     #endif
@@ -3145,6 +3147,8 @@ private final class PageCanvas: NSView {
       pending.stop()
       buffer = pending
       paragraphBuffer = nil
+    } else if existing == nil, case .reply(_, _, let text, _, false) = row.content {
+      buffer = paragraphPrefetch.take(id, text: text, width: width, style: readingStyle)
     }
     let disclose: () -> Void
     if row.isToolSummary { disclose = { [weak self] in self?.inspectTool(id) } }
@@ -3181,7 +3185,9 @@ private final class PageCanvas: NSView {
       // A reused host can still report the outgoing tool layout during
       // updateNSView. Verify after SwiftUI has applied the new root.
       if case .group = row.content { remeasure(id) }
-    } else if let reusedHost = takeJumpHost(for: row) {
+    // A prepared text container is installed in makeNSView. Updating
+    // an old host in place may only invoke updateNSView.
+    } else if buffer == nil, let reusedHost = takeJumpHost(for: row) {
       host = reusedHost
       host.layer?.removeAnimation(forKey: Self.revealKey)
       host.rootView = content
@@ -3189,7 +3195,7 @@ private final class PageCanvas: NSView {
       // Commit the new TextKit document before using the intrinsic size.
       host.layoutSubtreeIfNeeded()
       remeasure(id)
-    } else if preparing, let kind = row.reuse, let spare = spares.removeValue(forKey: kind) {
+    } else if preparing, buffer == nil, let kind = row.reuse, let spare = spares.removeValue(forKey: kind) {
       host = spare
       host.layer?.removeAnimation(forKey: Self.revealKey)
       host.rootView = content
@@ -3393,6 +3399,8 @@ private final class PageCanvas: NSView {
     }
     if width != column || restyle {
       discardParagraph(resizing: true)
+      paragraphPrefetch.reset()
+      lastPrefetch = nil
       discardSpares()
       ready = 0..<0
       width = column
@@ -3710,13 +3718,14 @@ private final class PageCanvas: NSView {
     let up = start < ready.lowerBound
     if let last = lastPrefetch, last.up == up, abs(last.index - start) < 4 { return }
     lastPrefetch = (start, up)
-    var texts = [String]()
+    var candidates = [(id: String, text: String)]()
     for step in 0..<16 {
       let i = up ? start - step : start + step
-      guard rows.indices.contains(i), texts.count < 5 else { break }
-      if case .reply(_, _, let text, _, false) = rows[i].content { texts.append(text) }
+      guard rows.indices.contains(i), candidates.count < 5 else { break }
+      if case .reply(_, _, let text, _, false) = rows[i].content { candidates.append((rows[i].id, text)) }
     }
-    if !texts.isEmpty { RichReply.prefetch(texts, owner: self) }
+    if !candidates.isEmpty { RichReply.prefetch(candidates.map(\.text), owner: self) }
+    if !resizingWindow { paragraphPrefetch.prepare(candidates, width: width) }
   }
 
   private func prepareNearby() {
