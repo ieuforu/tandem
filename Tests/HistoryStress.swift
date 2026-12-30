@@ -170,12 +170,59 @@ import SwiftUI
     }
     try memory("resident")
     precondition(feed.maximum > 1_000_000)
+    // A fast return from scroll(to:) cannot count as a landing if it
+    // leaves blank hosts or text from a previously recycled row onscreen.
+    func containsText(_ view: NSView, _ text: String) -> Bool {
+      guard !view.isHidden, view.alphaValue > 0 else { return false }
+      if let run = view as? NSTextView, run.string == text { return !run.bounds.isEmpty }
+      if let label = view as? NSTextField, label.stringValue == text { return !label.bounds.isEmpty }
+      return view.subviews.contains { containsText($0, text) }
+    }
+    func landing(at position: CGFloat) throws -> (id: String, y: CGFloat) {
+      let bounds = feed.contentView.bounds
+      guard feed.reading != nil, abs(feed.y - feed.maximum * position) < bounds.height else {
+        throw Issue("Jump missed the requested viewport at \(position)")
+      }
+      var witness: (id: String, y: CGFloat)?
+      let frames = feed.visibleFrames
+      let ordered = frames.values.sorted { $0.minY < $1.minY }
+      for (a, b) in zip(ordered, ordered.dropFirst()) {
+        guard b.minY >= a.maxY, b.minY - a.maxY <= 22 else { throw Issue("Gap or overlap at \(position)") }
+      }
+      for (id, frame) in frames where bounds.contains(frame) {
+        let parts = id.split(separator: "/")
+        if id.hasPrefix("m/t"), parts.count == 3, let turn = Int(parts[1].dropFirst()) {
+          guard let host = feed.visibleHost(id), containsText(host, "检查 \(turn)") else {
+            throw Issue("Missing or stale question at \(id)")
+          }
+          continue
+        }
+        guard id.hasPrefix("a/t"), parts.count == 4, let turn = Int(parts[1].dropFirst()),
+          !turn.isMultiple(of: 12) else { continue }
+        guard let row = feed.visibleHost(id), row.window === backing,
+          containsText(row, "已完成第 \(turn) 轮。检查滚动位置与文本追加。")
+        else { throw Issue("Missing or stale reply at \(id)") }
+        let y = frame.minY - feed.y
+        if witness == nil || abs(y - bounds.height / 2) < abs(witness!.y - bounds.height / 2) {
+          witness = (id, y)
+        }
+      }
+      guard let witness else { throw Issue("Jump at \(position) displayed no complete plain reply") }
+      return witness
+    }
+    func checkSettled(_ witness: (id: String, y: CGFloat)) throws {
+      guard let row = feed.visibleHost(witness.id), abs(row.frame.minY - feed.y - witness.y) <= 0.5 else {
+        throw Issue("Jump drifted after settling at \(witness.id)")
+      }
+    }
     var moves = [Double](), jumps = [Double](), peakHosts = 0
     for position: CGFloat in [0.85, 0.5, 0.15] {
       let jump = ScrollProbe.now()
       scroll(to: feed.maximum * position)
       jumps.append(ScrollProbe.ms(jump))
+      let landed = try landing(at: position)
       try await Task.sleep(for: .milliseconds(180))
+      try checkSettled(landed)
       let initial = feed.y
       for i in 0..<80 {
         let start = ScrollProbe.now()
@@ -250,5 +297,38 @@ import SwiftUI
     report("stream while following", following)
     try memory("return")
     print("PASS 100k history, 64 prepends, 256 deferred and 48 followed deltas, max reader drift pt", drift)
+
+    // Keep the original three cold jumps separately comparable. Reverse
+    // immediately, before queued cleanup and prefetch can run, then stream
+    // while reading and verify that the final location survives idle work.
+    var reversals = [Double]()
+    for i in 0..<6 {
+      let low = 0.08 + CGFloat(i) * 0.045
+      for position in [low, 1 - low] {
+        let start = ScrollProbe.now()
+        // Fractional clip origins expose cumulative rounding during prefetch.
+        scroll(to: floor(feed.maximum * position) + 0.25)
+        reversals.append(ScrollProbe.ms(start))
+        let landed = try landing(at: position)
+        if position == low { continue }
+        let delta = " 反向跳转 \(i)"
+        expected += delta
+        append(delta)
+        try checkSettled(landed)
+        try await Task.sleep(for: .milliseconds(180))
+        try checkSettled(landed)
+        _ = try landing(at: position)
+        precondition(feed.documentView!.subviews.count < 128)
+      }
+    }
+    report("jump with reversals", reversals)
+    precondition(feed.returnToLatest())
+    host.layoutSubtreeIfNeeded()
+    append(" 回到底部")
+    try await Task.sleep(for: .milliseconds(180))
+    precondition(feed.reading == nil && abs(feed.maximum - feed.y) <= 0.5)
+    precondition(feed.deferredThrough == nil && feed.renderedText(for: "live/reply") == expected + " 回到底部")
+    feed.verifyOffsets()
+    print("PASS synchronous jump content, reversal, idle position, streamed updates and follow")
   }
 }
