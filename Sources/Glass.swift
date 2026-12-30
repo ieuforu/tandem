@@ -62,6 +62,8 @@ struct GlassMode: DynamicProperty {
     Binding(get: { !liquid }, set: { liquid = !$0 })
   }
 
+  var sidebarTintOpacity: Double { needsSolidBackground ? 1 : (liquid ? 0.26 : 0.58) }
+
   var needsSolidBackground: Bool { reduceTransparency || contrast == .increased }
 
   var active: Bool {
@@ -80,8 +82,8 @@ private struct SidebarMaterial: NSViewRepresentable {
   func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
-// Keep the full-height sidebar neutral even over a strongly colored desktop.
-// The floating panel and toolbar controls retain their own glass preference.
+// Let the system sidebar pick up the desktop. A light wash keeps text legible
+// against saturated wallpaper without adding a second material.
 struct SidebarBackground: View {
   @Environment(\.colorScheme) private var scheme
   private var glass = GlassMode()
@@ -92,7 +94,7 @@ struct SidebarBackground: View {
       : Color(red: 0.922, green: 0.925, blue: 0.93)
     ZStack {
       if !glass.needsSolidBackground { SidebarMaterial() }
-      tint.opacity(glass.needsSolidBackground ? 1 : 0.82)
+      tint.opacity(glass.sidebarTintOpacity)
     }.allowsHitTesting(false)
   }
 }

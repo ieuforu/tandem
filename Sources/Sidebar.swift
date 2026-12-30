@@ -108,10 +108,32 @@ private struct RunningSymbol: View {
   }
 }
 
+// Only the visible timestamp ticks. Session state, filtering and shortcut
+// ordering don't depend on the clock.
+private struct RecentTime: View {
+  let date: Date
+
+  var body: some View {
+    TimelineView(.everyMinute) { clock in
+      let minutes = max(0, Int(clock.date.timeIntervalSince(date) / 60))
+      let stamp = switch minutes {
+      case 0: "刚刚"
+      case 1..<60: "\(minutes)m"
+      case 60..<1440: "\(minutes / 60)h"
+      default: "\(minutes / 1440)d"
+      }
+      Text(verbatim: stamp).font(.system(size: 12)).monospacedDigit()
+        .foregroundStyle(Color(nsColor: .secondaryLabelColor)).lineLimit(1)
+        .accessibilityLabel(TaskCenter.relative(date, now: clock.date))
+    }.fixedSize()
+  }
+}
+
 private struct SessionIndicator: View {
   @ObservedObject var chat: Chat
   let unread: Bool
   let status: String
+  let updated: Date?
   var body: some View {
     Group {
       if !chat.requests.isEmpty {
@@ -140,6 +162,8 @@ private struct SessionIndicator: View {
         Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
       } else if chat.hasEditorDraft {
         Image(systemName: "pencil").sessionStatus("有草稿")
+      } else if let updated {
+        RecentTime(date: updated)
       }
     }.font(.system(size: 12)).foregroundStyle(.secondary)
   }
@@ -217,6 +241,45 @@ private struct SidebarKeyHint: ViewModifier {
   }
 }
 
+// Derive a project mark without touching the filesystem or fetching favicons.
+// Home conversations have no distinct project, so tint their bubbles by ID.
+private struct ProjectMark: View {
+  let directory: String
+  let session: String
+  let engine: Engine
+
+  private static let palette: [Color] = [
+    .blue, .indigo, .teal, .orange, .pink, .purple, .green, .cyan
+  ]
+
+  var body: some View {
+    let personal = directory.isEmpty || directory == NSHomeDirectory()
+    let key = SidebarProject.key(personal ? session : directory)
+    let name = (directory as NSString).lastPathComponent
+    let color = name == "Tandem" ? Color.blue : Self.palette[Int(key[0]) % Self.palette.count]
+    Group {
+      if engine != .codex {
+        Image(systemName: engine.icon).foregroundStyle(.indigo)
+      } else if personal {
+        Image(systemName: "bubble.left.fill").font(.system(size: 16))
+          .foregroundStyle(color.gradient)
+      } else {
+        ZStack {
+          RoundedRectangle(cornerRadius: 4.5, style: .continuous).fill(color.gradient)
+          if name == "Tandem" {
+            Image(systemName: "square.3.layers.3d").font(.system(size: 11, weight: .bold))
+          } else if let initial = name.first(where: { $0.isLetter || $0.isNumber }) {
+            Text(verbatim: initial.uppercased()).font(.system(size: 11, weight: .bold, design: .rounded))
+              .lineLimit(1).minimumScaleFactor(0.7)
+          } else {
+            Image(systemName: "folder.fill").font(.system(size: 10))
+          }
+        }.foregroundStyle(.white).frame(width: 17, height: 17)
+      }
+    }.frame(width: 18, height: 18).accessibilityLabel(engine.rawValue)
+  }
+}
+
 struct RecentRow: View, Equatable {
   let item: RecentEntry
   let query: String
@@ -235,6 +298,7 @@ struct RecentRow: View, Equatable {
   var shortcut: Int?
   var onSearchSelect: (() -> Void)?
   @State private var hover = false
+  @Environment(\.colorSchemeContrast) private var contrast
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.shortcut == rhs.shortcut && lhs.attached == rhs.attached && lhs.grouped == rhs.grouped
       && SourceText.identical(lhs.query, rhs.query) && lhs.filter == rhs.filter
@@ -324,13 +388,11 @@ struct RecentRow: View, Equatable {
     let query = HistorySearch.Term(self.query).text
     let showPin = canManage && engine == .codex && (hover || pinned)
     let showArchive = canManage && hover
+    let updated = attached && !hover && !showPin && query.isEmpty ? item.updated : nil
     HStack(spacing: 2) {
       if attached {
-        Image(systemName: engine.icon)
-          .font(.system(size: 14, weight: .medium))
-          .foregroundStyle(engine == .codex ? Color.secondary : Color.indigo)
-          .frame(width: 18).modifier(SidebarKeyHint(number: shortcut)).padding(.trailing, 5)
-          .accessibilityLabel(engine.rawValue)
+        ProjectMark(directory: item.cwd, session: item.id, engine: engine)
+          .modifier(SidebarKeyHint(number: shortcut)).padding(.trailing, 6)
       }
       if query.isEmpty {
         Text(verbatim: !grouped && item.id.isEmpty && !item.cwd.isEmpty && item.cwd != NSHomeDirectory()
@@ -367,7 +429,7 @@ struct RecentRow: View, Equatable {
       }
       ZStack {
         if let chat {
-          SessionIndicator(chat: chat, unread: unread, status: item.status)
+          SessionIndicator(chat: chat, unread: unread, status: item.status, updated: updated)
         } else if item.status == "waitingOnApproval" {
           Image(systemName: "hand.raised.fill").foregroundStyle(.orange).sessionStatus("等待审批")
         } else if item.status == "waitingOnUserInput" {
@@ -378,11 +440,14 @@ struct RecentRow: View, Equatable {
           Image(systemName: "exclamationmark.circle").foregroundStyle(.red).sessionStatus("连接错误")
         } else if unread {
           Circle().fill(Color.accentColor).frame(width: 7, height: 7).sessionStatus("未读")
+        } else if let updated {
+          RecentTime(date: updated)
         }
-      }.frame(width: 15).modifier(SidebarKeyHint(number: attached ? nil : shortcut))
+      }.frame(width: updated == nil ? 15 : nil)
+        .frame(minWidth: 15).modifier(SidebarKeyHint(number: attached ? nil : shortcut))
     }.padding(.horizontal, 9).frame(height: query.isEmpty ? 32 : 48)
       .background(
-        selected ? (attached ? Color.primary.opacity(0.12) : Color.accentColor.opacity(0.12))
+        selected ? (attached ? Color.primary.opacity(contrast == .increased ? 0.18 : 0.075) : Color.accentColor.opacity(0.12))
           : Color.primary.opacity(hover ? 0.045 : 0),
         in: RoundedRectangle(cornerRadius: attached ? 8 : 10, style: .continuous)
       )
@@ -1233,7 +1298,7 @@ struct Recents: View {
     if restoreFocus { model.focusComposer { !showSearch } }
   }
   @ViewBuilder func label(_ name: String) -> some View {
-    Text(name).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+    Text(name).font(.system(size: attached ? 13 : 12, weight: attached ? .regular : .medium)).foregroundStyle(.secondary)
       .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 9).padding(.top, 13)
       .padding(.bottom, 4).accessibilityAddTraits(.isHeader)
   }
@@ -1242,9 +1307,9 @@ struct Recents: View {
     let target = SidebarReveal(row: reveal, grouped: grouped, request: revealRequest,
       query: showSearch ? Data(store.query.utf8) : nil)
     return ScrollViewReader { proxy in
-      // LazyVStack can reuse an unfiltered row with its original height,
-      // click action and highlight. Replace it only for a new exact query.
-      ScrollView { content().id(target.query) }.scrollIndicators(.hidden)
+      // Reset cached lazy rows on exact query or layout changes. Otherwise
+      // project marks and shortcut positions can survive a style switch.
+      ScrollView { content().id(target.query).id(attached) }.scrollIndicators(.hidden)
         // An explicit request also reveals a row when it is already selected.
         .onChange(of: target, initial: true) { _, next in
           if let row = next.row { proxy.scrollTo(row) }
@@ -1348,14 +1413,14 @@ struct Recents: View {
         searchField(target, generation: generation)
       } else if attached {
         Button(action: beginSearch) {
-          HStack(spacing: 7) {
-            Image(systemName: "magnifyingglass")
+          HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").frame(width: 18)
             Text("搜索会话").lineLimit(1)
             Spacer(minLength: 0)
             if !compact { Text("⌘K").font(.caption) }
-          }.font(.system(size: 13)).foregroundStyle(.secondary)
-            .padding(.horizontal, 10).frame(height: 29)
-            .background(.primary.opacity(0.055), in: Capsule()).contentShape(Capsule())
+          }.font(.system(size: 14)).foregroundStyle(.primary.opacity(0.82))
+            .padding(.horizontal, 7).frame(height: 32).contentShape(Rectangle())
+            .modifier(ControlHighlight(shape: RoundedRectangle(cornerRadius: 8, style: .continuous)))
         }.controlHint("搜索会话", shortcut: "⌘K").accessibilityLabel("搜索会话")
         filterMenu
         folderButton
@@ -1401,12 +1466,13 @@ struct Recents: View {
     } label: {
       HStack(spacing: 6) {
         Text(verbatim: group.title).lineLimit(1).truncationMode(.middle)
+        Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium))
+          .rotationEffect(.degrees(closed ? 0 : 90))
         Spacer(minLength: 4)
         if closed { Text(group.items.count.formatted()).monospacedDigit() }
-        Image(systemName: closed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold))
-      }.font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
-        .padding(.horizontal, 9).frame(height: 26).contentShape(Rectangle())
-    }.buttonStyle(.plain).padding(.top, 8)
+      }.font(.system(size: 13)).foregroundStyle(.secondary)
+        .padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
+    }.buttonStyle(.plain).padding(.top, 11)
       .accessibilityAddTraits(.isHeader).accessibilityValue(closed ? "已折叠" : "已展开")
       .accessibilityLabel(Text(verbatim: group.title))
       .accessibilityActions {
@@ -1586,7 +1652,7 @@ struct Recents: View {
         }.font(.callout).padding(.horizontal, 9).padding(.vertical, 3)
       }
       sessionList(reveal: anchor) {
-        LazyVStack(spacing: 1) {
+        LazyVStack(spacing: attached ? 3 : 1) {
           if !grouped && !local.isEmpty {
             label("工作中")
             ForEach(local) { c in
