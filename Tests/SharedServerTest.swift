@@ -208,26 +208,30 @@ import Foundation
     defer { chat.close() }
     await chat.open()
     guard chat.ready, chat.rpc.shared else { throw Issue("open approval chat: " + chat.error) }
-    chat.mode = .fullAccess
+    chat.mode = .workspace
     // Approving once must not silence the same rule on the next turn.
     for allow in [false, true, false] {
       chat.draft = allow ? "Allow once" : "Decline"
       chat.submit()
-      try await until(chat, "full access approval") { !chat.requests.isEmpty || !chat.running }
+      try await until(chat, "workspace approval") { !chat.requests.isEmpty || !chat.running }
       guard chat.requests.count == 1, let request = chat.requests.first,
         request.yes != nil, request.detail.contains("tandem-%s")
-      else { throw Issue("Missing full access approval: " + chat.error) }
+      else { throw Issue("Missing workspace approval: " + chat.error) }
       chat.respond(request, allow: allow)
-      try await until(chat, "full access resolution") { !chat.running && chat.requests.isEmpty }
+      try await until(chat, "workspace resolution") { !chat.running && chat.requests.isEmpty }
       precondition(chat.lastStatus == "completed")
     }
-    chat.draft = "Ordinary command"
-    chat.submit()
-    try await until(chat, "ordinary command") { !chat.running || !chat.requests.isEmpty }
-    guard chat.requests.isEmpty && chat.lastStatus == "completed" else {
-      throw Issue("Unexpected approval or failure for ordinary command")
+    // Change modes on the same thread. The fixture checks the actual command outputs.
+    chat.mode = .fullAccess
+    for label in ["Command requiring confirmation", "Ordinary command"] {
+      chat.draft = label
+      chat.submit()
+      try await until(chat, label) { !chat.running || !chat.requests.isEmpty }
+      guard chat.requests.isEmpty && chat.lastStatus == "completed" else {
+        throw Issue("Unexpected approval or failure in full access: " + label)
+      }
     }
-    print("PASS full access prompts only for matching commands and honors one-time decisions")
+    print("PASS workspace one-time approvals and full access without command prompts")
   }
 
   static func imageSteers() async throws {

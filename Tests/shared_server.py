@@ -78,6 +78,7 @@ approval_cases = [
     ("printf tandem-%s confirmed", None),
     ("printf tandem-%s confirmed", "tandem-confirmed"),
     ("printf tandem-%s confirmed", None),
+    ("printf tandem-%s confirmed", None),
     ("printf ordinary-%s command", "ordinary-command"),
 ]
 calls = []

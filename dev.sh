@@ -23,7 +23,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
 <key>CFBundleShortVersionString</key><string>0.16.0</string>
-<key>CFBundleVersion</key><string>22</string>
+<key>CFBundleVersion</key><string>23</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Folder</string>
