@@ -648,7 +648,7 @@ struct RichReply: View {
                   } else if let source = ReplyWidget(line, session: chat.sessionID, project: chat.projectDirectory) {
                     let identity = WidgetWeb.Identity(chat: chat.id, account: chat.meter?.account,
                       session: chat.sessionID, row: widgetRow, section: i, line: j, path: Data(source.path.utf8))
-                    ReplyWidgetView(source: source, identity: identity, autoload: source.automatic && j == lines.firstIndex {
+                    ReplyWidgetView(source: source, identity: identity, columnWidth: columnWidth, autoload: source.automatic && j == lines.firstIndex {
                       if case .line(let value) = $0 { return value.hasPrefix(ReplyWidget.prefix) }
                       return false
                     }).frame(width: columnWidth, alignment: .leading).id(identity)

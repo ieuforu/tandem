@@ -14,8 +14,24 @@ struct WidgetWeb: NSViewRepresentable {
     let path: Data
   }
 
+  struct Document: Sendable {
+    let fragment: String
+    let revision: Int
+
+    // Calculated alongside the file read off the main thread. This process-local
+    // fingerprint is for layout only. Page recovery still checks every byte.
+    init(_ html: String) {
+      var html = html
+      var hash = Hasher()
+      html.withUTF8 { hash.combine(bytes: UnsafeRawBufferPointer($0)) }
+      fragment = html
+      revision = hash.finalize()
+    }
+  }
+
   let identity: Identity
-  let fragment: String
+  let source: Document
+  let width: CGFloat
   let onHeight: (CGFloat) -> Void
   let onFailure: () -> Void
 
@@ -70,21 +86,23 @@ struct WidgetWeb: NSViewRepresentable {
   // and it can only report layout dimensions and scrollability.
   private static let measure = WKUserScript(source: """
     if (parent === top && location.href === "about:srcdoc" && document.body) {
-      let lastHeight = 0, lastOverflow = false, lastTime = 0, timer = null, path = [];
+      let lastHeight = 0, lastWidth = 0, lastOverflow = false, lastTime = 0, timer = null, path = [];
       const measure = () => {
         timer = null;
         lastTime = performance.now();
         if (!document.body) return;
         const bottom = Math.ceil(document.body.getBoundingClientRect().bottom);
         const height = Math.min(800, bottom);
-        if (height <= 0) return;
+        const width = innerWidth;
+        if (height <= 0 || width <= 0) return;
         const overflow = bottom > 800 || document.documentElement.scrollHeight > 800 ||
           path.some(el => el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight &&
             ["auto", "scroll", "overlay"].includes(getComputedStyle(el).overflowY));
-        if (height === lastHeight && overflow === lastOverflow) return;
+        if (height === lastHeight && width === lastWidth && overflow === lastOverflow) return;
+        lastWidth = width;
         lastHeight = height;
         lastOverflow = overflow;
-        window.webkit.messageHandlers.size.postMessage({height, overflow});
+        window.webkit.messageHandlers.size.postMessage({height, width, overflow});
       };
       const schedule = () => {
         timer ??= setTimeout(measure, Math.max(0, 40 - (performance.now() - lastTime)));
@@ -102,6 +120,7 @@ struct WidgetWeb: NSViewRepresentable {
         schedule();
       }, true);
       addEventListener("input", schedule, true);
+      addEventListener("resize", schedule);
       measure();
       new ResizeObserver(schedule).observe(document.body);
     }
@@ -112,9 +131,11 @@ struct WidgetWeb: NSViewRepresentable {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
       guard let page, !message.frameInfo.isMainFrame, message.webView === page,
         let size = message.body as? [String: Any], let number = size["height"] as? NSNumber,
+        let width = size["width"] as? NSNumber, width.intValue > 0,
         let overflow = size["overflow"] as? Bool, (1...800).contains(number.intValue) else { return }
       page.hasOverflow = overflow
-      guard page.measured != CGFloat(number.intValue) else { return }
+      guard page.measured != CGFloat(number.intValue) || page.measuredWidth != CGFloat(width.intValue) else { return }
+      page.measuredWidth = CGFloat(width.intValue)
       page.measured = CGFloat(number.intValue)
       if let update = page.height {
         page.pending?.cancel()
@@ -128,12 +149,13 @@ struct WidgetWeb: NSViewRepresentable {
     var failure: (() -> Void)?
     var pending: Task<Void, Never>?
     var identity: Identity?
-    var source = ""
+    var source: Document?
+    var measuredWidth: CGFloat = 0
     var measured: CGFloat = 0
     func dispose() {
       pending?.cancel()
       identity = nil
-      source = ""
+      source = nil
       navigationDelegate = nil
       uiDelegate = nil
       configuration.userContentController.removeAllScriptMessageHandlers()
@@ -141,6 +163,7 @@ struct WidgetWeb: NSViewRepresentable {
     }
     func fail() {
       measured = 0
+      if let identity { WidgetWeb.hints.removeAll { $0.key == identity } }
       identity = nil
       if let failure { failure() }
       else if let index = WidgetWeb.recent.firstIndex(where: { $0 === self }) {
@@ -248,11 +271,29 @@ struct WidgetWeb: NSViewRepresentable {
 
   private static func evict(_ index: Int) { take(index).dispose() }
 
-  static func reservedHeight(_ key: Identity) -> CGFloat? {
-    recent.first { $0.identity == key }?.measured
+  // Only retain dimensions and a revision beyond a parked page's lifetime.
+  // No DOM, form data or source text is copied into these in-memory hints.
+  private struct HeightHint {
+    let key: Identity
+    let revision: Int
+    let width, height: CGFloat
+  }
+  private static var hints: [HeightHint] = []
+
+  static func reservedHeight(_ key: Identity, width: CGFloat) -> CGFloat? {
+    hints.last { $0.key == key && $0.width == width.rounded() }?.height
+  }
+
+  static func hasPage(_ key: Identity) -> Bool {
+    recent.contains { $0.identity == key }
+  }
+
+  static func validateHeight(_ key: Identity, source: Document) {
+    hints.removeAll { $0.key == key && $0.revision != source.revision }
   }
 
   static func discard(_ key: Identity) {
+    hints.removeAll { $0.key == key }
     if let i = recent.firstIndex(where: { $0.identity == key }) {
       evict(i)
     }
@@ -263,7 +304,10 @@ struct WidgetWeb: NSViewRepresentable {
     let page = Self.take(index)
     // Always recheck the file through ProjectReader before reuse, including
     // byte-exact content. A path may have been rewritten between two visits.
-    guard page.source.utf8.elementsEqual(fragment.utf8) else { page.dispose(); return nil }
+    guard page.source?.fragment.utf8.elementsEqual(source.fragment.utf8) == true else {
+      page.dispose()
+      return nil
+    }
     return page
   }
 
@@ -283,7 +327,13 @@ struct WidgetWeb: NSViewRepresentable {
     let page: Page
     if let existing = recover() {
       page = existing
+      let resized = existing.measuredWidth != width.rounded()
       page.pending = Task { @MainActor [weak page] in
+        // Give WebKit a chance to report the new viewport before revealing.
+        // A measurement cancels this fallback, even if only the width changed.
+        if resized {
+          do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+        }
         guard !Task.isCancelled, let page, page.measured > 0 else { return }
         page.height?(page.measured)
       }
@@ -299,12 +349,12 @@ struct WidgetWeb: NSViewRepresentable {
       page = Page(frame: .zero, configuration: config)
       receiver.page = page
       page.identity = identity
-      page.source = fragment
+      page.source = source
       page.navigationDelegate = page
       page.uiDelegate = page
       page.allowsLinkPreview = false
       page.underPageBackgroundColor = .clear
-      page.pending = Task { @MainActor [weak page, fragment] in
+      page.pending = Task { @MainActor [weak page, fragment = source.fragment] in
         guard let rules = try? await Self.rules.value else { page?.fail(); return }
         guard !Task.isCancelled else { return }
         let build = Task.detached(priority: .userInitiated) {
@@ -335,9 +385,11 @@ struct WidgetWeb: NSViewRepresentable {
     page.failure = nil
     page.resetGesture()
     page.removeFromSuperview()
-    guard page.measured > 0, let key = page.identity else { page.dispose(); return }
+    guard page.measured > 0, let key = page.identity, let source = page.source else { page.dispose(); return }
     page.pauseAllMediaPlayback(completionHandler: nil)
     discard(key)
+    hints.append(HeightHint(key: key, revision: source.revision, width: page.measuredWidth, height: page.measured))
+    if hints.count > 64 { hints.removeFirst() }
     recent.append(page)
     if recent.count > 2 { evict(0) }
     if pressure == nil {

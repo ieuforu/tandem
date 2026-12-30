@@ -56,9 +56,12 @@ struct ReplyWidget: Hashable, Sendable {
 struct ReplyWidgetView: View {
   let source: ReplyWidget
   let identity: WidgetWeb.Identity
+  let columnWidth: CGFloat?
   let autoload: Bool
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var fragment: String?
+  private var motion = InterfaceMotion()
+  @State private var document: WidgetWeb.Document?
+  @State private var measuredWidth: CGFloat = 0
+  private var width: CGFloat { columnWidth ?? measuredWidth }
   @State private var failed = false
   @State private var height: CGFloat = 0
   @State private var wide = false
@@ -85,17 +88,20 @@ struct ReplyWidgetView: View {
       if !failed && (autoload || attempt > 0) {
         // Animate only the reveal. Reflowing the HTML on each animation
         // frame would feed intermediate measurements back into the timeline.
-        let reserved = max(44, height > 0 ? height : WidgetWeb.reservedHeight(identity) ?? 104)
+        let pageWidth = wide ? max(1024, width) : width
+        let reserved = max(44, height > 0 ? height : WidgetWeb.reservedHeight(identity, width: pageWidth) ?? 104)
         Color.clear.frame(height: reserved)
-          .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: reserved)
+          .animation(motion.movement, value: height > 0)
+          .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if columnWidth == nil { measuredWidth = $0 } }
           .overlay(alignment: .topLeading) {
-            if let fragment {
-              let page = WidgetWeb(identity: identity, fragment: fragment, onHeight: { value in
+            if let document {
+              let page = WidgetWeb(identity: identity, source: document, width: pageWidth, onHeight: { value in
                 if height != value { height = value }
               }, onFailure: {
                 failed = true
-                self.fragment = nil
+                self.document = nil
               }).frame(height: reserved).id(attempt)
+                .transaction { $0.animation = nil }
               Group {
                 if source.wide {
                   GeometryReader { proxy in
@@ -110,7 +116,7 @@ struct ReplyWidgetView: View {
               .opacity(height == 0 ? 0 : 1)
               .allowsHitTesting(height > 0)
               .accessibilityHidden(height == 0)
-              .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: height > 0)
+              .animation(motion.content, value: height > 0)
             }
           }
           .background {
@@ -122,19 +128,21 @@ struct ReplyWidgetView: View {
           .clipped()
       }
     }
-    .task(id: attempt) {
-      guard autoload || attempt > 0, fragment == nil, !failed else { return }
+    .task(id: width > 0 ? attempt : nil) {
+      guard width > 0, autoload || attempt > 0, document == nil, !failed else { return }
       // Skip WebKit creation for rows that are just flying past.
-      if autoload && attempt == 0 && WidgetWeb.reservedHeight(identity) == nil {
+      if autoload && attempt == 0 && !WidgetWeb.hasPage(identity) {
         do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
       }
       let task = Task.detached(priority: .userInitiated) { [source] in
-        try ProjectReader.widget(at: source.path)
+        try WidgetWeb.Document(ProjectReader.widget(at: source.path))
       }
       let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
       guard !Task.isCancelled else { return }
       switch result {
-      case .success(let html): fragment = html
+      case .success(let checked):
+        WidgetWeb.validateHeight(identity, source: checked)
+        document = checked
       case .failure:
         WidgetWeb.discard(identity)
         failed = true

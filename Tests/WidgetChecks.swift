@@ -110,15 +110,17 @@ import WebKit
     try await TaskFlowTest.layout(host)
     precondition(page(host) == nil && !window.isVisible)
     guard let original = web as? WidgetWeb.Page, let key = original.identity,
-      WidgetWeb.reservedHeight(key) == 173, !original.hasOverflow else { throw Issue("丢失预览高度") }
-    func show(_ id: String = "first") async throws -> WidgetWeb.Page {
+      WidgetWeb.reservedHeight(key, width: 340) == 173, !original.hasOverflow else { throw Issue("丢失预览高度") }
+    precondition(WidgetWeb.hasPage(key) && WidgetWeb.reservedHeight(key, width: 512) == nil)
+    func show(_ id: String = "first", width: CGFloat = 340) async throws -> WidgetWeb.Page {
       var text = reply("预览\n\n" + reference)
+      text.columnWidth = width
       if id != "first" { text.widgetRow = id }
       host.rootView = text
       for _ in 0..<200 {
         host.layoutSubtreeIfNeeded()
         if let found = page(host) as? WidgetWeb.Page, found.measured > 0,
-          found.frame.height == found.measured { return found }
+          found.measuredWidth == width, found.frame.height == found.measured { return found }
         try await Task.sleep(for: .milliseconds(25))
       }
       throw Issue("无法显示离线预览")
@@ -138,21 +140,38 @@ import WebKit
       }
     }
     try await hide()
+    precondition(WidgetWeb.reservedHeight(key, width: 340) == 184)
+    let narrower = try await show(width: 300)
+    precondition(narrower === original && narrower.measured == 184)
+    try await hide()
+    precondition(WidgetWeb.reservedHeight(key, width: 300) == 184)
+    precondition(WidgetWeb.reservedHeight(key, width: 340) == nil)
     let separate = try await show("different-row")
     precondition(separate !== original)
     try await hide()
-    guard let separateKey = separate.identity else { throw Issue("缺少预览标识") }
+    guard let separateKey = separate.identity,
+      let separateHeight = WidgetWeb.reservedHeight(separateKey, width: 340) else { throw Issue("缺少预览高度") }
     try Data("<div style='height:151px'>Changed</div>".utf8).write(to: file)
     let changed = try await show()
     precondition(changed !== original && changed.measured == 151)
+    precondition(WidgetWeb.reservedHeight(key, width: 340) == nil)
     try await hide()
     let other = try await show("third-row")
     try await hide()
     guard let otherKey = other.identity else { throw Issue("缺少预览标识") }
-    precondition(WidgetWeb.reservedHeight(separateKey) == nil && WidgetWeb.reservedHeight(key) == 151)
+    precondition(!WidgetWeb.hasPage(separateKey) && separate.identity == nil && separate.source == nil)
+    precondition(WidgetWeb.reservedHeight(separateKey, width: 340) == separateHeight)
+    precondition(WidgetWeb.reservedHeight(key, width: 340) == 151)
+    // An evicted row can reserve its old dimensions during the read, but the
+    // changed file must invalidate the hint before the new page is displayed.
+    let reloaded = try await show("different-row")
+    precondition(reloaded !== separate && reloaded.measured == 151)
+    precondition(WidgetWeb.reservedHeight(separateKey, width: 340) == nil)
+    try await hide()
+    WidgetWeb.discard(separateKey)
     WidgetWeb.discard(key)
     WidgetWeb.discard(otherKey)
-    precondition(WidgetWeb.reservedHeight(key) == nil && !window.isVisible && chat.rpc.submitted.isEmpty)
+    precondition(WidgetWeb.reservedHeight(key, width: 340) == nil && !window.isVisible && chat.rpc.submitted.isEmpty)
     // Deliver a native pixel-wheel event over the wide WebView. The
     // horizontal scroller between it and the timeline must not eat the delta.
     chat.ready = true
@@ -194,6 +213,6 @@ import WebKit
     precondition(abs(feed.maximum - feed.y - 32) < 1)
     precondition(!window.isVisible && chat.draft == "草稿" && chat.rpc.submitted.isEmpty)
     print("PASS inline widget width", width, "viewport", feed.contentView.bounds.width,
-      "wheel offset", feed.maximum - feed.y, "pt, isolated forms, tabs, remount, resize, file replacement and eviction")
+      "wheel offset", feed.maximum - feed.y, "pt, isolated forms, tabs, remount, resize, file replacement, eviction and width-aware height hints")
   }
 }
