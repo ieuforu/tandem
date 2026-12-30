@@ -26,6 +26,21 @@ import SwiftUI
     precondition(normal == budget(0, 1_600) && normal == budget(0, 0))
     precondition(urgent > normal && urgent <= 0.003)
     precondition(budget(0, 100, moving: false) == budget(800, 0, moving: false))
+
+    // The same refresh can leave different slack after visible clients run.
+    var frame = PrefetchFrame()
+    let target = 1.0 + 1.0 / 120
+    precondition(frame.admit(deadline: target, now: 1))
+    precondition(frame.stop > 1 + urgent && frame.stop < target)
+    precondition(frame.admit(deadline: target, now: target - 0.003))
+    precondition(abs(frame.stop - (target - 0.002)) < 0.000001)
+    precondition(!frame.admit(deadline: target, now: target - 0.001))
+    precondition(!frame.admit(deadline: 2, now: 2.001))
+    precondition(frame.admit(deadline: 3, now: 3) && frame.stop == 3)
+    precondition(!frame.admit(deadline: 4, now: 4))
+    precondition(frame.admit(deadline: nil, now: 5) && frame.stop == .infinity)
+    precondition(!frame.admit(deadline: 6, now: 6))
+    precondition(!frame.admit(deadline: 7, now: 7))
   }
 
   @MainActor static func main() async throws {

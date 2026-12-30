@@ -74,6 +74,36 @@ enum StreamViewport {
   }
 }
 
+// Speculative mounts run after the visible work. Keep 1 ms for commit
+// and at least half of the remaining slack for AppKit and other clients.
+// Admission is per display tick, never retried in the same run-loop pass.
+struct PrefetchFrame {
+  private var skipped = 0
+  private(set) var stop: TimeInterval = .infinity
+
+  mutating func admit(deadline: TimeInterval?, now: TimeInterval) -> Bool {
+    guard let deadline, deadline.isFinite else {
+      // The fallback timer has no display deadline. Keep the distance cap.
+      self = PrefetchFrame()
+      return true
+    }
+    let allowance = (deadline - now - 0.001) * 0.5
+    if allowance < 0.0005 {
+      stop = now
+      if skipped < 2 {
+        skipped += 1
+        return false
+      }
+      // A stream of late ticks must not drain the runway entirely. Admit
+      // one indivisible mount, with no time for a second speculative row.
+    } else {
+      stop = now + allowance
+    }
+    skipped = 0
+    return true
+  }
+}
+
 // Each feed learns the time to fetch one page. Only consecutive upward
 // steps predict a fling. A jump can still trigger paging at the usual edge.
 struct HistoryPrefetch {

@@ -250,6 +250,9 @@ private final class PageCanvas: NSView {
     var tailTop: CGFloat? { tail.map { offsets[$0.index] } }
   #endif
   private var preparing: Task<Void, Never>?
+  private let prefetchClock = DeltaClock()
+  private var awaitingPrefetch = false
+  private var prefetchFrame = PrefetchFrame()
   // Contiguous, measured rows around the viewport. A scroll within this
   // range needs only the clip view's native translation and thumb movement.
   private var ready = 0..<0
@@ -1222,6 +1225,10 @@ private final class PageCanvas: NSView {
     #endif
     preparing?.cancel()
     preparing = nil
+    prefetchClock.cancel()
+    prefetchClock.bind(nil)
+    awaitingPrefetch = false
+    prefetchFrame = PrefetchFrame()
     lastPrefetch = nil
   }
   private func discardParagraph(resizing: Bool = false) {
@@ -3331,6 +3338,7 @@ private final class PageCanvas: NSView {
       var distance = up ? y - offsets[ahead + 1] : offsets[ahead] - y - viewH
       let budget = StreamViewport.prefetchBudget(
         moving: inMotion, remaining: distance, step: scrollStep, height: viewH)
+      let stop = min(started + budget, prefetchFrame.stop)
       var i = ahead
       // Use measured heights, not stale estimates. One tall block can consume
       // the entire runway. Don't build more hosts than this pass will retain.
@@ -3342,7 +3350,7 @@ private final class PageCanvas: NSView {
         mount(i, preparing: true)
         distance += (heights[row.id] ?? row.estimate) + gap(row)
         guard distance < viewH * 1.75, abs(i - ahead) < 5,
-          CACurrentMediaTime() - started < budget else { break }
+          CACurrentMediaTime() < stop else { break }
         i += up ? -1 : 1
       }
       updateOffsets()
@@ -3587,7 +3595,7 @@ private final class PageCanvas: NSView {
   }
 
   private func prepareNearby() {
-    guard preparing == nil || waitingForIdle, !ready.isEmpty, window != nil,
+    guard !awaitingPrefetch, preparing == nil || waitingForIdle, !ready.isEmpty, let window,
       !presentationHidden, !resizingWindow || inMotion, candidate(moving: false) != nil
     else { return }
     let moving = inMotion
@@ -3596,25 +3604,44 @@ private final class PageCanvas: NSView {
     if preparing != nil {
       if wait { return }
       preparing?.cancel()
+      preparing = nil
     }
-    // A coalesced timer can let a fling overtake the prepared rows. Only
-    // constrain the delay while actively filling the approaching edge.
+    waitingForIdle = wait
+    if !wait, window.isVisible {
+      awaitingPrefetch = true
+      prefetchClock.bind(self)
+      prefetchClock.schedulePrefetch { [weak self] deadline in
+        self?.awaitingPrefetch = false
+        self?.runPrefetch(deadline: deadline)
+      }
+      return
+    }
+    // Idle reversals and offscreen windows don't need to wake a display.
     let urgent = moving && !wait
     let delay = wait ? 100 : (urgent ? 1 : 4)
-    waitingForIdle = wait
     preparing = Task { [weak self] in
       do {
         try await Task.sleep(for: .milliseconds(delay), tolerance: urgent ? .zero : nil)
       } catch { return }
       guard !Task.isCancelled, let self else { return }
       self.preparing = nil
-      guard self.window != nil, !self.presentationHidden, !self.resizingWindow || self.inMotion else { return }
-      if self.candidate(moving: self.inMotion) != nil {
-        self.submit(.prefetch)
-      } else if self.inMotion {
-        self.prepareNearby()
-      }
+      if wait { self.prepareNearby() }
+      else { self.runPrefetch(deadline: nil) }
     }
+  }
+
+  private func runPrefetch(deadline: CFTimeInterval?) {
+    guard window != nil, !presentationHidden, !resizingWindow || inMotion else { return }
+    guard candidate(moving: inMotion) != nil else {
+      prefetchFrame = PrefetchFrame()
+      if inMotion { prepareNearby() }
+      return
+    }
+    guard prefetchFrame.admit(deadline: deadline, now: CACurrentMediaTime()) else {
+      prepareNearby()
+      return
+    }
+    submit(.prefetch)
   }
   private var returnMomentum = ReturnMomentum()
   // Overriding scrollWheel opts the class out by default. We only filter
