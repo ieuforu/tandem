@@ -15,6 +15,7 @@ import WebKit
     copyLinks()
     checkReadingStyle()
     checkSpacing()
+    checkCoreTextProse()
     checkHoverScope()
     try checkTableDrag(in: dir)
     checkStreamingTables()
@@ -446,6 +447,66 @@ import WebKit
     guard let sheet = window.attachedSheet else { throw Issue("Missing linked image preview") }
     window.endSheet(sheet)
     print("PASS project image link presents a sheet and offers Finder in the context menu")
+  }
+
+  @MainActor static func checkCoreTextProse() {
+    guard !NSWorkspace.shared.isVoiceOverEnabled else { return }
+    let key = "Tandem.coreTextProse", defaults = UserDefaults.standard
+    let old = defaults.object(forKey: key)
+    defer { defaults.set(old, forKey: key) }
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 180),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    func find(_ node: NSView) -> SelectionView? {
+      if let text = node as? SelectionView { return text }
+      for child in node.subviews { if let result = find(child) { return result } }
+      return nil
+    }
+    func mounted(_ source: String, experiment: Bool, live: Bool = false) -> SelectionView {
+      defaults.set(experiment, forKey: key)
+      let run = SelectableRun(value: ReplyTypography.prose(source), appending: live,
+        position: ReplyPosition(section: 0, line: 0, breaks: 1, last: true, marker: ""))
+      let host = NSHostingView(rootView: run.frame(width: 240).fixedSize(horizontal: false, vertical: true))
+      window.contentView = host
+      host.layoutSubtreeIfNeeded()
+      return find(host)!
+    }
+    func bitmap(_ view: SelectionView) -> Data {
+      let context = CGContext(data: nil, width: 480, height: 360, bitsPerComponent: 8,
+        bytesPerRow: 1920, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)!
+      context.translateBy(x: 0, y: 360)
+      context.scaleBy(x: 2, y: -2)
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+      view.draw(view.bounds)
+      NSGraphicsContext.restoreGraphicsState()
+      return Data(bytes: context.data!, count: context.bytesPerRow * context.height)
+    }
+    for source in ["Wrap this message onto multiple lines, with ligatures like office.",
+      "这是一段需要自动折行的中文正文，检查标点和字体回退。", "Tandem支持中英文混排，包含123个数字。"] {
+      let original = mounted(source, experiment: false)
+      let pixels = bitmap(original)
+      let view = mounted(source, experiment: true)
+      precondition(view.bounds == original.bounds && pixels.contains { $0 != 0 })
+      precondition(bitmap(view) == pixels)
+      let hits = view.glyphReplays
+      precondition(bitmap(view) == pixels && view.glyphReplays == hits + 1)
+      let range = NSRange(location: 0, length: 2)
+      view.setSelectedRange(range)
+      _ = bitmap(view)
+      precondition(view.selectedRange() == range && view.glyphReplays == hits + 1)
+      view.setSelectedRange(NSRange(location: 0, length: 0))
+      view.layoutManager!.addTemporaryAttribute(.backgroundColor, value: NSColor.yellow,
+        forCharacterRange: NSRange(location: 3, length: 2))
+      precondition(bitmap(view) != pixels && view.glyphReplays == hits + 1)
+    }
+    for (source, live) in [("still writing", true), ("**strong**", false), ("emoji 🙂", false)] {
+      let view = mounted(source, experiment: true, live: live)
+      _ = bitmap(view)
+      _ = bitmap(view)
+      precondition(view.glyphReplays == 0)
+    }
+    print("PASS opt-in CoreText Chinese, English and mixed-script pixels, selection and fallback")
   }
 
   @MainActor static func checkHoverScope() {

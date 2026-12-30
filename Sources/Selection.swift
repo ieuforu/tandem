@@ -382,7 +382,94 @@ struct ReplyPosition {
   }
 }
 
+// Optional paint-only experiment. Ask TextKit for the exact glyphs it used
+// (including font fallback and mixed-script tracking) on the first draw.
+// Subsequent repaints replay those positions without a second shaping pass.
+// The same NSTextView owns sizing, hit testing, selection and accessibility.
+private final class ProseGlyphLayout: NSLayoutManager {
+  private struct Run {
+    let font: NSFont
+    let glyphs: [CGGlyph]
+    let positions: [CGPoint]
+  }
+  private var runs = [Run]()
+  private var recording = false
+  private var geometry: CGRect?
+  var settled = false
+  #if MARKDOWN_TEST
+    private(set) var replays = 0
+  #endif
+
+  override func invalidateLayout(forCharacterRange range: NSRange, actualCharacterRange actual: NSRangePointer?) {
+    geometry = nil
+    super.invalidateLayout(forCharacterRange: range, actualCharacterRange: actual)
+  }
+
+  override func processEditing(for storage: NSTextStorage, edited mask: NSTextStorageEditActions,
+    range: NSRange, changeInLength delta: Int, invalidatedRange invalid: NSRange) {
+    runs.removeAll()
+    geometry = nil
+    super.processEditing(for: storage, edited: mask, range: range, changeInLength: delta, invalidatedRange: invalid)
+  }
+
+  override func showCGGlyphs(_ glyphs: UnsafePointer<CGGlyph>, positions: UnsafePointer<CGPoint>,
+    count: Int, font: NSFont, textMatrix: CGAffineTransform, attributes: [NSAttributedString.Key: Any],
+    in context: CGContext) {
+    if recording {
+      // Color bitmap fonts and transformed runs have different drawing
+      // semantics. Never replay only part of a paragraph.
+      if runs.count >= 64 || textMatrix != CGAffineTransform(scaleX: 1, y: -1)
+        || CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs) {
+        recording = false
+      } else {
+        runs.append(Run(font: font, glyphs: Array(UnsafeBufferPointer(start: glyphs, count: count)),
+          positions: UnsafeBufferPointer(start: positions, count: count).map { CGPoint(x: $0.x, y: -$0.y) }))
+      }
+    }
+    super.showCGGlyphs(glyphs, positions: positions, count: count, font: font, textMatrix: textMatrix,
+      attributes: attributes, in: context)
+  }
+
+  @MainActor func paint(_ view: SelectionView) -> Bool {
+    guard settled, let container = view.textContainer, let storage = textStorage,
+      (1...1024).contains(storage.length), !view.selectingText, !view.participatesInDrag,
+      view.selectedRanges.count == 1, view.selectedRange().length == 0, !view.hasMarkedText(),
+      !NSWorkspace.shared.isVoiceOverEnabled, let context = NSGraphicsContext.current?.cgContext else { return false }
+    var range = NSRange()
+    guard temporaryAttributes(atCharacterIndex: 0, effectiveRange: &range).isEmpty,
+      range.length == storage.length else { return false }
+    let key = CGRect(origin: view.textContainerOrigin, size: container.containerSize)
+    if geometry != key {
+      runs.removeAll(keepingCapacity: true)
+      recording = true
+      drawGlyphs(forGlyphRange: glyphRange(for: container), at: key.origin)
+      if !recording { runs.removeAll() }
+      recording = false
+      geometry = key
+      return true
+    }
+    guard !runs.isEmpty else { return false }
+    #if MARKDOWN_TEST
+      replays += 1
+    #endif
+    let matrix = context.textMatrix
+    context.saveGState()
+    context.scaleBy(x: 1, y: -1)
+    context.setFillColor(NSColor.labelColor.cgColor)
+    for run in runs {
+      CTFontDrawGlyphs(run.font, run.glyphs, run.positions, run.glyphs.count, context)
+    }
+    context.restoreGState()
+    context.textMatrix = matrix
+    return true
+  }
+}
+
 @MainActor final class SelectionView: NSTextView {
+  fileprivate var selectingText: Bool { selecting }
+  #if MARKDOWN_TEST
+    var glyphReplays: Int { (layoutManager as? ProseGlyphLayout)?.replays ?? 0 }
+  #endif
   // A view initialized with an external text container doesn't own its storage.
   fileprivate var preparedStorage: NSTextStorage?
   #if SCROLL_TEST || MARKDOWN_TEST
@@ -516,6 +603,7 @@ struct ReplyPosition {
     // NSTextView can clip its drawing context to the text container.
     // Draw the margin first, including any prefetched dirty fragments.
     if codeGutter > 0 { drawCodeNumbers(in: dirtyRect) }
+    if let prose = layoutManager as? ProseGlyphLayout, prose.paint(self) { return }
     super.draw(dirtyRect)
   }
 
@@ -1178,6 +1266,14 @@ struct SelectableRun: NSViewRepresentable {
     var fading: (range: NSRange, visible: Double)?
     var proseSize: (width: CGFloat, outgoing: Bool, size: CGSize)?
   }
+  private var isPlainBody: Bool {
+    guard (1...1024).contains(value.length) else { return false }
+    var range = NSRange()
+    let attributes = value.attributes(at: 0, effectiveRange: &range)
+    return range.length == value.length && attributes[.foregroundColor] as? NSColor == .labelColor
+      && attributes[.font] as? NSFont == ReadingPreferences.shared.style.font()
+      && attributes.keys.allSatisfy { [.font, .foregroundColor, .paragraphStyle, .tracking].contains($0) }
+  }
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> NSView {
     let text = Self.makeTextView(buffer?.take(value, coordinator: context.coordinator))
@@ -1187,6 +1283,9 @@ struct SelectableRun: NSViewRepresentable {
         .backgroundColor: OutgoingLayoutManager.highlight]
     }
     if text.preparedStorage != nil { return ParagraphViewport(text) }
+    if !outgoing, tableWidth == nil, position != nil, UserDefaults.standard.bool(forKey: "Tandem.coreTextProse") {
+      text.textContainer?.replaceLayoutManager(ProseGlyphLayout())
+    }
     return text
   }
   private func textView(_ view: NSView) -> SelectionView {
@@ -1239,6 +1338,9 @@ struct SelectableRun: NSViewRepresentable {
       coordinator.source = value
       coordinator.proseSize = nil
       appended = value.apply(to: store, appendingTo: appending ? previous : nil, prose: tableWidth == nil)
+    }
+    if let prose = view.layoutManager as? ProseGlyphLayout {
+      prose.settled = !appending && !outgoing && tableWidth == nil && position != nil && isPlainBody
     }
     guard appending, let ink, let previous, !context.environment.accessibilityReduceMotion,
       appended || (unchanged && fading != nil) else { return }
