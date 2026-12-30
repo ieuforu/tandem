@@ -34,6 +34,12 @@ node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outp
 
 脚本只新建文件，输出一行供 Tandem 使用的标记。也可用 [滑块估算器](../GenUI/examples/estimate.json) 试验下拉菜单与联动计算。文件首行是 `<!--tandem-genui:v1-->`，后续是最多 128 KiB 的 JSON。专用格式由 Tandem 解析，在 WebKit 隔离框架内渲染。新版本或非法格式只会显示错误提示。宿主仅接收就绪信号、尺寸与滚动状态。通过 `bash Tests/task-flow.sh` 检查实际 WebKit 交互。
 
+### 版本号
+
+`build.sh` 和 `dev.sh` 共用 `Dev/Version.swift`，按上海时区写入 `yyyy.MM.dd`。本地完整构建从 23、仓库的 `.live/build-number` 和已安装版本中取最大值再加一。并行构建分配不同编号，构建失败可能跳号。`--stage` 和 `--check` 不消耗正式编号。GitHub Actions 独立包使用 23 加工作流运行序号，同一次运行重试沿用原编号。
+
+热更新只替换界面。宿主保留启动时的版本信息，每个界面动态库内嵌编译时的 Git 提交号。无 Git 元数据时仍可构建。运行 `bash Tests/version.sh` 在临时仓库验证编号与热更新的显示，全程不打开窗口。
+
 ### 开发版与热更新
 
 日常开发用 `./dev.sh --defer`。它会构建并原位更新 `~/Applications/Tandem.app`，保留正在运行的进程。等任务结束后按 ⌘Q，从 Dock 重新打开。界面代码可在原窗口热更新，核心模块需要重启。安装后的开发版依赖当前源码目录和 `.live/`，请保留它们。

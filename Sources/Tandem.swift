@@ -38,6 +38,9 @@ import SwiftUI
     folderQueue.removeAll()
     showWorkspace(nil)
   }
+  @objc private func showAbout(_ sender: Any?) {
+    NSApp.orderFrontStandardAboutPanel(options: updates.aboutOptions)
+  }
   @objc private func showWorkspace(_ sender: Any?) {
     guard !closing, !installing, let window else { return }
     if window.isMiniaturized { window.deminiaturize(nil) }
@@ -179,7 +182,7 @@ import SwiftUI
     window.isReleasedWhenClosed = false
     model.workspaceWindow = window
     #if LIVE
-      Live.shared.start(window, model)
+      Live.shared.start(window, model, updates: updates)
     #else
       window.contentView = NSHostingView(rootView: Desk(model: model))
     #endif
@@ -216,7 +219,7 @@ import SwiftUI
     let menu = NSMenu()
     let appItem = NSMenuItem()
     let sub = NSMenu()
-    sub.addItem(withTitle: "关于 Tandem", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    sub.addItem(withTitle: "关于 Tandem", action: #selector(showAbout(_:)), keyEquivalent: "").target = self
     sub.addItem(.separator())
     sub.addItem(withTitle: "设置…", action: #selector(preferencesAction(_:)), keyEquivalent: ",").target = self
     sub.addItem(withTitle: updates.menuTitle, action: #selector(updateAction(_:)), keyEquivalent: "").target = self

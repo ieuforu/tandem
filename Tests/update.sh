@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash Tests/version.sh
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 /usr/bin/zip -q -j "$d/outer.zip" build/Tandem-*-arm64.zip

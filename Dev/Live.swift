@@ -10,7 +10,7 @@ import AppKit
   var generation = 0
   var original: Chat?
   typealias Factory = @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer
-  func start(_ window: NSWindow, _ model: Model) {
+  func start(_ window: NSWindow, _ model: Model, updates: TandemUpdater) {
     if checking {
       let chat = Chat(.codex, nil, base.path)
       original = chat
@@ -65,6 +65,7 @@ import AppKit
               factory(Unmanaged.passUnretained(model).toOpaque())
             ).takeRetainedValue()
             window.contentView = view
+            updates.didLoadInterface(handle)
             status.title = "界面已更新 #\(n)"
             print(status.title)
             if checking {

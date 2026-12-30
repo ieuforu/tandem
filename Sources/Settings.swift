@@ -141,7 +141,7 @@ struct PreferencesPane: View {
         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 44, height: 44)
         VStack(alignment: .leading, spacing: 2) {
           Text("Tandem").font(.headline)
-          Text("版本 " + TandemUpdater.version).font(.callout).foregroundStyle(.secondary)
+          Text("版本 " + updates.buildLabel).font(.callout).foregroundStyle(.secondary)
         }
       }.padding(.horizontal, 14).padding(.vertical, 14)
       ScrollView {
@@ -398,7 +398,8 @@ struct PreferencesPane: View {
         Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 54, height: 54)
         VStack(alignment: .leading, spacing: 3) {
           Text("Tandem").font(.title3.bold())
-          Text("版本 " + TandemUpdater.version + " · Apple Silicon").foregroundStyle(.secondary)
+          Text("版本 " + updates.displayVersion + " · Apple Silicon")
+            .foregroundStyle(.secondary).textSelection(.enabled)
         }
       }
       let configurable = updates.available && !updates.installing && !updates.relaunchRequired

@@ -282,10 +282,42 @@ enum UpdateFeed {
   private let defaults = UserDefaults.standard
   private let root = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Tandem/Updates", isDirectory: true)
-  static var version: String {
-    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.16.0"
+  static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+  private let build = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
+  private let revision = Bundle.main.object(forInfoDictionaryKey: "TandemRevision") as? String ?? "unknown"
+  @Published private(set) var uiRevision: String?
+
+  func didLoadInterface(_ handle: UnsafeMutableRawPointer) {
+    guard let address = dlsym(handle, "tandem_ui_revision") else {
+      uiRevision = "unknown"
+      return
+    }
+    let read = unsafeBitCast(address, to: (@convention(c) () -> UnsafePointer<UInt8>).self)
+    uiRevision = String(cString: read())
   }
-  private var build: Int { Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0 }
+
+  var buildLabel: String { build > 0 ? "\(Self.version) (\(build))" : Self.version }
+  var revisionLabel: String {
+    if let uiRevision, uiRevision != revision { return "宿主 \(revision) · 界面 \(uiRevision)" }
+    return revision == "unknown" ? "" : revision
+  }
+  var displayVersion: String {
+    revisionLabel.isEmpty ? buildLabel : buildLabel + " · " + revisionLabel
+  }
+  var aboutOptions: [NSApplication.AboutPanelOptionKey: Any] {
+    var options: [NSApplication.AboutPanelOptionKey: Any] = [
+      .applicationVersion: Self.version, .version: String(build),
+    ]
+    if !revisionLabel.isEmpty {
+      let style = NSMutableParagraphStyle()
+      style.alignment = .center
+      options[.credits] = NSAttributedString(string: revisionLabel, attributes: [
+        .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+        .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style,
+      ])
+    }
+    return options
+  }
   var previous: URL? {
     guard let path = defaults.string(forKey: "Tandem.previousBuild"), path.hasPrefix(root.path + "/"),
       FileManager.default.fileExists(atPath: path) else { return nil }
