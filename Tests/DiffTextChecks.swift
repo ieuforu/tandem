@@ -47,6 +47,37 @@ enum DiffTextChecks {
     precondition(unknown.files.isEmpty && unknown.text(for: -1) == "legacy\n+content")
     print("PASS turn patch file selection, exact copy, multiple hunks, move, add, delete and raw fallback")
 
+    let anchors = patch.lines.indices.compactMap { patch.lines.reviewTarget(at: $0) }
+    precondition(anchors.map(\.line) == [1, 1, 2, 9, 10, 1, 1])
+    precondition(anchors.map(\.isDeletion) == [true, false, false, true, false, true, false])
+    precondition(anchors.map(\.path) == Array(repeating: "a file.md", count: 5) + ["旧.md", "c"])
+    precondition(anchors[2].excerpt.utf8.elementsEqual("+\u{301}abc".utf8))
+    let rename = try TurnPatch("diff --git a/old b/new\n--- a/old\n+++ b/new\n@@ -9,2 +4,2 @@ context\n same\n-x\n\\ No newline at end of file\n+y")
+    let relocated = rename.lines.indices.compactMap { rename.lines.reviewTarget(at: $0) }
+    precondition(relocated.map(\.line) == [4, 10, 5] && relocated.map(\.path) == ["new", "old", "new"])
+    let combined = """
+    已暂存
+    @@ -1 +1 @@
+    -a
+    +b
+
+    未暂存
+    @@ -1 +1 @@
+    -b
+    +c
+    @@ -9223372036854775807,0 +99999999999 @@
+    +bad
+    """
+    let git = try DiffLines(combined, review: .git(Change(path: "view.swift", status: "MM"), directory: "/other"))
+    let staged = git.indices.compactMap { git.reviewTarget(at: $0) }
+    precondition(staged.map(\.section) == ["已暂存", "已暂存", "未暂存", "未暂存"])
+    precondition(staged.allSatisfy { $0.path == "/other/view.swift" && $0.line == 1 })
+    let file = try DiffLines("+@@ -1 +1 @@\n++new\n+\n… 已截取前 256 KB", review: .git(Change(path: "new", status: "??")))
+    precondition(file.indices.compactMap { file.reviewTarget(at: $0)?.line } == [1, 2, 3])
+    precondition(file.reviewTarget(at: 1)?.excerpt == "++new")
+    precondition(dense.reviewTarget(at: 0) == nil && git.reviewTarget(at: -1) == nil)
+    print("PASS review anchors for original and new lines, renames, Git stages, literal additions and invalid headers")
+
     let root = URL(fileURLWithPath: "/fixture", isDirectory: true)
     // Darwin normalizes both spellings when appending file path components.
     let firstFile = URL(string: "file:///fixture/%C3%A9.txt")!

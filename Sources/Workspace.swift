@@ -15,7 +15,19 @@ struct DiffLines: Sendable {
   fileprivate let starts: [Int]
   var indices: Range<Int> { starts.indices }
 
-  init(_ value: String) throws {
+  private(set) var review: DiffReviewInput?
+  private var locations = DiffLocations()
+
+  func reviewTarget(at row: Int, source: String? = nil) -> DiffReviewTarget? {
+    locations.target(self, row: row, source: source)
+  }
+
+  fileprivate mutating func setReview(_ input: DiffReviewInput) throws {
+    review = input
+    locations = try DiffLocations(self, input)
+  }
+
+  init(_ value: String, review: DiffReviewInput? = nil) throws {
     var text = value
     starts = try text.withUTF8 { bytes in
       var offsets = [0]
@@ -28,6 +40,7 @@ struct DiffLines: Sendable {
       return offsets
     }
     source = text
+    if let review { try setReview(review) }
   }
 
   subscript(_ row: Int) -> String {
@@ -54,12 +67,217 @@ private func displayDiffPath(_ name: String) -> String {
   return "\"" + escaped + "\""
 }
 
+// The line number is in the *source* for removals and the destination for
+// additions/context. Never infer a file or a line number from a displayed row.
+struct DiffReviewTarget: Hashable, Sendable {
+  // Short labels are for display. Two turns can repeat the same edit ID,
+  // file, line and text. Preserve the history's disambiguation of duplicates.
+  struct Event: Hashable, Sendable {
+    let item: Data
+    let snapshot: UUID?
+    let index: Int
+  }
+  let path: String
+  let line: Int
+  let isDeletion: Bool
+  let excerpt: String
+  let section: String
+  var event: Event?
+
+  static func == (a: Self, b: Self) -> Bool {
+    a.line == b.line && a.isDeletion == b.isDeletion && a.section == b.section && a.event == b.event
+      && SourceText.identical(a.path, b.path) && SourceText.identical(a.excerpt, b.excerpt)
+  }
+}
+
+// A single visible diff may contain multiple files, two Git stages, or
+// literal file bodies. Keep their byte boundaries separate from the text.
+struct DiffReviewInput: Equatable, Sendable {
+  fileprivate struct Part: Equatable, Sendable {
+    enum Format { case git, untracked, unified, added, deleted }
+    let path: String
+    var oldPath: String? = nil
+    var bytes: Range<Int> = 0..<Int.max
+    let format: Format
+    let section: String
+    var event: DiffReviewTarget.Event?
+
+    static func == (a: Self, b: Self) -> Bool {
+      a.format == b.format && a.bytes == b.bytes && a.section == b.section && a.event == b.event
+        && SourceText.identical(a.path, b.path)
+        && SourceText.identical(a.oldPath ?? "", b.oldPath ?? "")
+    }
+  }
+  fileprivate let parts: [Part]
+
+  static func git(_ change: Change, directory: String? = nil) -> Self {
+    guard change.readable, Change.conflict(change.status) == nil else { return Self(parts: []) }
+    func qualified(_ path: String) -> String {
+      guard let directory else { return displayDiffPath(path) }
+      return displayDiffPath(directory + (directory.hasSuffix("/") ? "" : "/") + path)
+    }
+    let untracked = change.status == "??"
+    return Self(parts: [Part(path: qualified(change.path), oldPath: change.originalPath.map(qualified),
+      format: untracked ? .untracked : .git, section: untracked ? "未跟踪" : "Git 工作区")])
+  }
+
+  fileprivate static func edit(_ path: String, _ kind: String, section: String,
+    bytes: Range<Int> = 0..<Int.max, destination: String? = nil) -> Part {
+    Part(path: displayDiffPath(destination ?? path), oldPath: destination.map { _ in displayDiffPath(path) },
+      bytes: bytes,
+      format: kind == "add" ? .added : kind == "delete" ? .deleted : .unified, section: section)
+  }
+
+  #if !PROJECT_READER_TEST || HISTORY_OFFLINE
+  static func history(_ row: Line, id: FileChangeHistory.Event.ID? = nil) -> Self {
+    #if LEGACY_FILE_EDITS || LEGACY_ACTIVITY
+      return Self(parts: [])
+    #else
+      guard let activity = row.activity, activity.kind == .edit, activity.state == .done else {
+        return Self(parts: [])
+      }
+      let source = "历史编辑 " + String(row.id.suffix(8))
+      let event = DiffReviewTarget.Event(item: Data(row.id.utf8), snapshot: id?.snapshot, index: id?.index ?? 0)
+      return Self(parts: activity.fileEdits.enumerated().compactMap { i, edit in
+        guard edit.body.lowerBound >= 0, edit.body.upperBound <= row.text.utf8.count else { return nil }
+        var part = Self.edit(edit.path, edit.kind, section: source + " · \(i + 1)", bytes: edit.body,
+          destination: edit.reviewDestination)
+        part.event = event
+        return part
+      })
+    #endif
+  }
+  #endif
+}
+
+#if (!PROJECT_READER_TEST || HISTORY_OFFLINE) && !LEGACY_FILE_EDITS && !LEGACY_ACTIVITY
+private extension ToolActivity.FileEdit {
+  var reviewDestination: String? {
+    #if LEGACY_ACTIVITY_METADATA
+      return nil
+    #else
+      return destination
+    #endif
+  }
+}
+#endif
+
+// A signed 32-bit number per row in reviewable diffs only. Zero denotes
+// metadata. Store file/stage labels once per section, never per line.
+private struct DiffLocations: Sendable {
+  struct Section: Sendable {
+    let start: Int
+    let part: DiffReviewInput.Part
+    let name: String
+  }
+  var numbers: [Int32] = []
+  var sections: [Section] = []
+
+  private struct Hunk {
+    var old, new: Range<Int>
+    init?(_ header: String) {
+      func span(_ token: Substring, _ sign: Character) -> Range<Int>? {
+        guard token.first == sign else { return nil }
+        let parts = token.dropFirst().split(separator: ",", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count),
+          parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }), let start = Int(parts[0]),
+          let count = parts.count == 2 ? Int(parts[1]) : 1,
+          count >= 0, count <= Int32.max, start >= (count == 0 ? 0 : 1),
+          start <= Int(Int32.max) - count + 1 else { return nil }
+        return start..<(start + count)
+      }
+      let fields = header.split(separator: " ", maxSplits: 4)
+      guard fields.count >= 4, fields[0] == "@@", fields[3] == "@@",
+        let left = span(fields[1], "-"), let right = span(fields[2], "+") else { return nil }
+      old = left
+      new = right
+    }
+
+    mutating func number(_ marker: UInt8) -> Int32? {
+      switch marker {
+      case 45 where !old.isEmpty: return -Int32(old.removeFirst())
+      case 43 where !new.isEmpty: return Int32(new.removeFirst())
+      case 32 where !new.isEmpty && !old.isEmpty:
+        old.removeFirst()
+        return Int32(new.removeFirst())
+      case 92: return 0 // \ No newline at end of file
+      default: return nil
+      }
+    }
+  }
+
+  init() {}
+
+  init(_ lines: DiffLines, _ input: DiffReviewInput) throws {
+    guard !input.parts.isEmpty else { return }
+    numbers = .init(repeating: 0, count: lines.starts.count)
+    var row = 0
+    var text = lines.source
+    try text.withUTF8 { bytes in
+      for part in input.parts where !part.path.isEmpty && !part.bytes.isEmpty {
+        while row < lines.starts.count && lines.starts[row] < part.bytes.lowerBound { row += 1 }
+        let first = row
+        var name = part.section
+        var hunk: Hunk?
+        while row < lines.starts.count && lines.starts[row] < min(part.bytes.upperBound, bytes.count) {
+          defer { row += 1 }
+          if row.isMultiple(of: 4096) { try Task.checkCancellation() }
+          let offset = lines.starts[row]
+          let marker = bytes[offset]
+          switch part.format {
+          case .added, .deleted, .untracked:
+            if part.format == .untracked && marker != 43 { continue }
+            guard let n = Int32(exactly: row - first + 1) else { continue }
+            numbers[row] = part.format == .deleted ? -n : n
+          case .git, .unified:
+            if marker == 64 {
+              hunk = Hunk(lines[row])
+              continue
+            }
+            if let number = hunk?.number(marker) {
+              numbers[row] = number
+            } else {
+              hunk = nil
+              if part.format == .git, marker >= 128 {
+                let label = lines[row]
+                if label == "已暂存" || label == "未暂存" { name = label }
+              }
+              continue
+            }
+          }
+          if numbers[row] != 0, sections.last.map({ $0.start < first || $0.name != name }) ?? true {
+            sections.append(Section(start: row, part: part, name: name))
+          }
+        }
+      }
+    }
+  }
+
+  func target(_ lines: DiffLines, row: Int, source: String?) -> DiffReviewTarget? {
+    guard numbers.indices.contains(row), numbers[row] != 0 else { return nil }
+    var low = 0, high = sections.count
+    while low < high {
+      let mid = (low + high) / 2
+      if sections[mid].start <= row { low = mid + 1 } else { high = mid }
+    }
+    guard low > 0 else { return nil }
+    let section = sections[low - 1]
+    let deleted = numbers[row] < 0
+    let part = section.part
+    let sign = part.format == .added ? "+" : part.format == .deleted ? "-" : ""
+    let path = deleted && section.name != "未暂存" ? part.oldPath ?? part.path : part.path
+    return DiffReviewTarget(path: path, line: abs(Int(numbers[row])), isDeletion: deleted,
+      excerpt: sign + (source ?? lines[row]), section: section.name, event: part.event)
+  }
+}
+
 // A turn patch is a complete replacement. Index its Git sections once, without
 // consulting the worktree (which can also contain unrelated local changes).
 struct TurnPatch: Sendable {
   struct File: Identifiable, Sendable {
     let id: Int
     var path: String
+    var oldPath: String?
     var added = 0
     var removed = 0
   }
@@ -70,10 +288,9 @@ struct TurnPatch: Sendable {
   let removed: Int
 
   init(_ text: String) throws {
-    let lines = try DiffLines(text)
-    self.lines = lines
+    var lines = try DiffLines(text)
     var source = lines.source
-    files = try source.withUTF8 { bytes -> [File] in
+    let files = try source.withUTF8 { bytes -> [File] in
       var files = [File]()
       var inHunk = false
       for row in lines.indices {
@@ -97,11 +314,23 @@ struct TurnPatch: Sendable {
           inHunk = true
         } else {
           let line = lines[row]
-          if let path = Self.headerPath(line) { files[files.count - 1].path = displayDiffPath(path) }
+          if let path = Self.headerPath(line) {
+            files[files.count - 1].path = displayDiffPath(path)
+            if line.hasPrefix("--- ") { files[files.count - 1].oldPath = displayDiffPath(path) }
+          }
         }
       }
       return files
     }
+    self.files = files
+    let ranges = files.indices.map { i in
+      let file = files[i]
+      let end = i + 1 < files.count ? lines.starts[files[i+1].id] : lines.source.utf8.count
+      return DiffReviewInput.Part(path: file.path, oldPath: file.oldPath,
+        bytes: lines.starts[file.id]..<end, format: .unified, section: "本轮差异")
+    }
+    try lines.setReview(DiffReviewInput(parts: ranges))
+    self.lines = lines
     added = files.reduce(0) { $0 + $1.added }
     removed = files.reduce(0) { $0 + $1.removed }
   }
@@ -596,9 +825,10 @@ enum ProjectReader {
     var text = try decodePreview(data, truncatedAt: limit)
     if addition {
       if data.isEmpty { return "空文件" }
-      var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-      if text.last?.isNewline == true { lines.removeLast() }
-      text = lines.map { "+" + $0 }.joined(separator: "\n")
+      // Treat only LF and CRLF as row boundaries, just like Git and DiffLines.
+      let lines = try DiffLines(text)
+      let rows = lines.indices.dropLast(text.utf8.last == 10 ? 1 : 0)
+      text = rows.map { "+" + lines[$0] }.joined(separator: "\n")
     }
     return text + (data.count > limit ? "\n… 已截取前 256 KB" : "")
   }
@@ -995,6 +1225,7 @@ struct ReplyChanges: Equatable, Sendable {
       let path: String?
       let body: Range<Int>?
       let kind: String
+      var destination: String?
     }
 
     struct Block: Sendable {
@@ -1013,7 +1244,7 @@ struct ReplyChanges: Equatable, Sendable {
     // add/delete bodies byte-exact for copying, even when they contain diffs.
     func history(for selection: Int) throws -> History {
       var blocks = [Block](), copy = ""
-      for step in steps {
+      for (number, step) in steps.enumerated() {
         try Task.checkCancellation()
         guard selection < 0 || step.files.contains(selection) else { continue }
         var body = step.text
@@ -1021,7 +1252,11 @@ struct ReplyChanges: Equatable, Sendable {
           body = body.withUTF8 { String(decoding: $0[range], as: UTF8.self) }
         }
         let title = step.files.map { files[$0].path }.joined(separator: "、")
-        blocks.append(Block(title: title, kind: step.kind, lines: try DiffLines(body)))
+        let review = step.path.map {
+          DiffReviewInput(parts: [DiffReviewInput.edit($0, step.kind, section: "本轮编辑 \(number + 1)",
+            destination: step.destination)])
+        }
+        blocks.append(Block(title: title, kind: step.kind, lines: try DiffLines(body, review: review)))
         if blocks.count > 1 { copy += "\n" }
         if let path = step.path { copy += path + "\n" }
         copy += body
@@ -1056,12 +1291,13 @@ struct ReplyChanges: Equatable, Sendable {
       #else
         for edit in activity.fileEdits {
           guard edit.body.lowerBound >= 0, edit.body.upperBound <= row.text.utf8.count else { continue }
-          let i = position(edit.path)
+          let i = position(edit.reviewDestination ?? edit.path)
           result.files[i].added += edit.additions
           result.files[i].removed += edit.deletions
           result.added += edit.additions
           result.removed += edit.deletions
-          result.steps.append(.init(files: [i], text: row.text, path: edit.path, body: edit.body, kind: edit.kind))
+          result.steps.append(.init(files: [i], text: row.text, path: edit.path, body: edit.body, kind: edit.kind,
+            destination: edit.reviewDestination))
         }
       #endif
     }
@@ -1260,25 +1496,211 @@ struct Picture: View {
 
 private struct DiffRequest: Equatable, Sendable {
   let text: String
-  static func == (lhs: Self, rhs: Self) -> Bool { SourceText.identical(lhs.text, rhs.text) }
+  var review: DiffReviewInput?
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.review == rhs.review && SourceText.identical(lhs.text, rhs.text)
+  }
+  func matches(_ lines: DiffLines) -> Bool {
+    review == lines.review && SourceText.identical(text, lines.source)
+  }
 }
 
-private struct DiffRows: View {
+extension DiffReviewTarget {
+  // The same path and line can appear verbatim in several turn sheets.
+  // Keep the full turn as identity only, separate from the visible label.
+  func inTurn(_ turn: Data?) -> Self {
+    guard let turn, !turn.isEmpty, event == nil else { return self }
+    var result = self
+    result.event = .init(item: turn, snapshot: nil, index: 0)
+    return result
+  }
+
+  var location: String {
+    let labels = [section, isDeletion ? "删除前" : ""].filter { !$0.isEmpty }
+    return "\(path):\(line)" + (labels.isEmpty ? "" : "（" + labels.joined(separator: " · ") + "）")
+  }
+}
+
+// Views can disappear on a tab switch, patch replacement or pane dismissal.
+// Keep just the selected lines and in-progress edit for the open chat.
+@MainActor @Observable final class ReviewComments {
+  private static let pending = NSMapTable<Chat, ReviewComments>(
+    keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+
+  static func forChat(_ chat: Chat) -> ReviewComments {
+    if let current = pending.object(forKey: chat) {
+      if current.matches(chat) { return current }
+      current.expired = true
+      pending.removeObject(forKey: chat)
+    }
+    let result = ReviewComments(chat)
+    if !chat.ended { pending.setObject(result, forKey: chat) }
+    return result
+  }
+
+  // Bind each field to its own edit. Late writes from a disappearing
+  // TextField cannot overwrite the next comment, even on the same row.
+  @MainActor @Observable final class Edit {
+    let target: DiffReviewTarget
+    var text: String
+    init(target: DiffReviewTarget, text: String) {
+      self.target = target
+      self.text = text
+    }
+  }
+  struct Note: Identifiable {
+    let id: DiffReviewTarget
+    var text: String
+  }
+  @ObservationIgnored private weak var owner: Chat?
+  @ObservationIgnored private var expired = false
+  private let session: String
+  private let directory: String
+  #if !LEGACY_SESSION_WRITER
+    private let account: Int?
+    private let needsLogin: Bool
+  #endif
+  private(set) var notes = [Note]()
+  private(set) var edit: Edit?
+  var editing: DiffReviewTarget? { edit?.target }
+  var hasWork: Bool { edit != nil || !notes.isEmpty }
+  var sheet: UUID?
+
+  init(_ chat: Chat) {
+    owner = chat
+    session = chat.sessionID
+    directory = chat.projectDirectory
+    #if !LEGACY_SESSION_WRITER
+      account = chat.meter?.account
+      needsLogin = chat.requiresAccountConfirmation
+    #endif
+  }
+
+  private func matches(_ chat: Chat) -> Bool {
+    #if !LEGACY_SESSION_WRITER
+      guard account == chat.meter?.account, needsLogin == chat.requiresAccountConfirmation else { return false }
+    #endif
+    return !expired && owner === chat && !chat.ended && SourceText.identical(session, chat.sessionID)
+      && SourceText.identical(directory, chat.projectDirectory)
+  }
+
+  subscript(_ target: DiffReviewTarget) -> String? { notes.first { $0.id == target }?.text }
+
+  func begin(_ target: DiffReviewTarget) {
+    guard editing == nil else { return }
+    edit = Edit(target: target, text: self[target] ?? "")
+  }
+  func cancel() { edit = nil }
+  func save(_ text: String) {
+    guard let editing, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    if let index = notes.firstIndex(where: { $0.id == editing }) { notes[index].text = text }
+    else { notes.append(Note(id: editing, text: text)) }
+    cancel()
+  }
+  func remove() {
+    guard let editing else { return }
+    notes.removeAll { $0.id == editing }
+    cancel()
+  }
+  func discard() {
+    notes.removeAll()
+    cancel()
+  }
+
+  func addToDraft(in chat: Chat) -> Bool {
+    guard editing == nil, !notes.isEmpty, matches(chat), chat.acceptsComposerInput else { return false }
+    #if !LEGACY_SESSION_WRITER
+      guard !chat.requiresAccountConfirmation, !chat.archiving else { return false }
+    #endif
+    let body = notes.enumerated().map { i, note in
+      "\(i + 1). \(note.id.location)\n> \(note.id.excerpt)\n\(note.text)"
+    }.joined(separator: "\n\n")
+    var window = NSApp?.keyWindow
+    while let parent = window?.sheetParent { window = parent }
+    #if !LEGACY_WORKSPACE
+      window = chat.workspace?.workspaceWindow ?? window
+    #endif
+    MessageTools.insertInDraft(Line(kind: .user, text: "代码批注\n\n" + body),
+      quoted: false, chat: chat, window: window)
+    discard()
+    return true
+  }
+}
+
+// Reserve the gutter once. Hover and keyboard focus only invalidate the
+// local control, never the scroll view or the diff index.
+private struct ReviewLine: ViewModifier {
+  let target: DiffReviewTarget
+  let comments: ReviewComments
+  @State private var hovered = false
+  @FocusState private var focused: Bool
+
+  func body(content: Content) -> some View {
+    let saved = comments[target]
+    let selected = comments.editing == target
+    let action = saved == nil ? "添加批注" : "编辑批注"
+    let row = content.overlay(alignment: .topLeading) {
+      Button { comments.begin(target) } label: {
+        Image(systemName: saved == nil ? "plus.square.fill" : "text.bubble.fill")
+          .font(.system(size: 15)).foregroundStyle(.tint)
+          .opacity(hovered || focused || selected || saved != nil ? 1 : 0)
+          .frame(width: 20, height: 18).contentShape(Rectangle())
+      }.buttonStyle(.plain).focused($focused)
+        .disabled(comments.editing != nil).textSelection(.disabled)
+        .accessibilityIdentifier("review.line.\(target.isDeletion ? "old" : "new").\(target.path):\(target.line)")
+        .accessibilityLabel(Text(verbatim: action + " " + target.location))
+        .accessibilityValue(Text(verbatim: saved ?? ""))
+        .help(saved ?? action)
+    }
+    .contentShape(Rectangle()).onHover { hovered = $0 }
+    if let saved {
+      VStack(alignment: .leading, spacing: 3) {
+        row
+        Button { comments.begin(target) } label: {
+          Text(verbatim: saved).font(.callout).lineLimit(2)
+            .multilineTextAlignment(.leading).frame(maxWidth: 260, alignment: .leading)
+            .padding(.vertical, 5).padding(.horizontal, 8)
+            .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+        }.buttonStyle(.plain).textSelection(.disabled).disabled(comments.editing != nil)
+          .accessibilityHint("编辑批注").padding(.leading, 22).padding(.bottom, 5)
+      }
+    } else { row }
+  }
+}
+
+private struct DiffRow: View {
+  let line: String
+  let wrap: Bool
+  let comments: ReviewComments?
+  let target: DiffReviewTarget?
+
+  var body: some View {
+    let tint: Color =
+      line.utf8.first == UInt8(ascii: "+")
+      ? .green : line.utf8.first == UInt8(ascii: "-") ? .red : line.hasPrefix("@@") ? .blue : .clear
+    let content = Text(verbatim: line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
+      .fixedSize(horizontal: !wrap, vertical: true).padding(.horizontal, 6).padding(.vertical, 2)
+      .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
+      .background(tint.opacity(0.16)).padding(.leading, comments == nil ? 0 : 22)
+    if let comments, let target {
+      content.modifier(ReviewLine(target: target, comments: comments))
+    } else { content }
+  }
+}
+
+struct DiffRows: View {
   let lines: DiffLines
   let rows: Range<Int>
   var wrap = false
   var sign = ""
+  var turn: Data?
+  @Environment(ReviewComments.self) private var comments: ReviewComments?
   var body: some View {
     LazyVStack(alignment: .leading, spacing: 0) {
       ForEach(rows, id: \.self) { i in
-        let line = sign + lines[i]
-        let tint: Color =
-          line.utf8.first == UInt8(ascii: "+")
-          ? .green : line.utf8.first == UInt8(ascii: "-") ? .red : line.hasPrefix("@@") ? .blue : .clear
-        Text(verbatim: line.isEmpty ? " " : line).font(.system(size: 12, design: .monospaced))
-          .fixedSize(horizontal: !wrap, vertical: true).padding(.horizontal, 6).padding(.vertical, 2)
-          .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
-          .background(tint.opacity(0.16))
+        let source = lines[i]
+        DiffRow(line: sign + source, wrap: wrap, comments: comments,
+          target: comments == nil ? nil : lines.reviewTarget(at: i, source: source)?.inTurn(turn))
       }
     }.textSelection(.enabled)
   }
@@ -1288,13 +1710,14 @@ struct DiffText: View {
   let value: String
   var wrap = false
   var heightLimit: CGFloat?
+  var review: DiffReviewInput?
   @State private var indexed: DiffLines?
   @State private var measured: CGFloat?
 
   var body: some View {
-    let request = DiffRequest(text: value)
+    let request = DiffRequest(text: value, review: review)
     ScrollView(wrap ? .vertical : [.horizontal, .vertical]) {
-      if let lines = indexed, SourceText.identical(lines.source, value) {
+      if let lines = indexed, request.matches(lines) {
         DiffRows(lines: lines, rows: lines.indices, wrap: wrap)
           .onGeometryChange(for: CGFloat?.self) { proxy in
             heightLimit.map { min($0, ceil(proxy.size.height)) }
@@ -1306,8 +1729,9 @@ struct DiffText: View {
       .frame(maxWidth: .infinity, maxHeight: heightLimit == nil ? .infinity : nil, alignment: .topLeading)
       .task(id: request) {
         guard !Task.isCancelled else { return }
-        if let indexed, SourceText.identical(indexed.source, request.text) { return }
-        guard let lines = try? await readProject({ try DiffLines(request.text) }), !Task.isCancelled else {
+        if let indexed, request.matches(indexed) { return }
+        guard let lines = try? await readProject({ try DiffLines(request.text, review: request.review) }),
+          !Task.isCancelled else {
           return
         }
         indexed = lines
@@ -1729,12 +2153,127 @@ private struct TurnCounts: View {
   }
 }
 
+private struct ReviewEditor: View {
+  let comments: ReviewComments
+  @Bindable var edit: ReviewComments.Edit
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    let target = edit.target
+    VStack(alignment: .leading, spacing: 6) {
+      Text(verbatim: target.location).font(.callout.weight(.medium))
+        .lineLimit(1).truncationMode(.middle).help(target.location)
+      Text(verbatim: target.excerpt).font(.system(.caption, design: .monospaced))
+        .foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+      TextField("写下批注", text: $edit.text, axis: .vertical)
+        .lineLimit(2...5).textFieldStyle(.roundedBorder)
+        .accessibilityIdentifier("review.opinion").focused($focused)
+        .onAppear { focused = true }
+        .onExitCommand { focused = false }
+      HStack {
+        if comments[target] != nil {
+          Button("删除批注", role: .destructive) { if comments.edit === edit { comments.remove() } }
+            .accessibilityIdentifier("review.delete")
+        }
+        Spacer()
+        Button("取消") { if comments.edit === edit { comments.cancel() } }
+          .accessibilityIdentifier("review.cancel")
+        Button("保存批注") { if comments.edit === edit { comments.save(edit.text) } }.buttonStyle(.borderedProminent)
+          .accessibilityIdentifier("review.save")
+          .keyboardShortcut(focused ? KeyboardShortcut(.return, modifiers: .command) : nil)
+          .disabled(edit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }.controlSize(.small)
+    }
+  }
+}
+
+// Keep the editor outside the lazy rows. It stays mounted while scrolling,
+// switching files, or refreshing a live patch, even on a narrow inspector.
+struct ReviewControls: View {
+  let chat: Chat
+  let comments: ReviewComments
+  var added: () -> Void = {}
+  @State private var failed = false
+
+  var body: some View {
+    if let edit = comments.edit {
+      Divider()
+      ReviewEditor(comments: comments, edit: edit).id(ObjectIdentifier(edit))
+    } else if !comments.notes.isEmpty {
+      Divider()
+      HStack {
+        Menu {
+          ForEach(comments.notes) { note in
+            Button { comments.begin(note.id) } label: {
+              Text(verbatim: note.id.location + " · " + note.text.prefix(40))
+            }
+          }
+          Divider()
+          Button("放弃全部批注", role: .destructive) { comments.discard(); failed = false }
+        } label: {
+          Label("\(comments.notes.count) 条批注", systemImage: "text.bubble")
+        }.fixedSize().accessibilityIdentifier("review.notes").help("查看、编辑或删除批注")
+        Spacer()
+        Button("加入草稿") {
+          if comments.addToDraft(in: chat) { failed = false; added() }
+          else { failed = true }
+        }.buttonStyle(.borderedProminent).accessibilityIdentifier("review.insert")
+          .help("将全部批注追加到原草稿，确认后再发送")
+      }.controlSize(.small)
+      if failed {
+        Text("请回到原会话再加入草稿。").font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+}
+
+private struct ReviewPane<Content: View>: View {
+  @ObservedObject var chat: Chat
+  let added: (() -> Void)?
+  let content: Content
+  @State private var token = UUID()
+
+  init(chat: Chat, added: (() -> Void)? = nil, @ViewBuilder content: () -> Content) {
+    self.chat = chat
+    self.added = added
+    self.content = content()
+  }
+
+  var body: some View {
+    let comments = ReviewComments.forChat(chat)
+    VStack(alignment: .leading, spacing: 10) {
+      content.environment(comments)
+      // Only the foremost surface should mount the field and its shortcut.
+      if added != nil || comments.sheet == nil {
+        ReviewControls(chat: chat, comments: comments, added: added ?? {})
+      }
+    }
+    .interactiveDismissDisabled(added != nil && comments.hasWork)
+    .onAppear { if added != nil { comments.sheet = token } }
+    .onDisappear { if comments.sheet == token { comments.sheet = nil } }
+    .id(ObjectIdentifier(comments))
+  }
+}
+
+// Loading and empty live replacements must have the same dismissal rules
+// as a rendered patch. Explicit closing keeps pending work in the inspector.
+private struct CloseReview: View {
+  var title = "完成"
+  @Environment(\.dismiss) private var dismiss
+  @Environment(ReviewComments.self) private var comments
+  var body: some View {
+    Button(comments.hasWork ? "保留批注并关闭" : title) { dismiss() }
+      .keyboardShortcut(comments.hasWork ? nil : .cancelAction)
+      .help(comments.hasWork ? "可在差异面板继续编辑" : title)
+  }
+}
+
 private struct TurnDiffPreview: View {
   let index: ReplyChanges.Index
+  let turn: Data
   @State private var selection = -1
   @State private var history: ReplyChanges.Index.History?
   @State private var failedSelection: Int?
-  @Environment(\.dismiss) private var dismiss
 
   private var note: String {
     if index.patch != nil { return "仅显示 Codex 跟踪的本轮汇总补丁，可能不含命令产生的改动。" }
@@ -1757,7 +2296,7 @@ private struct TurnDiffPreview: View {
       if block.lines.source.isEmpty {
         Text("空文件").font(.callout).foregroundStyle(.secondary).padding(.horizontal, 6)
       } else {
-        DiffRows(lines: block.lines, rows: rows, sign: sign)
+        DiffRows(lines: block.lines, rows: rows, sign: sign, turn: turn)
       }
     }
   }
@@ -1772,7 +2311,7 @@ private struct TurnDiffPreview: View {
         ClipboardButton(title: index.patch == nil ? "复制记录" : "复制差异") {
           MessageClipboard.copy(index.patch?.text(for: selection) ?? current?.copyText ?? "", to: .general)
         }.disabled(index.patch == nil && current == nil).id(selection)
-        Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+        CloseReview()
       }
       Text(note).font(.callout).foregroundStyle(.secondary)
       if index.files.count > 1 {
@@ -1802,7 +2341,7 @@ private struct TurnDiffPreview: View {
       Divider()
       ScrollView([.horizontal, .vertical]) {
         if let patch = index.patch {
-          DiffRows(lines: patch.lines, rows: patch.rows(for: selection))
+          DiffRows(lines: patch.lines, rows: patch.rows(for: selection), turn: turn)
         } else if let current {
           LazyVStack(alignment: .leading, spacing: 18) {
             ForEach(current.blocks.indices, id: \.self) { i in
@@ -1815,7 +2354,7 @@ private struct TurnDiffPreview: View {
           ProgressView().controlSize(.small).accessibilityLabel("正在读取编辑记录")
         }
       }.id(selection).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }.padding(18).frame(minWidth: 560, idealWidth: 760, minHeight: 340, idealHeight: 520)
+    }
       .task(id: selection) { [selection] in
         guard index.patch == nil, current == nil else { return }
         failedSelection = nil
@@ -1827,24 +2366,53 @@ private struct TurnDiffPreview: View {
   }
 }
 
+private struct TurnDiffSheet: ViewModifier {
+  let chat: Chat
+  @Binding var showing: Bool
+  let index: ReplyChanges.Index?
+  let failed: Bool
+  let turn: String
+  var empty = false
+  @State private var added = false
+
+  func body(content: Content) -> some View {
+    content.sheet(isPresented: $showing, onDismiss: {
+      guard added else { return }
+      added = false
+      if chat.acceptsComposerInput { chat.workspace?.focusComposer() }
+    }) {
+      ReviewPane(chat: chat, added: { added = true; showing = false }) {
+        if let index {
+          TurnDiffPreview(index: index, turn: Data(turn.utf8)).id(index.patch?.id ?? index.id)
+        } else {
+          DiffLoading(failed: failed, empty: empty)
+        }
+      }.padding(18).frame(minWidth: 560, idealWidth: 760, minHeight: 340, idealHeight: 520)
+    }
+  }
+}
+
 private struct DiffLoading: View {
   let failed: Bool
-  @Environment(\.dismiss) private var dismiss
+  let empty: Bool
 
   var body: some View {
     VStack(spacing: 16) {
-      if failed {
+      if empty {
+        Text("本轮暂无差异").foregroundStyle(.secondary)
+      } else if failed {
         Label("无法读取本轮差异", systemImage: "exclamationmark.triangle")
       } else {
         ProgressView().accessibilityLabel("正在读取本轮差异")
       }
-      Button(failed ? "完成" : "取消") { dismiss() }.keyboardShortcut(.cancelAction)
-    }.frame(width: 560, height: 340)
+      CloseReview(title: failed || empty ? "完成" : "取消")
+    }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 }
 
 struct ReplyChangesButton: View {
   let changes: ReplyChanges
+  let chat: Chat
   @State private var loaded: (source: ReplyChanges, index: ReplyChanges.Index?)?
   @State private var showing = false
   @State private var hovered = false
@@ -1875,20 +2443,14 @@ struct ReplyChangesButton: View {
     }.buttonStyle(.plain).help(hint)
       .accessibilityHint(hint)
       .onHover { hovered = $0 }
-      .sheet(isPresented: $showing) {
-        if let index {
-          TurnDiffPreview(index: index).id(index.id)
-        } else {
-          DiffLoading(failed: current)
-        }
-      }
+      .modifier(TurnDiffSheet(chat: chat, showing: $showing, index: index, failed: current, turn: changes.turn))
       .task(id: changes) {
         guard !current else { return }
         let result = try? await readProject { try changes.index() }
         guard !Task.isCancelled else { return }
         loaded = (changes, result)
       }
-      .onChange(of: changes) { showing = false }
+      .onChange(of: Data(changes.turn.utf8)) { showing = false }
       .onDisappear { showing = false }
   }
 }
@@ -1896,11 +2458,20 @@ struct ReplyChangesButton: View {
 #if !LEGACY_TURN_DIFF
 struct TurnDiffButton: View {
   @ObservedObject var patch: TurnDiff
+  let chat: Chat
   @State private var showing = false
   @State private var loaded: (source: DiffRequest, index: TurnPatch?)?
 
+  private var turn: String {
+    #if LEGACY_CORE
+      chat.activeTurn
+    #else
+      chat.activeTurn.isEmpty ? chat.lastTurnID : chat.activeTurn
+    #endif
+  }
+
   var body: some View {
-    if !patch.text.isEmpty {
+    if !patch.text.isEmpty || showing {
       let request = DiffRequest(text: showing ? patch.text : "")
       let current = loaded?.source == request
       Button {
@@ -1913,13 +2484,9 @@ struct TurnDiffButton: View {
         }.foregroundStyle(.tint).contentShape(Rectangle())
       }.buttonStyle(.plain)
         .help("查看 Codex 本轮跟踪的补丁")
-        .sheet(isPresented: $showing) {
-          if current, let index = loaded?.index {
-            TurnDiffPreview(index: .init(index)).id(index.id)
-          } else {
-            DiffLoading(failed: current)
-          }
-        }
+        .modifier(TurnDiffSheet(chat: chat, showing: $showing,
+          index: current ? loaded?.index.map { ReplyChanges.Index($0) } : nil, failed: current,
+          turn: turn, empty: patch.text.isEmpty))
         .task(id: request) {
           guard !request.text.isEmpty else { loaded = nil; return }
           let result = try? await readProject { try TurnPatch(request.text) }
@@ -1934,6 +2501,7 @@ struct TurnDiffButton: View {
 
 private struct GitPatch: View {
   let directory: URL
+  let project: URL
   let change: Change
   let back: () -> Void
   @State private var text: String?
@@ -1952,8 +2520,9 @@ private struct GitPatch: View {
         }
       }
       if let failure { Text(failure).foregroundStyle(.secondary).textSelection(.enabled) }
-      else if let text { DiffText(value: text) }
-      else { ProgressView().controlSize(.small).accessibilityLabel("正在读取差异") }
+      else if let text {
+        DiffText(value: text, review: .git(change, directory: directory == project ? nil : directory.path))
+      } else { ProgressView().controlSize(.small).accessibilityLabel("正在读取差异") }
     }.task {
       do {
         let value = try await readProject { [directory, change] in try ProjectReader.patch(directory, change) }
@@ -2137,7 +2706,7 @@ private struct EditHistory: View {
               isCurrent(source) && MessageClipboard.copy(row.text, to: .general)
             }.labelStyle(.iconOnly)
           }.controlSize(.small)
-          DiffText(value: row.text, wrap: wrap, heightLimit: 240)
+          DiffText(value: row.text, wrap: wrap, heightLimit: 240, review: .history(row, id: event.id))
         }
       }
     }.font(.callout).padding(8).background(
@@ -2256,7 +2825,7 @@ private struct DiffReview: View {
         if let failure = listing.failure {
           Text(failure).foregroundStyle(.secondary)
         } else if let selected {
-          GitPatch(directory: directory, change: selected) {
+          GitPatch(directory: directory, project: root, change: selected) {
             returningTo = selected.id
             self.selected = nil
           }.id(selected.id).id(request)
@@ -2340,7 +2909,7 @@ struct InspectorPane: View {
       case .files: FileBrowser(root: root, revision: revision, chat: chat).id(root)
       case .diff:
         #if !LEGACY_TURN_DIFF
-          TurnDiffButton(patch: chat.turnDiff).id(chat.id)
+          TurnDiffButton(patch: chat.turnDiff, chat: chat).id(chat.id)
         #endif
         if chat.codex {
           VStack(alignment: .leading, spacing: 6) {
@@ -2358,8 +2927,9 @@ struct InspectorPane: View {
             #endif
           }
         }
-        DiffReview(chat: chat, history: chat.codex && history, root: root, revision: revision)
-          .id(root).id(chat.id)
+        ReviewPane(chat: chat) {
+          DiffReview(chat: chat, history: chat.codex && history, root: root, revision: revision)
+        }.id(root).id(Data(chat.sessionID.utf8)).id(chat.id)
       }
       Spacer(minLength: 0)
     }.padding(15).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

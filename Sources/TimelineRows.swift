@@ -253,7 +253,7 @@ struct TimelineRowView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .modifier(MessageTools(row: line, questionID: question, chat: chat))
         if let changes = row.changes {
-          ReplyChangesButton(changes: changes).id(line.id)
+          ReplyChangesButton(changes: changes, chat: chat).id(line.id)
         }
       }
       .padding(.bottom, row.showsReplyFooter ? 32 : 0)

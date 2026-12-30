@@ -457,6 +457,19 @@ enum ActivityFilterChecks {
     // Embedded paths and diff syntax are literal content when adding a file.
     let raw = b + "\n@@ -1 +1 @@\n-old\r\n+new\r\n"
     let delta = "@@ -1 +1 @@\r\n--- content\r\n+\u{301}\r\n"
+    #if !LEGACY_ACTIVITY_METADATA
+      for move in ["move_path", "movePath"] {
+        let row = edit("moved", [["path": "old.swift", "kind": ["type": "update", move: "new.swift"], "diff": delta]])
+        let index = try ReplyChanges.collect([row][...], turn: turn, patch: nil)!.index()
+        let block = try index.history(for: 0)
+        let original = try DiffLines(row.text, review: .history(row))
+        precondition(block.copyText == row.text && block.blocks.first?.title == "new.swift")
+        for diff in [original, block.blocks[0].lines] {
+          let targets = diff.indices.compactMap { diff.reviewTarget(at: $0) }
+          precondition(targets.map(\.path) == ["old.swift", "new.swift"])
+        }
+      }
+    #endif
     let first = edit("one", [change(a, "add", raw), change(b, "update", delta)])
     let later = edit("two", [change(a, "delete", "-raw\n+raw")])
     let noise = ["inProgress", "failed", "declined", "unknown"].map {
@@ -477,6 +490,20 @@ enum ActivityFilterChecks {
     precondition(one.blocks.map(\.kind) == ["add", "delete"])
     precondition(SourceText.identical(one.copyText, a + "\n" + raw + "\n" + later.text))
     precondition(SourceText.identical(two.copyText, b + "\n" + delta))
+    let literal = all.blocks[0].lines
+    precondition(literal.reviewTarget(at: 2)?.line == 3 && literal.reviewTarget(at: 2)?.excerpt == "+-old")
+    precondition(literal.reviewTarget(at: 4) == nil)
+    precondition(all.blocks[2].lines.reviewTarget(at: 1) == one.blocks[1].lines.reviewTarget(at: 1))
+    precondition(one.blocks[1].lines.reviewTarget(at: 1)?.isDeletion == true)
+    let rawEdits = try DiffLines(first.text, review: .history(first))
+    let targets = rawEdits.indices.compactMap { rawEdits.reviewTarget(at: $0) }
+    precondition(targets.count == 6 && targets[0].path.utf8.elementsEqual(a.utf8))
+    precondition(targets[4].path.utf8.elementsEqual(b.utf8) && targets[4].excerpt == "--- content")
+    precondition(targets[5].line == 1 && targets[5].excerpt.utf8.elementsEqual("+\u{301}".utf8))
+    let rejected = try DiffLines(noise[1].text, review: .history(noise[1]))
+    precondition(rejected.indices.allSatisfy { rejected.reviewTarget(at: $0) == nil })
+    print("PASS historical annotations respect file-edit byte boundaries, literal diffs and stable filtered anchors")
+
     let patch = "diff --git a/new b/new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+live\n"
     let live = try ReplyChanges.collect(lines[...], turn: turn, patch: patch)!.index()
     precondition(live.files.map(\.path) == ["new"] && live.added == 1 && live.removed == 0)

@@ -155,6 +155,7 @@ struct ToolActivity: Sendable, Equatable {
     let body: Range<Int>  // UTF-8 offsets into Line.text
     let additions: Int
     let deletions: Int
+    var destination: String?
   }
   var fileEdits = [FileEdit]()
   // A receiver ID can be known before any state arrives. The message and
@@ -329,8 +330,11 @@ struct ToolActivity: Sendable, Equatable {
         guard !path.isEmpty, change["diff"] is String,
           kind == "add" || kind == "delete" || diff.utf8.contains(where: { $0 > 32 })
         else { continue }
+        let action = change.obj("kind")
+        let move = action.str("move_path").isEmpty ? action.str("movePath") : action.str("move_path")
         record.fileEdits.append(FileEdit(path: path, kind: kind, body: start..<end,
-          additions: record.additions - added, deletions: record.deletions - removed))
+          additions: record.additions - added, deletions: record.deletions - removed,
+          destination: kind == "update" && !move.isEmpty ? move : nil))
       }
     case "imageView":
       record.kind = .image

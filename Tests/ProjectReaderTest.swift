@@ -64,6 +64,7 @@ import Glibc
     try write("empty", "")
     try write("lf", "one\n\ntwo\n")
     try write("crlf", "one\r\ntwo\r\n")
+    try write("separators", "one\rtwo\u{2028}three\nfour")
     try write("nul", "abc\0def")
     try Data([0x80, 0xff, 0xab]).write(to: root.appendingPathComponent("binary"))
     try "中文".data(using: .utf16)!.write(to: root.appendingPathComponent("utf16"))
@@ -98,6 +99,7 @@ import Glibc
     for (name, expected) in [
       ("odd.txt", "+plain"), ("\u{301}odd.txt", "+accent"), ("space \t#%\n.txt", "+odd"),
       ("bad\u{fffd}", "+valid"), ("empty", "空文件"), ("lf", "+one\n+\n+two"),
+      ("separators", "+one\rtwo\u{2028}three\n+four"),
       ("crlf", "+one\n+two"), ("utf16", "+中文"), ("link", "符号链接 → \"ignored.txt\""),
       ("outside", "符号链接 → \"../outside.txt\""), ("broken", "符号链接 → \"absent\""),
     ] {
