@@ -41,6 +41,10 @@ import SwiftUI
     app.setActivationPolicy(.prohibited)
     let root = CommandLine.arguments[1]
     let mode = CommandLine.arguments.dropFirst(2).first ?? "--baseline"
+    if mode == "--blocks" {
+      try RenderLab.run()
+      return
+    }
     if mode != "--genui" {
       try await replay(root, paged: false, lab: mode != "--baseline")
       try await replay(root, paged: true)
