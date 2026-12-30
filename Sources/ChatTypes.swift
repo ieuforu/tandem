@@ -360,3 +360,108 @@ enum InspectorTab: String, CaseIterable, Sendable {
     }
   }
 }
+
+// Old pages are independently addressable by the cursor that originally read
+// them. Keep the newest snapshot and all subsequent local activity outside the
+// sliding window. No history text, attachments or credentials go to disk.
+struct HistoryWindow {
+  struct Ticket {
+    let cursor: String
+    let turns: [String]
+    let first: String
+    let last: String
+    let count: Int
+    let bytes: Int
+    let rowFingerprint: Int
+    init?(_ page: HistoryPage, cursor: String) {
+      guard !cursor.isEmpty, let head = page.lines.first, head.kind == .user,
+        let end = page.lines.last, !page.turnIDs.isEmpty,
+        page.turnIDs.allSatisfy({ page.results[$0]?.terminal == true }) else { return nil }
+      self.cursor = cursor
+      turns = page.turnIDs
+      first = head.id
+      last = end.id
+      count = page.lines.count
+      var fingerprint = Hasher()
+      for line in page.lines { fingerprint.combine(line.id.utf8.count); fingerprint.combine(line.id) }
+      rowFingerprint = fingerprint.finalize()
+      bytes = page.lines.reduce(0) { n, line in
+        n + MemoryLayout<Line>.stride + line.text.utf8.count + line.label.utf8.count
+          + line.photos.reduce(0) { $0 + $1.data.count }
+      }
+    }
+  }
+
+  // Reading order: visible history (oldest first), skipped pages (oldest
+  // last), pinned recent turns. Only evict at a full turn boundary.
+  private var resident: [Ticket] = []
+  private var skipped: [Ticket] = []
+  private var boundary = ""
+  private var cost = 0
+  private(set) var count = 0
+  var gap: String? { skipped.isEmpty ? nil : boundary }
+  var pending: Ticket? { skipped.last }
+  var recentCursor: String? { skipped.first?.cursor }
+  var gapPages: Int { skipped.count }
+  // Even an oversized incoming page retains one adjacent page. The feed
+  // verifies that the reader is still on it when the RPC completes.
+  var secondPage: String? { resident.dropFirst().first?.first }
+  var lastPage: String? { resident.last?.first }
+  var overBudget: Bool {
+    resident.count > 2 && (resident.count > 10 || cost > 12 << 20 || count > 2_048)
+  }
+
+  mutating func track(_ page: HistoryPage, cursor: String, following: Line?) {
+    guard let following, following.kind == .user,
+      let ticket = Ticket(page, cursor: cursor) else { return }
+    if let first = resident.first, first.first != following.id {
+      guard skipped.isEmpty else { return }
+      self = HistoryWindow()
+    }
+    if resident.isEmpty { boundary = following.id }
+    resident.insert(ticket, at: 0)
+    cost += ticket.bytes
+    count += ticket.count
+  }
+
+  // A partial or overlapping page above the window may be readable but
+  // cannot be evicted. Keep the gap addressable even with that extra prefix.
+  func fits(_ lines: [Line], start: Int = 0) -> Bool {
+    guard !resident.isEmpty, start >= 0, start + count < lines.count,
+      lines[start + count].id == boundary else { return false }
+    var i = start
+    for ticket in resident {
+      guard lines[i].id == ticket.first, lines[i + ticket.count - 1].id == ticket.last else { return false }
+      i += ticket.count
+    }
+    return true
+  }
+
+  // Return the exact contiguous range to release. Moving towards the present
+  // puts discarded older pages back behind the ordinary earlier-page cursor.
+  mutating func trim(older: Bool, cursor: inout String) -> Range<Int> {
+    let total = count
+    while overBudget {
+      let ticket = older ? resident.removeLast() : resident.removeFirst()
+      count -= ticket.count
+      cost -= ticket.bytes
+      if older { skipped.append(ticket) }
+      else { cursor = ticket.cursor }
+    }
+    return older ? count..<total : 0..<(total - count)
+  }
+
+  mutating func restore(_ page: HistoryPage, cursor: String, in lines: [Line], start: Int) -> Bool {
+    guard let old = pending, cursor == old.cursor, fits(lines, start: start),
+      let ticket = Ticket(page, cursor: cursor), ticket.turns == old.turns,
+      ticket.first == old.first, ticket.last == old.last,
+      ticket.count == old.count, ticket.rowFingerprint == old.rowFingerprint else { return false }
+    var ids = Set(lines.map(\.id))
+    guard page.lines.allSatisfy({ ids.insert($0.id).inserted }) else { return false }
+    skipped.removeLast()
+    resident.append(ticket)
+    count += ticket.count
+    cost += ticket.bytes
+    return true
+  }
+}

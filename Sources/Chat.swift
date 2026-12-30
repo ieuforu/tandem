@@ -91,6 +91,7 @@ import Combine
         pauseQueue()
         if !oldValue.isEmpty { speedOverride = nil }
         clearSharedArrival()
+        historyWindow = HistoryWindow()
         sharedAnchor = ""
         turnDiff.reset()
         clearContextUsage()
@@ -285,6 +286,10 @@ import Combine
     }
   }
   @Published var earlier = ""
+  private(set) var historyWindow = HistoryWindow()
+  var historyCursor: String { historyWindow.pending?.cursor ?? earlier }
+  @Published private(set) var gapError = ""
+
   @Published var loadingOlder = false
   @Published var olderError = ""
   @Published var historyReady = false
@@ -454,6 +459,10 @@ import Combine
       !lines.isEmpty && !page.next.isEmpty
       && lines.first.map { !page.turnIDs.contains($0.turnID) } == true
     generation &+= 1
+    if !keepCursor {
+      historyWindow = HistoryWindow()
+      if !gapError.isEmpty { gapError = "" }
+    }
     if !keepCursor && !SourceText.identical(earlier, page.next) { earlier = page.next }
     if !olderError.isEmpty { olderError = "" }
     durations.merge(page.durations) { _, fresh in fresh }
@@ -497,26 +506,87 @@ import Combine
   // Callers tracking cursor progress must only count pages we accepted.
   @discardableResult
   func older() async -> Bool {
-    guard codex, !ended, !earlier.isEmpty, !loadingOlder, historyReady, ready else { return false }
-    let stamp = generation, source = rpc
+    // A search or bookmark must traverse unread gaps before the older edge.
+    await readHistoryPage(restore: historyWindow.gap != nil, mayTrim: { false })
+  }
+
+  @discardableResult
+  func readHistoryPage(restore: Bool, mayTrim: @MainActor () -> Bool) async -> Bool {
+    let cursor = restore ? historyWindow.pending?.cursor ?? "" : earlier
+    guard codex, !ended, !cursor.isEmpty, !loadingOlder, historyReady, ready else { return false }
+    let stamp = generation, source = rpc, sid = sessionID
     loadingOlder = true
-    if !olderError.isEmpty { olderError = "" }
+    if restore && !gapError.isEmpty { gapError = "" }
+    if !restore && !olderError.isEmpty { olderError = "" }
     defer {
       loadingOlder = false
       if !ready { releaseUnavailable(source) }
     }
     do {
-      let page = try await HistoryPage.read(source, id: sessionID, before: earlier)
-      guard !ended, stamp == generation else { return false }
-      prepend(page)
+      let page = try await HistoryPage.read(source, id: sid, before: cursor)
+      guard !ended, stamp == generation, source === rpc, sid == sessionID,
+        cursor == (restore ? historyWindow.pending?.cursor : earlier) else { return false }
+      let trim = mayTrim() && pendingUser == nil && !usesFullHistory
+      if restore {
+        guard restoreHistoryPage(page, cursor: cursor, trimming: trim) else {
+          gapError = "历史记录已变化，请回到最新消息后重新上翻。"
+          return false
+        }
+      } else {
+        prepend(page)
+        if trim { trimHistory(older: true) }
+      }
       return true
     } catch {
-      if !ended && stamp == generation { olderError = error.localizedDescription }
+      if !ended && stamp == generation && source === rpc {
+        if restore { gapError = error.localizedDescription }
+        else { olderError = error.localizedDescription }
+      }
       return false
     }
   }
 
+  func trimHistory(older: Bool) {
+    guard historyWindow.overBudget, historyWindow.fits(lines), !usesFullHistory else { return }
+    var cursor = earlier
+    let removed = historyWindow.trim(older: older, cursor: &cursor)
+    if cursor != earlier { earlier = cursor }
+    lines.removeSubrange(removed)
+  }
+
+  @discardableResult
+  func restoreHistoryPage(_ page: HistoryPage, cursor: String, trimming: Bool) -> Bool {
+    guard let boundary = historyWindow.gap,
+      let index = lines.firstIndex(where: { $0.id == boundary }) else { return false }
+    let start = index - historyWindow.count
+    guard historyWindow.restore(page, cursor: cursor, in: lines, start: start) else { return false }
+    // Publish one structural revision. In particular, never apply a live
+    // reply patch over the insertion or shift the reader twice.
+    var cursor = earlier
+    let remove = trimming && start == 0 ? historyWindow.trim(older: false, cursor: &cursor) : 0..<0
+    if earlier != cursor { earlier = cursor }
+    var next = lines
+    next.insert(contentsOf: page.lines, at: index)
+    next.removeSubrange(remove)
+    lines = next
+    return true
+  }
+
+  // After a jump the reader is below the entire gap. Reopen at the pinned
+  // snapshot's original cursor instead of downloading every intervening page.
+  func returnToRecentHistory() {
+    guard !loadingOlder, let cursor = historyWindow.recentCursor,
+      let boundary = historyWindow.gap, let start = lines.firstIndex(where: { $0.id == boundary })
+    else { return }
+    historyWindow = HistoryWindow()
+    earlier = cursor
+    gapError = ""
+    olderError = ""
+    lines.removeFirst(start)
+  }
+
   func prepend(_ page: HistoryPage) {
+    let pageCursor = earlier
     // An overlapping older page must not retire the live turn.
     for id in page.turnIDs where id != activeTurn { retiredTurns.insert(id) }
     durations.merge(page.durations) { current, _ in current }
@@ -581,6 +651,9 @@ import Combine
     if !earlier.isEmpty { loadedTurns?.formUnion(turns) }
     let prior = revision, covered = loadedTurns, before = textAppends, active = running
     let beforeTools = toolBarrier, beforeReply = replyTailBarrier, beforeOverlap = overlapBarrier
+    if independent && startsWithUser && !usesFullHistory {
+      historyWindow.track(page, cursor: pageCursor, following: lines.first)
+    }
     lines.insert(contentsOf: prefix, at: 0)
     if revision == prior &+ 1 {
       verifiedUniqueRows = unique

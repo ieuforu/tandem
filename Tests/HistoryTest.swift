@@ -7,6 +7,114 @@ import Glibc
 #endif
 
 @main struct HistoryTest {
+  // Exercise the real history join and live transcript without retaining a
+  // second copy of the fixture. Page zero is the newest 16-turn older page.
+  @MainActor static func checkHistoryWindow(stress: Bool) {
+    let pages = stress ? 3_125 : 16
+    let newest = pages * 16
+    func cursor(_ n: Int) -> String { n == pages ? "" : "opaque-\(n)" }
+    func page(_ n: Int) -> HistoryPage {
+      let start = newest - (n + 1) * 16
+      var result = HistoryPage((start..<(start + (n < 0 ? 8 : 16))).map { t -> JSON in
+        let q: JSON = ["type": "userMessage", "id": "q", "content": [["type": "text", "text": "问 \(t)"]]]
+        let a: JSON = ["type": "agentMessage", "id": "a", "text": "答 \(t)"]
+        return ["id": "t\(t)", "status": "completed", "items": [q, a]]
+      })
+      result.next = cursor(n + 1)
+      return result
+    }
+    let chat = Chat(.codex, nil, "/tmp")
+    defer { chat.close() }
+    chat.sessionID = "window"
+    chat.historyReady = true
+    precondition(chat.accept(page(-1)) && chat.lines.count == 16)
+    let recent = chat.lines.map(\.id)
+    chat.running = true
+    chat.activeTurn = "live"
+    var live = ""
+    func append(_ delta: String) {
+      chat.event("item/agentMessage/delta", ["threadId": chat.sessionID, "turnId": "live",
+        "itemId": "reply", "delta": delta], nil)
+      chat.flushText()
+      live += delta
+      precondition(chat.lines.last?.id == "live/reply" && chat.lines.last?.text == live)
+    }
+    append("开始")
+    func verify(_ n: Int) {
+      let rows = min(n, 10) * 32
+      precondition(chat.lines.count == rows + 17 && chat.historyWindow.count == rows)
+      precondition(chat.historyWindow.gapPages == max(0, n - 10))
+      precondition(chat.historyWindow.gap == (n > 10 ? recent[0] : nil))
+      precondition(chat.earlier == cursor(n))
+      precondition(chat.historyCursor == cursor(n > 10 ? n - 11 : n))
+      let first = newest - n * 16
+      for i in 0..<rows {
+        let role = i.isMultiple(of: 2) ? "q" : "a"
+        precondition(chat.lines[i].id == "t\(first + i / 2)/\(role)")
+      }
+      precondition(chat.lines[rows..<(rows + 16)].map(\.id) == recent)
+      precondition(chat.lines.last?.text == live && chat.activeTurn == "live" && chat.running)
+    }
+    for n in 0..<pages {
+      precondition(chat.earlier == cursor(n))
+      chat.prepend(page(n))
+      chat.trimHistory(older: true)
+      verify(n + 1)
+    }
+    append("，继续")
+    let next = pages - 11
+    let saved = page(next)
+    let stamp = chat.revision
+    func reject(_ bad: HistoryPage, _ token: String) {
+      precondition(!chat.restoreHistoryPage(bad, cursor: token, trimming: true))
+      precondition(chat.revision == stamp)
+      verify(pages)
+    }
+    reject(saved, cursor(next + 1))
+    var bad = saved
+    bad.turnIDs.swapAt(3, 4)
+    reject(bad, cursor(next))
+    bad = saved
+    bad.lines[0].id = "changed/q"
+    reject(bad, cursor(next))
+    bad = saved
+    bad.lines[3].id = chat.lines[1].id
+    reject(bad, cursor(next))
+    bad = saved
+    bad.lines[3].id = "different/answer"
+    reject(bad, cursor(next))
+    bad = saved
+    bad.results[bad.turnIDs[2]] = TurnResult.codex(["status": "inProgress"])
+    reject(bad, cursor(next))
+    for n in (0...next).reversed() {
+      let before = chat.revision
+      precondition(chat.restoreHistoryPage(page(n), cursor: cursor(n), trimming: true))
+      precondition(chat.revision == before + 1)
+      verify(n + 10)
+    }
+    append("，回来")
+    // A jump bypasses the gap without fetching every skipped page, and
+    // leaves the original cursor reusable for the very next upward scroll.
+    for n in 10..<16 {
+      chat.prepend(page(n))
+      chat.trimHistory(older: true)
+      verify(n + 1)
+    }
+    // A partial page cannot join the eviction window, but must not
+    // strand the gap below it or disappear on the next restore.
+    var partial = HistoryPage([])
+    partial.lines = [Line(id: "partial/a", kind: .agent, text: "残页")]
+    chat.prepend(partial)
+    precondition(chat.restoreHistoryPage(page(5), cursor: cursor(5), trimming: true))
+    precondition(chat.lines.first?.id == "partial/a" && chat.historyWindow.gapPages == 5)
+    chat.returnToRecentHistory()
+    verify(0)
+    append("，结束")
+    chat.prepend(page(0))
+    verify(1)
+    print("PASS history window", pages * 32, "paged rows, reverse restore, cursor integrity, jump and live tail")
+  }
+
   @MainActor static func checkAsyncQuestions() {
     let chat = Chat(.codex, nil, "/tmp")
     defer { chat.close() }
@@ -568,6 +676,7 @@ import Glibc
     checkInterruptedCommand()
     checkInterruptedTools()
     checkOrderedHistory()
+    checkHistoryWindow(stress: old["TANDEM_HISTORY_WINDOW_STRESS"] == "1")
     checkPromptPhotos()
     await checkPreparedHistory()
     #if HISTORY_OFFLINE
@@ -617,7 +726,8 @@ import Glibc
       try emit(
         "event_msg", ["type": "task_complete", "turn_id": tid, "last_agent_message": "Answer \(i)"])
     }
-    for i in 0..<100 { try record(i) }
+    let windowStress = old["TANDEM_HISTORY_WINDOW_STRESS"] == "1"
+    for i in 0..<(windowStress ? 248 : 100) { try record(i) }
     let log = d.appendingPathComponent("rollout-2026-12-25T10-00-00-" + id + ".jsonl")
     try data.write(to: log)
     let c = Chat(.codex, Session(id: id, title: "Test", cwd: "/tmp"), "/tmp")
@@ -640,6 +750,28 @@ import Glibc
     print(
       "first page", c.ready, c.error, c.lines.count, c.lines.first?.text ?? "-",
       c.lines.last?.text ?? "-", elapsed, "ms", c.lastStatus)
+    if windowStress {
+      guard c.ready, !c.usesFullHistory, !c.rpc.shared, c.lines.count == 16 else {
+        throw Issue("Window stress requires a paginated fixture server")
+      }
+      let first = c.earlier
+      for _ in 0..<15 {
+        guard await c.readHistoryPage(restore: false, mayTrim: { true }) else { throw Issue(c.olderError) }
+      }
+      precondition(c.earlier.isEmpty && c.historyWindow.gapPages == 5 && c.lines.count == 336)
+      for _ in 0..<5 {
+        guard await c.readHistoryPage(restore: true, mayTrim: { true }) else { throw Issue(c.gapError) }
+      }
+      precondition(c.historyWindow.gap == nil && c.lines.count == 336)
+      for i in 0..<168 {
+        precondition(c.lines[i * 2].text == "Test \(80 + i)" && c.lines[i * 2 + 1].text == "Answer \(80 + i)")
+      }
+      guard await c.readHistoryPage(restore: false, mayTrim: { true }) else { throw Issue(c.olderError) }
+      c.returnToRecentHistory()
+      precondition(c.lines.count == 16 && c.earlier == first)
+      print("PASS CLI cursor rotation, reverse reads and return to latest")
+      return
+    }
     if c.usesFullHistory {
       // Codex 0.130 gates turns/list on experimentalApi. Keep checking the
       // complete transcript and recovery below when using thread/read.

@@ -42,6 +42,7 @@ if [[ ! -f "$1/transcript" ]]; then flags+=(-DLEGACY_TRANSCRIPT); fi
 if [[ ! -f "$1/prepend" ]]; then flags+=(-DLEGACY_PREPEND); fi
 if [[ ! -f "$1/tail-page" ]]; then flags+=(-DLEGACY_TAIL_PAGE); fi
 if [[ ! -f "$1/tool-page" ]]; then flags+=(-DLEGACY_TOOL_PAGE); fi
+if [[ ! -f "$1/history-window" ]]; then flags+=(-DLEGACY_HISTORY_WINDOW); fi
 if [[ ! -f "$1/active-page" ]]; then flags+=(-DLEGACY_ACTIVE_PAGE); fi
 if [[ ! -f "$1/pipeline" ]]; then flags+=(-DLEGACY_FRAME -DLEGACY_TOOLS); fi
 if [[ ! -f "$1/stream" ]]; then flags+=(-DLEGACY_STREAM); fi
