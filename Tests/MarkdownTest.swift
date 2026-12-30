@@ -15,6 +15,7 @@ import WebKit
     copyLinks()
     checkReadingStyle()
     checkSpacing()
+    checkHoverScope()
     try checkTableDrag(in: dir)
     checkStreamingTables()
     checkTableStream()
@@ -447,6 +448,30 @@ import WebKit
     print("PASS project image link presents a sheet and offers Finder in the context menu")
   }
 
+  @MainActor static func checkHoverScope() {
+    let hover = MessageHover()
+    func observe(_ target: MessageHover.Target) -> DispatchSemaphore {
+      let notice = DispatchSemaphore(value: 0)
+      _ = withObservationTracking { hover[target] } onChange: { notice.signal() }
+      return notice
+    }
+    let first = hover.tracking(.turn("é"), owner: UUID())
+    let second = hover.tracking(.turn("é"), owner: UUID())
+    let next = hover.tracking(.turn("e\u{301}"), owner: UUID())
+    first.wrappedValue = true
+    let leaving = observe(.turn("é")), entering = observe(.turn("e\u{301}"))
+    let other = observe(.user("é"))
+    second.wrappedValue = true
+    first.wrappedValue = false
+    precondition(leaving.wait(timeout: .now()) == .timedOut && entering.wait(timeout: .now()) == .timedOut)
+    next.wrappedValue = true
+    precondition(leaving.wait(timeout: .now()) == .success && entering.wait(timeout: .now()) == .success)
+    let cleared = observe(.turn("e\u{301}"))
+    hover.clear()
+    precondition(cleared.wait(timeout: .now()) == .success && other.wait(timeout: .now()) == .timedOut)
+    print("PASS only the old and new message footers react to hover changes")
+  }
+
   @MainActor static func checkTableDrag(in root: URL) throws {
     let chat = Chat(.codex, Session(id: "table-selection", title: "表格", cwd: root.path), root.path)
     chat.ready = true
@@ -513,6 +538,21 @@ import WebKit
       let end = point(destination, to)
       source.mouseDown(with: event(.leftMouseDown, point(source, from)))
       source.mouseDragged(with: event(.leftMouseDragged, end))
+      if source === first && destination === last || source === last && destination === first {
+        // Shrink and grow the painted prefix/suffix in a neighbouring view.
+        let forward = source === first
+        let manager = destination.layoutManager!
+        func painted(_ index: Int) -> Bool {
+          manager.temporaryAttribute(.backgroundColor, atCharacterIndex: index, effectiveRange: nil) != nil
+        }
+        let held = forward ? 0 : 3
+        precondition(painted(held) && painted(1))
+        let closer = point(destination, forward ? "束" : "正")
+        source.mouseDragged(with: event(.leftMouseDragged, closer))
+        precondition(painted(held) && !painted(1) && point(destination, to) == end)
+        source.mouseDragged(with: event(.leftMouseDragged, end))
+        precondition(painted(held) && painted(1))
+      }
       source.mouseUp(with: event(.leftMouseUp, end))
       guard source.hasExtendedSelection, source.writeSelection(to: board, types: [.string]),
         board.string(forType: .string) == expected

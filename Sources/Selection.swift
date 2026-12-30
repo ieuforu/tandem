@@ -295,14 +295,28 @@ struct ReplyPosition {
     parts[i].range = range
     if i == start {
       view.setSelectedRange(range)
-    } else if let layout = view.layoutManager {
-      if old.length > 0, NSMaxRange(old) <= view.string.utf16.count {
-        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: old)
+    } else if let layout = view.layoutManager, let storage = view.textStorage {
+      // Forward drags keep a common prefix, reverse drags a common suffix.
+      // Leave it painted instead of invalidating a whole paragraph or table
+      // on every mouse move. A changed document can also move both ends.
+      var erase = NSIntersectionRange(old, NSRange(location: 0, length: storage.length))
+      var paint = range
+      if erase.location == paint.location {
+        let edge = min(erase.upperBound, paint.upperBound)
+        erase = NSRange(edge..<erase.upperBound)
+        paint = NSRange(edge..<paint.upperBound)
+      } else if erase.upperBound == paint.upperBound {
+        let edge = max(erase.location, paint.location)
+        erase = NSRange(erase.location..<edge)
+        paint = NSRange(paint.location..<edge)
       }
-      if range.length > 0 {
+      if erase.length > 0 {
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: erase)
+      }
+      if paint.length > 0 {
         let color = view.window?.isKeyWindow == true
           ? NSColor.selectedTextBackgroundColor : NSColor.unemphasizedSelectedTextBackgroundColor
-        layout.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
+        layout.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: paint)
       }
     }
   }
@@ -335,7 +349,7 @@ struct ReplyPosition {
         highlight(i, NSRange(location: 0, length: 0))
         continue
       }
-      let limit = view.string.utf16.count
+      let limit = view.textStorage?.length ?? 0
       let from = i == low ? min(lower, limit) : 0
       let to = i == high ? min(upper, limit) : limit
       highlight(i, NSRange(location: from, length: to - from))
@@ -576,8 +590,9 @@ struct ReplyPosition {
   fileprivate func insertion(at point: NSPoint) -> Int {
     let local = convert(point, from: nil)
     if local.y < bounds.minY { return 0 }
-    if local.y >= bounds.maxY { return string.utf16.count }
-    return min(characterIndexForInsertion(at: local), string.utf16.count)
+    let limit = textStorage?.length ?? 0
+    if local.y >= bounds.maxY { return limit }
+    return min(characterIndexForInsertion(at: local), limit)
   }
 
   private func clearDrag() {
@@ -1161,7 +1176,7 @@ struct SelectableRun: NSViewRepresentable {
   @MainActor final class Coordinator {
     var source: NSAttributedString?
     var fading: (range: NSRange, visible: Double)?
-    var proseSize: CGSize?
+    var proseSize: (width: CGFloat, outgoing: Bool, size: CGSize)?
   }
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> NSView {
@@ -1198,6 +1213,7 @@ struct SelectableRun: NSViewRepresentable {
     view.project = project
     view.openReplyURL = context.environment.openURL
     view.readingPosition = position
+    if view.isTable != (tableWidth != nil) { context.coordinator.proseSize = nil }
     view.isTable = tableWidth != nil
     view.streamingTable = streamingTable
     if view.tabularRows != tabularRows {
@@ -1248,10 +1264,12 @@ struct SelectableRun: NSViewRepresentable {
       container.containerSize = size
       context.coordinator.proseSize = nil
     }
-    // Temporary foreground changes only invalidate drawing. Keep a single
-    // measurement for the current live paragraph and width across frames.
-    let liveProse = appending && tableWidth == nil && !outgoing
-    if liveProse, let measured = context.coordinator.proseSize, measured.width == width { return measured }
+    // Temporary ink and selection affect paint only, even after streaming
+    // finishes. An outgoing bubble can fit narrower than the proposal.
+    if tableWidth == nil, let measured = context.coordinator.proseSize,
+      measured.width == width, measured.outgoing == outgoing {
+      return measured.size
+    }
     if tabularRows > 0 {
       // Use the fixed row pitch for measuring the host. The layout manager
       // only needs the glyphs up to the drawing region at display time.
@@ -1266,7 +1284,7 @@ struct SelectableRun: NSViewRepresentable {
     // A short sent message should hug its text, not occupy the entire column.
     let fitted = outgoing ? min(width, max(1, ceil(box.maxX))) : width
     let result = CGSize(width: fitted, height: max(17, ceil(height)))
-    if liveProse { context.coordinator.proseSize = result }
+    if tableWidth == nil { context.coordinator.proseSize = (width, outgoing, result) }
     return result
   }
 }

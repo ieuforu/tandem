@@ -242,8 +242,8 @@ struct ReplyFooter: View {
 
 // Markdown slices live in separate hosting views. Share just the current
 // target within one transcript, never the chat or its rendered content.
-@MainActor @Observable final class MessageHover {
-  enum Target: Equatable {
+@MainActor final class MessageHover: Observable {
+  enum Target: Hashable {
     case user(String)
     case turn(Substring)
     case unscoped(String?)
@@ -260,11 +260,29 @@ struct ReplyFooter: View {
     }
   }
   private(set) var active: Target?
-  @ObservationIgnored private var owner: UUID?
+  private var owner: UUID?
+  private let changes = ObservationRegistrar()
+
+  // Subscribe each footer to its own turn. Entering a different slice of
+  // the same answer only transfers ownership of the eventual exit event.
+  subscript(target: Target) -> Bool {
+    changes.access(self, keyPath: \.[target])
+    return active == target
+  }
+
+  private func activate(_ next: Target?) {
+    let previous = active
+    guard previous != next else { return }
+    if let previous { changes.willSet(self, keyPath: \.[previous]) }
+    if let next { changes.willSet(self, keyPath: \.[next]) }
+    active = next
+    if let previous { changes.didSet(self, keyPath: \.[previous]) }
+    if let next { changes.didSet(self, keyPath: \.[next]) }
+  }
 
   func clear() {
     owner = nil
-    if active != nil { active = nil }
+    activate(nil)
   }
 
   func tracking(_ target: Target, owner token: UUID) -> Binding<Bool> {
@@ -272,8 +290,7 @@ struct ReplyFooter: View {
       // AppKit can deliver the old slice's exit after the new one's enter.
       guard inside || self.owner == token else { return }
       self.owner = inside ? token : nil
-      let next = inside ? target : nil
-      if self.active != next { self.active = next }
+      self.activate(inside ? target : nil)
     })
   }
 }
@@ -292,7 +309,7 @@ struct MessageActions<Footer: View>: View {
 
   var body: some View {
     let inside = hover.tracking(target, owner: token)
-    let visible = hasFooter && (voiceOver || hover.active == target)
+    let visible = hasFooter && (voiceOver || hover[target])
     HoverRegion(inside: inside, message: true)
       .id(token)
       .overlay(alignment: alignment) {
