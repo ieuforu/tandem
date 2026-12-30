@@ -21,6 +21,7 @@ import WebKit
     checkStreamingTables()
     checkTableStream()
     checkCodeSelection()
+    checkCodeWindow()
     await checkScrollPriority()
     checkInterruptedCode()
     try await checkDocumentPreviews(in: dir)
@@ -1351,6 +1352,51 @@ import WebKit
     print("PASS interrupted code retains its final CRLF and excludes the header before and after resume")
   }
 
+  @MainActor static func checkCodeWindow() {
+    let view = SelectableRun.makeTextView(), coordinator = CodeDocument.Coordinator()
+    view.isCode = true
+    view.textContainer?.containerSize = CGSize(width: 2_000_000, height: CGFloat.greatestFiniteMagnitude)
+    let manager = view.layoutManager!
+    let prefix = String(repeating: "\tlet x = 1 // 测试\r\n", count: 2_000)
+    let source = prefix + "let emoji = \"🐈\"\r"
+    coordinator.update(String(prefix.prefix(64)), closed: false, view: view, showNumbers: true)
+    _ = coordinator.size(in: view)
+    coordinator.update(source, closed: false, view: view, showNumbers: true)
+    let initial = coordinator.size(in: view)!
+    let updated = source + "\n" + String(repeating: "W", count: 160)
+    coordinator.update(updated, closed: false, view: view, showNumbers: true)
+    let size = coordinator.size(in: view)!
+    precondition(size.width > initial.width && size.height == initial.height)
+    precondition(view.codeLineStarts.count == 2_002 && view.string.utf8.elementsEqual(updated.utf8))
+    view.setFrameSize(size)
+    let host = NSView(frame: view.frame)
+    host.addSubview(view)
+    let top = view.codeLineStarts.last!, pitch = view.codeLineStarts[1]
+    let rect = NSRect(x: view.codeGutter + 18, y: top, width: 160, height: pitch)
+    let bitmap = view.bitmapImageRepForCachingDisplay(in: rect)!
+    view.cacheDisplay(in: rect, to: bitmap)
+    if !NSWorkspace.shared.isVoiceOverEnabled {
+      precondition(manager.firstUnlaidCharacterIndex() < prefix.utf16.count, "jump laid out the entire code block")
+    }
+    let ink = (0..<bitmap.pixelsHigh).contains { y in
+      (0..<bitmap.pixelsWide).contains { x in (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 }
+    }
+    precondition(ink, "missing code on the last visible line")
+    // Native hit testing must agree with the fragment renderer even after
+    // a split CRLF and a surrogate pair before the measured line.
+    let start = updated.utf16.count - 160
+    let glyph = manager.glyphIndexForCharacter(at: start)
+    let used = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+    precondition(abs(used.minY - top) < 0.5 && abs(size.width - view.codeGutter - 2 - ceil(used.width)) < 1)
+    let selection = NSRange(location: start, length: 5)
+    view.setSelectedRange(selection)
+    coordinator.update(updated, closed: false, view: view, showNumbers: false)
+    precondition(coordinator.size(in: view)!.width < size.width && view.selectedRange() == selection)
+    coordinator.update("short", closed: false, view: view)
+    precondition(coordinator.size(in: view)!.height < initial.height && view.codeLineStarts.isEmpty)
+    print("PASS bounded long-code layout, deep drawing, native geometry and streamed CRLF")
+  }
+
   @MainActor static func codeDocuments() async {
     let ticks = String(repeating: "`", count: 3)
     let mixed = "说明\r\n\r\n| A | B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n"
@@ -1521,6 +1567,9 @@ import WebKit
     precondition(live.measurements == before + 6 && copied(appended).hasSuffix("\n末行\t67"))
     let fresh = ReplyTypography.table(rows, columns, streaming: true)
     precondition(appended.width == fresh.width && appended.text.isEqual(to: fresh.text))
+    precondition(appended.rowStarts == fresh.rowStarts && appended.rowStarts.count == rows.count)
+    let newline = (appended.text.string as NSString).range(of: "\n", options: .backwards)
+    precondition(appended.rowStarts.last == NSMaxRange(newline))
     rows[65][0] = "e\u{301}"
     let corrected = render()
     precondition(corrected.text.length == appended.text.length + 1)
@@ -1682,7 +1731,7 @@ import WebKit
     let rowCount = functional ? 64 : 500
     let large = ReplyTypography.table((0..<rowCount).map { ["第 \($0) 行", "\($0)", "\($0 * 3)"] }, aligned)
     let doc = NSHostingView(rootView: SelectableRun(value: large.text,
-      tableWidth: large.width, tabularRows: large.tabularRows)
+      tableWidth: large.width, tabularRows: large.tabularRows, tableRowStarts: large.rowStarts)
       .frame(width: large.width).fixedSize().background(.white).environment(\.colorScheme, .light))
     doc.setFrameSize(doc.fittingSize)
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: large.width, height: SelectionView.rowHeight * 4))
@@ -1703,6 +1752,10 @@ import WebKit
     scroll.cacheDisplay(in: scroll.bounds, to: preview)
     try preview.representation(using: .png, properties: [:])!
       .write(to: output.appendingPathComponent("last.png"))
+    if !NSWorkspace.shared.isVoiceOverEnabled {
+      guard let page = view.lastTableDraw else { preconditionFailure("table jump missed fragment path") }
+      precondition(page.upperBound == rowCount && page.count <= 24, "unbounded table layout")
+    }
     // Check the rendered rows before asking TextKit for geometry. Querying
     // a glyph range can itself force pending layout and hide a blank draw.
     for i in 0..<4 {

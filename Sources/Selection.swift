@@ -465,6 +465,53 @@ private final class ProseGlyphLayout: NSLayoutManager {
   }
 }
 
+// Paint a bounded range from a fixed-pitch document. Its original NSTextView
+// retains the full text and remains the authority for selection, hit testing,
+// find and accessibility. The fragment never estimates preceding glyph origins.
+@MainActor final class TextFragmentSurface {
+  private let page = NSTextStorage()
+  private let manager = NSLayoutManager()
+  private let box = NSTextContainer()
+  private var rendered: NSRange?
+  private weak var owner: NSTextStorage?
+
+  init() {
+    manager.backgroundLayoutEnabled = false
+    box.lineFragmentPadding = 0
+    page.addLayoutManager(manager)
+    manager.addTextContainer(box)
+  }
+
+  // The host drops its surface on text edits. Temporary syntax colors may
+  // change independently of the text, so refresh only the visible runs.
+  func draw(storage: NSTextStorage, range: NSRange, origin: NSPoint, width: CGFloat,
+    source: NSLayoutManager? = nil) {
+    if rendered != range || owner !== storage {
+      page.setAttributedString(storage.attributedSubstring(from: range))
+      owner = storage
+      rendered = range
+    }
+    if box.containerSize.width != width {
+      box.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+    }
+    if let source {
+      var index = range.location
+      while index < NSMaxRange(range) {
+        var span = NSRange()
+        let attributes = source.temporaryAttributes(atCharacterIndex: index, effectiveRange: &span)
+        let end = min(NSMaxRange(span), NSMaxRange(range))
+        guard end > index else { break }
+        manager.setTemporaryAttributes(attributes,
+          forCharacterRange: NSRange(location: index - range.location, length: end - index))
+        index = end
+      }
+    }
+    let glyphs = manager.glyphRange(for: box)
+    manager.drawBackground(forGlyphRange: glyphs, at: origin)
+    manager.drawGlyphs(forGlyphRange: glyphs, at: origin)
+  }
+}
+
 @MainActor final class SelectionView: NSTextView {
   fileprivate var selectingText: Bool { selecting }
   #if MARKDOWN_TEST
@@ -489,6 +536,11 @@ private final class ProseGlyphLayout: NSLayoutManager {
   private var selecting = false
   var isTable = false
   var tabularRows = 0
+  fileprivate var tableRowStarts = [Int]()
+  fileprivate var tableSurface: TextFragmentSurface?
+  #if MARKDOWN_TEST
+    private(set) var lastTableDraw: Range<Int>?
+  #endif
   static var rowPadding: CGFloat { ReadingPreferences.shared.style.tablePadding }
   static let headerTop: CGFloat = 7
   static let headerBottom: CGFloat = 8
@@ -509,7 +561,15 @@ private final class ProseGlyphLayout: NSLayoutManager {
 
   // Line numbers live outside the selectable text. Use the same TextKit
   // fragments as the source so fallback fonts and CRLF stay aligned.
+  fileprivate var codeRows: CodeRowIndex?
   fileprivate(set) var codeLineStarts = [CGFloat]()
+
+  // Otherwise even attaching a large NSTextView to the view hierarchy can
+  // synchronously lay out everything before our visible fragment is drawn.
+  override func setNeedsDisplay(_ invalidRect: NSRect, avoidAdditionalLayout flag: Bool) {
+    super.setNeedsDisplay(invalidRect, avoidAdditionalLayout: flag || codeRows != nil
+      || (tabularRows >= 64 && tableRowStarts.count == tabularRows))
+  }
   fileprivate(set) var codeGutter: CGFloat = 0 {
     didSet {
       if codeGutter != oldValue {
@@ -581,6 +641,33 @@ private final class ProseGlyphLayout: NSLayoutManager {
     layer.contentsScale = scale
     layer.contents = context.makeImage()
   }
+  private func drawTableRows(start: Int, end: Int) -> Bool {
+    #if MARKDOWN_TEST
+      lastTableDraw = nil
+    #endif
+    guard tabularRows >= 64, tableRowStarts.count == tabularRows,
+      !selecting, !participatesInDrag, selectedRanges.count == 1,
+      selectedRange().length == 0, !NSWorkspace.shared.isVoiceOverEnabled,
+      let storage = textStorage, let width = textContainer?.containerSize.width, width > 0
+    else { return false }
+    // Round outwards to reuse a page across small wheel deltas. Include
+    // the row overlapping the dirty edge, without its trailing newline.
+    let first = ((start - 1) / 8) * 8
+    let last = min(tabularRows, ((end + 7) / 8) * 8)
+    let lo = tableRowStarts[first]
+    let hi = last == tabularRows ? storage.length : tableRowStarts[last] - 1
+    guard lo < hi, hi <= storage.length else { return false }
+    let page = tableSurface ?? TextFragmentSurface()
+    tableSurface = page
+    var origin = textContainerOrigin
+    origin.y += Self.tableOffset(first)
+    page.draw(storage: storage, range: NSRange(location: lo, length: hi - lo), origin: origin, width: width)
+    #if MARKDOWN_TEST
+      lastTableDraw = first..<last
+    #endif
+    return true
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     if tabularRows > 0 {
       let h = Self.rowHeight
@@ -591,6 +678,7 @@ private final class ProseGlyphLayout: NSLayoutManager {
         Self.tableRule(i).setFill()
         NSRect(x: 0, y: Self.tableHeight(i), width: bounds.width, height: pixel).fill()
       }
+      if drawTableRows(start: start, end: end) { return }
     }
     #if SCROLL_TEST
       if usedPreparedStorage && firstDrawSpan == nil {
@@ -603,6 +691,11 @@ private final class ProseGlyphLayout: NSLayoutManager {
     // NSTextView can clip its drawing context to the text container.
     // Draw the margin first, including any prefetched dirty fragments.
     if codeGutter > 0 { drawCodeNumbers(in: dirtyRect) }
+    if let codeRows, !selecting, !participatesInDrag, selectedRanges.count == 1,
+      selectedRange().length == 0, !NSWorkspace.shared.isVoiceOverEnabled {
+      codeRows.draw(self, dirty: dirtyRect)
+      return
+    }
     if let prose = layoutManager as? ProseGlyphLayout, prose.paint(self) { return }
     super.draw(dirtyRect)
   }
@@ -1329,6 +1422,7 @@ struct SelectableRun: NSViewRepresentable {
   var position: ReplyPosition?
   var tableWidth: CGFloat?
   var tabularRows = 0
+  var tableRowStarts = [Int]()
   var streamingTable = false
   // TextKit replaces the requested system font with fallback faces during
   // shaping. Compare immutable inputs, never the resulting text storage.
@@ -1386,6 +1480,7 @@ struct SelectableRun: NSViewRepresentable {
     if view.isTable != (tableWidth != nil) { context.coordinator.proseSize = nil }
     view.isTable = tableWidth != nil
     view.streamingTable = streamingTable
+    view.tableRowStarts = tableRowStarts
     if view.tabularRows != tabularRows {
       view.tabularRows = tabularRows
       view.textContainerInset = NSSize(width: 0, height: tabularRows > 0 ? SelectionView.headerTop : 0)
@@ -1407,6 +1502,7 @@ struct SelectableRun: NSViewRepresentable {
       appended = false
     } else {
       coordinator.source = value
+      view.tableSurface = nil
       coordinator.proseSize = nil
       appended = value.apply(to: store, appendingTo: appending ? previous : nil, prose: tableWidth == nil)
     }
@@ -1444,8 +1540,8 @@ struct SelectableRun: NSViewRepresentable {
       return measured.size
     }
     if tabularRows > 0 {
-      // Use the fixed row pitch for measuring the host. The layout manager
-      // only needs the glyphs up to the drawing region at display time.
+      // A fixed row pitch lets measurement and fragment drawing share the
+      // same geometry without laying out preceding rows.
       return CGSize(width: width, height: SelectionView.tableHeight(tabularRows))
     }
     manager.ensureLayout(for: container)
@@ -1459,6 +1555,90 @@ struct SelectableRun: NSViewRepresentable {
     let result = CGSize(width: fitted, height: max(17, ceil(height)))
     if tableWidth == nil { context.coordinator.proseSize = (width, outgoing, result) }
     return result
+  }
+}
+
+// Unwrapped code can be indexed without shaping every preceding line.
+// Keep UTF-16 offsets for TextKit and recompute just the unsealed tail on append.
+@MainActor fileprivate final class CodeRowIndex {
+  private(set) var starts = [0]
+  private(set) var width: CGFloat = 0
+  private var sealedWidth: CGFloat = 0
+  private var surface: TextFragmentSurface?
+  let pitch: CGFloat
+  private let attributes: [NSAttributedString.Key: Any]
+  private let advance: CGFloat
+  private let han: CGFloat
+  private let tabs: [CGFloat]
+
+  init(font: NSFont, pitch: CGFloat, style: NSParagraphStyle) {
+    self.pitch = pitch
+    attributes = [.font: font, .paragraphStyle: style]
+    advance = ("0" as NSString).size(withAttributes: attributes).width
+    han = ("中" as NSString).size(withAttributes: attributes).width
+    tabs = style.tabStops.map(\.location)
+  }
+
+  func update(_ source: NSString) {
+    surface = nil
+    // CR followed by LF in separate deltas is one terminator.
+    var base = starts.last!
+    if base > 0, base < source.length, source.character(at: base - 1) == 13, source.character(at: base) == 10 {
+      base += 1
+      starts[starts.count - 1] = base
+    }
+    var units = [unichar](repeating: 0, count: source.length - base)
+    if !units.isEmpty { source.getCharacters(&units, range: NSRange(location: base, length: units.count)) }
+    var shapes = [ArraySlice<unichar>: CGFloat]()
+    var i = 0
+    repeat {
+      let start = i
+      var length: CGFloat = 0, complex = false
+      while i < units.count {
+        let c = units[i]
+        if c == 10 || c == 13 || c == 0x2028 || c == 0x2029 { break }
+        switch c {
+        case 32...126: length += advance
+        case 0x4e00...0x9fff: length += han
+        case 9: if let next = tabs.first(where: { $0 > length }) { length = next }
+        default: complex = true
+        }
+        i += 1
+      }
+      // Ask AppKit for complex shaping only, and reuse repeated lines within
+      // this update without retaining a second copy of the source.
+      if complex {
+        let key = units[start..<i]
+        if let cached = shapes[key] {
+          length = cached
+        } else {
+          let text = source.substring(with: NSRange(location: base + start, length: i - start)) as NSString
+          length = text.size(withAttributes: attributes).width
+          if shapes.count < 256 { shapes[key] = length }
+        }
+      }
+      width = max(sealedWidth, length)
+      if i == units.count { break }
+      sealedWidth = width
+      if units[i] == 13 && i + 1 < units.count && units[i + 1] == 10 { i += 1 }
+      i += 1
+      starts.append(base + i)
+    } while i < units.count
+  }
+
+  func draw(_ view: SelectionView, dirty: NSRect) {
+    let area = dirty.intersection(view.bounds)
+    guard !area.isEmpty, let storage = view.textStorage, let container = view.textContainer else { return }
+    var origin = view.textContainerOrigin
+    let first = max(0, Int(floor((area.minY - origin.y) / pitch)) - 1) / 8 * 8
+    let end = min(starts.count, (Int(ceil((area.maxY - origin.y) / pitch)) + 8) / 8 * 8)
+    guard first < end else { return }
+    let stop = end == starts.count ? storage.length : starts[end]
+    guard stop > starts[first], stop <= storage.length else { return }
+    origin.y += CGFloat(first) * pitch
+    if surface == nil { surface = TextFragmentSurface() }
+    surface?.draw(storage: storage, range: NSRange(location: starts[first], length: stop - starts[first]),
+      origin: origin, width: container.containerSize.width, source: view.layoutManager)
   }
 }
 
@@ -1523,9 +1703,31 @@ struct CodeDocument: NSViewRepresentable {
         prepared = false
         let suffix = appending ? String(decoding: bytes.dropFirst(oldCount), as: UTF8.self) : text
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = ReadingPreferences.shared.style.codeGap
+        let font = ReadingPreferences.shared.style.mono()
+        let gap = ReadingPreferences.shared.style.codeGap
+        if bytes.count >= 8192 && (view.codeRows != nil || bytes.contains(10)) {
+          let pitch = ceil(manager.defaultLineHeight(for: font)) + gap
+          style.minimumLineHeight = pitch
+          style.maximumLineHeight = pitch
+          if !appending || view.codeRows == nil {
+            view.codeRows = CodeRowIndex(font: font, pitch: pitch, style: style)
+            // Discard variable-height origins when a live fence first
+            // crosses the threshold into fixed-pitch drawing.
+            view.codeLineStarts.removeAll(keepingCapacity: true)
+            manager.backgroundLayoutEnabled = false
+            if appending && storage.length > 0 {
+              storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
+            }
+          }
+        } else {
+          style.lineSpacing = gap
+          if view.codeRows != nil {
+            view.codeRows = nil
+            manager.backgroundLayoutEnabled = true
+          }
+        }
         let fragment = NSAttributedString(string: suffix, attributes: [
-          .font: ReadingPreferences.shared.style.mono(),
+          .font: font,
           .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
         if appending {
           storage.append(fragment)
@@ -1534,13 +1736,21 @@ struct CodeDocument: NSViewRepresentable {
           sealedWidth = 0
           lastLine = 0
         }
+        if let rows = view.codeRows {
+          rows.update(storage.mutableString)
+          if let container = view.textContainer, rows.width >= container.containerSize.width {
+            // Keep an exceptionally wide line unwrapped even beyond the
+            // default two-million-point text container.
+            container.containerSize.width = ceil(rows.width) + 2
+          }
+        }
         measured = nil
         snapshot = text
       }
       guard closed, !text.isEmpty, highlight == nil, bytes.count < 60_000 else { return }
       // Syntax changes color only. Replacing the entire storage here also
       // invalidates geometry and the user's selection at the end of a reply.
-      highlight = Task { [weak manager] in
+      highlight = Task { [weak manager, weak view] in
         do { try await priority?.waitForIdle() } catch { return }
         guard !Task.isCancelled, manager != nil else { return }
         let scan = Task.detached(priority: .utility) { RichReply.tokens(text) }
@@ -1558,12 +1768,21 @@ struct CodeDocument: NSViewRepresentable {
             began = CACurrentMediaTime()
           }
         }
+        if view?.codeRows != nil { view?.needsDisplay = true }
       }
     }
 
     func size(in view: SelectionView) -> CGSize? {
       if let measured { return measured }
       guard let container = view.textContainer, let manager = view.layoutManager else { return nil }
+      if let rows = view.codeRows {
+        let count = numbered ? rows.starts.count : 0
+        if view.codeLineStarts.count > count { view.codeLineStarts.removeSubrange(count...) }
+        for row in view.codeLineStarts.count..<count {
+          view.codeLineStarts.append(CGFloat(row) * rows.pitch)
+        }
+        return measure(view, width: rows.width, height: CGFloat(rows.starts.count) * rows.pitch)
+      }
       manager.ensureLayout(for: container)
       let end = manager.numberOfGlyphs
       // After appending a newline, usedRect can span the full unwrapped
@@ -1591,11 +1810,15 @@ struct CodeDocument: NSViewRepresentable {
       if numbered, snapshot.last?.isNewline == true, manager.extraLineFragmentTextContainer === container {
         view.codeLineStarts.append(manager.extraLineFragmentRect.minY)
       }
+      return measure(view, width: width, height: manager.usedRect(for: container).height)
+    }
+
+    private func measure(_ view: SelectionView, width: CGFloat, height: CGFloat) -> CGSize? {
       let count = view.codeLineStarts.count
       view.codeGutter = count < 2 ? 0 :
         ceil((String(count) as NSString).size(withAttributes: SelectionView.numberStyle).width) + 12
       measured = CGSize(width: ceil(width) + 2 + view.codeGutter,
-        height: max(17, ceil(manager.usedRect(for: container).height)))
+        height: max(17, ceil(height)))
       return measured
     }
   }
@@ -1795,6 +2018,7 @@ struct CodeDocument: NSViewRepresentable {
     let width: CGFloat
     let text: NSAttributedString
     var tabularRows = 0
+    var rowStarts = [Int]()
   }
   private static let tables = RenderMemo<Table>(count: 48, bytes: 2 << 20)
 
@@ -2046,7 +2270,10 @@ struct CodeDocument: NSViewRepresentable {
     let header = reading.font(.semibold, at: tableSize(true))
     var widths = Array(repeating: CGFloat(100), count: alignment.count)
     var prefixLength = 0
+    var rowStarts = [Int]()
+    rowStarts.reserveCapacity(rows.count)
     if let live, prefix > 0 {
+      if let last = live.last { rowStarts.append(contentsOf: last.rowStarts.prefix(prefix)) }
       widths = prefix == live.rows.count ? live.widths : live.beforeTail
       prefixLength = live.prefixLength(prefix)
     }
@@ -2071,6 +2298,7 @@ struct CodeDocument: NSViewRepresentable {
       let font = r == 0 ? header : body
       var plain = r == 0 ? "" : "\n"
       var offset = text.length + plain.utf16.count
+      rowStarts.append(prefixLength + offset)
       func flush() {
         guard !plain.isEmpty else { return }
         let fragment = NSMutableAttributedString(string: plain, attributes: [
@@ -2125,7 +2353,7 @@ struct CodeDocument: NSViewRepresentable {
           text.endEditing()
           let result = NSMutableAttributedString(attributedString: last.text)
           result.replaceCharacters(in: NSRange(location: prefixLength, length: result.length - prefixLength), with: text)
-          return Table(width: last.width, text: result, tabularRows: rows.count)
+          return Table(width: last.width, text: result, tabularRows: rows.count, rowStarts: rowStarts)
         }
         text.insert(last.text.attributedSubstring(from: NSRange(location: 0, length: prefixLength)), at: 0)
       }
@@ -2159,7 +2387,7 @@ struct CodeDocument: NSViewRepresentable {
       text.addAttribute(.paragraphStyle, value: heading, range: (text.string as NSString).lineRange(for: NSRange()))
     }
     text.endEditing()
-    return Table(width: edge, text: text, tabularRows: rows.count)
+    return Table(width: edge, text: text, tabularRows: rows.count, rowStarts: rowStarts)
   }
 
   static func code(_ key: String, _ highlighted: @autoclosure () -> AttributedString) -> NSAttributedString {

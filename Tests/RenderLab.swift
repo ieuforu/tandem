@@ -61,7 +61,8 @@ import SwiftUI
     let table = ReplyTypography.table(rows, [.leading, .center, .trailing])
     precondition(table.tabularRows == rows.count)
     print("2k table formatting ms", ScrollProbe.ms(start))
-    try replay("2k table", SelectableRun(value: table.text, tableWidth: table.width, tabularRows: table.tabularRows)
+    try replay("2k table", SelectableRun(value: table.text, tableWidth: table.width, tabularRows: table.tabularRows,
+      tableRowStarts: table.rowStarts)
       .frame(width: table.width), rows: rows.count)
     print("PASS long code and table first jump, reversal and nonblank viewport paints")
   }
