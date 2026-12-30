@@ -123,9 +123,10 @@ node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outp
 | `bash Tests/edge-bench.sh` | 长历史里的并行命令输出，以及未闭合长代码块的切片耗时 |
 | `bash Tests/streaming-core.sh --bench` | Linux 和 Mac 均可运行。检查流式与历史分片、恢复阈值和可选 Rust 解码，测量增量分片耗时 |
 | `bash Tests/stream.sh` | 3,001 条消息下的增量刷新、阅读锚点、Markdown 分片、历史插入和服务端修正 |
+| `bash Tests/frame-clock.sh --headless` | 用模拟刷新验证同一窗口共用时钟、跨窗口隔离、可见内容先于预取、取消及超时回退。全程不显示窗口 |
 | `bash Tests/frame-clock.sh` | 区分屏幕回调、模拟和超时提交，检查纯文字通知范围和切换窗口 |
 | `bash Tests/tool-stream.sh` | 并行命令输出、展开状态、全量分组对照、跨轮和生成图片。加 `--headless` 可全程离屏运行 |
-| `bash Tests/scroll.sh --headless` | 在不显示窗口的情况下检查缩放、资源回收、搜索、书签和阅读位置 |
+| `bash Tests/scroll.sh --headless` | 在不显示窗口的情况下检查缩放、资源回收、帧预算、短距离搜索滚动及滚轮中断、书签和阅读位置 |
 | `bash Tests/scroll.sh` | 长对话、反向快速滚动、触控板回弹、隐藏时改宽、阅读位置、长代码和宽表格内定位 |
 | `bash Tests/motion.sh --pixel-wheel` | 离屏向原生滚动视图发送 168 个独立像素增量，检查阅读锚点、回底后的惯性和下一次输入。连续手势另用 `--wheel`，仅检查输入框切换可用 `--actions` |
 | `bash Tests/soak.sh` | 在隔离目录回放 8 路合成会话，核对流式输出、切换、挂起和关闭后的对象释放。加 `8h` 按系统唤醒时间运行 8 小时，每分钟左右输出一次进程 CPU、唤醒和内存数据。不会保持系统唤醒，不打开窗口或连接账号 |
