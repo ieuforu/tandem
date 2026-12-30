@@ -55,7 +55,9 @@ struct ReplyWidget: Hashable, Sendable {
 
 struct ReplyWidgetView: View {
   let source: ReplyWidget
+  let identity: WidgetWeb.Identity
   let autoload: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var fragment: String?
   @State private var failed = false
   @State private var height: CGFloat = 0
@@ -74,38 +76,68 @@ struct ReplyWidgetView: View {
         } else if !autoload && attempt == 0 {
           Button("打开离线预览") { attempt += 1 }.help(source.path)
         } else if height == 0 {
-          ProgressView().controlSize(.small)
+          ProgressView().controlSize(.small).accessibilityLabel("正在加载交互预览")
         } else if source.wide {
           Button(wide ? "适应宽度" : "展开宽版") { wide.toggle() }
         }
       }
       .buttonStyle(.link).font(.system(size: 12)).foregroundStyle(.secondary)
-      if let fragment, !failed {
-        let page = WidgetWeb(fragment: fragment, onHeight: { height = $0 }, onFailure: {
-          failed = true
-          self.fragment = nil
-        }).frame(height: max(height, 44)).id(attempt)
-        if source.wide {
-          GeometryReader { proxy in
-            ScrollView(.horizontal) {
-              page.frame(width: wide ? max(1024, proxy.size.width) : proxy.size.width)
+      if !failed && (autoload || attempt > 0) {
+        // Animate only the reveal. Reflowing the HTML on each animation
+        // frame would feed intermediate measurements back into the timeline.
+        let reserved = max(44, height > 0 ? height : WidgetWeb.reservedHeight(identity) ?? 104)
+        Color.clear.frame(height: reserved)
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: reserved)
+          .overlay(alignment: .topLeading) {
+            if let fragment {
+              let page = WidgetWeb(identity: identity, fragment: fragment, onHeight: { value in
+                if height != value { height = value }
+              }, onFailure: {
+                failed = true
+                self.fragment = nil
+              }).frame(height: reserved).id(attempt)
+              Group {
+                if source.wide {
+                  GeometryReader { proxy in
+                    ScrollView(.horizontal) {
+                      page.frame(width: wide ? max(1024, proxy.size.width) : proxy.size.width)
+                    }
+                  }.frame(height: reserved)
+                } else {
+                  page.frame(maxWidth: .infinity)
+                }
+              }
+              .opacity(height == 0 ? 0 : 1)
+              .allowsHitTesting(height > 0)
+              .accessibilityHidden(height == 0)
+              .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: height > 0)
             }
-          }.frame(height: max(height, 44))
-        } else {
-          page.frame(maxWidth: .infinity)
-        }
+          }
+          .background {
+            if height == 0 {
+              RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(.secondary.opacity(0.06)).accessibilityHidden(true)
+            }
+          }
+          .clipped()
       }
     }
     .task(id: attempt) {
       guard autoload || attempt > 0, fragment == nil, !failed else { return }
+      // Skip WebKit creation for rows that are just flying past.
+      if autoload && attempt == 0 && WidgetWeb.reservedHeight(identity) == nil {
+        do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
+      }
       let task = Task.detached(priority: .userInitiated) { [source] in
         try ProjectReader.widget(at: source.path)
       }
       let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
       guard !Task.isCancelled else { return }
       switch result {
-      case .success(let html): fragment = WidgetStyle.prefix + html
-      case .failure: failed = true
+      case .success(let html): fragment = html
+      case .failure:
+        WidgetWeb.discard(identity)
+        failed = true
       }
     }
   }

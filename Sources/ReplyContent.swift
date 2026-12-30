@@ -311,6 +311,7 @@ struct RichReply: View {
   var chat: Chat? = nil
   // File previews also use RichReply and may carry a chat for quoting.
   var allowsWidgets = false
+  var widgetRow = ""
   private static let inlineMemo = RenderMemo<AttributedString>(count: 2048, bytes: 4 << 20)
   private static let syntaxMemo = RenderMemo<AttributedString>(count: 96, bytes: 12 << 20)
   private static let partsMemo = RenderMemo<[Part]>(count: 600, bytes: 4 << 20)
@@ -634,10 +635,12 @@ struct RichReply: View {
                   if streaming {
                     Text("正在准备交互预览…").font(.callout).foregroundStyle(.secondary)
                   } else if let source = ReplyWidget(line, session: chat.sessionID, project: chat.projectDirectory) {
-                    ReplyWidgetView(source: source, autoload: source.automatic && j == lines.firstIndex {
+                    let identity = WidgetWeb.Identity(chat: chat.id, account: chat.meter?.account,
+                      session: chat.sessionID, row: widgetRow, section: i, line: j, path: Data(source.path.utf8))
+                    ReplyWidgetView(source: source, identity: identity, autoload: source.automatic && j == lines.firstIndex {
                       if case .line(let value) = $0 { return value.hasPrefix(ReplyWidget.prefix) }
                       return false
-                    }).id(source)
+                    }).frame(width: columnWidth, alignment: .leading).id(identity)
                   } else {
                     Label("当前会话无法打开此预览", systemImage: "rectangle.slash").font(.callout).foregroundStyle(.secondary)
                   }

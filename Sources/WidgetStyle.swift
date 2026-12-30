@@ -56,13 +56,16 @@ enum WidgetStyle {
       border-radius: 9px; padding: 5px 10px; min-height: 32px;
     }
     .form-label { display: grid; gap: 5px }
-    .form-check { display: inline-flex; align-items: center; gap: 5px }
+    .form-check { display: inline-flex; align-items: center; gap: 5px; min-height: 28px }
+    .form-range { margin: 0; min-height: 24px }
+    .form-control { caret-color: var(--ring) }
     .form-control, .form-select, .form-range, .btn-block, .viz-tile { width: 100% }
     .form-control-color { width: 44px; padding: 2px }
     [aria-invalid="true"] { border-color: var(--destructive) }
     .btn, .nav-link {
       display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       font-weight: 500; border-color: var(--border); text-decoration: none;
+      -webkit-user-select: none; user-select: none; touch-action: manipulation;
     }
     .btn-ghost, .nav-link { border-color: transparent; background: transparent }
     .btn-primary, .btn:not(.viz-tile):is([aria-pressed=true],[aria-selected=true],.is-selected) {
@@ -74,10 +77,53 @@ enum WidgetStyle {
     .nav-justified { width: 100% } .nav-justified .nav-link { flex: 1 }
     .nav-link { font-size: 13px; color: var(--muted-foreground); min-height: 28px; padding: 3px 11px; border-radius: 8px }
     .nav-link:is(.active,[aria-selected=true]) { color: var(--popover-foreground); background: var(--popover); box-shadow: 0 1px 3px #0002 }
-    .btn:enabled:hover, .nav-link:enabled:hover { background-image: linear-gradient(var(--border),var(--border)) }
+    /* Keep keyboard focus visible even against the iframe edge. */
+    :where(.cursor-interaction, svg [role=button]):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px }
+    :where(.btn, .nav-link, .form-control, .form-select, .form-range):focus-visible {
+      outline: 2px solid var(--ring); outline-offset: -2px;
+    }
+    :where(.btn:is(.btn-primary, [aria-pressed=true], [aria-selected=true], .is-selected):not(.viz-tile)):focus-visible {
+      outline-color: currentColor; outline-offset: -4px;
+    }
+    :where(.viz-tile, .form-control[aria-invalid=true], .form-select[aria-invalid=true]):focus-visible { outline-offset: -5px }
+    :is(.form-control, .form-select):focus:not([aria-invalid=true]) { border-color: var(--ring) }
+    :where(.btn, .nav-link, .form-select, .form-range, .form-check-input, .cursor-interaction):is(:disabled, [aria-disabled=true]) {
+      cursor: not-allowed;
+    }
+    @media (hover: hover) {
+      :where(.btn:not(.btn-primary, .viz-tile, [aria-pressed=true], [aria-selected=true], .is-selected, :disabled, [aria-disabled=true])):hover {
+        background-color: color-mix(in srgb, var(--foreground) 6%, var(--background));
+      }
+      :where(.nav-link:not(.active, [aria-selected=true], :disabled, [aria-disabled=true])):hover {
+        color: var(--foreground); background-color: color-mix(in srgb, var(--foreground) 6%, transparent);
+      }
+      :where(:is(.form-control, .form-select):enabled:not(:focus, [aria-invalid=true], [aria-disabled=true])):hover {
+        border-color: var(--muted-foreground);
+      }
+      :where(.btn-primary, .viz-tile, svg [role=button], svg .cursor-interaction):where(:not(:disabled, [aria-disabled=true])):hover { opacity: .88 }
+    }
+    :where(.btn, .nav-link, svg [role=button], svg .cursor-interaction):where(:not(:disabled, [aria-disabled=true])):active { opacity: .72 }
+    @media (prefers-reduced-motion: no-preference) {
+      :where(.btn, .nav-link) { transition: opacity 100ms ease-out, box-shadow 140ms ease-out, scale 140ms ease-out }
+      :where(.nav-link) { transition-property: opacity, box-shadow, scale, background-color, color }
+      :where(.form-control, .form-select) { transition: border-color 120ms ease-out }
+      :where(svg [role=button], svg .cursor-interaction) { transition: opacity 100ms ease-out }
+      :where(.btn, .nav-link):where(:not(.viz-tile, .btn-block, :disabled, [aria-disabled=true])):active {
+        scale: .98; transition-duration: 60ms;
+      }
+    }
+    @media (prefers-contrast: more) {
+      :root { --border: var(--muted-foreground); --input: var(--muted-foreground) }
+      .nav-link:is(.active,[aria-selected=true]) { border-color: currentColor }
+    }
     .viz-dotted-background { background-image: radial-gradient(var(--border) 1px, transparent 1px); background-size: 14px 14px }
     .viz-picker { justify-content: center; margin-top: 12px; font-size: 13px }
+    :where(.viz-picker) .btn { min-width: 32px; border-radius: 50%; font-size: 20px; line-height: 1; padding: 0 }
     .viz-picker select { width: auto; max-width: 60% }
+    @media (pointer: coarse) {
+      :is(.btn, .nav-link, .form-control, .form-select, .form-check, .form-range) { min-height: 44px; min-width: min(44px, 100%) }
+      .form-control, .form-select { font-size: max(16px, 1rem) }
+    }
     .table-responsive { overflow-x: auto }
     .table { width: 100%; border-collapse: collapse; text-align: start }
     .table :is(td,th) { text-align: inherit; padding: 10px 6px; border-bottom: 1px solid var(--border) }

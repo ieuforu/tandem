@@ -249,7 +249,7 @@ struct TimelineRowView: View {
     case .reply(let line, let question, let text, _, let streaming):
       VStack(alignment: .leading, spacing: 8) {
         RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
-          paragraphBuffer: paragraphBuffer, chat: chat, allowsWidgets: true)
+          paragraphBuffer: paragraphBuffer, chat: chat, allowsWidgets: true, widgetRow: row.id)
           .frame(maxWidth: .infinity, alignment: .leading)
           .modifier(MessageTools(row: line, questionID: question, chat: chat))
         if let changes = row.changes {

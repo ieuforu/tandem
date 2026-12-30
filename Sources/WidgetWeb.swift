@@ -4,6 +4,17 @@ import WebKit
 // Keep scripts in a separate opaque origin. The enclosing document has no
 // content from disk and no access to the file's URL or directory.
 struct WidgetWeb: NSViewRepresentable {
+  struct Identity: Hashable {
+    let chat: UUID
+    let account: Int?
+    let session: String
+    let row: String
+    let section: Int
+    let line: Int
+    let path: Data
+  }
+
+  let identity: Identity
   let fragment: String
   let onHeight: (CGFloat) -> Void
   let onFailure: () -> Void
@@ -18,7 +29,7 @@ struct WidgetWeb: NSViewRepresentable {
         """)
   }
 
-  private static func document(_ fragment: String) -> String {
+  nonisolated private static func document(_ fragment: String) -> String {
     let policy = """
       <!doctype html><meta charset="utf-8">
       <meta http-equiv="x-dns-prefetch-control" content="off">
@@ -56,39 +67,136 @@ struct WidgetWeb: NSViewRepresentable {
     """, injectionTime: .atDocumentStart, forMainFrameOnly: false)
 
   // Inject into an isolated JS world. Only that world can see the handler,
-  // and its sole output is a bounded number, never a widget command.
+  // and it can only report layout dimensions and scrollability.
   private static let measure = WKUserScript(source: """
     if (parent === top && location.href === "about:srcdoc" && document.body) {
-      let last = 0, timer;
+      let lastHeight = 0, lastOverflow = false, lastTime = 0, timer = null, path = [];
       const measure = () => {
         timer = null;
-        const height = Math.min(800, Math.ceil(document.body.getBoundingClientRect().bottom));
-        if (height > 0 && height !== last) {
-          last = height;
-          window.webkit.messageHandlers.size.postMessage(height);
-        }
+        lastTime = performance.now();
+        if (!document.body) return;
+        const bottom = Math.ceil(document.body.getBoundingClientRect().bottom);
+        const height = Math.min(800, bottom);
+        if (height <= 0) return;
+        const overflow = bottom > 800 || document.documentElement.scrollHeight > 800 ||
+          path.some(el => el.isConnected && el.clientHeight > 0 && el.scrollHeight > el.clientHeight &&
+            ["auto", "scroll", "overlay"].includes(getComputedStyle(el).overflowY));
+        if (height === lastHeight && overflow === lastOverflow) return;
+        lastHeight = height;
+        lastOverflow = overflow;
+        window.webkit.messageHandlers.size.postMessage({height, overflow});
       };
+      const schedule = () => {
+        timer ??= setTimeout(measure, Math.max(0, 40 - (performance.now() - lastTime)));
+      };
+      // Leave scrollable controls and nested panels to WebKit under the pointer.
+      addEventListener("pointerover", event => {
+        if (!event.isTrusted) return;
+        path = event.composedPath().filter(el => el instanceof Element &&
+          el !== document.body && el !== document.documentElement);
+        schedule();
+      }, true);
+      addEventListener("pointerout", event => {
+        if (!event.isTrusted || event.relatedTarget) return;
+        path = [];
+        schedule();
+      }, true);
+      addEventListener("input", schedule, true);
       measure();
-      new ResizeObserver(() => { timer ??= setTimeout(measure, 80); }).observe(document.body);
+      new ResizeObserver(schedule).observe(document.body);
     }
     """, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .defaultClient)
 
-  final class Coordinator: NSObject, WKScriptMessageHandler {
+  final class Receiver: NSObject, WKScriptMessageHandler {
     weak var page: Page?
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
       guard let page, !message.frameInfo.isMainFrame, message.webView === page,
-        let number = message.body as? NSNumber, (1...800).contains(number.intValue) else { return }
-      page.pending?.cancel()
-      page.height?(CGFloat(number.intValue))
+        let size = message.body as? [String: Any], let number = size["height"] as? NSNumber,
+        let overflow = size["overflow"] as? Bool, (1...800).contains(number.intValue) else { return }
+      page.hasOverflow = overflow
+      guard page.measured != CGFloat(number.intValue) else { return }
+      page.measured = CGFloat(number.intValue)
+      if let update = page.height {
+        page.pending?.cancel()
+        update(page.measured)
+      }
     }
   }
-
-  func makeCoordinator() -> Coordinator { Coordinator() }
 
   final class Page: WKWebView, WKNavigationDelegate, WKUIDelegate {
     var height: ((CGFloat) -> Void)?
     var failure: (() -> Void)?
     var pending: Task<Void, Never>?
+    var identity: Identity?
+    var source = ""
+    var measured: CGFloat = 0
+    func dispose() {
+      pending?.cancel()
+      identity = nil
+      source = ""
+      navigationDelegate = nil
+      uiDelegate = nil
+      configuration.userContentController.removeAllScriptMessageHandlers()
+      stopLoading()
+    }
+    func fail() {
+      measured = 0
+      identity = nil
+      if let failure { failure() }
+      else if let index = WidgetWeb.recent.firstIndex(where: { $0 === self }) {
+        WidgetWeb.evict(index)
+      }
+    }
+    var hasOverflow = false
+    private weak var wheelFeed: FeedScroll?
+    private var wheelRouted = false
+    private var wheelStart: NSEvent?
+
+    func resetGesture() {
+      wheelStart = nil
+      wheelRouted = false
+      wheelFeed = nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+      let phase = event.phase, momentum = event.momentumPhase
+      let discrete = phase.isEmpty && momentum.isEmpty
+      if discrete || !phase.intersection([.mayBegin, .began]).isEmpty {
+        resetGesture()
+      }
+      // Lock on the first movement. A touch may start with a zero delta,
+      // and its momentum can continue after the pointer leaves the widget.
+      if !wheelRouted {
+        let dx = abs(event.scrollingDeltaX), dy = abs(event.scrollingDeltaY)
+        if !discrete && dx == 0 && dy == 0 {
+          if phase.contains(.began) { wheelStart = event }
+          if !phase.intersection([.ended, .cancelled]).isEmpty { wheelStart = nil }
+          return
+        }
+        wheelRouted = true
+        if !hasOverflow && dy > dx
+          && event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty
+        {
+          // A wide preview can be inside another, horizontal scroll view.
+          var ancestor = superview
+          while let view = ancestor {
+            if let feed = view as? FeedScroll { wheelFeed = feed; break }
+            ancestor = view.superview
+          }
+        }
+      }
+      let start = wheelStart
+      wheelStart = nil
+      if let feed = wheelFeed {
+        guard feed.window != nil, !feed.isHiddenOrHasHiddenAncestor else { return }
+        if let start { feed.scrollWheel(with: start) }
+        feed.scrollWheel(with: event)
+      } else {
+        if let start { super.scrollWheel(with: start) }
+        super.scrollWheel(with: event)
+      }
+    }
+
     private var initial = true
     private var loadingFrame = true
 
@@ -114,52 +222,138 @@ struct WidgetWeb: NSViewRepresentable {
     func webView(_ webView: WKWebView, requestGeolocationPermissionFor origin: WKSecurityOrigin,
       initiatedBy frame: WKFrameInfo) async -> WKPermissionDecision { .deny }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
-      withError error: Error) { failure?() }
+      withError error: Error) { fail() }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
-      withError error: Error) { failure?() }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failure?() }
+      withError error: Error) { fail() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fail() }
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) { menu.removeAllItems() }
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation { [] }
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool { false }
   }
 
-  func makeNSView(context: Context) -> Page {
-    let config = WKWebViewConfiguration()
-    config.websiteDataStore = .nonPersistent()
-    config.preferences.javaScriptCanOpenWindowsAutomatically = false
-    config.allowsAirPlayForMediaPlayback = false
-    config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "size")
-    config.userContentController.addUserScript(Self.restrict)
-    config.userContentController.addUserScript(Self.measure)
-    let page = Page(frame: .zero, configuration: config)
-    context.coordinator.page = page
-    page.navigationDelegate = page
-    page.uiDelegate = page
-    page.allowsLinkPreview = false
-    page.height = onHeight
-    page.failure = onFailure
-    page.pending = Task { @MainActor [weak page, fragment] in
-      guard let rules = try? await Self.rules.value else { page?.failure?(); return }
-      guard !Task.isCancelled else { return }
-      page?.configuration.userContentController.add(rules)
-      page?.loadHTMLString(Self.document(fragment), baseURL: nil)
-      do { try await Task.sleep(for: .seconds(8)) } catch { return }
-      page?.failure?()
+  // Park at most two detached documents. Keeping the opaque document itself
+  // avoids extracting form values, running replay scripts or persisting state.
+  private static var recent: [Page] = []
+  private static var pressure: DispatchSourceMemoryPressure?
+
+  private static func take(_ index: Int) -> Page {
+    let page = recent.remove(at: index)
+    page.pending?.cancel()
+    if recent.isEmpty {
+      pressure?.cancel()
+      pressure = nil
     }
     return page
   }
 
-  func updateNSView(_ view: Page, context: Context) {
-    view.height = onHeight
-    view.failure = onFailure
+  private static func evict(_ index: Int) { take(index).dispose() }
+
+  static func reservedHeight(_ key: Identity) -> CGFloat? {
+    recent.first { $0.identity == key }?.measured
   }
 
-  static func dismantleNSView(_ page: Page, coordinator: Coordinator) {
+  static func discard(_ key: Identity) {
+    if let i = recent.firstIndex(where: { $0.identity == key }) {
+      evict(i)
+    }
+  }
+
+  private func recover() -> Page? {
+    guard let index = Self.recent.firstIndex(where: { $0.identity == identity }) else { return nil }
+    let page = Self.take(index)
+    // Always recheck the file through ProjectReader before reuse, including
+    // byte-exact content. A path may have been rewritten between two visits.
+    guard page.source.utf8.elementsEqual(fragment.utf8) else { page.dispose(); return nil }
+    return page
+  }
+
+  final class Container: NSView {
+    let page: Page
+    init(_ page: Page) {
+      self.page = page
+      super.init(frame: .zero)
+      page.frame = bounds
+      page.autoresizingMask = [.width, .height]
+      addSubview(page)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+  }
+
+  func makeNSView(context: Context) -> Container {
+    let page: Page
+    if let existing = recover() {
+      page = existing
+      page.pending = Task { @MainActor [weak page] in
+        guard !Task.isCancelled, let page, page.measured > 0 else { return }
+        page.height?(page.measured)
+      }
+    } else {
+      let config = WKWebViewConfiguration()
+      config.websiteDataStore = .nonPersistent()
+      config.preferences.javaScriptCanOpenWindowsAutomatically = false
+      config.allowsAirPlayForMediaPlayback = false
+      let receiver = Receiver()
+      config.userContentController.add(receiver, contentWorld: .defaultClient, name: "size")
+      config.userContentController.addUserScript(Self.restrict)
+      config.userContentController.addUserScript(Self.measure)
+      page = Page(frame: .zero, configuration: config)
+      receiver.page = page
+      page.identity = identity
+      page.source = fragment
+      page.navigationDelegate = page
+      page.uiDelegate = page
+      page.allowsLinkPreview = false
+      page.underPageBackgroundColor = .clear
+      page.pending = Task { @MainActor [weak page, fragment] in
+        guard let rules = try? await Self.rules.value else { page?.fail(); return }
+        guard !Task.isCancelled else { return }
+        let build = Task.detached(priority: .userInitiated) {
+          Self.document(WidgetStyle.prefix + fragment)
+        }
+        let html = await build.value
+        guard !Task.isCancelled else { return }
+        page?.configuration.userContentController.add(rules)
+        page?.loadHTMLString(html, baseURL: nil)
+        do { try await Task.sleep(for: .seconds(8)) } catch { return }
+        page?.fail()
+      }
+    }
+    page.height = onHeight
+    page.failure = onFailure
+    return Container(page)
+  }
+
+  func updateNSView(_ view: Container, context: Context) {
+    view.page.height = onHeight
+    view.page.failure = onFailure
+  }
+
+  static func dismantleNSView(_ view: Container, coordinator: ()) {
+    let page = view.page
     page.pending?.cancel()
-    coordinator.page = nil
     page.height = nil
     page.failure = nil
-    page.configuration.userContentController.removeAllScriptMessageHandlers()
-    page.stopLoading()
+    page.resetGesture()
+    page.removeFromSuperview()
+    guard page.measured > 0, let key = page.identity else { page.dispose(); return }
+    page.pauseAllMediaPlayback(completionHandler: nil)
+    discard(key)
+    recent.append(page)
+    if recent.count > 2 { evict(0) }
+    if pressure == nil {
+      let signal = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+      signal.setEventHandler {
+        MainActor.assumeIsolated {
+          while !recent.isEmpty { evict(0) }
+        }
+      }
+      pressure = signal
+      signal.activate()
+    }
+    page.pending = Task { @MainActor [weak page] in
+      do { try await Task.sleep(for: .seconds(120)) } catch { return }
+      guard let page, let i = recent.firstIndex(where: { $0 === page }) else { return }
+      evict(i)
+    }
   }
 }
