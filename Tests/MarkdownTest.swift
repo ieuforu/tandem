@@ -1099,6 +1099,30 @@ import WebKit
   }
 
   @MainActor static func checkInterruptedCode() {
+    for fence in ["```", "~~~~"] {
+      let buffer = ReplyMarkdown.LiveFence()
+      var text = "说明\n```js\nx\n```\n  " + fence + "swift\r\n" + String(repeating: "let a = 1\r\n", count: 900)
+      func verify() {
+        precondition(buffer.sections(text).elementsEqual(ReplyMarkdown.sections(text), by: SourceText.identical))
+      }
+      verify()
+      for delta in ["let s = `a`", "\r", "\n", "e", "\u{301}", "🙂", "\u{2028}", "  ", String(fence.prefix(2))] {
+        text += delta
+        verify()
+      }
+      precondition(buffer.fullScans == 1)
+      text += String(fence.dropFirst(2)) + "  "
+      verify()
+      // An apparent closer can become literal again, then receive a server edit.
+      text += "more"
+      verify()
+      text = text.replacingOccurrences(of: "e\u{301}", with: "é")
+      verify()
+      text += "\n" + fence + "\n尾声"
+      verify()
+      buffer.reset()
+      verify()
+    }
     let ticks = String(repeating: "`", count: 3)
     let opening = ticks + "sh\r\n  echo OK  \r\n" + ticks + "\r\n  " + ticks + "swift"
     let code = "  let 数据_A = 1  \r\n\tprint(数据_A)\t"

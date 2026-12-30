@@ -290,3 +290,62 @@ enum ReplyMarkdown {
   }
   #endif
 }
+
+extension ReplyMarkdown {
+  // The opening run and its info line are stable once a newline has arrived.
+  // Keep only the currently open block, scoped to its visible streaming row.
+  final class LiveFence {
+    private var snapshot = ""
+    private var parts = [String]()
+    private var bodyStart = 0
+    private var marker: UInt8 = 0
+    #if MARKDOWN_TEST
+      private(set) var fullScans = 0
+    #endif
+
+    func reset() {
+      snapshot = ""
+      parts = []
+    }
+
+    func sections(_ text: String) -> [String] {
+      #if LEGACY_FENCE_BOUNDARY
+        return ReplyMarkdown.sections(text)
+      #else
+        let bytes = text.utf8
+        if !parts.isEmpty, SourceText.starts(text, with: snapshot) {
+          let old = snapshot.utf8.count
+          if bytes.count == old { return parts }
+          // A closing run can straddle two appends. Delegate candidate lines,
+          // indent validation, marker widths and server corrections to the
+          // canonical parser. Ordinary deltas only add literal code.
+          var run = 0
+          for byte in bytes.dropFirst(old - 2) {
+            run = byte == marker ? run + 1 : 0
+            if run == 3 { break }
+          }
+          if run < 3 {
+            snapshot = text
+            parts[parts.count - 1] = String(decoding: bytes.dropFirst(bodyStart), as: UTF8.self)
+            return parts
+          }
+        }
+        #if MARKDOWN_TEST
+          fullScans += 1
+        #endif
+        let result = ReplyMarkdown.sections(text)
+        guard result.count.isMultiple(of: 2), let body = result.last, body.utf8.count >= 1024,
+          body.contains(where: \.isNewline), let byte = bytes.dropLast(body.utf8.count).last
+        else {
+          if !parts.isEmpty { reset() }
+          return result
+        }
+        bodyStart = bytes.count - body.utf8.count
+        marker = byte
+        snapshot = text
+        parts = result
+        return result
+      #endif
+    }
+  }
+}

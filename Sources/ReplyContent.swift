@@ -327,6 +327,7 @@ struct RichReply: View {
   private static let syntaxMemo = RenderMemo<AttributedString>(count: 96, bytes: 12 << 20)
   private static let partsMemo = RenderMemo<[Part]>(count: 600, bytes: 4 << 20)
   private static let sectionsMemo = RenderMemo<[String]>(count: 400, bytes: 4 << 20)
+  @State private var liveFence = ReplyMarkdown.LiveFence()
   static func parsedInline(_ text: String) -> AttributedString {
     inlineMemo.value(text) { ReplyMarkdown.inline(text) }
   }
@@ -598,7 +599,7 @@ struct RichReply: View {
     let proseWidth = min(columnWidth ?? style.column, style.column)
     let lineGap = style.lineGap(for: proseWidth)
     let blockGap = style.blockGap
-    let parts = streaming ? ReplyMarkdown.sections(text)
+    let parts = streaming ? liveFence.sections(text)
       : Self.sectionsMemo.value(text) { ReplyMarkdown.sections(text) }
     VStack(alignment: .leading, spacing: blockGap) {
       ForEach(Array(parts.enumerated()), id: \.offset) { i, s in
@@ -688,6 +689,7 @@ struct RichReply: View {
       }
     }.font(Font(style.font())).lineSpacing(lineGap).textSelection(.enabled)
       .environment(\.openURL, ReplyLink.action(project: project) { [$preview] in $preview.wrappedValue = $0 })
+      .onChange(of: streaming) { if !streaming { liveFence.reset() } }
       .filePreview($preview, chat: chat)
   }
 }
