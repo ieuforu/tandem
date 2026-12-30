@@ -15,6 +15,7 @@ import WebKit
     copyLinks()
     checkReadingStyle()
     checkSpacing()
+    try checkTableDrag(in: dir)
     checkStreamingTables()
     checkTableStream()
     checkCodeSelection()
@@ -444,6 +445,89 @@ import WebKit
     guard let sheet = window.attachedSheet else { throw Issue("Missing linked image preview") }
     window.endSheet(sheet)
     print("PASS project image link presents a sheet and offers Finder in the context menu")
+  }
+
+  @MainActor static func checkTableDrag(in root: URL) throws {
+    let chat = Chat(.codex, Session(id: "table-selection", title: "表格", cwd: root.path), root.path)
+    chat.ready = true
+    chat.historyReady = true
+    chat.opened = true
+    let answer = """
+      开始正文
+      - 列表
+
+      | 名称 | 数值 | 甲 | 乙 | 丙 | 丁 | 戊 | 己 |
+      | --- | ---: | --- | --- | --- | --- | --- | --- |
+      | 速度 | 120 | 1 | 2 | 3 | 4 | 5 | 6 |
+
+      | **备注** | 单位 |
+      | --- | --- |
+      | 帧率 | Hz |
+
+      结束正文
+
+      ```
+      let other = 0
+      ```
+
+      代码后
+      """
+    chat.lines = [Line(id: "prev/a", kind: .agent, text: "上一条"),
+      Line(id: "t/a", kind: .agent, text: answer)]
+    let host = FeedContainer(frame: NSRect(x: 0, y: 0, width: 780, height: 750))
+    let feed = FeedScroll(chat, saved: nil)
+    host.install(feed)
+    let window = NSWindow(contentRect: host.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    window.contentView = host
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally(); window.contentView = nil; chat.close() }
+    feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .done, jump: 0,
+      footer: 64, follow: .constant(true))) { _ in }
+    host.layoutSubtreeIfNeeded()
+    func find(_ node: NSView) -> SelectionView? {
+      if let view = node as? SelectionView, view.string == "开始正文" { return view }
+      for child in node.subviews { if let view = find(child) { return view } }
+      return nil
+    }
+    guard let first = find(host) else { throw Issue("Missing paragraph before tables") }
+    let runs = feed.selectionNeighbors(of: first)
+    guard runs.count == 5, runs[2].tabularRows == 2, runs[3].isTable, runs[3].tabularRows == 0,
+      let last = runs.last, last.string == "结束正文"
+    else { throw Issue("Wrong selection chain \(runs.map(\.string))") }
+    precondition(runs[2].enclosingScrollView !== feed) // Horizontal scroll inside the feed.
+    func point(_ view: SelectionView, _ token: String) -> NSPoint {
+      let range = (view.string as NSString).range(of: token)
+      let manager = view.layoutManager!
+      let rect = manager.boundingRect(forGlyphRange: manager.glyphRange(forCharacterRange: range,
+        actualCharacterRange: nil), in: view.textContainer!)
+      return view.convert(NSPoint(x: rect.minX + view.textContainerOrigin.x + 1,
+        y: rect.midY + view.textContainerOrigin.y), to: nil)
+    }
+    func drag(_ source: SelectionView, _ from: String, _ destination: SelectionView, _ to: String,
+      _ expected: String) throws {
+      func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+      }
+      let end = point(destination, to)
+      source.mouseDown(with: event(.leftMouseDown, point(source, from)))
+      source.mouseDragged(with: event(.leftMouseDragged, end))
+      source.mouseUp(with: event(.leftMouseUp, end))
+      guard source.hasExtendedSelection, source.writeSelection(to: board, types: [.string]),
+        board.string(forType: .string) == expected
+      else { throw Issue("Unexpected drag text \(String(reflecting: board.string(forType: .string)))") }
+      source.clearReplySelection()
+      precondition(!runs.contains(where: \.participatesInDrag) && host.accessory.bubble == nil)
+    }
+    let prefix = "始正文\n• 列表\n\n名称\t数值\t甲\t乙\t丙\t丁\t戊\t己\n速度\t120\t1\t2\t3\t4\t5\t6"
+    let text = "\(prefix)\n\n备注\t单位\n帧率\tHz\n\n结束"
+    try drag(first, "始", last, "正", text)
+    try drag(last, "正", first, "始", text)
+    try drag(runs[2], "度", last, "正", "度\t120\t1\t2\t3\t4\t5\t6\n\n备注\t单位\n帧率\tHz\n\n结束")
+    try drag(runs[3], "位", first, "始", "\(prefix)\n\n备注\t单")
+    precondition(!window.isVisible)
+    print("PASS forward/reverse selection across prose, lists, compact and wrapping tables with TSV copy")
   }
 
   @MainActor static func checkDrag(output: URL) async throws {

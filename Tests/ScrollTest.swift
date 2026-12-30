@@ -342,7 +342,8 @@ import SwiftUI
         guard let text = textView(feed, token: token), let manager = text.layoutManager else {
           throw Issue("Missing reading text \(token)")
         }
-        if text.isCode || text.isTable { precondition(text.position == nil) }
+        if text.isCode { precondition(text.position == nil) }
+        if text.isTable { precondition((text.position == nil) == chat.running) }
         let source = text.string as NSString
         let glyph = manager.glyphIndexForCharacter(at: source.range(of: token).location)
         var range = NSRange()

@@ -577,7 +577,7 @@ struct RichReply: View {
   private func tableDocument(_ grid: ReplyTypography.Table, position: ReplyPosition) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       let content = SelectableRun(value: grid.text, project: project, appending: streaming && grid.tabularRows > 0,
-        position: position, tableWidth: grid.width, tabularRows: grid.tabularRows)
+        position: position, tableWidth: grid.width, tabularRows: grid.tabularRows, streamingTable: streaming)
         .frame(width: grid.width)
         .fixedSize(horizontal: false, vertical: true)
       // Timeline already knows both widths. Avoid asking ViewThatFits to

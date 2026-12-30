@@ -266,8 +266,12 @@ struct ReplyPosition {
   init?(_ source: SelectionView, event: NSEvent) {
     guard source.position != nil, event.clickCount == 1,
       event.modifierFlags.intersection([.shift, .option, .control, .command]).isEmpty,
-      let feed = source.enclosingScrollView as? FeedScroll,
       let window = source.window else { return nil }
+    // A wide table lives inside its own horizontal clip. Resolve the same
+    // conversation as its surrounding prose, even for a drag starting there.
+    var scroll = source.enclosingScrollView
+    while let inner = scroll, !(inner is FeedScroll) { scroll = inner.superview?.enclosingScrollView }
+    guard let feed = scroll as? FeedScroll else { return nil }
     let offset = source.insertion(at: event.locationInWindow)
     // Keep native link clicks, drag-and-drop and word selection.
     guard !NSLocationInRange(offset, source.selectedRange()) else { return nil }
@@ -526,9 +530,11 @@ struct ReplyPosition {
     return NSRange(start..<end, in: text)
   }
 
-  // Keep code and table addresses out of the adjacent-prose drag chain.
+  // A live table can switch between paragraph cells and tab stops as rows
+  // arrive. Only join the drag chain when its text offsets are stable.
+  fileprivate var streamingTable = false
   var readingPosition: ReplyPosition?
-  var position: ReplyPosition? { isCode || isTable ? nil : readingPosition }
+  var position: ReplyPosition? { isCode || streamingTable ? nil : readingPosition }
   private var drag: ReplyDrag?
   fileprivate weak var participant: ReplyDrag?
   var hasExtendedSelection: Bool { drag?.extended == true }
@@ -1149,6 +1155,7 @@ struct SelectableRun: NSViewRepresentable {
   var position: ReplyPosition?
   var tableWidth: CGFloat?
   var tabularRows = 0
+  var streamingTable = false
   // TextKit replaces the requested system font with fallback faces during
   // shaping. Compare immutable inputs, never the resulting text storage.
   @MainActor final class Coordinator {
@@ -1192,6 +1199,7 @@ struct SelectableRun: NSViewRepresentable {
     view.openReplyURL = context.environment.openURL
     view.readingPosition = position
     view.isTable = tableWidth != nil
+    view.streamingTable = streamingTable
     if view.tabularRows != tabularRows {
       view.tabularRows = tabularRows
       view.textContainerInset = NSSize(width: 0, height: tabularRows > 0 ? SelectionView.headerTop : 0)
