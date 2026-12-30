@@ -16,6 +16,7 @@ import WebKit
     checkReadingStyle()
     checkSpacing()
     checkStreamingTables()
+    checkTableStream()
     checkCodeSelection()
     checkInterruptedCode()
     try await checkDocumentPreviews(in: dir)
@@ -1251,6 +1252,36 @@ import WebKit
     coordinator.update("", closed: false, view: v)
     precondition(v.string.isEmpty && coordinator.size(in: v)!.width <= 2)
     print("PASS CRLF splits, byte-exact corrections, stable code measurements and syntax cancellation")
+  }
+
+  private static func checkTableStream() {
+    let stream = ReplyMarkdown.TableStream()
+    let heading = "|项目|值|\r\n|:---|---:|\r\n"
+    let prefix = heading + String(repeating: "|甲|1|\r\n", count: 2_000)
+    func table(_ text: String, changes: Int) -> [[String]] {
+      let start = stream.tokenizations
+      let parts = ReplyMarkdown.parse(text, stream: stream)
+      guard parts.count == 1, case .table(let rows, let columns) = parts[0],
+        columns == [.leading, .trailing] else { preconditionFailure("lost streaming table") }
+      precondition(stream.tokenizations - start == changes)
+      return rows
+    }
+    let first = table(prefix + "|x|e", changes: 2_003)
+    let final = table(prefix + "|x|e\u{301}|", changes: 1)
+    precondition(first.last == ["x", "e"] && final.last == ["x", "é"])
+    let replaced = table(prefix + "|x|é|", changes: 1)
+    precondition(SourceText.identical(replaced.last![1], "é"))
+    let batch = table(prefix + "|x|é|\r\n|a\\|b|`c|d`|\n|x|$|y|$|", changes: 2)
+    precondition(batch.suffix(2).elementsEqual([["a|b", "`c|d`"], ["x", "$|y|$"]]))
+    let edited = heading + "|改|1|\r\n" + String(repeating: "|甲|1|\r\n", count: 1_999)
+    precondition(table(edited + "|x|é|\r\n|a\\|b|`c|d`|\n|x|$|y|$|", changes: 1)[1] == ["改", "1"])
+    stream.reset()
+    let small = heading + "|短|\n"
+    precondition(table(small, changes: 3).last == ["短"])
+    let malformed = ReplyMarkdown.parse(small + "|a|b|c|", stream: stream)
+    guard malformed.count == 2, case .line("|a|b|c|") = malformed.last else { preconditionFailure() }
+    precondition(table(small + "|a|b|", changes: 1).last == ["a", "b"])
+    print("PASS live table tokenization reuse, batch append, CRLF, source corrections and overflow")
   }
 
   @MainActor static func checkStreamingTables() {

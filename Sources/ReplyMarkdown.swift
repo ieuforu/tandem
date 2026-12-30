@@ -176,8 +176,44 @@ enum ReplyMarkdown {
     return text.allSatisfy(\.isWhitespace) ? "" : text
   }
 
-  static func parse(_ text: String) -> [Part] {
+  // A row's escapes, math and code spans depend only on its exact source.
+  // Keep one tokenization per candidate line in the live section, even if a
+  // partial delimiter changes how many rows currently belong to the table.
+  final class TableStream {
+    private var rows: [Int: (source: String, cells: [String]?)] = [:]
+    private var lineCount = 0
+    #if MARKDOWN_TEST
+      private(set) var tokenizations = 0
+    #endif
+
+    func reset() {
+      rows = [:]
+      lineCount = 0
+    }
+
+    fileprivate func begin(_ count: Int) {
+      if count < lineCount { reset() }
+      lineCount = count
+    }
+
+    fileprivate func cells(_ source: String, at index: Int) -> [String]? {
+      if let hit = rows[index], hit.source.utf8.elementsEqual(source.utf8) { return hit.cells }
+      #if MARKDOWN_TEST
+        tokenizations += 1
+      #endif
+      let parsed = ReplyMarkdown.cells(source)
+      rows[index] = (source, parsed)
+      return parsed
+    }
+  }
+
+  static func parse(_ text: String, stream: TableStream? = nil) -> [Part] {
     let lines = paragraphLines(text)
+    stream?.begin(lines.count)
+    func rowCells(_ index: Int) -> [String]? {
+      if let stream { return stream.cells(lines[index], at: index) }
+      return cells(lines[index])
+    }
     var parts = [Part]()
     var i = 0
     while i < lines.count {
@@ -201,9 +237,9 @@ enum ReplyMarkdown {
       // Rule out a table before tokenizing the header. A prose line can
       // contain pipes alongside many kilobytes of otherwise ordinary text.
       guard i + 1 < lines.count, lines[i].utf8.contains(UInt8(ascii: "|")),
-        lines[i + 1].utf8.contains(UInt8(ascii: "-")), let rule = cells(lines[i + 1]),
+        lines[i + 1].utf8.contains(UInt8(ascii: "-")), let rule = rowCells(i + 1),
         rule.allSatisfy({ $0.range(of: "^:?-+:?$", options: .regularExpression) != nil }),
-        let header = cells(lines[i]), header.count == rule.count
+        let header = rowCells(i), header.count == rule.count
       else {
         if let item = ListItem(lines[i]) {
           parts.append(.list(item))
@@ -218,7 +254,7 @@ enum ReplyMarkdown {
       }
       var rows = [header]
       i += 2
-      while i < lines.count, let row = cells(lines[i]) {
+      while i < lines.count, let row = rowCells(i) {
         if row.count > header.count { break }
         // Preserve sparse source rows. A wide header followed by short
         // rows must not allocate a dense matrix of trailing empty strings.

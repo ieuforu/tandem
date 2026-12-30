@@ -328,6 +328,7 @@ struct RichReply: View {
   private static let partsMemo = RenderMemo<[Part]>(count: 600, bytes: 4 << 20)
   private static let sectionsMemo = RenderMemo<[String]>(count: 400, bytes: 4 << 20)
   @State private var liveFence = ReplyMarkdown.LiveFence()
+  @State private var tableStream = ReplyMarkdown.TableStream()
   static func parsedInline(_ text: String) -> AttributedString {
     inlineMemo.value(text) { ReplyMarkdown.inline(text) }
   }
@@ -608,7 +609,9 @@ struct RichReply: View {
           let marker: Character = end == .streaming ? Self.openMarker(in: text, tail: s) : "`"
           CodeBlock(source: s, end: end, marker: marker, section: i)
         } else {
-          let lines = Self.parse(s)
+          // Keep live table prefixes out of the shared history cache.
+          let liveTable = streaming && i == parts.count - 1 && s.utf8.contains(UInt8(ascii: "|"))
+          let lines = liveTable ? ReplyMarkdown.parse(s, stream: tableStream) : Self.parse(s)
           VStack(alignment: .leading, spacing: blockGap - 1) {
             ForEach(Array(lines.enumerated()), id: \.offset) { j, part in
               switch part {
@@ -689,7 +692,12 @@ struct RichReply: View {
       }
     }.font(Font(style.font())).lineSpacing(lineGap).textSelection(.enabled)
       .environment(\.openURL, ReplyLink.action(project: project) { [$preview] in $preview.wrappedValue = $0 })
-      .onChange(of: streaming) { if !streaming { liveFence.reset() } }
+      .onChange(of: streaming) {
+        if !streaming {
+          liveFence.reset()
+          tableStream.reset()
+        }
+      }
       .filePreview($preview, chat: chat)
   }
 }
