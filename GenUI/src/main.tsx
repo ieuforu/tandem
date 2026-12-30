@@ -81,7 +81,20 @@ function fail() {
   root.setAttribute('role', 'alert')
   root.textContent = '无法显示交互预览，请检查组件类型和数据格式。'
 }
-try {
-  const card = parseCard(document.getElementById('tandem-spec')!.textContent!)
-  createRoot(root, {onUncaughtError: fail}).render(<Preview card={card}/>)
-} catch { fail() }
+const spec = document.getElementById('tandem-spec')!
+const renderer = createRoot(root, {onUncaughtError: fail})
+function renderCard() {
+  try {
+    const card = parseCard(spec.textContent!)
+    renderer.render(<Preview card={card}/>)
+  } catch { fail() }
+}
+
+// A prewarmed sandbox starts without any spec. Native code supplies it once,
+// after the same file validation as a cold mount. Both use the same parser.
+if (spec.hasAttribute('data-deferred')) {
+  spec.addEventListener('tandem-input', renderCard, {once: true})
+  spec.setAttribute('data-ready', '')
+} else {
+  renderCard()
+}

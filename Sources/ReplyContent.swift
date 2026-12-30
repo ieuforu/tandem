@@ -668,7 +668,7 @@ struct RichReply: View {
               case .line(let line):
                 if allowsWidgets, let chat, chat.codex, line.hasPrefix(ReplyWidget.prefix) {
                   if streaming {
-                    Text("正在准备交互预览…").font(.callout).foregroundStyle(.secondary)
+                    StreamingWidget(slot: .init(chat: chat.id, row: widgetRow, section: i, line: j))
                   } else if let source = ReplyWidget(line, session: chat.sessionID, project: chat.projectDirectory) {
                     let identity = WidgetWeb.Identity(chat: chat.id, account: chat.meter?.account,
                       session: chat.sessionID, row: widgetRow, section: i, line: j, path: Data(source.path.utf8))

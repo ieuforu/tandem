@@ -5,9 +5,17 @@ import WebKit
 // An unordered window can validate layout and page reuse, not display FPS.
 @MainActor enum GenUILab {
   static func run(_ root: String) async throws {
+    try await replay(root + "/cold", streaming: false)
+    try await replay(root + "/warm", streaming: true)
+    // Control for one-off startup costs of the process and cached bundle.
+    try await replay(root + "/control", streaming: false)
+  }
+
+  private static func replay(_ root: String, streaming: Bool) async throws {
     let folder = URL(fileURLWithPath: root).appendingPathComponent("outputs")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let paths = try [("usage", "过去七天"), ("storage", "可用空间")].map { name, title in
+    let labels = ["过去七天", "可用空间"].map { $0 + " </script><b id=x>文本</b>" }
+    let paths = try zip(["usage", "storage"], labels).map { name, title in
       let file = folder.appendingPathComponent(name + ".html")
       let data = WidgetWeb.genUIMarker + "\n" +
         #"{"title":"\#(title)","blocks":[{"type":"switch","label":"显示详情","value":false,"blocks":[{"type":"text","text":"明细"}]}]}"#
@@ -57,12 +65,50 @@ import WebKit
             && page.measured > 44 && page.presented == page.measured && page.frame.height == page.measured
         } && abs(feed.maximum - feed.y) <= 0.5 && feed.reading == nil
     }
+    var prewarmed: [WidgetWeb.Page] = []
+    var frames: [WKFrameInfo] = []
+    if streaming {
+      let began = ScrollProbe.now()
+      chat.activeTurn = "tail"
+      chat.running = true
+      feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .working,
+        jump: 0, footer: 40, follow: .constant(true), returnControl: control)) { _ in }
+      try await wait("blank prewarmed frames") {
+        prewarmed = WidgetWeb.warmPages
+        return prewarmed.count == files.count && prewarmed.allSatisfy { $0.readyFrame != nil }
+      }
+      precondition(pages(feed).isEmpty && prewarmed.allSatisfy {
+        $0.identity == nil && $0.source == nil && $0.measured == 0 && !$0.configuration.websiteDataStore.isPersistent
+      })
+      print("GenUI two cards, blank runtime preparation ms", ScrollProbe.ms(began))
+      frames = prewarmed.compactMap(\.readyFrame)
+      chat.running = false
+      chat.activeTurn = ""
+    }
     let start = ScrollProbe.now()
     feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .done,
       jump: 0, footer: 40, follow: .constant(true), returnControl: control)) { _ in }
+    try await wait("first measured") {
+      let cards = pages(feed)
+      return cards.count == files.count && cards.allSatisfy { $0.measured > 44 }
+    }
+    let measured = ScrollProbe.ms(start)
     try await wait("first layout", until: settled)
-    print("GenUI two cards, initial layout ms", ScrollProbe.ms(start))
+    print("GenUI two cards,", folder.deletingLastPathComponent().lastPathComponent, "measured ms", measured,
+      "settled ms", ScrollProbe.ms(start))
     let originals = pages(feed)
+    precondition(WidgetWeb.warmPages.isEmpty && prewarmed.allSatisfy { blank in
+      originals.contains { $0 === blank && $0.readyFrame == nil && !$0.awaitingWarmLayout }
+    })
+    for (page, frame) in zip(prewarmed, frames) {
+      let title = page.identity?.path == Data(paths[0].utf8) ? labels[0] : labels[1]
+      let result: Any? = try await page.callAsyncJavaScript("""
+        try { parent.document.body; return false; } catch {}
+        return !document.getElementById("x") &&
+          document.querySelector("h2")?.textContent === title;
+        """, arguments: ["title": title], in: frame, contentWorld: .defaultClient)
+      guard result as? Bool == true else { throw Issue("GenUI prewarmed sandbox or spec mismatch") }
+    }
     let keys = originals.compactMap(\.identity)
     var returns = [Double]()
     for _ in 0..<3 {

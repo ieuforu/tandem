@@ -53,6 +53,19 @@ struct ReplyWidget: Hashable, Sendable {
   }
 }
 
+struct StreamingWidget: View {
+  @Environment(\.feedPriority) private var priority
+  let slot: WidgetWeb.Slot
+
+  var body: some View {
+    Text("正在准备交互预览…").font(.callout).foregroundStyle(.secondary)
+      .task(id: slot) {
+        do { try await priority?.waitForIdle() } catch { return }
+        if !Task.isCancelled { WidgetWeb.prewarm(slot) }
+      }
+  }
+}
+
 struct ReplyWidgetView: View {
   @Environment(\.feedPriority) private var priority
   let source: ReplyWidget
@@ -106,9 +119,11 @@ struct ReplyWidgetView: View {
                 initialHeight: reserved, reduceMotion: motion.reduced, onHeight: { value, visible in
                 if height != value { height = value }
                 if presented != visible { presented = visible }
-              }, onFailure: {
-                failed = true
+              }, onFailure: { warmStart in
                 self.document = nil
+                // A lost speculative process gets one ordinary cold mount.
+                if warmStart && attempt == 0 { attempt += 1 }
+                else { failed = true }
               }).frame(height: max(44, height > 0 ? height : initial)).id(attempt)
                 .transaction { $0.animation = nil }
               Group {
@@ -143,7 +158,7 @@ struct ReplyWidgetView: View {
     .task(id: width > 0 ? attempt : nil) {
       guard width > 0, access != .manual, document == nil, !failed else { return }
       // Skip WebKit creation for rows that are just flying past.
-      if attempt == 0 && !WidgetWeb.hasPage(identity) {
+      if attempt == 0 && !WidgetWeb.hasPage(identity) && !WidgetWeb.hasWarmPage(identity) {
         do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
       }
       if attempt == 0 {
