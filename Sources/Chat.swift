@@ -14,6 +14,7 @@ import Combine
       pauseQueue()
       speedOverride = nil
       turnDiff.reset()
+      clearContextUsage()
       quotaAccount = meter?.account
       #if canImport(AppKit)
         accountObserver = meter?.accountInvalidated.sink { [weak self] in self?.invalidateLogin() }
@@ -36,6 +37,7 @@ import Combine
     sharedAnchor = ""
     requiresAccountConfirmation = true
     turnDiff.reset()
+    clearContextUsage()
     recovery?.cancel()
     recovery = nil
     syncing?.cancel()
@@ -91,6 +93,7 @@ import Combine
         clearSharedArrival()
         sharedAnchor = ""
         turnDiff.reset()
+        clearContextUsage()
       }
     }
   }
@@ -603,9 +606,14 @@ import Combine
   @Published var mode: CodexMode = .readOnly {
     didSet { if oldValue != mode { pauseQueue() } }
   }
+  // The live host and its UI plugin both request compaction. Keep the
+  // in-flight check in the core so the two entry points share one gate.
+  static var pendingCompactions = Set<Data>()
   @Published var contextUsed: Int?
   @Published var contextMax: Int?
   @Published var tokenTotal: Int?
+  @Published private(set) var contextDetails: ContextTokenDetails?
+  @Published private(set) var contextLogPath = ""
   // A maintenance turn uses the same transport and stop path, but it
   // must not clear the last task's patch or send another completion alert.
   var automaticCompaction = false
@@ -622,11 +630,47 @@ import Combine
     }
   }
   var sandbox: String { mode.sandbox }
+  private func clearContextUsage() {
+    guard codex else { return }
+    usageTask?.cancel()
+    usageTask = nil
+    if !contextLogPath.isEmpty { contextLogPath = "" }
+    if contextDetails != nil { contextDetails = nil }
+    if contextUsed != nil { contextUsed = nil }
+    if contextMax != nil { contextMax = nil }
+    if tokenTotal != nil { tokenTotal = nil }
+  }
+
+  private func restoreContextUsage() {
+    let path = contextLogPath, sid = sessionID
+    guard !sid.isEmpty, !path.isEmpty, !requiresAccountConfirmation, !running, tokenTotal == nil,
+      contextUsed == nil, contextMax == nil, contextDetails == nil else { return }
+    let stamp = generation, ticket = submission
+    usageTask?.cancel()
+    usageTask = Task(priority: .utility) { [weak self, weak source = rpc] in
+      guard !Task.isCancelled, let record = await HistoricUsage.load(path, sessionID: sid),
+        let self, !Task.isCancelled, !ended, !running, !requiresAccountConfirmation,
+        quotaAccount == meter?.account, source === rpc, generation == stamp, submission == ticket,
+        SourceText.identical(sid, sessionID), SourceText.identical(path, contextLogPath),
+        tokenTotal == nil else { return }
+      contextUsed = record.used
+      contextMax = record.limit
+      tokenTotal = record.total
+      contextDetails = record.details
+    }
+  }
+
   func usage(_ p: JSON) {
+    guard codex, !ended, !requiresAccountConfirmation, quotaAccount == meter?.account else { return }
+    // A live sample supersedes an in-flight log read, even without a total.
+    usageTask?.cancel()
+    usageTask = nil
     let value = p.obj("tokenUsage")
-    contextUsed = value.obj("last")["totalTokens"] as? Int
-    contextMax = value["modelContextWindow"] as? Int
-    tokenTotal = value.obj("total")["totalTokens"] as? Int
+    let last = value.obj("last")
+    contextUsed = ContextTokenDetails.count(last["totalTokens"])
+    contextMax = ContextTokenDetails.count(value["modelContextWindow"], minimum: 1)
+    tokenTotal = ContextTokenDetails.count(value.obj("total")["totalTokens"])
+    contextDetails = ContextTokenDetails.read(last)
   }
   @Published var stopping = false
   @Published var error = ""
@@ -745,8 +789,18 @@ import Combine
     workspace?.scheduleSave()
   }
   func readSettings(_ thread: JSON, reply: JSON = [:]) {
-    if thread.str("id") == sessionID {
+    if SourceText.identical(thread.str("id"), sessionID) {
       syncSharedDirectory(reply["cwd"] as? String ?? thread.str("cwd"))
+      // Older servers may omit path on resume. An explicit null or empty
+      // path revokes the previous log even if the thread ID did not change.
+      if codex, !ended, !requiresAccountConfirmation, quotaAccount == meter?.account,
+        !sessionID.isEmpty, thread["path"] != nil {
+        let path = thread.str("path")
+        if !SourceText.identical(contextLogPath, path) {
+          usageTask?.cancel()
+          contextLogPath = path
+        }
+      }
     }
     let name = reply.str("model").isEmpty ? thread.str("model") : reply.str("model")
     let level =
@@ -954,6 +1008,7 @@ import Combine
 
   func retireConnection() {
     pauseQueue()
+    usageTask?.cancel()
     idleWriter?.cancel()
     idleWriter = nil
     attached = false
@@ -1397,19 +1452,7 @@ import Combine
             // result block its queue or overwrite the new turn's status.
             uncertainTurn = nil
           }
-          let path = thread.str("path")
-          if !path.isEmpty {
-            usageTask = Task { [weak self] in
-              let record = await Task.detached(priority: .utility) { HistoricUsage.latest(path) }
-                .value
-              guard let self, !self.ended, !self.running, self.tokenTotal == nil, let record else {
-                return
-              }
-              self.contextUsed = record.used
-              self.contextMax = record.limit
-              self.tokenTotal = record.total
-            }
-          }
+          restoreContextUsage()
         }
         if sessionID.isEmpty {
           let cfg =
@@ -2370,7 +2413,7 @@ import Combine
     activePage = nil
     flushClock.bind(nil)
     flushText()
-    usageTask?.cancel()
+    clearContextUsage()
     retireConnection()
   }
   private func acceptTurn(_ id: String, method: String) -> Bool {
@@ -2499,9 +2542,10 @@ import Combine
       return
     }
     meter?.receive(method, p)
-    if method == "thread/tokenUsage/updated", p.str("threadId") == sessionID {
+    if method == "thread/tokenUsage/updated", !sessionID.isEmpty,
+      SourceText.identical(p.str("threadId"), sessionID) {
       let turn = p.str("turnId")
-      if running && !turn.isEmpty && !activeTurn.isEmpty && turn != activeTurn { return }
+      if running && !turn.isEmpty && !activeTurn.isEmpty && !SourceText.identical(turn, activeTurn) { return }
       usage(p)
       return
     }

@@ -5,6 +5,10 @@ import SwiftUI
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
+    try ContextRecordChecks.run()
+    try await ContextExactChecks.run()
+    try await ContextActionChecks.run()
+    try await ContextPanelChecks.run(root)
     try await TaskCenterChecks.run()
     try await AgentTreeChecks.run()
     try await SearchPreviewChecks.run()

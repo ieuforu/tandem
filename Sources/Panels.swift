@@ -950,20 +950,47 @@ struct UsageStrip: View {
       }
     }.fixedSize()
   }
+  @State private var showingContext = false
+
+  @ViewBuilder private var contextLabel: some View {
+    if let n = chat.contextUsed, let capacity = chat.contextMax,
+      let percent = Self.contextPercent(used: n, capacity: capacity) {
+      let fraction = Double(n) / Double(capacity)
+      HStack(spacing: 6) {
+        Text("上下文")
+        segments(fraction, warning: fraction > 0.8)
+        Text("\(percent)%").fontWeight(.medium)
+          .foregroundStyle(fraction > 0.8 ? Color.orange : Color.secondary)
+      }.fixedSize().help("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens\(sessionTotal)")
+    } else {
+      Text("上下文 —").help("等待引擎返回用量\(sessionTotal)")
+    }
+  }
+
   var body: some View {
     HStack(spacing: 6) {
-      if let n = chat.contextUsed, let capacity = chat.contextMax,
-        let percent = Self.contextPercent(used: n, capacity: capacity) {
-        let fraction = Double(n) / Double(capacity)
-        HStack(spacing: 6) {
-          Text("上下文")
-          segments(fraction, warning: fraction > 0.8)
-          Text("\(percent)%").fontWeight(.medium)
-            .foregroundStyle(fraction > 0.8 ? Color.orange : Color.secondary)
-        }.fixedSize().help("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens\(sessionTotal)")
-      } else {
-        Text("上下文 —").help("等待引擎返回用量\(sessionTotal)")
-      }
+      #if !LEGACY_COMPACTION && !LEGACY_SESSION_WRITER
+        if chat.codex && !chat.requiresAccountConfirmation {
+          Button { showingContext.toggle() } label: {
+            contextLabel.padding(.horizontal, 5).frame(height: 23).contentShape(Rectangle())
+              .modifier(ControlHighlight(shape: RoundedRectangle(cornerRadius: 6)))
+          }.buttonStyle(.plain).padding(.horizontal, -5)
+            .accessibilityIdentifier("context.open")
+            .accessibilityHint("查看用量构成和工具返回明细")
+            .popover(isPresented: $showingContext, arrowEdge: .bottom) {
+              ContextPanel(chat: chat) { showingContext = false }
+            }
+            .onDisappear { showingContext = false }
+            .onChange(of: chat.id) { showingContext = false }
+            .onChange(of: Data(chat.sessionID.utf8)) { showingContext = false }
+        } else if chat.codex {
+          Text("上下文 —")
+        } else {
+          contextLabel
+        }
+      #else
+        contextLabel
+      #endif
       Spacer(minLength: 3)
       if chat.codex {
         if let preferred = meter.limits.first(where: { $0.minutes == 10080 }) ?? meter.limits.first {

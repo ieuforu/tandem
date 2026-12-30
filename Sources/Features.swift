@@ -511,9 +511,56 @@ extension Model {
 #endif
 
 #if !WORKSPACE_TEST
+struct ContextTokenDetails: Sendable, Equatable {
+  let input: Int?, output: Int?, cached: Int?, reasoning: Int?
+
+  static func count(_ raw: Any?, minimum: Int = 0) -> Int? {
+    guard let n = WireJSON.integerID(raw), n >= minimum else { return nil }
+    return n
+  }
+
+  // The last sample is independent of the running totals. Zero is a
+  // measurement, while absent or malformed counters stay unknown.
+  static func read(_ last: JSON, historical: Bool = false) -> Self? {
+    func field(_ live: String, _ log: String) -> Int? {
+      count(last[historical ? log : live])
+    }
+    let input = field("inputTokens", "input_tokens")
+    let output = field("outputTokens", "output_tokens")
+    let cached = field("cachedInputTokens", "cached_input_tokens")
+    let reasoning = field("reasoningOutputTokens", "reasoning_output_tokens")
+    guard input != nil || output != nil || cached != nil || reasoning != nil else { return nil }
+    return Self(input: input, output: output, cached: cached, reasoning: reasoning)
+  }
+}
+
 struct HistoricUsage: Sendable {
   let used: Int?, limit: Int?, total: Int?
-  static func latest(_ path: String) -> HistoricUsage? {
+  let details: ContextTokenDetails?
+  #if compiler(>=6.2)
+    @concurrent
+  #endif
+  nonisolated static func load(_ path: String, sessionID: String) async -> HistoricUsage? {
+    latest(path, sessionID: sessionID)
+  }
+
+  // Only the first record owns the rollout. A fork can contain additional
+  // session_meta rows copied from ancestors. Bound even a malformed header.
+  private static func metadata(_ file: FileHandle) throws -> JSON? {
+    var line = Data()
+    while line.count < 1 << 20, !Task.isCancelled,
+      let block = try file.read(upToCount: 65536), !block.isEmpty {
+      let part = block.prefix { $0 != 10 }
+      line.append(part)
+      if part.count < block.count {
+        guard let row = WireJSON.object(line), row.str("type") == "session_meta" else { return nil }
+        return row.obj("payload")
+      }
+    }
+    return nil
+  }
+
+  static func latest(_ path: String, sessionID: String? = nil) -> HistoricUsage? {
     // The CLI may be using a separate home. Resolve both sides before
     // accepting its log path so a symlink cannot escape the session roots.
     let home = ProcessInfo.processInfo.environment["CODEX_HOME"].flatMap {
@@ -528,30 +575,58 @@ struct HistoricUsage: Sendable {
       let f = try? FileHandle(forReadingFrom: url)
     else { return nil }
     defer { try? f.close() }
+    var fork: String?
+    if let sessionID {
+      guard !sessionID.isEmpty, let meta = try? metadata(f),
+        SourceText.identical(meta.str("id"), sessionID) else { return nil }
+      if !meta.str("forked_from_id").isEmpty { fork = sessionID }
+    }
     guard let length = try? f.seekToEnd() else { return nil }
     var end = length
     var tail = Data()
     let marker = Data("\"token_count\"".utf8)
-    while end > 0 {
+    let boundary = Data("\"compacted\"".utf8)
+    let settings = Data("\"thread_settings_applied\"".utf8)
+    var candidate: HistoricUsage?
+    while end > 0 && !Task.isCancelled {
       let begin = end > 262144 ? end - 262144 : 0
       do {
         try f.seek(toOffset: begin)
         var data = try f.read(upToCount: Int(end - begin)) ?? Data()
         data.append(tail)
         let lines = data.split(separator: 10, omittingEmptySubsequences: false)
-        tail = Data((lines.first ?? Data()).prefix(8192))
         for line in lines.dropFirst(begin == 0 ? 0 : 1).reversed()
-        where line.range(of: marker) != nil {
-          guard let row = try? JSONSerialization.jsonObject(with: line) as? JSON,
-            row.obj("payload").str("type") == "token_count",
-            let info = row.obj("payload")["info"] as? JSON
-          else { continue }
+        where candidate == nil
+          ? line.range(of: marker) != nil || line.range(of: boundary) != nil
+          : line.range(of: settings) != nil {
+          guard let row = try? JSONSerialization.jsonObject(with: line) as? JSON else {
+            if line.range(of: boundary) != nil { return nil }
+            continue
+          }
+          let payload = row.obj("payload")
+          if row.str("type") == "compacted" || payload.str("type") == "compacted" { return nil }
+          // A fork's first settings event separates inherited counters
+          // from the child's own usage. Never attribute a replay to it.
+          if let candidate, let fork, payload.str("type") == "thread_settings_applied",
+            SourceText.identical(payload.str("thread_id"), fork) { return candidate }
+          guard candidate == nil, payload.str("type") == "token_count",
+            let info = payload["info"] as? JSON else { continue }
+          let last = info.obj("last_token_usage")
           let value = HistoricUsage(
-            used: info.obj("last_token_usage")["total_tokens"] as? Int,
-            limit: info["model_context_window"] as? Int,
-            total: info.obj("total_token_usage")["total_tokens"] as? Int)
-          if value.used != nil || value.limit != nil || value.total != nil { return value }
+            used: ContextTokenDetails.count(last["total_tokens"]),
+            limit: ContextTokenDetails.count(info["model_context_window"], minimum: 1),
+            total: ContextTokenDetails.count(info.obj("total_token_usage")["total_tokens"]),
+            details: ContextTokenDetails.read(last, historical: true))
+          if value.used != nil || value.limit != nil || value.total != nil || value.details != nil {
+            if fork == nil { return value }
+            candidate = value
+          }
         }
+        // Replacement history may contain multi-megabyte images. A marker
+        // in the discarded part of a split row must still stop the search.
+        let partial = lines.first ?? Data()
+        if candidate == nil, partial.count > 8192, partial.range(of: boundary) != nil { return nil }
+        tail = Data(partial.prefix(8192))
       } catch { return nil }
       end = begin
     }

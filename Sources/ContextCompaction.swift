@@ -21,6 +21,9 @@ enum CompactionPolicy {
 // Only the client that submitted a prompt can request automatic maintenance. A restored
 // window, a remote turn or compaction itself has no local pendingUser.
 @MainActor final class ContextCompaction {
+  #if LEGACY_CONTEXT_DETAILS
+    private static var requesting = Set<Data>()
+  #endif
   private var tabs: AnyCancellable?
   private var observers = [UUID: Set<AnyCancellable>]()
   private let defaults: UserDefaults
@@ -104,9 +107,19 @@ enum CompactionPolicy {
   }
 
   static func manual(_ chat: Chat, draft: String) async -> String? {
+    await manualRequest(chat, command: draft)
+  }
+
+  static func fromPanel(_ chat: Chat) async -> String? {
+    await manualRequest(chat, command: nil)
+  }
+
+  // Only a slash command owns the editor text. The panel never consumes
+  // or restores a draft, even when it happens to contain "/compact".
+  private static func manualRequest(_ chat: Chat, command: String?) async -> String? {
     if let reason = manualBlock(chat) { return reason }
-    let model = chat.workspace
-    return await request(chat, draft: draft) {
+    let model = chat.workspace, draft = command ?? chat.draft
+    return await request(chat, command: command, reportTimeout: true) {
       chat.workspace === model && manualBlock(chat) == nil && chat.draft.utf8.elementsEqual(draft.utf8)
     }
   }
@@ -114,19 +127,30 @@ enum CompactionPolicy {
 
   // Never resume a detached thread or use a second writer. The phone may
   // have taken over while the user was choosing the command.
-  private static func request(_ chat: Chat, draft: String? = nil, eligible: () -> Bool) async -> String? {
+  private static func request(_ chat: Chat, command: String? = nil, reportTimeout: Bool = false,
+    eligible: () -> Bool
+  ) async -> String? {
     let source = chat.rpc, id = chat.sessionID, turn = chat.lastTurnID, account = chat.meter?.account
     let changed = "会话或草稿已变化，未开始压缩"
     guard !Task.isCancelled, blocked(chat) == nil, eligible() else { return changed }
+    let key = Data(id.utf8)
+    #if LEGACY_CONTEXT_DETAILS
+      guard requesting.insert(key).inserted else { return "正在确认会话状态…" }
+      defer { requesting.remove(key) }
+    #else
+      guard Chat.pendingCompactions.insert(key).inserted else { return "正在确认会话状态…" }
+      defer { Chat.pendingCompactions.remove(key) }
+    #endif
     let params: JSON = ["threadId": id]
     guard let thread = try? await source.call("thread/read", params, timeout: 5).obj("thread"),
-      thread.str("id") == id else { return "无法确认会话状态，未开始压缩" }
-    guard !Task.isCancelled, chat.rpc === source, chat.sessionID == id, chat.lastTurnID == turn,
+      thread.str("id").utf8.elementsEqual(id.utf8) else { return "无法确认会话状态，未开始压缩" }
+    guard !Task.isCancelled, chat.rpc === source, chat.sessionID.utf8.elementsEqual(id.utf8),
+      chat.lastTurnID.utf8.elementsEqual(turn.utf8),
       chat.meter?.account == account, blocked(chat) == nil, eligible() else { return changed }
     guard thread.obj("status").str("type") == "idle" else { return "会话尚未空闲，请稍后再试" }
 
     let previous = chat.lastStatus
-    if draft != nil { chat.draft = "" }
+    if command != nil { chat.draft = "" }
     #if !LEGACY_SETTINGS
       chat.automaticCompaction = true
     #endif
@@ -151,8 +175,8 @@ enum CompactionPolicy {
     } catch {
       guard awaitingStart() else { return nil }
       reset()
-      if let draft, !chat.hasDraft, !chat.requiresAccountConfirmation {
-        chat.draft = draft
+      if let command, !chat.hasDraft, !chat.requiresAccountConfirmation {
+        chat.draft = command
       }
       return error is RPCTimeout ? "压缩请求超时，请先检查会话状态" : "未能开始压缩，请检查 Codex 连接"
     }
@@ -163,7 +187,7 @@ enum CompactionPolicy {
         try? await Task.sleep(for: .seconds(5))
         guard awaitingStart() else { return }
         reset()
-        if draft != nil && chat.error.isEmpty { chat.error = "未收到压缩开始确认，请检查会话状态" }
+        if reportTimeout && chat.error.isEmpty { chat.error = "未收到压缩开始确认，请检查会话状态" }
       }
     }
     return nil
