@@ -161,7 +161,7 @@ struct TimelineRow {
     // Live responses, image previews and expandable tools own interactive
     // state. Reuse only compact, settled Markdown within this conversation.
     guard changes == nil, case .reply(_, _, let text, _, false) = content, text.utf8.count <= 16_384,
-      !text.contains("![") else { return nil }
+      !text.contains("!["), !text.contains(ReplyWidget.prefix) else { return nil }
     if text.contains("```") || text.contains("~~~") { return .code }
     return text.contains("|") ? .table : .prose
   }
@@ -249,7 +249,7 @@ struct TimelineRowView: View {
     case .reply(let line, let question, let text, _, let streaming):
       VStack(alignment: .leading, spacing: 8) {
         RichReply(text: text, project: chat.projectDirectory, streaming: streaming, columnWidth: width,
-          paragraphBuffer: paragraphBuffer, chat: chat)
+          paragraphBuffer: paragraphBuffer, chat: chat, allowsWidgets: true)
           .frame(maxWidth: .infinity, alignment: .leading)
           .modifier(MessageTools(row: line, questionID: question, chat: chat))
         if let changes = row.changes {

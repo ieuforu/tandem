@@ -696,6 +696,17 @@ enum ProjectReader {
     try Task.checkCancellation()
     return text
   }
+  static func widget(at path: String) throws -> String {
+    try Task.checkCancellation()
+    let limit = 1 << 20
+    return try withFile(path) { handle, info in
+      guard info.st_nlink == 1, info.st_size > 0, info.st_size <= limit,
+        let data = try handle.read(upToCount: limit + 1), data.count == info.st_size,
+        let fragment = SourceText.validUTF8(data), !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      else { throw Issue("无法读取交互预览") }
+      return fragment
+    }
+  }
   static func pdf(_ url: URL, root: URL) throws -> Data {
     let data = try documentBytes(url, root: root, maximumMiB: 32)
     guard data.starts(with: "%PDF-".utf8) else { throw Issue("无效的 PDF 文件") }

@@ -9,6 +9,7 @@ import SwiftUI
     try await ContextExactChecks.run()
     try await ContextActionChecks.run()
     try await ContextPanelChecks.run(root)
+    try await WidgetChecks.run(root)
     try await TaskCenterChecks.run()
     try await AgentTreeChecks.run()
     try await SearchPreviewChecks.run()

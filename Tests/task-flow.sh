@@ -13,5 +13,5 @@ sed '/^@main struct SendPathTest/,$d' Tests/SendPathTest.swift > "$d/Double.swif
 swiftc -whole-module-optimization -swift-version 6 \
   "${VIEW_SOURCES[@]}" "${MAC_CHAT_SOURCES[@]}" "$d/Wire.swift" "$d/Double.swift" \
   Tests/{TaskFlowTest,TaskCenterChecks,AgentTreeChecks,SearchPreviewChecks,ReviewCommentChecks}.swift \
-  Tests/{ContextRecordChecks,ContextExactChecks,ContextActionChecks,ContextPanelChecks}.swift -o "$d/test"
+  Tests/{ContextRecordChecks,ContextExactChecks,ContextActionChecks,ContextPanelChecks,WidgetChecks}.swift -o "$d/test"
 HOME="$d/home" CFFIXED_USER_HOME="$d/home" CODEX_HOME="$d/fixture" XDG_CONFIG_HOME="$d/xdg" NSUnbufferedIO=YES "$d/test" "$d"

@@ -309,6 +309,8 @@ struct RichReply: View {
   var columnWidth: CGFloat?
   var paragraphBuffer: ParagraphBuffer?
   var chat: Chat? = nil
+  // File previews also use RichReply and may carry a chat for quoting.
+  var allowsWidgets = false
   private static let inlineMemo = RenderMemo<AttributedString>(count: 2048, bytes: 4 << 20)
   private static let syntaxMemo = RenderMemo<AttributedString>(count: 96, bytes: 12 << 20)
   private static let partsMemo = RenderMemo<[Part]>(count: 600, bytes: 4 << 20)
@@ -628,7 +630,18 @@ struct RichReply: View {
                       .padding(.leading, 9).padding(.vertical, 10).allowsHitTesting(false)
                   }
               case .line(let line):
-                if let project, let ref = ImageReference.parse(line) {
+                if allowsWidgets, let chat, chat.codex, line.hasPrefix(ReplyWidget.prefix) {
+                  if streaming {
+                    Text("正在准备交互预览…").font(.callout).foregroundStyle(.secondary)
+                  } else if let source = ReplyWidget(line, session: chat.sessionID, project: chat.projectDirectory) {
+                    ReplyWidgetView(source: source, autoload: source.automatic && j == lines.firstIndex {
+                      if case .line(let value) = $0 { return value.hasPrefix(ReplyWidget.prefix) }
+                      return false
+                    }).id(source)
+                  } else {
+                    Label("当前会话无法打开此预览", systemImage: "rectangle.slash").font(.callout).foregroundStyle(.secondary)
+                  }
+                } else if let project, let ref = ImageReference.parse(line) {
                   if let url = ref.url(URL(fileURLWithPath: project, isDirectory: true)) {
                     Picture(url: url, alt: ref.alt).id(url)
                   } else {
