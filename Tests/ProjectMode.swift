@@ -46,7 +46,7 @@ import SwiftUI
       let turn = b.mode.turnParameters(b.cwd)
       precondition(thread.str("sandbox") == "danger-full-access")
       precondition(turn.obj("sandboxPolicy").str("type") == "dangerFullAccess")
-      precondition(thread.str("approvalPolicy") == "never" && turn.str("approvalPolicy") == "never")
+      precondition(thread.str("approvalPolicy") == "on-request" && turn.str("approvalPolicy") == "on-request")
       print("PASS session-only first send and queued-message lookup")
 
       let lower = AccessRequest(ProjectMode.Target(b)!)

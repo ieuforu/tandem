@@ -200,6 +200,34 @@ import Foundation
       }
       print("PASS disabling before dispatch, draft preservation and phone handoff")
     #endif
+    try await fullAccessApprovals()
+  }
+
+  static func fullAccessApprovals() async throws {
+    let chat = Chat(.codex, nil, cwd)
+    defer { chat.close() }
+    await chat.open()
+    guard chat.ready, chat.rpc.shared else { throw Issue("open approval chat: " + chat.error) }
+    chat.mode = .fullAccess
+    // Approving once must not silence the same rule on the next turn.
+    for allow in [false, true, false] {
+      chat.draft = allow ? "Allow once" : "Decline"
+      chat.submit()
+      try await until(chat, "full access approval") { !chat.requests.isEmpty || !chat.running }
+      guard chat.requests.count == 1, let request = chat.requests.first,
+        request.yes != nil, request.detail.contains("tandem-%s")
+      else { throw Issue("Missing full access approval: " + chat.error) }
+      chat.respond(request, allow: allow)
+      try await until(chat, "full access resolution") { !chat.running && chat.requests.isEmpty }
+      precondition(chat.lastStatus == "completed")
+    }
+    chat.draft = "Ordinary command"
+    chat.submit()
+    try await until(chat, "ordinary command") { !chat.running || !chat.requests.isEmpty }
+    guard chat.requests.isEmpty && chat.lastStatus == "completed" else {
+      throw Issue("Unexpected approval or failure for ordinary command")
+    }
+    print("PASS full access prompts only for matching commands and honors one-time decisions")
   }
 
   static func imageSteers() async throws {

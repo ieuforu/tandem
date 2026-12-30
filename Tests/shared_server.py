@@ -28,7 +28,12 @@ class Model(BaseHTTPRequestHandler):
 
         rid = f"response_{n}"
         event("created", response={"id": rid})
-        if n == 3:
+        if n > base_calls and (n - base_calls) % 2 == 1:
+            cmd, _ = approval_cases[(n - base_calls) // 2]
+            event("output_item.done", item={
+                "type": "function_call", "name": "exec_command", "call_id": f"confirm_{n}",
+                "arguments": json.dumps({"cmd": cmd})})
+        elif n == 3:
             event("output_item.done", item={
                 "type": "function_call", "name": "exec_command", "call_id": "approval",
                 "arguments": json.dumps({"cmd": "python3 -c 'print(314159)'"})})
@@ -36,7 +41,7 @@ class Model(BaseHTTPRequestHandler):
             item = {"type": "message", "role": "assistant", "id": f"msg_{n}"}
             event("output_item.added", item={**item, "content": []})
             text = ""
-            parts = {
+            parts = [("", "done")] if n > base_calls else {
                 1: [("", "第一段"), ("middle", " / 第二段"), ("finish", " / 第三段")],
                 2: [("", "interrupt me"), ("stopped", "")],
                 4: [("", "declined")],
@@ -63,16 +68,26 @@ class Model(BaseHTTPRequestHandler):
             event("output_item.done", item={
                 **item, "content": [{"type": "output_text", "text": text}]})
         response = {"id": rid, "status": "completed", "output": []}
-        if n in (8, 10, 11, 12):
+        if n <= base_calls and n in (8, 10, 11, 12):
             response["usage"] = {"input_tokens": 204000, "output_tokens": 10, "total_tokens": 204010}
         event("completed", response=response)
 
 
+base_calls = 13 if sys.platform == "darwin" else 7
+approval_cases = [
+    ("printf tandem-%s confirmed", None),
+    ("printf tandem-%s confirmed", "tandem-confirmed"),
+    ("printf tandem-%s confirmed", None),
+    ("printf ordinary-%s command", "ordinary-command"),
+]
 calls = []
 with tempfile.TemporaryDirectory(dir="/tmp") as folder:
     home = Path(folder).resolve()
     control = home / "app-server-control"
     control.mkdir(mode=0o700)
+    (home / "rules").mkdir()
+    (home / "rules/default.rules").write_text(
+        'prefix_rule(pattern=["printf", "tandem-%s"], decision="prompt")\n')
     endpoint = control / "app-server-control.sock"
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as api:
         threading.Thread(target=api.serve_forever, daemon=True).start()
@@ -94,7 +109,16 @@ wire_api="responses"
                 assert server.poll() is None and time.monotonic() < deadline
                 time.sleep(.025)
             subprocess.run([sys.argv[2]], check=True, cwd=home, env=env, timeout=70)
-            assert len(calls) == (13 if sys.platform == "darwin" else 7)
+            assert len(calls) == base_calls + 2 * len(approval_cases)
+            for index, (_, expected_output) in enumerate(approval_cases):
+                n = base_calls + 2 * index + 1
+                outputs = [i["output"] for i in calls[n]["input"]
+                           if i.get("type") == "function_call_output" and i["call_id"] == f"confirm_{n}"]
+                assert len(outputs) == 1
+                if expected_output is None:
+                    assert "tandem-confirmed" not in outputs[0] and "rejected" in outputs[0].lower()
+                else:
+                    assert expected_output in outputs[0]
             assert "保留草稿" not in json.dumps(calls, ensure_ascii=False)
             red, blue = ("data:image/png;base64," + base64.b64encode((home / gate).read_bytes()).decode()
                          for gate in ("red", "blue"))

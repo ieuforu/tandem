@@ -194,9 +194,10 @@ enum CodexMode: String, CaseIterable, Identifiable {
     case .fullAccess: "danger-full-access"
     }
   }
-  var approval: String { self == .fullAccess ? "never" : "on-request" }
+  // Even without a sandbox, explicit command rules can require a one-time decision.
+  private static let approval = "on-request"
   func threadParameters(_ cwd: String) -> JSON {
-    ["sandbox": sandbox, "approvalPolicy": approval, "cwd": cwd]
+    ["sandbox": sandbox, "approvalPolicy": Self.approval, "cwd": cwd]
   }
   func turnParameters(_ cwd: String) -> JSON {
     let policy: JSON
@@ -209,7 +210,7 @@ enum CodexMode: String, CaseIterable, Identifiable {
       ]
     case .fullAccess: policy = ["type": "dangerFullAccess"]
     }
-    return ["sandboxPolicy": policy, "approvalPolicy": approval]
+    return ["sandboxPolicy": policy, "approvalPolicy": Self.approval]
   }
 }
 
