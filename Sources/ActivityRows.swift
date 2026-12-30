@@ -179,6 +179,217 @@ extension Line {
   }
 }
 
+#if !LEGACY_COLLABORATION && !LEGACY_CORE && !LEGACY_RUNTIME
+// Only snapshots from this turn belong in the inspector. Rebuild on replay
+// so a corrected item, a removed child or a restarted task can change counts.
+struct AgentTree: Equatable {
+  enum Status: String {
+    case running = "运行中", completed = "已完成", waiting = "等待中", starting = "启动中"
+    case failed = "失败", interrupted = "已中断", closed = "已关闭", missing = "未找到", unknown = "未知"
+
+    init?(_ value: Substring) {
+      switch value {
+      case "已启动", "running", "started", "resumed": self = .running
+      case "waiting", "pending": self = .waiting
+      case "pendingInit": self = .starting
+      case "completed": self = .completed
+      case "failed", "errored": self = .failed
+      case "interrupted", "canceled", "cancelled": self = .interrupted
+      case "shutdown": self = .closed
+      case "notFound": self = .missing
+      case "unknown", "状态未知": self = .unknown
+      default: self.init(rawValue: String(value))
+      }
+    }
+  }
+
+  struct Node: Identifiable, Equatable {
+    let id: String
+    var path = ""
+    var status: Status = .unknown
+    var durationMs: Int?
+    var depth = 0
+    var name: String { path.split(separator: "/").last.map(String.init) ?? id }
+  }
+
+  let turn: String
+  let nodes: [Node]
+  var completed: Int { nodes.lazy.filter { $0.status == .completed }.count }
+  var failures: Int { nodes.lazy.filter { $0.status == .failed || $0.status == .missing }.count }
+
+  @MainActor static func current(_ chat: Chat, records: [Line]) -> Self? {
+    guard chat.codex, !chat.ended, !chat.sessionID.isEmpty,
+      chat.running || chat.lastStatus != "unknown" else { return nil }
+    #if !LEGACY_SESSION_WRITER
+      guard !chat.requiresAccountConfirmation else { return nil }
+    #endif
+    // While a new turn is starting there may be no ID yet. The previous
+    // turn is not a fallback for that interval.
+    return Self(records: records, turn: chat.running ? chat.activeTurn : chat.lastTurnID, parent: chat.sessionID)
+  }
+
+  init?(records: [Line], turn: String, parent: String) {
+    guard !turn.isEmpty else { return nil }
+    self.turn = turn
+    var agents = [String: Node](), order = [String]()
+    func observe(_ id: String, _ status: Status?, path: String = "", durationMs: Int? = nil, restarted: Bool = false) {
+      guard !id.isEmpty, id != parent, !id.contains(where: \.isWhitespace) else { return }
+      if agents[id] == nil { order.append(id) }
+      var node = agents[id] ?? Node(id: id)
+      if path.hasPrefix("/"), path != "/root", !path.hasSuffix("/"), !path.contains("//"),
+        !path.contains(where: \.isNewline), !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
+      {
+        node.path = path
+      }
+      if restarted {
+        node.status = .unknown
+        node.durationMs = nil
+      }
+      if let status {
+        if node.status != status { node.durationMs = nil }
+        node.status = status
+      }
+      if let durationMs { node.durationMs = durationMs }
+      agents[id] = node
+    }
+    for row in records where row.kind == .tool && row.activity?.kind == .collaboration {
+      guard let key = row.activityTurn, key.utf8.elementsEqual(turn.utf8),
+        let activity = row.activity else { continue }
+      #if LEGACY_ACTIVITY_METADATA
+        guard row.label == "子代理" else { continue }
+        if activity.title.hasPrefix("子代理 ") {
+          if let event = Self.lifecycle(row, title: activity.title) {
+            observe(event.id, event.status, path: event.path)
+          }
+        } else {
+          for (id, status) in Self.targets(row, activity: activity, known: agents) { observe(id, status) }
+        }
+      #else
+        for event in activity.agentSnapshots {
+          let status: Status? = event.status.isEmpty || event.status == "interacted"
+            ? nil : Status(event.status[...]) ?? .unknown
+          observe(event.id, status, path: event.path, durationMs: event.durationMs, restarted: event.restarted)
+        }
+      #endif
+    }
+    guard order.count > 1 else { return nil }
+
+    // An edge needs a unique full parent path. A shared leaf name, call
+    // order or an omitted intermediate agent cannot establish parentage.
+    let paths = Dictionary(grouping: agents.values.filter { !$0.path.isEmpty }, by: \.path)
+    var children = [String: [Node]]()
+    for id in order {
+      guard let node = agents[id] else { continue }
+      let parentPath = node.path.prefix(upTo: node.path.lastIndex(of: "/") ?? node.path.endIndex)
+      let matches = paths[String(parentPath)]
+      let owner = matches?.count == 1 && matches?.first?.path.utf8.elementsEqual(parentPath.utf8) == true
+        ? matches?.first?.id : nil
+      children[owner ?? "", default: []].append(node)
+    }
+    var rows = [Node]()
+    func append(_ id: String, depth: Int) {
+      for var child in children[id] ?? [] {
+        child.depth = depth
+        rows.append(child)
+        append(child.id, depth: depth + 1)
+      }
+    }
+    append("", depth: 0)
+    nodes = rows
+  }
+}
+
+#if LEGACY_ACTIVITY_METADATA
+private extension AgentTree {
+  static func thread(_ token: Substring) -> Bool {
+    !token.isEmpty && token.utf8.count <= 128 && token.allSatisfy {
+      $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
+    }
+  }
+
+  // Live hosts expose ToolActivity.collaboration's display fields, not the
+  // original JSON. Lifecycle notices have a fixed title/path/thread prefix.
+  // The optional model and the duration of a parent RPC are not child data.
+  static func lifecycle(_ row: Line, title: String) -> (id: String, path: String, status: Status?)? {
+    guard row.activity?.state == .unspecified, row.text.utf8.count <= 4096 else { return nil }
+    let fields = row.text.split(separator: "\n", omittingEmptySubsequences: false)
+    guard (2...4).contains(fields.count), fields[0].utf8.elementsEqual(title.utf8) else { return nil }
+    let path = fields[1].hasPrefix("/root/") ? String(fields[1]) : ""
+    let index = path.isEmpty ? 1 : 2
+    guard fields.indices.contains(index), thread(fields[index]), fields.count <= index + 2 else { return nil }
+    let id = String(fields[index])
+    let leaf = path.split(separator: "/").last.map(String.init) ?? id
+    let prefix = "子代理 " + leaf.prefix(48) + " "
+    guard title.hasPrefix(prefix), !path.hasSuffix("/"), !path.contains("//") else { return nil }
+    let event = title.dropFirst(prefix.count)
+    return (id, path, event == "有新互动" ? nil : Status(event) ?? .unknown)
+  }
+
+  static func targets(_ row: Line, activity: ToolActivity, known: [String: Node]) -> [(String, Status?)] {
+    guard activity.state == .active || activity.state == .done, row.text.utf8.count <= 256 << 10 else { return [] }
+    let fields = row.text.split(separator: "\n", omittingEmptySubsequences: false)
+    guard fields.count >= 2, let tool = fields[0].split(separator: " ").first,
+      fields[0] == tool || fields[0].hasPrefix(tool + " · ") else { return [] }
+    let body = fields.dropFirst()
+    func snapshot(_ field: Substring) -> (String, Status)? {
+      guard field.utf8.count <= 192, let separator = field.range(of: " · "),
+        thread(field[..<separator.lowerBound]), let status = Status(field[separator.upperBound...]) else { return nil }
+      return (String(field[..<separator.lowerBound]), status)
+    }
+    switch tool {
+    case "wait", "wait_agent", "waitAgent", "listAgents", "list_agents":
+      // A wait's own completion says nothing about its recipients. Accept
+      // interleaved messages only with an exact count of distinct state
+      // records. Lists without a count must be a pure block of states.
+      let title = activity.title.split(separator: " ")
+      let count: Int?
+      if tool == "wait" {
+        count = title.first == "等待" ? title.dropFirst().first.flatMap { Int($0) } : 1
+      } else {
+        count = activity.state == .active && tool.hasPrefix("wait") ? body.count : nil
+      }
+      if count == body.count {
+        // A receiver without a state establishes identity only, including
+        // partial results where some peers have yet to report.
+        var targets = [(String, Status?)]()
+        for field in body {
+          if let (id, status) = snapshot(field) { targets.append((id, status)) }
+          else if thread(field) { targets.append((String(field), nil)) }
+          else { return [] }
+        }
+        return targets
+      }
+      let states = body.compactMap(snapshot)
+      func corroborated(_ id: String) -> Bool { known[id] != nil || UUID(uuidString: id) != nil }
+      guard snapshot(fields[1]) != nil, states.count == (count ?? body.count),
+        !body.contains(where: { thread($0) && corroborated(String($0)) }),
+        states.allSatisfy({ corroborated($0.0) }) || (count != nil && !body.contains(where: thread)),
+        Set(states.map(\.0)).count == states.count else { return [] }
+      return states.map { ($0.0, $0.1) }
+    case "spawnAgent", "spawn_agent", "followupTask", "followup_task", "resumeAgent", "resume_agent",
+      "interruptAgent", "interrupt_agent", "closeAgent", "close_agent":
+      // Never infer a transition from a sendMessage / sendInput prompt.
+      // A task can also contain arbitrary text. Require a known recipient
+      // or a canonical spawn ID, and reject multiple possible results.
+      guard activity.state == .done, let last = body.last,
+        !body.dropLast().contains(where: { snapshot($0) != nil }) else { return [] }
+      let spawn = tool == "spawnAgent" || tool == "spawn_agent"
+      if spawn, thread(last), UUID(uuidString: String(last)) != nil {
+        return [(String(last), nil)]
+      }
+      if let (id, status) = snapshot(last), known[id] != nil || (spawn && UUID(uuidString: id) != nil) {
+        return [(id, status)]
+      }
+      if ["resumeAgent", "resume_agent", "followupTask", "followup_task"].contains(tool),
+        thread(last), known[String(last)] != nil { return [(String(last), .unknown)] }
+      return []
+    default: return []
+    }
+  }
+}
+#endif
+#endif
+
 // Keep only the latest pending batch. Continuous stdout must not cancel
 // a search before it can show its first hit.
 struct ActivityFilter {

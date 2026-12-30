@@ -157,6 +157,16 @@ struct ToolActivity: Sendable, Equatable {
     let deletions: Int
   }
   var fileEdits = [FileEdit]()
+  // A receiver ID can be known before any state arrives. The message and
+  // prompt remain in the original tool output, outside these typed fields.
+  struct AgentSnapshot: Equatable, Sendable {
+    let id: String
+    let path: String
+    let status: String
+    var restarted = false
+    var durationMs: Int?
+  }
+  var agentSnapshots = [AgentSnapshot]()
   var title = ""
   var exitCode: Int?
   var durationMs: Int?
@@ -180,7 +190,11 @@ struct ToolActivity: Sendable, Equatable {
       let title = ["子代理", String(name.prefix(48)), event].filter { !$0.isEmpty }.joined(separator: " ")
       let body = [title, path, id, model].filter { !$0.isEmpty }.joined(separator: "\n")
       // Lifecycle notices are snapshots, not outstanding calls or successful tasks.
-      return (Self(kind: .collaboration, state: .unspecified, title: title), body)
+      var activity = Self(kind: .collaboration, state: .unspecified, title: title)
+      if !id.isEmpty {
+        activity.agentSnapshots = [AgentSnapshot(id: id, path: path, status: kind)]
+      }
+      return (activity, body)
     }
 
     let states = item.obj("agentsStates")
@@ -205,10 +219,26 @@ struct ToolActivity: Sendable, Equatable {
     default: tool.isEmpty ? "子代理协作" : "子代理协作 · " + tool
     }
     var details = [model, item.str("prompt")]
+    let callStatus = item.str("status")
+    var state = State(callStatus)
+    if callStatus.isEmpty && started { state = .active }
+    if item["success"] as? Bool == false || item["error"] is JSON { state = .failed }
+    let restarted = state == .done
+      && ["resumeAgent", "resume_agent", "followupTask", "followup_task"].contains(tool)
+    var snapshots = [AgentSnapshot]()
     var errors = 0
     for id in targets {
       let agent = states.obj(id)
       let raw = agent.str("status")
+      if state == .active || state == .done || !raw.isEmpty {
+        var snapshot = AgentSnapshot(id: id, path: agent.str("agentPath"), status: raw,
+          restarted: restarted && seen.contains(id))
+        // Only a duration attached to this child is a child duration.
+        #if !LEGACY_ACTIVITY
+          if let ms = WireJSON.integerID(agent["durationMs"]), ms >= 0 { snapshot.durationMs = ms }
+        #endif
+        snapshots.append(snapshot)
+      }
       let status = switch raw {
       case "pendingInit": "启动中"
       case "running": "运行中"
@@ -224,14 +254,10 @@ struct ToolActivity: Sendable, Equatable {
       details.append(agent.str("message"))
     }
     if errors > 0 { title += " · \(errors) 个异常" }
-    let raw = item.str("status")
-    var state = State(raw)
-    if raw.isEmpty && started { state = .active }
-    if raw == "interrupted" { title += " · 已中断" }
-    if item["success"] as? Bool == false || item["error"] is JSON { state = .failed }
-    details.insert([tool, raw].filter { !$0.isEmpty }.joined(separator: " · "), at: 0)
+    if callStatus == "interrupted" { title += " · 已中断" }
+    details.insert([tool, callStatus].filter { !$0.isEmpty }.joined(separator: " · "), at: 0)
     details += [item.str("output"), item.obj("error").str("message")]
-    return (Self(kind: .collaboration, state: state, title: title),
+    return (Self(kind: .collaboration, state: state, agentSnapshots: snapshots, title: title),
       details.filter { !$0.isEmpty }.joined(separator: "\n"))
   }
 

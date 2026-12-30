@@ -59,7 +59,7 @@ touch "$run/suggestions" "$run/questions" "$run/collaboration" "$run/numbered-ta
 touch "$run/numbered-sidebar"
 touch "$run/external-tools" "$run/question-progress" "$run/web-search" "$run/turn-diff" "$run/turn-plan" "$run/history-restore"
 touch "$run/review" "$run/included-ids" "$run/reply-time"
-touch "$run/project-message-queue" "$run/file-edits" "$run/fast-mode"
+touch "$run/project-message-queue" "$run/file-edits" "$run/fast-mode" "$run/activity-metadata"
 touch "$run/account-month" "$run/system-settings" "$run/reading-style" "$run/shared-codex" "$run/shared-cwd" "$run/frosted-glass" "$run/sidebar-style" "$run/context-compaction"
 bash Dev/ui.sh "$run" 1
 {

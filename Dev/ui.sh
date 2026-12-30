@@ -7,6 +7,7 @@ if [[ -f "$1/native-draft-comparison" ]]; then flags+=(-DNATIVE_DRAFT_COMPARISON
 if [[ ! -f "$1/shared-arrival" ]]; then flags+=(-DLEGACY_SHARED_ARRIVAL); fi
 if [[ ! -f "$1/fast-mode" ]]; then flags+=(-DLEGACY_FAST_MODE); fi
 if [[ ! -f "$1/file-edits" ]]; then flags+=(-DLEGACY_FILE_EDITS); fi
+if [[ ! -f "$1/activity-metadata" ]]; then flags+=(-DLEGACY_ACTIVITY_METADATA); fi
 if [[ ! -f "$1/project-message-queue" ]]; then flags+=(-DLEGACY_MESSAGE_QUEUE); fi
 if [[ ! -f "$1/reply-time" ]]; then flags+=(-DLEGACY_REPLY_TIME); fi
 if [[ ! -f "$1/context-compaction" ]]; then flags+=(-DLEGACY_COMPACTION); fi

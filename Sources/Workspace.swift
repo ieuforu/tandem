@@ -1367,6 +1367,72 @@ private struct LivePlanCard: View {
 }
 #endif
 
+#if !LEGACY_COLLABORATION && !LEGACY_CORE && !LEGACY_RUNTIME
+struct AgentTreeCard: View {
+  let tree: AgentTree
+  @State private var expanded = false
+
+  private func marker(_ status: AgentTree.Status) -> (String, Color) {
+    switch status {
+    case .completed: ("checkmark.circle.fill", .green)
+    case .running: ("circle.dotted", .accentColor)
+    case .waiting, .starting: ("clock", .secondary)
+    case .failed, .missing: ("exclamationmark.circle", .red)
+    case .interrupted: ("pause.circle", .orange)
+    case .closed: ("stop.circle", .secondary)
+    case .unknown: ("questionmark.circle", .secondary)
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Button {
+        expanded.toggle()
+      } label: {
+        HStack(spacing: 7) {
+          Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption)
+          Text("子代理").font(.callout.bold())
+          Text("已完成 \(tree.completed)/\(tree.nodes.count)").monospacedDigit()
+          if tree.failures > 0 {
+            Text("\(tree.failures) 异常").font(.caption).foregroundStyle(.secondary)
+          }
+          Spacer(minLength: 0)
+          Text("本轮快照").font(.caption).foregroundStyle(.secondary)
+        }.lineLimit(1).contentShape(Rectangle())
+      }.accessibilityIdentifier("activity.agents.toggle")
+        .accessibilityValue(expanded ? "已展开" : "已收起")
+        .help("按本轮事件汇总最近一次已知状态。展开工具记录可查看原始消息。")
+      if expanded {
+        ScrollView {
+          LazyVStack(spacing: 0) {
+            ForEach(tree.nodes) { node in
+              let (symbol, color) = marker(node.status)
+              HStack(spacing: 7) {
+                if node.depth > 0 {
+                  Image(systemName: "arrow.turn.down.right").foregroundStyle(.tertiary).font(.caption2)
+                }
+                Text(verbatim: node.name).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if let ms = node.durationMs {
+                  Text(ms < 1000 ? "\(ms) ms" : String(format: "%.1f s", Double(ms) / 1000))
+                    .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                }
+                Image(systemName: symbol).foregroundStyle(color).frame(width: 14)
+                Text(verbatim: node.status.rawValue).foregroundStyle(.secondary)
+              }.lineLimit(1).padding(.leading, CGFloat(min(5, node.depth)) * 12)
+                .frame(height: 24).help(node.path.isEmpty ? node.id : node.path + "\n" + node.id)
+                .accessibilityElement(children: .combine).accessibilityLabel(node.name)
+                .accessibilityValue(node.status.rawValue)
+            }
+          }.font(.callout).padding(.trailing, 4)
+        }.hoverScroll().frame(maxHeight: CGFloat(min(tree.nodes.count, 8)) * 24)
+      }
+    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+      .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 11))
+  }
+}
+#endif
+
 // Subscribe only while Activity is visible. Read the records here so a stdout
 // batch refreshes previews, filters and expanded output without resetting them.
 private struct LiveActivityFeed: View {
@@ -1380,6 +1446,11 @@ private struct LiveActivityFeed: View {
   #endif
   var body: some View {
     let records = chat.lines.filter { $0.kind == .tool }
+    #if !LEGACY_COLLABORATION && !LEGACY_CORE && !LEGACY_RUNTIME
+      if let tree = AgentTree.current(chat, records: records) {
+        AgentTreeCard(tree: tree).buttonStyle(.plain).id(tree.turn).id(chat.sessionID).id(chat.id)
+      }
+    #endif
     #if LEGACY_TURN_PLAN
       ActivityFeed(records: records, running: chat.running)
     #else
