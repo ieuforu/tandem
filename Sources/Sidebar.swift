@@ -95,16 +95,59 @@ struct SessionActivity: Equatable {
   }
 }
 
-private struct RunningSymbol: View {
+// A repeating SwiftUI symbol effect kept invalidating the whole workspace
+// even in a hidden window. Give AppKit just the image to animate.
+private struct RunningSymbol: NSViewRepresentable {
   let activity: SessionActivity
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorScheme) private var scheme
-  var body: some View {
-    Image(systemName: activity.icon)
-      .font(.system(size: 12, weight: .medium))
-      .foregroundStyle(scheme == .dark ? Color.primary.opacity(0.88) : Color.accentColor)
-      .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-      .sessionStatus(activity.label)
+
+  final class Icon: NSImageView {
+    var symbol = ""
+    var reduceMotion = false
+    private var playing = false
+    private var changes: AnyCancellable?
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      changes = window.map { window in
+        let center = NotificationCenter.default
+        return center.publisher(for: NSWindow.didChangeOcclusionStateNotification, object: window)
+          .merge(with: center.publisher(for: .NSProcessInfoPowerStateDidChange))
+          .receive(on: DispatchQueue.main)
+          .sink { [weak self] _ in self?.syncPulse() }
+      }
+      syncPulse()
+    }
+
+    override func viewDidHide() { super.viewDidHide(); syncPulse() }
+    override func viewDidUnhide() { super.viewDidUnhide(); syncPulse() }
+
+    func syncPulse() {
+      let active = !reduceMotion && !isHiddenOrHasHiddenAncestor
+        && window?.occlusionState.contains(.visible) == true && !ProcessInfo.processInfo.isLowPowerModeEnabled
+      guard playing != active else { return }
+      playing = active
+      if active { addSymbolEffect(.pulse, options: .repeating) }
+      else { removeAllSymbolEffects(animated: false) }
+    }
+  }
+
+  func makeNSView(context: Context) -> Icon {
+    let icon = Icon()
+    icon.symbolConfiguration = .init(pointSize: 12, weight: .medium)
+    return icon
+  }
+
+  func updateNSView(_ icon: Icon, context: Context) {
+    if icon.symbol != activity.icon {
+      icon.symbol = activity.icon
+      icon.image = NSImage(systemSymbolName: activity.icon, accessibilityDescription: nil)
+    }
+    let tint = scheme == .dark ? NSColor.labelColor.withAlphaComponent(0.88) : .controlAccentColor
+    if icon.contentTintColor != tint { icon.contentTintColor = tint }
+    icon.reduceMotion = reduceMotion
+    icon.syncPulse()
   }
 }
 
@@ -152,7 +195,7 @@ private struct SessionIndicator: View {
       } else if !chat.running && status == "waitingOnUserInput" {
         Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
       } else if let activity = SessionActivity.current(chat) {
-        RunningSymbol(activity: activity)
+        RunningSymbol(activity: activity).sessionStatus(activity.label)
       } else if let label = chat.link.label {
         Image(systemName: chat.link == .offline ? "bolt.slash" : "arrow.triangle.2.circlepath")
           .sessionStatus(label)
@@ -435,7 +478,7 @@ struct RecentRow: View, Equatable {
         } else if item.status == "waitingOnUserInput" {
           Image(systemName: "questionmark.bubble").foregroundStyle(Color.accentColor).sessionStatus("等待回答")
         } else if item.status == "active" {
-          RunningSymbol(activity: .working)
+          RunningSymbol(activity: .working).sessionStatus(SessionActivity.working.label)
         } else if item.status == "systemError" {
           Image(systemName: "exclamationmark.circle").foregroundStyle(.red).sessionStatus("连接错误")
         } else if unread {
