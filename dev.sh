@@ -22,8 +22,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>Tandem.icns</string>
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
-<key>CFBundleShortVersionString</key><string>0.16.0</string>
-<key>CFBundleVersion</key><string>23</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Folder</string>
@@ -37,6 +35,7 @@ if [[ "$app" == *.app ]]; then
   plutil -replace CFBundleIdentifier -string local.tandem.preview "$app/Contents/Info.plist"
   plutil -remove CFBundleDocumentTypes "$app/Contents/Info.plist"
 fi
+swift Dev/Version.swift "$app/Contents/Info.plist"
 echo "$run"
 if [[ ${#WIRE_LINK[@]} -gt 0 ]]; then
   # UI reloads already search -I "$run". Keep matching headers with this core.

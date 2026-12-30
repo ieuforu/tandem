@@ -8,6 +8,11 @@ import Foundation
   import Glibc
 #endif
 
+enum TandemClient {
+  static let info = ["name": "tandem",
+    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"]
+}
+
 enum Engine: String, CaseIterable, Identifiable, Sendable {
   case codex = "Codex"
   case agy = "Antigravity"
@@ -243,7 +248,7 @@ struct Bridge {
       }
       throw Issue("连接超时，请重试。")
     }
-    let client = ["name": "tandem", "version": "0.16.0"]
+    let client = TandemClient.info
     let codex = engine == .codex
     let initParams: Object =
       codex
@@ -599,7 +604,7 @@ enum LegacyCodexService {
       }
       throw Issue("无法确认旧服务是否空闲。")
     }
-    _ = try await call(1, "initialize", ["clientInfo": ["name": "tandem", "version": "0.16.0"]])
+    _ = try await call(1, "initialize", ["clientInfo": TandemClient.info])
     try await socket.send(.string(#"{"method":"initialized"}"#))
     let loaded = try await call(2, "thread/loaded/list", [:])
     guard let ids = loaded["data"] as? [String], loaded["nextCursor"] is NSNull else { return }

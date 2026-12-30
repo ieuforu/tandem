@@ -217,7 +217,7 @@ struct WireUserMessage: Sendable {
   }
 
   private func initialize(_ engine: Engine) async throws {
-    let client = ["name": "tandem", "version": "0.16.0"]
+    let client = TandemClient.info
     let capabilities: JSON = (experimentalSearch || shared) ? ["experimentalApi": true] : [:]
     let params: JSON =
       engine == .codex

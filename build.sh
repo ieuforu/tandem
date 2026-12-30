@@ -16,8 +16,6 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>Tandem.icns</string>
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
-<key>CFBundleVersion</key><string>22</string>
-<key>CFBundleShortVersionString</key><string>0.16.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Folder</string>
@@ -28,4 +26,5 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 plutil -insert LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$out/Contents/Info.plist"
+swift Dev/Version.swift "$out/Contents/Info.plist"
 codesign --force --sign - "$out"
