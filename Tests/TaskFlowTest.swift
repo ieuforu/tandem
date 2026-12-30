@@ -5,6 +5,7 @@ import SwiftUI
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
+    checkHintPlacement()
     try ContextRecordChecks.run()
     try await ContextExactChecks.run()
     try await ContextActionChecks.run()
@@ -17,6 +18,23 @@ import SwiftUI
     try await switchSessions(root)
     try await annotate(root)
     precondition(!app.windows.contains(where: \.isVisible))
+  }
+
+  static func checkHintPlacement() {
+    let window = CGRect(x: 0, y: 0, width: 400, height: 200)
+    let size = CGSize(width: 150, height: 25)
+    for flipped in [false, true] {
+      for x in [0, 184, 368] {
+        for y in [0, 84, 168] {
+          let anchor = CGRect(x: x, y: y, width: 32, height: 32)
+          let tip = ControlHint.placement(anchor: anchor, size: size, in: window, flipped: flipped)!
+          precondition(window.insetBy(dx: 8, dy: 8).contains(tip) && !tip.intersects(anchor))
+          if y == 84 { precondition(flipped ? tip.maxY == anchor.minY - 5 : tip.minY == anchor.maxY + 5) }
+        }
+      }
+    }
+    precondition(ControlHint.placement(anchor: window, size: size, in: window, flipped: true) == nil)
+    print("PASS control hints at window edges, flipped coordinates and insufficient space")
   }
 
   static func layout(_ host: NSView, until ready: () -> Bool = { true }) async throws {

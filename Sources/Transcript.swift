@@ -333,7 +333,7 @@ struct ComposerActionStyle: ButtonStyle {
 
   func makeBody(configuration: Configuration) -> some View {
     let pressed = configuration.isPressed
-    configuration.label.animation(pressed ? nil : motion.feedback) {
+    configuration.label.animation(pressed ? motion.press : motion.feedback) {
       $0.opacity(pressed ? 0.82 : 1)
         .scaleEffect(pressed && !motion.reduced ? 0.92 : 1)
     }
@@ -976,8 +976,8 @@ struct Conversation: View {
             Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(
               width: 25, height: 30
             ).contentShape(Rectangle())
-          }.buttonStyle(ComposerActionStyle()).foregroundStyle(Color(nsColor: .secondaryLabelColor)).help(
-            "添加图片，也可拖到输入框或按 ⌘V 粘贴").accessibilityLabel("添加图片")
+          }.buttonStyle(ComposerActionStyle()).foregroundStyle(Color(nsColor: .secondaryLabelColor)).controlHint(
+            "添加图片或拖入输入框", shortcut: "⌘V").accessibilityLabel("添加图片")
           Composer(chat: chat, draft: chat.draft, firstPhoto: chat.photos.first?.id,
             commandReturn: commandReturn, sender: sender, send: sendMessage)
             .frame(minWidth: 82, maxWidth: .infinity).overlay(alignment: .leading) {
@@ -1008,7 +1008,7 @@ struct Conversation: View {
                   .opacity(chat.stopping ? 0.5 : 1)
                   .animation(motion.feedback, value: chat.stopping)
               }.buttonStyle(ComposerActionStyle()).disabled(chat.stopping)
-                .help(chat.stopping ? "正在停止…" : "停止生成")
+                .controlHint(chat.stopping ? "正在停止…" : "停止生成")
                 .accessibilityLabel(chat.stopping ? "正在停止" : "停止生成")
                 .transition(motion.fade)
             } else if chat.codex && SlashCommands.matches(chat.draft) {
@@ -1025,7 +1025,7 @@ struct Conversation: View {
                 canSend ? Color.accentColor : Color.secondary.opacity(0.5)
               ).disabled(!canSend)
                 .animation(motion.feedback, value: canSend)
-                .help(commandReturn ? "发送  ⌘↩  ·  换行  ↩" : "发送  ↩  ·  换行  ⇧↩ 或 ⌥↩")
+                .controlHint(commandReturn ? "发送 · ↩ 换行" : "发送 · ⇧↩ 或 ⌥↩ 换行", shortcut: commandReturn ? "⌘↩" : "↩")
                 .accessibilityLabel("发送")
                 .transition(motion.fade)
             }

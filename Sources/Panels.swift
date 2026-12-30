@@ -590,7 +590,7 @@ struct ChatControls: View {
           .modifier(ControlHighlight(shape: RoundedRectangle(cornerRadius: 9),
             tint: mode == .fullAccess ? .orange : .primary, selected: target != nil))
       }.fixedSize().buttonStyle(.plain).disabled(chat.running)
-        .help("\(mode.accessName) · \(mode.accessDetail)")
+        .controlHint("\(mode.accessName) · \(mode.accessDetail)")
         .accessibilityLabel("访问权限").accessibilityValue(mode.accessName)
         .accessibilityIdentifier("composer.access")
         .popover(item: $target, arrowEdge: .top) { current in
@@ -688,7 +688,7 @@ private struct ComposerMenu<Items: View>: View {
     .menuStyle(.borderlessButton).menuIndicator(.hidden)
     .fixedSize(horizontal: false, vertical: true)
     .modifier(ControlHighlight(shape: RoundedRectangle(cornerRadius: 9)))
-    .help(help)
+    .controlHint(help)
     .accessibilityLabel(title).accessibilityValue(label)
   }
 }
@@ -874,7 +874,7 @@ struct ModelControl: View {
     let choices = models(recent: recentModels)
     let levels = efforts
     HStack(spacing: 2) {
-      ComposerMenu(title: "模型", label: name, help: "\(name)\n切换模型",
+      ComposerMenu(title: "模型", label: name, help: "切换模型 · \(name)",
         gptName: chat.codex ? Self.gptName(name) : nil) {
         choices.menu("更多模型", rows: modelItems)
       }
@@ -882,14 +882,14 @@ struct ModelControl: View {
       #if !LEGACY_FAST_MODE
         if chat.fastMode {
           Image(systemName: "bolt.fill").font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.orange).padding(.trailing, 3).help("Fast 已开启，输入 /fast 关闭")
+            .foregroundStyle(.orange).padding(.trailing, 3).controlHint("关闭 Fast", shortcut: "/fast")
             .accessibilityLabel("Fast 已开启")
         }
       #endif
       if chat.codex, !levels.primary.isEmpty {
         Rectangle().fill(.primary.opacity(0.15)).frame(width: 1, height: 12).accessibilityHidden(true)
         ComposerMenu(title: "推理强度", label: chat.effort.isEmpty ? "强度" : chat.effort,
-          help: "\(chat.effortLabel)\n调整推理强度") {
+          help: "调整推理强度 · \(chat.effortLabel)") {
           levels.menu("更多强度", rows: effortItems)
         }
         .accessibilityIdentifier("composer.effort")
@@ -961,7 +961,7 @@ struct UsageStrip: View {
         segments(fraction, warning: fraction > 0.8)
         Text("\(percent)%").fontWeight(.medium)
           .foregroundStyle(fraction > 0.8 ? Color.orange : Color.secondary)
-      }.fixedSize().help("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens\(sessionTotal)")
+      }.fixedSize().controlHint("上下文已用 \(n.formatted()) / \(capacity.formatted()) tokens\(sessionTotal)")
     } else {
       Text("上下文 —").help("等待引擎返回用量\(sessionTotal)")
     }

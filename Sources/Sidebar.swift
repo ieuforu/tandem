@@ -455,6 +455,7 @@ struct SidebarToggle: View {
   let hidden: Bool
   let action: () -> Void
   var circular = false
+  private var motion = InterfaceMotion()
   @State private var hovered = false
   var body: some View {
     Button(action: action) {
@@ -465,10 +466,11 @@ struct SidebarToggle: View {
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .animation(motion.feedback, value: hovered)
     .onHover { hovered = $0 }
     .keyboardShortcut("s", modifiers: [.command, .control])
     .accessibilityLabel(hidden ? "展开侧栏" : "收起侧栏")
-    .help(hidden ? "展开侧栏  ⌃⌘S" : "收起侧栏  ⌃⌘S")
+    .controlHint(hidden ? "展开侧栏" : "收起侧栏", shortcut: "⌃⌘S")
   }
 }
 
@@ -913,7 +915,7 @@ struct SidebarFooter: View {
                   .background(Color.red, in: Capsule()).offset(x: 2, y: -1)
               }
             }
-        }.buttonStyle(SidebarFooterStyle()).help("任务通知中心")
+        }.buttonStyle(SidebarFooterStyle()).controlHint("任务通知中心")
           .accessibilityLabel("任务通知中心").accessibilityValue("\(pending) 个会话需要处理")
           .accessibilityIdentifier("task.center")
           .popover(isPresented: $showingTasks, arrowEdge: .bottom) {
@@ -924,12 +926,12 @@ struct SidebarFooter: View {
           sessions.present(.library, .codex)
         } label: {
           Image(systemName: "archivebox")
-        }.buttonStyle(SidebarFooterStyle()).help("已归档").accessibilityLabel("已归档会话")
+        }.buttonStyle(SidebarFooterStyle()).controlHint("已归档").accessibilityLabel("已归档会话")
         Button {
           NotificationCenter.default.post(name: Notification.Name("Tandem.openSettings"), object: nil)
         } label: {
           Image(systemName: "gearshape")
-        }.buttonStyle(SidebarFooterStyle()).help("设置  ⌘,").accessibilityLabel("设置")
+        }.buttonStyle(SidebarFooterStyle()).controlHint("设置", shortcut: "⌘,").accessibilityLabel("设置")
           .contextMenu {
             Picker("侧栏样式", selection: $style) {
               ForEach(SidebarStyle.allCases, id: \.self) { layout in Text(layout.title).tag(layout) }
@@ -944,6 +946,7 @@ struct SidebarFooter: View {
 }
 
 struct SidebarFooterStyle: ButtonStyle {
+  private var motion = InterfaceMotion()
   @State private var hovered = false
 
   func makeBody(configuration: Configuration) -> some View {
@@ -954,6 +957,8 @@ struct SidebarFooterStyle: ButtonStyle {
       .frame(minWidth: 28, minHeight: 28)
       .background(.primary.opacity(fill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
       .contentShape(Rectangle())
+      .animation(motion.feedback, value: hovered)
+      .animation(motion.press, value: configuration.isPressed)
       .onHover { hovered = $0 }
   }
 }
@@ -1304,7 +1309,7 @@ struct Recents: View {
     Button(action: chooseFolder) {
       Image(systemName: "folder.badge.plus").foregroundStyle(.secondary)
         .frame(width: 32, height: 32).contentShape(Rectangle())
-    }.help("选择文件夹新建对话  ⇧⌘N").accessibilityLabel("选择文件夹新建对话")
+    }.controlHint("选择文件夹新建对话", shortcut: "⇧⌘N").accessibilityLabel("选择文件夹新建对话")
   }
 
   private var createButton: some View {
@@ -1321,7 +1326,7 @@ struct Recents: View {
           Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         }.padding(.leading, 9).frame(height: 32).contentShape(Rectangle())
       }
-    }.help("在主目录新建对话  ⌘N").accessibilityLabel("新对话")
+    }.controlHint("在主目录新建对话", shortcut: "⌘N").accessibilityLabel("新对话")
       .contextMenu {
         Toggle("用 Codex 自动命名新对话", isOn: $automaticTitles)
         Text("首轮完成后会额外使用一次模型额度")
@@ -1351,7 +1356,7 @@ struct Recents: View {
           }.font(.system(size: 13)).foregroundStyle(.secondary)
             .padding(.horizontal, 10).frame(height: 29)
             .background(.primary.opacity(0.055), in: Capsule()).contentShape(Capsule())
-        }.help("搜索会话  ⌘K").accessibilityLabel("搜索会话")
+        }.controlHint("搜索会话", shortcut: "⌘K").accessibilityLabel("搜索会话")
         filterMenu
         folderButton
       } else {
@@ -1367,7 +1372,7 @@ struct Recents: View {
         Button(action: beginSearch) {
           Image(systemName: "magnifyingglass").foregroundStyle(.secondary).frame(width: 26, height: 28).contentShape(
             Rectangle())
-        }.help("搜索会话  ⌘K").accessibilityLabel("搜索会话")
+        }.controlHint("搜索会话", shortcut: "⌘K").accessibilityLabel("搜索会话")
       }
       if !attached { SidebarToggle(hidden: false, action: collapse) }
     }.buttonStyle(.plain).font(.system(size: 14)).padding(.horizontal, attached ? 2 : 9).frame(height: 32)
