@@ -409,7 +409,10 @@ import Foundation
     precondition(actions([500, 512, 530, 501, 500, 492], maximum: 500, canResume: false)
       == [.bounce, .bounce, .bounce, .bounce, .move])
     precondition(actions([500, 512], maximum: 500, canResume: true) == [.move])
-    print("PASS elastic scrolling, short preview, top paging and deliberate return")
+    let reversal: [CGFloat] = [500, 499.5, 496, 497, 499, 499.75, 500, 514]
+    precondition(reversal.map { StreamViewport.followsTail(afterScrollTo: $0, maximum: 500) }
+      == [true, false, false, false, false, true, true, true])
+    print("PASS elastic scrolling, short preview, top paging, small reversal and deliberate return")
     checkElasticLayout()
     checkHistoryPrefetch()
 

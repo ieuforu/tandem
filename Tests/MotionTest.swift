@@ -473,6 +473,27 @@ private final class ProbeWindow: NSWindow {
       print("PASS 168", discrete ? "independent pixel" : "phased touch",
         "steps, 10 returns, Chinese composition, held anchor, click and follow")
 
+      // A small reversal should not surrender the viewport to the next delta.
+      move(f.maximum - 4)
+      move(f.maximum - 3)
+      guard let heldNearEnd = f.reading else { throw Issue("early follow on reversal") }
+      try await append("\n\n轻轻回滚后继续阅读。")
+      guard let afterDelta = f.reading, heldNearEnd.id == afterDelta.id,
+        abs(heldNearEnd.offset - afterDelta.offset) < 1 else { throw Issue("reversal lost anchor") }
+      // Simulate a hidden clip view moving without a transcript revision.
+      let oldY = f.y
+      f.isHidden = true
+      f.contentView.setBoundsOrigin(NSPoint(x: 0, y: oldY - 120))
+      f.reflectScrolledClipView(f.contentView)
+      f.isHidden = false
+      f.resumeDisplay()
+      guard abs(f.y - oldY) < 1, f.reading?.id == afterDelta.id else {
+        throw Issue("hidden bounds displaced reading position")
+      }
+      move(f.maximum)
+      guard f.reading == nil else { throw Issue("scroll to edge failed to follow") }
+      print("PASS near-edge reversal, live delta, hidden bounds and manual return")
+
       try await checkActionChanges()
 
       // Outside the timed replay, jump a short distance so the selected

@@ -28,6 +28,12 @@ enum StreamViewport {
     return true
   }
 
+  // A small reversal near the bottom is still reading. Give the stream
+  // control only at the edge, allowing for subpixel rounding in AppKit.
+  static func followsTail(afterScrollTo y: CGFloat, maximum: CGFloat) -> Bool {
+    maximum - y < 0.5
+  }
+
   enum ScrollAction { case move, pullEarlier, bounce }
 
   // AppKit reports every step of an elastic overscroll as a bounds change.

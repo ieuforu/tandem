@@ -1268,6 +1268,7 @@ private final class PageCanvas: NSView {
       // AppKit can finish resizing a hidden window without another layout
       // on reveal. Content or measurements may already have caught up.
       if latestState != nil, !rows.isEmpty, ready.isEmpty || viewport != contentView.bounds.size
+        || StreamViewport.readingDistance(from: lastY, to: y, maximum: maximum) > 0.5
         || readingStyle != ReadingPreferences.shared.style {
         submit(.viewport)
       }
@@ -2614,7 +2615,9 @@ private final class PageCanvas: NSView {
   }
   private func anchor() -> Anchor? {
     guard !rows.isEmpty else { return nil }
-    let top = StreamViewport.readingTop(y, maximum: maximum)
+    // A cached tab can receive clip bounds changes while hidden. Use
+    // the last accepted scroll or layout, including its viewport height.
+    let top = StreamViewport.readingTop(lastY, maximum: max(0, total - viewport.height))
     // Inserting Worked above a visible tool should not move it by the
     // height of the new header, even when the first visible row is older.
     if let id = inspectedTool?.id, let i = mounted[id]?.index, rows.indices.contains(i), rows[i].id == id {
@@ -3598,7 +3601,8 @@ private final class PageCanvas: NSView {
     lastScroll = CACurrentMediaTime()
     scrollStep = StreamViewport.readingDistance(from: lastY, to: y, maximum: maximum)
     towardsTop = y < lastY
-    let bottom = y >= maximum - (towardsTop ? 0.5 : 3)
+    lastY = y
+    let bottom = StreamViewport.followsTail(afterScrollTo: y, maximum: maximum)
     if bottom != pinned {
       pinned = bottom
       notify()
@@ -3608,7 +3612,6 @@ private final class PageCanvas: NSView {
     if !ready.isEmpty && viewport == contentView.bounds.size
       && ready.contains(index(at: top)) && ready.contains(index(at: top + viewport.height))
     {
-      lastY = y
       onMetrics?(top, maximum, viewport.height)
       prepareNearby()
     } else {
