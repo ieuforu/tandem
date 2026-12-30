@@ -57,50 +57,58 @@ struct ReplyWidgetView: View {
   let source: ReplyWidget
   let identity: WidgetWeb.Identity
   let columnWidth: CGFloat?
+  // Existing session HTML can auto-open only in the first slot. Every
+  // GenUI card can load its data without granting permission for HTML.
   let autoload: Bool
+  private enum Access { case checking, manual, opened }
+  @State private var access = Access.checking
   private var motion = InterfaceMotion()
   @State private var document: WidgetWeb.Document?
   @State private var measuredWidth: CGFloat = 0
   private var width: CGFloat { columnWidth ?? measuredWidth }
   @State private var failed = false
   @State private var height: CGFloat = 0
+  @State private var presented: CGFloat = 0
   @State private var wide = false
   @State private var attempt = 0
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 7) {
-        Image(systemName: "rectangle.and.hand.point.up.left").accessibilityHidden(true)
-        Text(verbatim: source.title).lineLimit(1)
-        Spacer(minLength: 4)
-        if failed {
-          Text("无法加载").foregroundStyle(.secondary)
-          Button("重试") { failed = false; height = 0; attempt += 1 }
-        } else if !autoload && attempt == 0 {
-          Button("打开离线预览") { attempt += 1 }.help(source.path)
-        } else if height == 0 {
-          ProgressView().controlSize(.small).accessibilityLabel("正在加载交互预览")
-        } else if source.wide {
-          Button(wide ? "适应宽度" : "展开宽版") { wide.toggle() }
+      // GenUI has its own title, hint and reset button.
+      if failed || access == .manual || (document != nil && (source.wide || document?.isGenUI != true)) {
+        HStack(spacing: 7) {
+          Image(systemName: "rectangle.and.hand.point.up.left").accessibilityHidden(true)
+          Text(verbatim: source.title).lineLimit(1)
+          Spacer(minLength: 4)
+          if failed {
+            Text("无法加载").foregroundStyle(.secondary)
+            Button("重试") { failed = false; height = 0; presented = 0; attempt += 1 }
+          } else if access == .manual {
+            Button("打开离线预览") { access = .opened; attempt += 1 }.help(source.path)
+          } else if height == 0 {
+            ProgressView().controlSize(.small).accessibilityLabel("正在加载交互预览")
+          } else if source.wide {
+            Button(wide ? "适应宽度" : "展开宽版") { wide.toggle() }
+          }
         }
+        .buttonStyle(.link).font(.system(size: 12)).foregroundStyle(.secondary)
       }
-      .buttonStyle(.link).font(.system(size: 12)).foregroundStyle(.secondary)
-      if !failed && (autoload || attempt > 0) {
-        // Animate only the reveal. Reflowing the HTML on each animation
-        // frame would feed intermediate measurements back into the timeline.
+      if !failed && access != .manual {
         let pageWidth = wide ? max(1024, width) : width
-        let reserved = max(44, height > 0 ? height : WidgetWeb.reservedHeight(identity, width: pageWidth) ?? 104)
+        let legacy = document?.isGenUI == false
+        let initial = WidgetWeb.reservedHeight(identity, width: pageWidth) ?? (legacy ? 104 : 20)
+        let reserved = presented > 0 ? presented : initial
         Color.clear.frame(height: reserved)
-          .animation(motion.movement, value: height > 0)
-          .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if columnWidth == nil { measuredWidth = $0 } }
           .overlay(alignment: .topLeading) {
             if let document {
-              let page = WidgetWeb(identity: identity, source: document, width: pageWidth, onHeight: { value in
+              let page = WidgetWeb(identity: identity, source: document, width: pageWidth,
+                initialHeight: reserved, reduceMotion: motion.reduced, onHeight: { value, visible in
                 if height != value { height = value }
+                if presented != visible { presented = visible }
               }, onFailure: {
                 failed = true
                 self.document = nil
-              }).frame(height: reserved).id(attempt)
+              }).frame(height: max(44, height > 0 ? height : initial)).id(attempt)
                 .transaction { $0.animation = nil }
               Group {
                 if source.wide {
@@ -119,8 +127,10 @@ struct ReplyWidgetView: View {
               .animation(motion.content, value: height > 0)
             }
           }
-          .background {
-            if height == 0 {
+          .background(alignment: .topLeading) {
+            if height == 0 && reserved == 20 {
+              Text("正在准备交互预览…").font(.callout).foregroundStyle(.secondary)
+            } else if height == 0 && legacy {
               RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(.secondary.opacity(0.06)).accessibilityHidden(true)
             }
@@ -128,19 +138,24 @@ struct ReplyWidgetView: View {
           .clipped()
       }
     }
+    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if columnWidth == nil { measuredWidth = $0 } }
     .task(id: width > 0 ? attempt : nil) {
-      guard width > 0, autoload || attempt > 0, document == nil, !failed else { return }
+      guard width > 0, access != .manual, document == nil, !failed else { return }
       // Skip WebKit creation for rows that are just flying past.
-      if autoload && attempt == 0 && !WidgetWeb.hasPage(identity) {
+      if attempt == 0 && !WidgetWeb.hasPage(identity) {
         do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
       }
+      let prefix = autoload || access == .opened ? nil : WidgetWeb.genUIMarker
       let task = Task.detached(priority: .userInitiated) { [source] in
-        try WidgetWeb.Document(ProjectReader.widget(at: source.path))
+        try ProjectReader.widget(at: source.path, requiringPrefix: prefix).map(WidgetWeb.Document.init)
       }
       let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
       guard !Task.isCancelled else { return }
       switch result {
-      case .success(let checked):
+      case .success(nil):
+        WidgetWeb.discard(identity)
+        access = .manual
+      case .success(let checked?):
         WidgetWeb.validateHeight(identity, source: checked)
         document = checked
       case .failure:

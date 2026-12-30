@@ -2,6 +2,16 @@ import SwiftUI
 import WebKit
 
 @MainActor enum WidgetChecks {
+  // Capture the sandbox's frame on resize without exposing a handler to page scripts.
+  @MainActor private final class FrameProbe: NSObject, WKScriptMessageHandler {
+    let receiver = WidgetWeb.Receiver()
+    var frame: WKFrameInfo?
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+      if !message.frameInfo.isMainFrame { frame = message.frameInfo }
+      receiver.userContentController(controller, didReceive: message)
+    }
+  }
+
   static func run(_ root: URL) async throws {
     let home = ProcessInfo.processInfo.environment["CODEX_HOME"]!
     let project = root.path
@@ -151,7 +161,8 @@ import WebKit
     try await hide()
     guard let separateKey = separate.identity,
       let separateHeight = WidgetWeb.reservedHeight(separateKey, width: 340) else { throw Issue("缺少预览高度") }
-    try Data("<div style='height:151px'>Changed</div>".utf8).write(to: file)
+    let legacy = Data("<div style='height:151px'>Changed</div>".utf8)
+    try legacy.write(to: file)
     let changed = try await show()
     precondition(changed !== original && changed.measured == 151)
     precondition(WidgetWeb.reservedHeight(key, width: 340) == nil)
@@ -172,6 +183,80 @@ import WebKit
     WidgetWeb.discard(key)
     WidgetWeb.discard(otherKey)
     precondition(WidgetWeb.reservedHeight(key, width: 340) == nil && !window.isVisible && chat.rpc.submitted.isEmpty)
+
+    let detail = "更多详情 </script><b id=unexpected>样例</b>"
+    let spec = """
+      <!--tandem-genui:v1-->
+      {"title":"演示","blocks":[{"type":"switch","label":"显示详情","value":false,
+        "blocks":[{"type":"text","text":"\(detail)"}]}]}
+      """
+    try Data(spec.utf8).write(to: file)
+    let genUI = try await show("genui")
+    try await hide()
+    let probe = FrameProbe()
+    probe.receiver.page = genUI
+    let controller = genUI.configuration.userContentController
+    controller.removeScriptMessageHandler(forName: "size", contentWorld: .defaultClient)
+    controller.add(probe, contentWorld: .defaultClient, name: "size")
+    let resized = try await show("genui", width: 300)
+    guard resized === genUI, let genKey = genUI.identity, let frame = probe.frame,
+      !genUI.configuration.websiteDataStore.isPersistent else { throw Issue("未找到 GenUI 离线预览子帧") }
+    let collapsed = genUI.measured
+    let result: Any? = try await genUI.callAsyncJavaScript("""
+      try { parent.document.body; return "未隔离"; } catch {}
+      const toggle = document.querySelector('[role=switch]');
+      if (toggle?.getAttribute('aria-checked') !== 'false' ||
+          !document.body.innerText.includes('显示详情') || document.body.innerText.includes('更多详情'))
+        return "初始状态错误";
+      toggle.click();
+      for (let i = 0; i < 40; i++) {
+        if (toggle.getAttribute('aria-checked') === 'true' && document.body.innerText.includes(detail) &&
+            !document.getElementById('unexpected')) return "ok";
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      return "开关未展开或文本被解析为 HTML";
+      """, arguments: ["detail": detail], in: frame, contentWorld: .defaultClient)
+    guard result as? String == "ok" else { throw Issue("GenUI 交互失败，\(String(describing: result))") }
+    try await TaskFlowTest.layout(host) { genUI.measured > collapsed && genUI.frame.height == genUI.measured }
+    try await hide()
+    WidgetWeb.discard(genKey)
+    precondition(!window.isVisible && chat.draft == "草稿" && chat.rpc.submitted.isEmpty)
+    print("PASS offline GenUI switch, literal markup, frame isolation and height change")
+
+    // Project markers have no automatic HTML permission. Both data-only
+    // cards should still appear, while the third (scripted) file stays closed.
+    let output = root.appendingPathComponent("outputs")
+    try fm.createDirectory(at: output, withIntermediateDirectories: true)
+    let firstCard = output.appendingPathComponent("usage.html")
+    let second = output.appendingPathComponent("estimate.html")
+    let manual = output.appendingPathComponent("plain.html")
+    try Data(spec.utf8).write(to: firstCard)
+    try Data(spec.replacingOccurrences(of: "演示", with: "估算").utf8).write(to: second)
+    try Data(fragment.utf8).write(to: manual)
+    let rejected = try ProjectReader.widget(at: manual.path, requiringPrefix: WidgetWeb.genUIMarker)
+    precondition(rejected == nil)
+    let markers = [firstCard, second, manual].map {
+      ReplyWidget.prefix + "{\"path\":\"\($0.path)\"}\u{e201}"
+    }.joined(separator: "\n\n")
+    func inlinePages(_ view: NSView) -> [WidgetWeb.Page] {
+      if let item = view as? WidgetWeb.Page { return [item] }
+      return view.subviews.flatMap { inlinePages($0) }
+    }
+    host.rootView = reply(markers)
+    for _ in 0..<200 {
+      host.layoutSubtreeIfNeeded()
+      if inlinePages(host).filter({ $0.measured > 0 }).count >= 2 { break }
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    let cards = inlinePages(host)
+    guard cards.count == 2, cards.allSatisfy({ $0.measured > 0 && $0.source?.isGenUI == true }),
+      Set(cards.compactMap { $0.identity?.path }) == Set([Data(firstCard.path.utf8), Data(second.path.utf8)])
+    else { throw Issue("项目卡片自动展开或普通 HTML 确认异常") }
+    try await hide()
+    for card in cards { if let id = card.identity { WidgetWeb.discard(id) } }
+    print("PASS two project GenUI cards open automatically, legacy HTML stays closed")
+
+    try legacy.write(to: file)
     // Deliver a native pixel-wheel event over the wide WebView. The
     // horizontal scroller between it and the timeline must not eat the delta.
     chat.ready = true
@@ -179,6 +264,45 @@ import WebKit
     chat.historyReady = true
     chat.lines = (0..<40).map { Line(id: "t\($0)/a", kind: .agent, text: "前文 \($0)") }
       + [Line(id: "t/preview", kind: .agent, text: reference)]
+    // Load both cards in a single pinned reply just as a completed turn does.
+    do {
+      let launch = root.appendingPathComponent("outputs/launch.html")
+      let estimate = root.appendingPathComponent("outputs/size.html")
+      for (file, label, h) in [(launch, "发布后", 12), (estimate, "视频时长", 5)] {
+        let lines = Array(repeating: "演示文字", count: h).joined(separator: "\\n")
+        let data = WidgetWeb.genUIMarker + "\n" +
+          #"{"title":"\#(label)","blocks":[{"type":"text","text":"\#(lines)"}]}"#
+        try Data(data.utf8).write(to: file)
+      }
+      let text = [launch, estimate].map {
+        ReplyWidget.prefix + "{\"path\":\"\($0.path)\"}\u{e201}"
+      }.joined(separator: "\n\n第二张卡片\n\n")
+      let legacyLine = chat.lines.removeLast()
+      chat.lines.append(Line(id: "end/cards", kind: .agent, text: text))
+      let sample = FeedScroll(chat, saved: nil)
+      window.contentView = sample
+      defer { sample.detach(); chat.lines[chat.lines.count - 1] = legacyLine }
+      sample.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .done,
+        jump: 0, footer: 40, follow: .constant(true))) { _ in }
+      var samples: [Int] = []
+      var counted = 0
+      for _ in 0..<380 {
+        sample.layoutSubtreeIfNeeded()
+        let value = Int(sample.maximum.rounded())
+        if samples.last != value { samples.append(value); counted = 0 }
+        let current = inlinePages(sample)
+        if current.count == 2, current.allSatisfy({
+          $0.measured > 100 && $0.frame.height == $0.measured && $0.presented == $0.measured
+        }) {
+          counted += 1
+          if counted >= 8 { break }
+        }
+        try await Task.sleep(for: .milliseconds(8))
+      }
+      guard counted >= 8, samples == samples.sorted(), abs(sample.y - sample.maximum) < 1,
+        !window.isVisible else { throw Issue("双卡展开时底部回跳或未稳定，\(samples)") }
+      print("PASS pinned two-card reveal", samples)
+    }
     let feed = FeedScroll(chat, saved: nil)
     window.contentView = feed
     defer { feed.detach() }

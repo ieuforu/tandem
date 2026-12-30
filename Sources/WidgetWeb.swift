@@ -1,5 +1,8 @@
 import SwiftUI
 import WebKit
+#if LIVE
+  @testable import TandemCore
+#endif
 
 // Keep scripts in a separate opaque origin. The enclosing document has no
 // content from disk and no access to the file's URL or directory.
@@ -14,7 +17,9 @@ struct WidgetWeb: NSViewRepresentable {
     let path: Data
   }
 
+  nonisolated static let genUIMarker = "<!--tandem-genui:v1-->"
   struct Document: Sendable {
+    var isGenUI: Bool { fragment.utf8.starts(with: WidgetWeb.genUIMarker.utf8) }
     let fragment: String
     let revision: Int
 
@@ -32,7 +37,9 @@ struct WidgetWeb: NSViewRepresentable {
   let identity: Identity
   let source: Document
   let width: CGFloat
-  let onHeight: (CGFloat) -> Void
+  let initialHeight: CGFloat
+  let reduceMotion: Bool
+  let onHeight: (CGFloat, CGFloat) -> Void
   let onFailure: () -> Void
 
   private static let rules = Task { @MainActor in
@@ -45,19 +52,51 @@ struct WidgetWeb: NSViewRepresentable {
         """)
   }
 
+  nonisolated private static func escapeSrcdoc(_ html: String) -> String {
+    html.replacingOccurrences(of: "&", with: "&amp;", options: .literal)
+      .replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
+      .replacingOccurrences(of: "<", with: "&lt;", options: .literal)
+  }
+
+  // Lazily escape the bundled runtime once, on the document-building task.
+  nonisolated private static let genUI = GenUIBundle.html.map(escapeSrcdoc)
+
+  nonisolated private static func frameContent(_ fragment: String) -> String {
+    guard fragment.utf8.starts(with: "<!--tandem-genui:".utf8) else {
+      return escapeSrcdoc(WidgetStyle.prefix + fragment)
+    }
+    func error(_ message: String) -> String {
+      escapeSrcdoc(#"<div role="alert" style="font:14px system-ui;padding:12px">\#(message)</div>"#)
+    }
+    // Reserve the entire version namespace. Never execute a malformed spec as HTML.
+    let marker = genUIMarker
+    guard fragment.hasPrefix(marker + "\n") || fragment.hasPrefix(marker + "\r\n") else {
+      return error("不支持的 GenUI 版本")
+    }
+    // Both LF and CRLF are a single Swift Character.
+    let json = fragment.dropFirst(marker.count + 1)
+    guard json.utf8.count <= 128 * 1024 else { return error("GenUI 数据超过 128 KiB") }
+    guard let genUI else { return error("GenUI 组件加载失败") }
+
+    // Keep JSON in script data even after the outer srcdoc attribute is decoded.
+    let data = json.replacingOccurrences(of: "<", with: #"\u003c"#, options: .literal)
+    return escapeSrcdoc("""
+      <div id="root"></div>
+      <script type="application/json" id="tandem-spec">\(data)</script>
+      """) + genUI
+  }
+
   nonisolated private static func document(_ fragment: String) -> String {
     let policy = """
       <!doctype html><meta charset="utf-8">
       <meta http-equiv="x-dns-prefetch-control" content="off">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';
       """
-    let child = """
+    let head = """
       \(policy) frame-src 'none'">
       <style>:root{color-scheme:light dark}body{margin:0;display:flow-root}*{-webkit-user-drag:none!important}</style>
-      \(fragment)
-      """.replacingOccurrences(of: "&", with: "&amp;", options: .literal)
-        .replacingOccurrences(of: "\"", with: "&quot;", options: .literal)
-        .replacingOccurrences(of: "<", with: "&lt;", options: .literal)
+      """
+    let child = escapeSrcdoc(head) + "\n" + frameContent(fragment)
     return """
       \(policy) frame-src about:">
       <style>:root{color-scheme:light dark}html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block;overflow:hidden}</style>
@@ -135,17 +174,59 @@ struct WidgetWeb: NSViewRepresentable {
         let overflow = size["overflow"] as? Bool, (1...800).contains(number.intValue) else { return }
       page.hasOverflow = overflow
       guard page.measured != CGFloat(number.intValue) || page.measuredWidth != CGFloat(width.intValue) else { return }
+      let resized = page.measuredWidth > 0 && page.measuredWidth != CGFloat(width.intValue)
       page.measuredWidth = CGFloat(width.intValue)
       page.measured = CGFloat(number.intValue)
-      if let update = page.height {
-        page.pending?.cancel()
-        update(page.measured)
-      }
+      page.pending?.cancel()
+      page.present(resized: resized)
     }
   }
 
   final class Page: WKWebView, WKNavigationDelegate, WKUIDelegate {
-    var height: ((CGFloat) -> Void)?
+    var height: ((CGFloat, CGFloat) -> Void)?
+    var reduceMotion = false
+    var presented: CGFloat = 0
+    private var clock: DeltaClock?
+
+    // AppKit samples the hosting view's intrinsic size. An implicit SwiftUI
+    // frame animation still publishes the final size to the scroll view in
+    // one step. Interpolate only the clip, never WebKit's layout viewport.
+    func present(resized: Bool) {
+      stopReveal()
+      guard height != nil else { return }
+      let target = max(44, measured)
+      let start = presented
+      guard source?.isGenUI == true, !resized, !reduceMotion,
+        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+        !inLiveResize, abs(start - target) > 8 else {
+        presented = target
+        height?(measured, presented)
+        return
+      }
+      let driver = DeltaClock()
+      clock = driver
+      driver.bind(self)
+      let began = CACurrentMediaTime()
+      let duration = min(0.36, 0.16 + abs(target - start) / 1800)
+      func tick() {
+        let t = min(1, (CACurrentMediaTime() - began) / duration)
+        let progress = t * t * (3 - 2 * t)
+        presented = (start + (target - start) * progress).rounded()
+        height?(measured, presented)
+        if t < 1 {
+          driver.schedule(suspended: false) { _ in tick() }
+        } else {
+          stopReveal()
+        }
+      }
+      tick()
+    }
+
+    func stopReveal() {
+      clock?.cancel()
+      clock?.bind(nil)
+      clock = nil
+    }
     var failure: (() -> Void)?
     var pending: Task<Void, Never>?
     var identity: Identity?
@@ -153,6 +234,7 @@ struct WidgetWeb: NSViewRepresentable {
     var measuredWidth: CGFloat = 0
     var measured: CGFloat = 0
     func dispose() {
+      stopReveal()
       pending?.cancel()
       identity = nil
       source = nil
@@ -162,6 +244,7 @@ struct WidgetWeb: NSViewRepresentable {
       stopLoading()
     }
     func fail() {
+      stopReveal()
       measured = 0
       if let identity { WidgetWeb.hints.removeAll { $0.key == identity } }
       identity = nil
@@ -335,7 +418,7 @@ struct WidgetWeb: NSViewRepresentable {
           do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
         }
         guard !Task.isCancelled, let page, page.measured > 0 else { return }
-        page.height?(page.measured)
+        page.present(resized: resized)
       }
     } else {
       let config = WKWebViewConfiguration()
@@ -358,7 +441,7 @@ struct WidgetWeb: NSViewRepresentable {
         guard let rules = try? await Self.rules.value else { page?.fail(); return }
         guard !Task.isCancelled else { return }
         let build = Task.detached(priority: .userInitiated) {
-          Self.document(WidgetStyle.prefix + fragment)
+          Self.document(fragment)
         }
         let html = await build.value
         guard !Task.isCancelled else { return }
@@ -368,12 +451,15 @@ struct WidgetWeb: NSViewRepresentable {
         page?.fail()
       }
     }
+    page.presented = initialHeight
+    page.reduceMotion = reduceMotion
     page.height = onHeight
     page.failure = onFailure
     return Container(page)
   }
 
   func updateNSView(_ view: Container, context: Context) {
+    view.page.reduceMotion = reduceMotion
     view.page.height = onHeight
     view.page.failure = onFailure
   }
@@ -381,6 +467,7 @@ struct WidgetWeb: NSViewRepresentable {
   static func dismantleNSView(_ view: Container, coordinator: ()) {
     let page = view.page
     page.pending?.cancel()
+    page.stopReveal()
     page.height = nil
     page.failure = nil
     page.resetGesture()

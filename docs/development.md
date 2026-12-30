@@ -22,6 +22,18 @@ Tandem 使用本机已登录的 Codex CLI。从访达或 Dock 启动时，先查
 
 构建脚本检测到 Cargo 时会静态链接 Rust 解码器，首次构建需要下载锁定的依赖。没有 Cargo 时使用 Swift。用 `TANDEM_RUST=0 ./build.sh build` 可强制纯 Swift 构建，设为 `1` 则要求编入 Rust。两种版本都能独立运行，直接用 SwiftPM 构建时走纯 Swift 路径。
 
+### 维护 GenUI
+
+常规 Swift 构建直接使用预编译的 `Sources/GenUIBundle.swift`，无需 Node 或网络。组件采用 React 19、Base UI 和 Tailwind CSS 4，配色、间距与部分图标来自 [Apps SDK UI](https://github.com/openai/apps-sdk-ui) 0.2.2，许可见 [LICENSE-OpenAI](../GenUI/LICENSE-OpenAI)。修改组件或 Skill 中共享的 `scripts/spec.ts` 后，在 Node 22.18+ 环境执行以下命令。
+
+```sh
+(cd GenUI && npm ci && npm test && npm run build && node build.mjs --check)
+mkdir -p outputs
+node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outputs/usage.html
+```
+
+脚本只新建文件，输出一行供 Tandem 使用的标记。也可用 [滑块估算器](../GenUI/examples/estimate.json) 试验下拉菜单与联动计算。文件首行是 `<!--tandem-genui:v1-->`，后续是最多 128 KiB 的 JSON。专用格式由 Tandem 解析，在 WebKit 隔离框架内渲染。新版本或非法格式只会显示错误提示。宿主仅接收尺寸与滚动状态。通过 `bash Tests/task-flow.sh` 检查实际 WebKit 交互。
+
 ### 开发版与热更新
 
 日常开发用 `./dev.sh --defer`。它会构建并原位更新 `~/Applications/Tandem.app`，保留正在运行的进程。等任务结束后按 ⌘Q，从 Dock 重新打开。界面代码可在原窗口热更新，核心模块需要重启。安装后的开发版依赖当前源码目录和 `.live/`，请保留它们。

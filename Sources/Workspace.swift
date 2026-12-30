@@ -696,13 +696,23 @@ enum ProjectReader {
     try Task.checkCancellation()
     return text
   }
-  static func widget(at path: String) throws -> String {
+  static func widget(at path: String, requiringPrefix prefix: String? = nil) throws -> String? {
     try Task.checkCancellation()
     let limit = 1 << 20
     return try withFile(path) { handle, info in
-      guard info.st_nlink == 1, info.st_size > 0, info.st_size <= limit,
-        let data = try handle.read(upToCount: limit + 1), data.count == info.st_size,
-        let fragment = SourceText.validUTF8(data), !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      guard info.st_nlink == 1, info.st_size > 0, info.st_size <= limit else { throw Issue("无法读取交互预览") }
+      // Probe only the header of a manual preview. Keep exactly those bytes in
+      // the document, even if the path or the file is replaced during the read.
+      var data = Data()
+      if let prefix {
+        guard let header = try handle.read(upToCount: prefix.utf8.count),
+          header.elementsEqual(prefix.utf8) else { return nil }
+        data = header
+      }
+      try Task.checkCancellation()
+      if let rest = try handle.read(upToCount: limit + 1 - data.count) { data.append(rest) }
+      guard data.count == info.st_size, let fragment = SourceText.validUTF8(data),
+        !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       else { throw Issue("无法读取交互预览") }
       return fragment
     }
