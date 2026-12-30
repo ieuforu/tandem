@@ -62,6 +62,14 @@ struct ReadingStyle: Hashable, Codable, Sendable {
   // Timeline estimates need the same inter-block gap before the viewport
   // is measured. Only the lines inside a block respond to live resizing.
   var blockGap: CGFloat { lineGap + 3 }
+  // Use the same density in wrapping TextKit blocks and fixed-pitch rows.
+  var tablePadding: CGFloat {
+    switch density {
+    case .compact: 8
+    case .standard: 11
+    case .relaxed: 14
+    }
+  }
   var tableLineHeight: CGFloat { max(18, ceil(size * 1.2)) }
   var toolSize: CGFloat { max(12, size - 2) }
 

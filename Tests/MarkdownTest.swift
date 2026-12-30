@@ -153,6 +153,18 @@ import WebKit
     verify(initial)
     verify(other)
     verify(initial)
+    var previousHeight: CGFloat = 0
+    for density in ReadingStyle.Density.allCases {
+      var style = initial
+      style.density = density
+      verify(style)
+      let height = SelectionView.tableHeight(4)
+      precondition(height > previousHeight)
+      previousHeight = height
+      let wrapped = ReplyTypography.table([["列"], ["**中英 Text**"]], [.leading], streaming: true, buffer: liveTable)
+      let para = wrapped.text.attribute(.paragraphStyle, at: wrapped.text.length - 1, effectiveRange: nil) as! NSParagraphStyle
+      precondition(para.textBlocks.first?.width(for: .padding, edge: .minY) == style.tablePadding - 1)
+    }
     print("PASS typography persistence, zoom, reset, and reply, code and table cache invalidation")
   }
 

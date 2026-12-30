@@ -96,6 +96,16 @@ import SwiftUI
     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       precondition(color(begin - 1) == nil && color(begin) == color(begin + 4) && color(begin)!.alphaComponent < 1)
       precondition(color(link.location) == nil && color(NSMaxRange(link)) != nil)
+      let initial = color(begin)!.alphaComponent
+      let size = view.bounds.size
+      inkHost.rootView = line(linked, begin + 2)
+      inkHost.layoutSubtreeIfNeeded()
+      let advanced = color(begin)!.alphaComponent
+      precondition(advanced > initial && view.bounds.size == size)
+      // Retargeting the same burst cannot darken the edge again.
+      inkHost.rootView = line(linked, begin + 1)
+      inkHost.layoutSubtreeIfNeeded()
+      precondition(color(begin)!.alphaComponent == advanced && view.bounds.size == size)
     }
     let ink = NSRange(location: begin, length: view.string.utf16.count - begin)
     view.setSelectedRange(ink)
@@ -109,6 +119,19 @@ import SwiftUI
     inkHost.rootView = line(prefix + "修订", begin)
     inkHost.layoutSubtreeIfNeeded()
     precondition(view.string == prefix + "修订" && color(begin) == nil)
+    // The 48-unit limit lands inside this joined emoji. Skip it whole,
+    // then settle the tail when the same host becomes history.
+    let startOfBurst = view.string.utf16.count
+    let burst = view.string + "👩‍💻" + String(repeating: "字", count: 46)
+    inkHost.rootView = line(burst, startOfBurst)
+    inkHost.layoutSubtreeIfNeeded()
+    precondition(color(startOfBurst) == nil && color(startOfBurst + 4) == nil)
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      precondition(color(startOfBurst + 5) != nil)
+    }
+    inkHost.rootView = line(burst, startOfBurst, live: false)
+    inkHost.layoutSubtreeIfNeeded()
+    precondition(color(startOfBurst + 5) == nil)
     print("PASS identical live/static fragments, selection through cutoff, grapheme-safe ink and links")
   }
 

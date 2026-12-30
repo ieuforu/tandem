@@ -14,23 +14,33 @@ struct StreamLine: View, Animatable {
   var body: some View {
     var content = run
     if animatableData < Double(run.value.length) { content.ink = animatableData }
-    return content
+    // Interpolate the ink above this line, never the native view's frame.
+    return content.transaction { $0.animation = nil }
   }
 
   // Advance by composed characters, not individual UTF-16 units. A burst
   // shares one dim span after the leading edge instead of one draw per glyph.
   static func fade(_ view: SelectionView, from start: Int, visible: Double) -> NSRange? {
     guard let manager = view.layoutManager, let storage = view.textStorage,
-      view.selectedRange().length == 0 else { return nil }
+      view.selectedRange().length == 0, !view.isHiddenOrHasHiddenAncestor,
+      view.window?.occlusionState.contains(.visible) != false else { return nil }
     let text = storage.string as NSString
     // A new scalar may extend the old last grapheme. Leave it settled.
     let seam = start > 0 ? NSMaxRange(text.rangeOfComposedCharacterSequence(at: start - 1)) : 0
-    let first = max(seam, text.length - 48, Int(visible))
+    let limit = max(seam, text.length - 48)
+    let first = max(limit, Int(visible))
     guard first < text.length else { return nil }
     var edge = text.rangeOfComposedCharacterSequence(at: first)
+    // Never dim an old cluster that straddles the bounded tail.
+    if edge.location < limit {
+      guard NSMaxRange(edge) < text.length else { return nil }
+      edge = text.rangeOfComposedCharacterSequence(at: NSMaxRange(edge))
+    }
     let range = NSRange(location: edge.location, length: text.length - edge.location)
     while true {
-      let dim = min(1, (Double(NSMaxRange(edge)) - visible) / 2)
+      // A joined emoji should brighten throughout its advance, just like
+      // a single letter. Keep the leading gradient about three units wide.
+      let dim = min(1, (Double(NSMaxRange(edge)) - visible) / Double(max(3, edge.length)))
       if dim == 1 { edge.length = text.length - edge.location }
       storage.enumerateAttributes(in: edge) { attrs, part, _ in
         guard attrs[.link] == nil, attrs[.attachment] == nil,
@@ -170,7 +180,7 @@ struct ClipboardButton: View {
         }
       }
     }
-    .help(name).accessibilityLabel(name)
+    .controlHint(name).accessibilityLabel(name)
     .onDisappear { copied = nil }
   }
 }
@@ -190,6 +200,7 @@ private struct CopyIconStyle: ButtonStyle {
         in: RoundedRectangle(cornerRadius: 5))
       .contentShape(Rectangle())
       .animation(motion.feedback, value: hovered)
+      .animation(motion.press, value: configuration.isPressed)
       .onHover { hovered = $0 }
   }
 }
@@ -300,7 +311,7 @@ struct MessageActions<Footer: View>: View {
 }
 
 struct RichReply: View {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  private var motion = InterfaceMotion()
   @State private var preview: ReplyLink.Preview?
   private typealias Part = ReplyMarkdown.Part
   let text: String
@@ -663,12 +674,12 @@ struct RichReply: View {
                   let last = i == parts.count - 1 && j == lines.count - 1
                   let live = streaming && last
                   let value = ReplyTypography.prose(line, live: live, width: proseWidth)
-                  let animate = live && !reduceMotion && line.utf8.count < 1024
+                  let animate = live && line.utf8.count < 1024
                   StreamLine(run: SelectableRun(value: value, project: project, appending: live,
                     buffer: last ? paragraphBuffer : nil,
                     position: position(lines, j, section: i, final: i == parts.count - 1)),
                     animatableData: Double(value.length))
-                    .animation(animate ? .easeOut(duration: 0.15) : nil, value: value.length)
+                    .animation(animate ? motion.content : nil, value: value.length)
                 }
               }
             }

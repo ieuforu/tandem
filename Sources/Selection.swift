@@ -384,7 +384,7 @@ struct ReplyPosition {
   private var selecting = false
   var isTable = false
   var tabularRows = 0
-  static let rowPadding: CGFloat = 14
+  static var rowPadding: CGFloat { ReadingPreferences.shared.style.tablePadding }
   static let headerTop: CGFloat = 7
   static let headerBottom: CGFloat = 8
   static var rowHeight: CGFloat { ReadingPreferences.shared.style.tableLineHeight + 1 + 2 * rowPadding }
@@ -818,7 +818,9 @@ private extension NSAttributedString {
     }
     return previous.isEqual(to: attributedSubstring(from: NSRange(location: 0, length: previous.length)))
   }
-  func apply(to storage: NSTextStorage, appendingTo previous: NSAttributedString?, prose: Bool = true) {
+  // Report an actual append so the ink pass can reuse the prefix check.
+  @discardableResult
+  func apply(to storage: NSTextStorage, appendingTo previous: NSAttributedString?, prose: Bool = true) -> Bool {
     let offset = storage.length
     // Markdown can restyle existing characters when a delimiter closes.
     storage.beginEditing()
@@ -838,10 +840,11 @@ private extension NSAttributedString {
           with: attributedSubstring(from: NSRange(location: start, length: length - start)))
         if prose { MixedScriptSpacing.apply(to: storage, from: start) }
       }
-    } else {
-      storage.setAttributedString(self)
-      if prose { MixedScriptSpacing.apply(to: storage) }
+      return true
     }
+    storage.setAttributedString(self)
+    if prose { MixedScriptSpacing.apply(to: storage) }
+    return false
   }
 }
 
@@ -1150,7 +1153,8 @@ struct SelectableRun: NSViewRepresentable {
   // shaping. Compare immutable inputs, never the resulting text storage.
   @MainActor final class Coordinator {
     var source: NSAttributedString?
-    var fading: NSRange?
+    var fading: (range: NSRange, visible: Double)?
+    var proseSize: CGSize?
   }
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> NSView {
@@ -1200,18 +1204,24 @@ struct SelectableRun: NSViewRepresentable {
     let previous = coordinator.source
     let fading = coordinator.fading
     if let fading {
-      view.layoutManager?.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fading)
+      view.layoutManager?.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fading.range)
       coordinator.fading = nil
     }
     let unchanged = previous.map { $0.length == value.length && value.hasSamePrefix($0) } ?? false
-    if !unchanged {
+    let appended: Bool
+    if unchanged {
+      appended = false
+    } else {
       coordinator.source = value
-      value.apply(to: store, appendingTo: appending ? previous : nil, prose: tableWidth == nil)
+      coordinator.proseSize = nil
+      appended = value.apply(to: store, appendingTo: appending ? previous : nil, prose: tableWidth == nil)
     }
-    if let ink, let previous, !context.environment.accessibilityReduceMotion,
-      unchanged ? fading != nil : (appending && value.length > previous.length
-        && SourceText.starts(value.string, with: previous.string)) {
-      coordinator.fading = StreamLine.fade(view, from: fading?.location ?? previous.length, visible: ink)
+    guard appending, let ink, let previous, !context.environment.accessibilityReduceMotion,
+      appended || (unchanged && fading != nil) else { return }
+    // Retargeting a running animation must never darken the previous edge.
+    let visible = max(ink, fading?.visible ?? Double(previous.length))
+    if let range = StreamLine.fade(view, from: fading?.range.location ?? previous.length, visible: visible) {
+      coordinator.fading = (range, visible)
     }
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView host: NSView, context: Context)
@@ -1226,7 +1236,14 @@ struct SelectableRun: NSViewRepresentable {
     let proposed = proposal.width ?? 800
     let width: CGFloat = tableWidth ?? max(1, min(proposed, 8_000))
     let size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-    if container.containerSize != size { container.containerSize = size }
+    if container.containerSize != size {
+      container.containerSize = size
+      context.coordinator.proseSize = nil
+    }
+    // Temporary foreground changes only invalidate drawing. Keep a single
+    // measurement for the current live paragraph and width across frames.
+    let liveProse = appending && tableWidth == nil && !outgoing
+    if liveProse, let measured = context.coordinator.proseSize, measured.width == width { return measured }
     if tabularRows > 0 {
       // Use the fixed row pitch for measuring the host. The layout manager
       // only needs the glyphs up to the drawing region at display time.
@@ -1240,7 +1257,9 @@ struct SelectableRun: NSViewRepresentable {
       ? manager.extraLineFragmentRect.minY : box.height
     // A short sent message should hug its text, not occupy the entire column.
     let fitted = outgoing ? min(width, max(1, ceil(box.maxX))) : width
-    return CGSize(width: fitted, height: max(17, ceil(height)))
+    let result = CGSize(width: fitted, height: max(17, ceil(height)))
+    if liveProse { context.coordinator.proseSize = result }
+    return result
   }
 }
 
@@ -1759,14 +1778,14 @@ struct CodeDocument: NSViewRepresentable {
         let margin = gutter(c, alignment.count)
         block.setContentWidth(widths[c] - margin, type: .absolute)
         block.setWidth(margin, type: .absolute, for: .padding, edge: .maxX)
-        block.setWidth(r == 0 ? SelectionView.headerTop : 13, type: .absolute, for: .padding, edge: .minY)
-        block.setWidth(r == 0 ? SelectionView.headerBottom : 13, type: .absolute, for: .padding, edge: .maxY)
+        block.setWidth(r == 0 ? SelectionView.headerTop : reading.tablePadding - 1, type: .absolute, for: .padding, edge: .minY)
+        block.setWidth(r == 0 ? SelectionView.headerBottom : reading.tablePadding - 1, type: .absolute, for: .padding, edge: .maxY)
         if r > 0 {
           block.setWidth(0.5, type: .absolute, for: .border, edge: .minY)
           block.setBorderColor(SelectionView.tableRule(r))
         }
         let style = NSMutableParagraphStyle()
-        style.lineSpacing = 3
+        style.lineSpacing = max(2, floor(reading.lineGap / 2))
         style.textBlocks = [block]
         style.alignment = alignment[c]
         let start = text.length
