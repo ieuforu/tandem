@@ -61,6 +61,7 @@ touch "$run/external-tools" "$run/question-progress" "$run/web-search" "$run/tur
 touch "$run/review" "$run/included-ids" "$run/reply-time"
 touch "$run/project-message-queue" "$run/file-edits" "$run/fast-mode" "$run/activity-metadata"
 touch "$run/account-month" "$run/system-settings" "$run/reading-style" "$run/shared-codex" "$run/shared-cwd" "$run/frosted-glass" "$run/sidebar-style" "$run/context-compaction" "$run/context-details"
+touch "$run/shared-frame-clock"
 bash Dev/ui.sh "$run" 1
 {
   printf 'let liveBuildPath = #filePath.dropLast("Build.swift".count).description\n'

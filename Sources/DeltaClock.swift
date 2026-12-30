@@ -14,64 +14,58 @@ enum StreamRate {
   }
 }
 
-// One clock per chat. The visible transcript provides the clock source, not
-// ownership of the text. NSView's link follows the window between displays.
+// A clock owns exactly one pending action and its timeout. Its window owns
+// neither. Clients on the same window share one display link and rate policy.
 @MainActor final class DeltaClock {
   private var fallback: Task<Void, Never>?
-  private var delivery: ((Bool) -> Void)?
+  private var delivery: ((TimeInterval?) -> Void)?
   weak private(set) var view: NSView?
   #if canImport(AppKit)
-  // The run loop retains a display link even while paused. Never let its
-  // target hold the owner, and invalidate on detach as well as destruction.
-  private final class Tick: NSObject {
-    weak var clock: DeltaClock?
-    @MainActor @objc func fire(_ sender: CADisplayLink) {
-      guard let clock, sender === clock.link, !sender.isPaused else { return }
-      clock.deliver(onDisplay: true)
+  @MainActor private final class WindowFrames {
+    private static let sources = NSMapTable<NSWindow, WindowFrames>.weakToWeakObjects()
+
+    static func shared(for window: NSWindow) -> WindowFrames {
+      if let frames = sources.object(forKey: window) { return frames }
+      let frames = WindowFrames(window)
+      sources.setObject(frames, forKey: window)
+      return frames
     }
-  }
 
-  private var link: CADisplayLink?
-  private weak var lastScreen: NSScreen?
-  private var nextPolicyCheck: CFTimeInterval = 0
-  private var requestedRate = 0
-
-  isolated deinit { link?.invalidate() }
-
-  func bind(_ next: NSView?) {
-    guard next !== view || (next == nil && link != nil) else { return }
-    link?.invalidate()
-    link = nil
-    requestedRate = 0
-    view = next
-    // An already scheduled fallback still commits the pending batch if
-    // the transcript goes away. Never publish during a SwiftUI view update.
-    if delivery != nil { armDisplay() }
-  }
-
-  // Allocate the native source while waiting for the first answer. Creating
-  // it on the first text delta can take most of an 8 ms frame on a cold link.
-  func prepare() {
-    guard link == nil, let view else { return }
-    DispatchQueue.main.async { [weak self, weak view] in
-      guard let self, let view, self.view === view, self.link == nil else { return }
-      self.armDisplay()
+    private final class Tick: NSObject {
+      weak var frames: WindowFrames?
+      @MainActor @objc func fire(_ sender: CADisplayLink) {
+        frames?.fire(sender)
+      }
     }
-  }
 
-  private func armDisplay() {
-    guard let view, !view.isHiddenOrHasHiddenAncestor, let window = view.window,
-      window.isVisible, !window.isMiniaturized, let screen = window.screen else { return }
-    if link == nil {
+    private struct Request {
+      weak var clock: DeltaClock?
+      let ticket: UInt64
+      let prefetch: Bool
+    }
+
+    private(set) weak var window: NSWindow?
+    private let link: CADisplayLink
+    private weak var lastScreen: NSScreen?
+    private var nextPolicyCheck: CFTimeInterval = 0
+    private(set) var requestedRate = 0
+    private var sequence: UInt64 = 0
+    private var pending: [Request] = []
+
+    private init(_ window: NSWindow) {
+      self.window = window
       let target = Tick()
-      target.clock = self
-      let source = view.displayLink(target: target, selector: #selector(Tick.fire(_:)))
-      source.isPaused = true
-      link = source
-      source.add(to: .main, forMode: .common)
+      link = window.displayLink(target: target, selector: #selector(Tick.fire(_:)))
+      target.frames = self
+      link.isPaused = true
+      link.add(to: .main, forMode: .common)
     }
-    let now = CACurrentMediaTime()
-    if requestedRate == 0 || lastScreen !== screen || now >= nextPolicyCheck {
+
+    isolated deinit { link.invalidate() }
+
+    func updateRate(on screen: NSScreen) {
+      let now = CACurrentMediaTime()
+      guard lastScreen !== screen || now >= nextPolicyCheck else { return }
       nextPolicyCheck = now + 1
       lastScreen = screen
       let process = ProcessInfo.processInfo
@@ -80,12 +74,85 @@ enum StreamRate {
         lowPower: process.isLowPowerModeEnabled, hot: process.thermalState.rawValue >= 2)
       if requestedRate != rate {
         let target = Float(rate)
-        link?.preferredFrameRateRange = CAFrameRateRange(
+        link.preferredFrameRateRange = CAFrameRateRange(
           minimum: min(30, target), maximum: target, preferred: target)
         requestedRate = rate
       }
     }
-    if delivery != nil { link?.isPaused = false }
+
+    func request(_ clock: DeltaClock, prefetch: Bool) -> UInt64 {
+      sequence &+= 1
+      pending.append(Request(clock: clock, ticket: sequence, prefetch: prefetch))
+      if link.isPaused { link.isPaused = false }
+      return sequence
+    }
+
+    func remove(_ ticket: UInt64) {
+      pending.removeAll { $0.ticket == ticket }
+      if pending.isEmpty { link.isPaused = true }
+    }
+
+    private func fire(_ sender: CADisplayLink) {
+      guard sender === link, !sender.isPaused else { return }
+      let deadline = sender.targetTimestamp
+      let batch = pending
+      pending = []
+      // A callback may cancel, move or rearm any participant. Only deliver
+      // the original tickets, with speculative mounts after visible updates.
+      for prefetch in [false, true] {
+        for request in batch where request.prefetch == prefetch {
+          guard let clock = request.clock, clock.frames === self, clock.ticket == request.ticket else { continue }
+          clock.ticket = nil
+          let attached = window != nil && clock.view?.window === window && clock.view?.isHiddenOrHasHiddenAncestor == false
+          clock.deliver(attached ? deadline : nil)
+        }
+      }
+      if pending.isEmpty { link.isPaused = true }
+    }
+  }
+
+  private var frames: WindowFrames?
+  private var ticket: UInt64?
+  // A suspended batch has only its timer, including after a rebind.
+  private var prefetch: Bool?
+
+  isolated deinit {
+    if let ticket { frames?.remove(ticket) }
+    fallback?.cancel()
+  }
+
+  private func detach() {
+    if let ticket { frames?.remove(ticket) }
+    ticket = nil
+    frames = nil
+  }
+
+  func bind(_ next: NSView?) {
+    guard next !== view || frames?.window !== next?.window || (next == nil && frames != nil) else { return }
+    detach()
+    view = next
+    // A detached transcript keeps its timer, even with a pending batch.
+    if delivery != nil { armDisplay() }
+  }
+
+  // Prewarm once, outside a SwiftUI update and before the first text delta.
+  func prepare() {
+    guard frames == nil, let view else { return }
+    DispatchQueue.main.async { [weak self, weak view] in
+      guard let self, let view, self.view === view, self.frames == nil else { return }
+      self.armDisplay()
+    }
+  }
+
+  private func armDisplay() {
+    guard let view, !view.isHiddenOrHasHiddenAncestor, let window = view.window,
+      window.isVisible, !window.isMiniaturized, let screen = window.screen else { return }
+    if frames?.window !== window {
+      detach()
+      frames = WindowFrames.shared(for: window)
+    }
+    frames?.updateRate(on: screen)
+    if let prefetch, ticket == nil { ticket = frames?.request(self, prefetch: prefetch) }
   }
   #else
   func bind(_ next: NSView?) { view = next }
@@ -96,18 +163,28 @@ enum StreamRate {
   // fallback, a hidden page or a reader scrolling up always drains at once.
   var visibleRate: Int {
     #if canImport(AppKit)
-      guard requestedRate > 0, let view, !view.isHiddenOrHasHiddenAncestor,
-        let window = view.window, !window.inLiveResize, window.occlusionState.contains(.visible),
+      guard let frames, frames.requestedRate > 0, let view, !view.isHiddenOrHasHiddenAncestor,
+        let window = view.window, frames.window === window, !window.inLiveResize, window.occlusionState.contains(.visible),
         !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return 0 }
       if let scroll = view as? NSScrollView, let document = scroll.documentView,
         document.bounds.maxY - scroll.documentVisibleRect.maxY > 3 { return 0 }
-      return requestedRate
+      return frames.requestedRate
     #else
       return 0
     #endif
   }
 
   func schedule(suspended: Bool, _ action: @escaping (Bool) -> Void) {
+    schedule(suspended: suspended, prefetch: false) { action($0 != nil) }
+  }
+
+  // CADisplayLink.targetTimestamp and CACurrentMediaTime() share a clock.
+  // No target is available for a timeout or a detached view.
+  func schedulePrefetch(_ action: @escaping (TimeInterval?) -> Void) {
+    schedule(suspended: false, prefetch: true, action)
+  }
+
+  private func schedule(suspended: Bool, prefetch: Bool, _ action: @escaping (TimeInterval?) -> Void) {
     guard delivery == nil else { return }
     delivery = action
     // A view may disappear, be occluded or change displays after arming.
@@ -117,9 +194,10 @@ enum StreamRate {
     // this task gets a turn would add any backlog on the main actor.
     var delay = suspended ? 100 : 16
     #if canImport(AppKit)
+      self.prefetch = suspended ? nil : prefetch
       if !suspended {
         armDisplay()
-        if link?.isPaused == false { delay = 40 }
+        if ticket != nil { delay = 40 }
         else if view?.isHiddenOrHasHiddenAncestor == true { delay = 32 }
       }
     #endif
@@ -131,10 +209,10 @@ enum StreamRate {
     }
   }
 
-  private func deliver(onDisplay: Bool = false) {
+  private func deliver(_ deadline: TimeInterval? = nil) {
     let action = delivery
     cancel()
-    action?(onDisplay)
+    action?(deadline)
   }
 
   func cancel() {
@@ -143,7 +221,9 @@ enum StreamRate {
     fallback?.cancel()
     fallback = nil
     #if canImport(AppKit)
-      link?.isPaused = true
+      if let ticket { frames?.remove(ticket) }
+      ticket = nil
+      prefetch = nil
     #endif
   }
 }
