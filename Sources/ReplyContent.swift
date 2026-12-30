@@ -369,9 +369,11 @@ struct RichReply: View {
     while !pending.isEmpty {
       let text = pending.removeFirst()
       guard sectionsMemo[text] == nil else { continue }
+      let deferSyntax = prefetchOwner?.scrollPriority.deferring == true
       let task = Task.detached(priority: .utility) { () -> Prepared? in
         guard let markdown = ReplyMarkdown.prepare(text) else { return nil }
         var result = Prepared(markdown: markdown)
+        if deferSyntax { return result }
         // Match CodeDocument's history path. Don't speculate on an open
         // fence, or let a reply with many snippets monopolize the worker.
         for i in stride(from: 1, to: markdown.sections.count - 1, by: 2) {

@@ -54,6 +54,7 @@ struct ReplyWidget: Hashable, Sendable {
 }
 
 struct ReplyWidgetView: View {
+  @Environment(\.feedPriority) private var priority
   let source: ReplyWidget
   let identity: WidgetWeb.Identity
   let columnWidth: CGFloat?
@@ -145,11 +146,19 @@ struct ReplyWidgetView: View {
       if attempt == 0 && !WidgetWeb.hasPage(identity) {
         do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
       }
+      if attempt == 0 {
+        do { try await priority?.waitForIdle() } catch { return }
+      }
       let prefix = autoload || access == .opened ? nil : WidgetWeb.genUIMarker
       let task = Task.detached(priority: .userInitiated) { [source] in
         try ProjectReader.widget(at: source.path, requiringPrefix: prefix).map(WidgetWeb.Document.init)
       }
       let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
+      // A fling may have begun during the file read. Keep the cached
+      // height in the meantime; assigning the document mounts WebKit.
+      if attempt == 0 {
+        do { try await priority?.waitForIdle() } catch { return }
+      }
       guard !Task.isCancelled else { return }
       switch result {
       case .success(nil):

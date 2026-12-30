@@ -18,6 +18,7 @@ import WebKit
     checkStreamingTables()
     checkTableStream()
     checkCodeSelection()
+    await checkScrollPriority()
     checkInterruptedCode()
     try await checkDocumentPreviews(in: dir)
     checkSourceQuote(in: dir.resolvingSymlinksInPath())
@@ -1536,5 +1537,32 @@ import WebKit
     print("last row", last, "visible", visible)
     precondition(visible.contains(last) && abs(view.bounds.maxY - last.maxY - SelectionView.rowPadding) <= 1)
     print("PASS table copy, links, wrapping, sparse input and jumping to row \(rowCount)")
+  }
+}
+
+extension MarkdownTest {
+  @MainActor static func checkScrollPriority() async {
+    let priority = ScrollPriority()
+    let view = SelectableRun.makeTextView()
+    let code = CodeDocument.Coordinator()
+    let now = CACurrentMediaTime()
+    priority.record(step: 2, at: now, previous: now - 0.01)
+    precondition(!priority.deferring)
+    priority.record(step: 22, at: now, previous: now - 0.01)
+    precondition(priority.deferring && !ScrollPriority().deferring)
+    // The source must be selectable immediately even when its colors wait.
+    code.update("let stale = 1", closed: true, view: view, priority: priority)
+    precondition(view.string == "let stale = 1" && code.highlight != nil)
+    let stale = code.highlight!
+    code.update("func f() {}", closed: true, view: view, priority: priority)
+    let current = code.highlight!
+    precondition(stale.isCancelled && view.string == "func f() {}")
+    let selected = NSRange(location: 5, length: 1)
+    view.setSelectedRange(selected)
+    await current.value
+    precondition(!priority.deferring && view.selectedRange() == selected)
+    precondition(view.layoutManager?.temporaryAttribute(.foregroundColor,
+      atCharacterIndex: 0, effectiveRange: nil) != nil)
+    print("PASS scroll priority defers short-code highlighting, cancels stale work and resumes in place")
   }
 }

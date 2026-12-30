@@ -715,16 +715,17 @@ extension ViewedImageSource {
     return data
   }
 
-  @MainActor func load(project: String) async throws -> NSImage {
+  @MainActor func load(project: String, priority: ScrollPriority? = nil) async throws -> NSImage {
     // Preserve a bounded preview for this tool call if its temp file is
     // removed. A later call reusing the same path gets its own snapshot.
     let key = key(project)
     if let cached = ThumbnailStore.lookup(key) { return cached }
+    try await priority?.waitForIdle()
     let bytes = try await Task.detached(priority: .utility) {
       try read(project: project)
     }.value
     try Task.checkCancellation()
-    guard let image = await ThumbnailStore.decode(bytes, key: key, pixels: 1440) else {
+    guard let image = await ThumbnailStore.decode(bytes, key: key, pixels: 1440, priority: priority) else {
       throw Failure.invalid
     }
     return image
@@ -732,6 +733,7 @@ extension ViewedImageSource {
 }
 
 struct ViewedImage: View {
+  @Environment(\.feedPriority) private var priority
   let source: ViewedImageSource
   let project: String
   var outputWidth: CGFloat? = nil
@@ -774,12 +776,14 @@ struct ViewedImage: View {
         guard image == nil else { return }
         do {
           let result: NSImage
+          let gate = attempt == 0 ? priority : nil
           if let embedded {
-            guard let decoded = await ThumbnailStore.decode(embedded.data, key: source.key(project, embeddedID: embedded.id), pixels: 1440)
+            guard let decoded = await ThumbnailStore.decode(embedded.data, key: source.key(project, embeddedID: embedded.id),
+              pixels: 1440, priority: gate)
             else { throw ViewedImageSource.Failure.invalid }
             result = decoded
           } else {
-            result = try await source.load(project: project)
+            result = try await source.load(project: project, priority: gate)
           }
           guard !Task.isCancelled else { return }
           failure = nil

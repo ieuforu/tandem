@@ -1266,6 +1266,7 @@ struct SelectableRun: NSViewRepresentable {
 // Keep one TextKit document while an open fence grows and while a long
 // completed block is highlighted. Text selection stays in the same view.
 struct CodeDocument: NSViewRepresentable {
+  @Environment(\.feedPriority) private var priority
   let text: String
   let closed: Bool
   var showNumbers = false
@@ -1281,7 +1282,8 @@ struct CodeDocument: NSViewRepresentable {
     private var sealedLines = 0
     private var numbered = false
 
-    func update(_ text: String, closed: Bool, view: SelectionView, showNumbers: Bool = false) {
+    func update(_ text: String, closed: Bool, view: SelectionView, showNumbers: Bool = false,
+      priority: ScrollPriority? = nil) {
       if numbered != showNumbers {
         numbered = showNumbers
         measured = nil
@@ -1298,7 +1300,8 @@ struct CodeDocument: NSViewRepresentable {
       if prepared && closed && !changed { return }
       // Short blocks loaded from history can use already prepared attributes.
       // Never replace a live document just because its closing fence arrived.
-      if (snapshot.isEmpty || prepared) && closed && !text.isEmpty && bytes.count < 1200 {
+      if (snapshot.isEmpty || prepared) && closed && !text.isEmpty && bytes.count < 1200,
+        priority?.deferring != true {
         let value = ReplyTypography.code(text, RichReply.highlight(text))
         if SourceText.identical(value.string, text) {
           storage.setAttributedString(value)
@@ -1338,9 +1341,12 @@ struct CodeDocument: NSViewRepresentable {
       guard closed, !text.isEmpty, highlight == nil, bytes.count < 60_000 else { return }
       // Syntax changes color only. Replacing the entire storage here also
       // invalidates geometry and the user's selection at the end of a reply.
-      let scan = Task.detached(priority: .utility) { RichReply.tokens(text) }
       highlight = Task { [weak manager] in
+        do { try await priority?.waitForIdle() } catch { return }
+        guard !Task.isCancelled, manager != nil else { return }
+        let scan = Task.detached(priority: .utility) { RichReply.tokens(text) }
         let tokens = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        do { try await priority?.waitForIdle() } catch { return }
         guard !Task.isCancelled, let manager else { return }
         var began = CACurrentMediaTime()
         for token in tokens {
@@ -1348,6 +1354,7 @@ struct CodeDocument: NSViewRepresentable {
             forCharacterRange: token.range)
           if CACurrentMediaTime() - began > 0.0015 {
             await Task.yield()
+            do { try await priority?.waitForIdle() } catch { return }
             guard !Task.isCancelled else { return }
             began = CACurrentMediaTime()
           }
@@ -1402,7 +1409,7 @@ struct CodeDocument: NSViewRepresentable {
   }
   func updateNSView(_ view: SelectionView, context: Context) {
     view.readingPosition = position
-    context.coordinator.update(text, closed: closed, view: view, showNumbers: showNumbers)
+    context.coordinator.update(text, closed: closed, view: view, showNumbers: showNumbers, priority: priority)
   }
   func sizeThatFits(_ proposal: ProposedViewSize, nsView view: SelectionView, context: Context)
     -> CGSize? {

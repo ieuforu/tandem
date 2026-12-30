@@ -1385,8 +1385,13 @@ struct ImageReference {
     return store
   }()
   static func lookup(_ key: String) -> NSImage? { cache.object(forKey: key as NSString) }
-  static func decode(_ data: Data, key: String?, pixels: Int) async -> NSImage? {
+  static func decode(_ data: Data, key: String?, pixels: Int, priority: ScrollPriority? = nil) async -> NSImage? {
     if let key, let existing = lookup(key) { return existing }
+    if let priority, priority.deferring {
+      do { try await priority.waitForIdle() } catch { return nil }
+      if let key, let existing = lookup(key) { return existing }
+    }
+    guard !Task.isCancelled else { return nil }
     let decoded = await Task.detached(priority: .utility) { () -> CGImage? in
       guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
       let options: [CFString: Any] = [
@@ -1406,6 +1411,7 @@ struct ImageReference {
   }
 }
 struct ChatThumbnail: View {
+  @Environment(\.feedPriority) private var priority
   let attachment: Attachment
   var fill = false
   @State private var image: NSImage?
@@ -1420,7 +1426,7 @@ struct ChatThumbnail: View {
       } else {
         ProgressView().controlSize(.small).frame(width: 72, height: 56)
           .task(id: key) {
-            let decoded = await ThumbnailStore.decode(attachment.data, key: key, pixels: 560)
+            let decoded = await ThumbnailStore.decode(attachment.data, key: key, pixels: 560, priority: priority)
             guard !Task.isCancelled else { return }
             image = decoded
             failed = decoded == nil
@@ -1431,6 +1437,7 @@ struct ChatThumbnail: View {
 }
 
 struct Picture: View {
+  @Environment(\.feedPriority) private var priority
   let url: URL
   let alt: String
   var previewOnly = false
@@ -1494,6 +1501,8 @@ struct Picture: View {
       do {
         let data: Data
         var cacheKey: String?
+        let gate = request == 0 && !previewOnly ? priority : nil
+        try await gate?.waitForIdle()
         if url.isFileURL {
           let file = try await readProject { [url] in try ProjectReader.picture(url) }
           data = file.data
@@ -1502,7 +1511,8 @@ struct Picture: View {
           data = try await PictureDownload.read(url)
         }
         guard !Task.isCancelled, request == attempt else { return }
-        let decoded = await ThumbnailStore.decode(data, key: cacheKey, pixels: 1800)
+        let decoded = await ThumbnailStore.decode(data, key: cacheKey, pixels: 1800, priority: gate)
+        try await gate?.waitForIdle()
         guard !Task.isCancelled, request == attempt else { return }
         image = decoded
         failure = decoded == nil ? "图片无法解码" : nil

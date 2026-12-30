@@ -256,6 +256,7 @@ private final class PageCanvas: NSView {
   // Limit both the distance and the number of views for dense tool histories.
   private let reserve = 32
   private var waitingForIdle = false
+  let scrollPriority = ScrollPriority()
   private var lastScroll: TimeInterval = 0
   private var scrollStep: CGFloat = 0
   private var lastY: CGFloat = 0
@@ -2956,7 +2957,7 @@ private final class PageCanvas: NSView {
     let disclose: () -> Void
     if row.isToolSummary { disclose = { [weak self] in self?.inspectTool(id) } }
     else { disclose = { [weak self] in self?.toggleWork(id) } }
-    let content = TimelineRowView(row: row, chat: chat, hover: messageHover, width: width,
+    let content = TimelineRowView(priority: scrollPriority, row: row, chat: chat, hover: messageHover, width: width,
       style: readingStyle, paragraphBuffer: buffer,
       disclose: disclose) { [weak self] h in
       self?.sizeChanged(id, h)
@@ -3571,8 +3572,10 @@ private final class PageCanvas: NSView {
     findRevision &+= 1
     if restorePosition != nil || memoryPreview != nil || locateRequest != nil { cancelSeek() }
     (superview as? FeedContainer)?.accessory.dismiss()
-    lastScroll = CACurrentMediaTime()
+    let now = CACurrentMediaTime()
     scrollStep = StreamViewport.readingDistance(from: lastY, to: y, maximum: maximum)
+    scrollPriority.record(step: scrollStep, at: now, previous: lastScroll)
+    lastScroll = now
     towardsTop = y < lastY
     lastY = y
     let bottom = StreamViewport.followsTail(afterScrollTo: y, maximum: maximum)

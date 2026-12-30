@@ -212,7 +212,42 @@ extension TimelineRow {
   }
 }
 
+// Owned by one feed. Extending a deadline never publishes a SwiftUI change.
+// Tasks belong to the row: recycled rows cancel their own sleep and a final
+// inertial step needs no extra scroll event to wake the survivors.
+@MainActor final class ScrollPriority {
+  private var deadline: TimeInterval = 0
+  var deferring: Bool { CACurrentMediaTime() < deadline }
+
+  func record(step: CGFloat, at now: TimeInterval, previous: TimeInterval) {
+    // A large wheel step or roughly two screens per second on a trackpad.
+    if step >= 36 || step >= 1_500 * max(now - previous, 1.0 / 120) {
+      deadline = now + 0.10
+    }
+  }
+
+  func waitForIdle() async throws {
+    while true {
+      try Task.checkCancellation()
+      let remaining = deadline - CACurrentMediaTime()
+      guard remaining > 0 else { return }
+      try await Task.sleep(for: .seconds(remaining))
+    }
+  }
+}
+
+private struct ScrollPriorityKey: EnvironmentKey {
+  static let defaultValue: ScrollPriority? = nil
+}
+extension EnvironmentValues {
+  var feedPriority: ScrollPriority? {
+    get { self[ScrollPriorityKey.self] }
+    set { self[ScrollPriorityKey.self] = newValue }
+  }
+}
+
 struct TimelineRowView: View {
+  let priority: ScrollPriority
   let row: TimelineRow
   let chat: Chat
   let hover: MessageHover
@@ -281,6 +316,7 @@ struct TimelineRowView: View {
   }
   var body: some View {
     bodyContent.id(style).font(Font(style.font()))
+      .environment(\.feedPriority, priority)
       .frame(width: width, alignment: .leading)
       .fixedSize(horizontal: false, vertical: true)
       .onGeometryChange(for: CGFloat.self) {
