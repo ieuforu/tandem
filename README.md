@@ -25,7 +25,7 @@ Tandem 是我用 SwiftUI 和 AppKit 给自己写的 Codex 客户端。平时在 
 
 ## 在对话里工作
 
-以播客的睡眠定时器为例。以下截图使用示例数据，点击可放大。
+以播客的睡眠定时器为例。以下截图使用示例数据，点击可放大。也可以直接看[新版 GenUI 演示](#在回复里试用-genui)。
 
 <table>
 <tr>
@@ -77,6 +77,25 @@ Tandem 是我用 SwiftUI 和 AppKit 给自己写的 Codex 客户端。平时在 
 </td>
 </tr>
 </table>
+
+## 在回复里试用 GenUI
+
+在 Tandem 仓库里开一个会话，把下面这段话发给 Codex。
+
+> 用 `$tandem-genui` 做一张睡前播客卡片。用模拟数据对比近 7 天和近 30 天的收听时长，再加一个滑块，让我看看每晚定时 30 分钟，一周最多能听多久。
+
+回复完成后，卡片会自动展开。切到「近 30 天」看趋势，沿折线移动查看每天的读数。把定时从 20 分钟调到 30 分钟，每周上限就从 140 分钟变成 210 分钟。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/podcast.png">
+    <img src="docs/images/podcast.gif" width="480" alt="睡前播客卡片在 7 天柱状图与 30 天折线图之间切换，调节定时滑块后每周收听上限随之变化">
+  </picture>
+</p>
+
+*演示使用[示例数据](GenUI/examples/podcast.json)，由离屏 WebKit 窗口自动操作。录制时按实际经过的时间推进隐藏窗口暂停的 CSS 动画。也可以[查看静态图](docs/images/podcast.png)。*
+
+聊天列表由 SwiftUI 和 AppKit 绘制，卡片在隔离的 WKWebView 中运行。Tandem 用内置的 React、Base UI 和 Tailwind CSS 组件渲染 [Skill](.agents/skills/tandem-genui/SKILL.md) 生成的 JSON。卡片可以离线操作，选择和输入只保留在本地预览中。[支持的交互](docs/guide.md#genui-交互卡片) · [组件构建与维护](docs/development.md#维护-genui)
 
 ## 从 Mac 接到 iPhone
 
