@@ -1372,6 +1372,9 @@ import WebKit
     let host = NSView(frame: view.frame)
     host.addSubview(view)
     let top = view.codeLineStarts.last!, pitch = view.codeLineStarts[1]
+    let rows = view.indexedRows!
+    precondition(rows.starts[rows.at(y: top)] == updated.utf16.count - 160)
+    precondition(rows.top(rows.at(character: updated.utf16.count - 1)) == top)
     let rect = NSRect(x: view.codeGutter + 18, y: top, width: 160, height: pitch)
     let bitmap = view.bitmapImageRepForCachingDisplay(in: rect)!
     view.cacheDisplay(in: rect, to: bitmap)
@@ -1755,6 +1758,9 @@ import WebKit
     if !NSWorkspace.shared.isVoiceOverEnabled {
       guard let page = view.lastTableDraw else { preconditionFailure("table jump missed fragment path") }
       precondition(page.upperBound == rowCount && page.count <= 24, "unbounded table layout")
+      let rows = view.indexedRows!
+      precondition(rows.at(y: SelectionView.tableOffset(rowCount - 1)) == rowCount - 1)
+      precondition(rows.at(character: large.text.length - 1) == rowCount - 1)
     }
     // Check the rendered rows before asking TextKit for geometry. Querying
     // a glyph range can itself force pending layout and hide a blank draw.

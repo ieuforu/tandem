@@ -559,8 +559,32 @@ private final class ProseGlyphLayout: NSLayoutManager {
     .gray.withAlphaComponent(row == 1 ? 0.38 : 0.20)
   }
 
-  // Line numbers live outside the selectable text. Use the same TextKit
-  // fragments as the source so fallback fonts and CRLF stay aligned.
+  // Reading anchors use the same offsets as fragment painting. Asking
+  // TextKit for a distant glyph here would defeat the bounded draw path.
+  struct IndexedRows {
+    let starts: [Int]
+    let pitch: CGFloat
+    let headerAdjustment: CGFloat
+    func top(_ row: Int) -> CGFloat { row == 0 ? 0 : CGFloat(row) * pitch + headerAdjustment }
+    func at(y: CGFloat) -> Int {
+      max(0, min(starts.count - 1, Int(floor((y - headerAdjustment) / pitch))))
+    }
+    func at(character: Int) -> Int {
+      var lower = 0, upper = starts.count
+      while lower + 1 < upper {
+        let middle = (lower + upper) / 2
+        if starts[middle] <= character { lower = middle } else { upper = middle }
+      }
+      return lower
+    }
+  }
+
+  var indexedRows: IndexedRows? {
+    if let codeRows { return IndexedRows(starts: codeRows.starts, pitch: codeRows.pitch, headerAdjustment: 0) }
+    guard tabularRows > 0, tableRowStarts.count == tabularRows else { return nil }
+    return IndexedRows(starts: tableRowStarts, pitch: Self.rowHeight, headerAdjustment: Self.headerBottom - Self.rowPadding)
+  }
+
   fileprivate var codeRows: CodeRowIndex?
   fileprivate(set) var codeLineStarts = [CGFloat]()
 

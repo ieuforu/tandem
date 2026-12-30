@@ -3320,6 +3320,14 @@ private final class PageCanvas: NSView {
       guard top >= bounds.minY, top < bounds.maxY, let container = text.textContainer,
         let storage = text.textStorage, storage.length > 0 else { return nil }
       let y = top - text.convert(text.textContainerOrigin, to: canvas).y
+      if let rows = text.indexedRows {
+        let row = rows.at(y: y)
+        let character = rows.starts[row]
+        guard character < storage.length else { return nil }
+        let line = ReadingLine(section: position.section, line: position.line,
+          character: character, length: storage.length, inset: y - rows.top(row))
+        return ReadingSpot(line: line, storage: storage)
+      }
       let glyph = layout.glyphIndex(for: NSPoint(x: text.isTable ? 14 : 0, y: y), in: container)
       guard layout.isValidGlyphIndex(glyph) else { return nil }
       var range = NSRange()
@@ -3356,11 +3364,18 @@ private final class PageCanvas: NSView {
       }
       guard let character = spot.character(in: storage.mutableString),
         character >= 0, character < storage.length else { return nil }
-      let glyph = layout.glyphIndexForCharacter(at: character)
-      guard layout.isValidGlyphIndex(glyph) else { return nil }
-      let rect = text.isTable ? layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-        : layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-      let adjusted = top + rect.minY + min(line.inset, max(0, rect.height - 1))
+      let adjusted: CGFloat
+      if let rows = text.indexedRows {
+        let row = rows.at(character: character)
+        let height = rows.top(row + 1) - rows.top(row)
+        adjusted = top + rows.top(row) + min(line.inset, height - 1)
+      } else {
+        let glyph = layout.glyphIndexForCharacter(at: character)
+        guard layout.isValidGlyphIndex(glyph) else { return nil }
+        let rect = text.isTable ? layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+          : layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        adjusted = top + rect.minY + min(line.inset, max(0, rect.height - 1))
+      }
       let next = ReadingLine(section: line.section, line: line.line,
         character: character, length: storage.length, inset: line.inset)
       var cached = spot
