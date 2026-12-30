@@ -1,0 +1,254 @@
+import SwiftUI
+
+// Time synchronous model and layout work, not compositor frames. Keep fixture
+// construction, correctness checks and run-loop waits outside each sample.
+@main @MainActor struct HistoryStress {
+  static func report(_ name: String, _ samples: [Double]) {
+    let times = samples.sorted()
+    let stats = [0.5, 0.95, 0.99, 1.0].map {
+      String(format: "%.3f", times[Int(ceil($0 * Double(times.count))) - 1])
+    }
+    print(name, "n", times.count, "ms p50/p95/p99/max", stats.joined(separator: "/"),
+      "over 120Hz/60Hz budgets", times.filter { $0 > 1000.0 / 120 }.count,
+      times.filter { $0 > 1000.0 / 60 }.count)
+  }
+
+  static func memory(_ name: String) throws {
+    let sample = SamplingSnapshot.capture()
+    guard let memory = sample.footprint, let peak = sample.peakRSS else { throw Issue("No process metrics") }
+    print(name, String(format: "footprint %.2f MiB, peak RSS %.2f MiB", memory, peak))
+  }
+
+  static func page(_ turns: Range<Int>) -> HistoryPage {
+    var page = HistoryPage([])
+    page.next = "before-\(turns.lowerBound)"
+    page.turnIDs.reserveCapacity(turns.count)
+    page.lines.reserveCapacity(turns.count * 2)
+    for i in turns {
+      let id = "t\(i)"
+      let reply = i.isMultiple(of: 12)
+        ? "**进度** \(i)\n\n| 项目 | 数值 |\n| --- | ---: |\n| 记录 | \(i) |\n\n```swift\nlet n = \(i)\n```"
+        : "已完成第 \(i) 轮。检查滚动位置与文本追加。"
+      page.turnIDs.append(id)
+      page.lines.append(Line(id: "\(id)/q", kind: .user, text: "检查 \(i)"))
+      page.lines.append(Line(id: "\(id)/a", kind: .agent, text: reply))
+    }
+    return page
+  }
+
+  static func main() async throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let root = CommandLine.arguments[1]
+    try await replay(root, paged: false)
+    try await replay(root, paged: true)
+  }
+
+  static func replay(_ root: String, paged: Bool) async throws {
+    let app = NSApplication.shared
+    let id = paged ? "paged-fixture" : "fixture"
+    let chat = Chat(.codex, Session(id: id, title: id, cwd: root), root)
+    chat.ready = !paged // Supply pages directly and disable automatic RPC prefetch.
+    chat.historyReady = true
+    let host = FeedContainer(frame: CGRect(x: 0, y: 0, width: 860, height: 680))
+    let feed = FeedScroll(chat, saved: nil)
+    host.install(feed)
+    // NSScrollView only delivers tracking to FeedScroll with a window.
+    // Leave this backing hierarchy unordered throughout, even at startup.
+    let backing = NSWindow(contentRect: host.bounds, styleMask: .borderless, backing: .buffered, defer: true)
+    backing.contentView = host
+    defer {
+      precondition(!app.windows.contains(where: \.isVisible) && !backing.isKeyWindow && !chat.rpc.connected)
+      backing.contentView = nil
+      chat.close()
+    }
+    let control = ReturnControl()
+    func render() {
+      feed.update(Timeline(chat: chat, pending: nil, arriving: nil, phase: .working,
+        jump: 0, footer: 70, follow: .constant(true), returnControl: control)) { _ in }
+      host.layoutSubtreeIfNeeded()
+    }
+    func scroll(to y: CGFloat) {
+      feed.contentView.scroll(to: NSPoint(x: 0, y: y))
+      feed.reflectScrolledClipView(feed.contentView)
+      host.layoutSubtreeIfNeeded()
+    }
+    func completed(_ turns: Range<Int>) -> HistoryPage {
+      var result = page(turns)
+      result.status = "completed"
+      for id in result.turnIDs { result.results[id] = TurnResult(status: "completed") }
+      return result
+    }
+    if paged {
+      precondition(chat.accept(completed(0..<8)) && chat.lines.count == 16)
+    } else {
+      print("Offscreen 100,000-message replay. Synchronous CPU-side timings only, not measured FPS.")
+      try memory("empty")
+      // Deliberately stress the resident projection independently of the
+      // normal first page of eight turns. This is not a cold-open benchmark.
+      precondition(chat.accept(page(0..<50_000)) && chat.lines.count == 100_000)
+    }
+    chat.running = true
+    chat.activeTurn = "live"
+    var expected = "开始"
+    func append(_ chunk: String) {
+      chat.event("item/agentMessage/delta", ["threadId": chat.sessionID, "turnId": "live",
+        "itemId": "reply", "delta": chunk], nil)
+      chat.flushText()
+      render()
+    }
+    append(expected)
+    try await Task.sleep(for: .milliseconds(200))
+    feed.verifyOffsets()
+    if paged {
+      let recentCursor = chat.earlier
+      var drift: CGFloat = 0
+      func anchored(_ change: () -> Void) async throws {
+        guard let mark = feed.reading, let original = feed.visibleFrames[mark.id]
+        else { throw Issue("Paged reader missing before mutation") }
+        let y = original.minY - feed.y
+        func check() throws {
+          guard let current = feed.reading, current.id == mark.id, let frame = feed.visibleFrames[mark.id]
+          else { throw Issue("Paged reader replaced at \(mark.id)") }
+          drift = max(drift, abs(current.offset - mark.offset), abs(frame.minY - feed.y - y))
+          guard drift <= 0.5 else { throw Issue("Paged reader moved \(drift)pt at \(mark.id)") }
+        }
+        change()
+        render()
+        try check()
+        let chunk = " \(chat.revision)"
+        expected += chunk
+        append(chunk)
+        try await Task.sleep(for: .milliseconds(12))
+        try check()
+        feed.verifyOffsets()
+        precondition(chat.lines.last?.text == expected && chat.historyWindow.fits(chat.lines))
+      }
+      // Move the reader onto each newly loaded page before asking for another.
+      // The live turn stays pinned behind the gap as older pages rotate out.
+      for i in 1...24 {
+        scroll(to: min(240, feed.maximum * 0.2))
+        try await Task.sleep(for: .milliseconds(24))
+        let lower = -16 * i
+        try await anchored {
+          chat.prepend(completed(lower..<(lower + 16)))
+          chat.trimHistory(older: true)
+        }
+        precondition(chat.historyWindow.gapPages == max(0, i - 10))
+        precondition(chat.lines.count == 17 + min(i, 10) * 32 && chat.earlier == "before-\(lower)")
+      }
+      precondition(chat.historyWindow.gap == "t0/q" && chat.historyWindow.recentCursor == recentCursor)
+      // Approach the real gap row from above without crossing into the pinned tail.
+      for _ in 0..<100 {
+        if feed.visibleIDs.contains("history-gap") || feed.y >= feed.maximum { break }
+        scroll(to: min(feed.maximum, feed.y + 340))
+      }
+      guard feed.visibleIDs.contains("history-gap") else { throw Issue("Missing history-gap row") }
+      for i in stride(from: 14, through: 9, by: -1) {
+        scroll(to: feed.maximum * 0.8)
+        try await Task.sleep(for: .milliseconds(24))
+        let lower = -16 * i
+        let cursor = "before-\(lower + 16)"
+        precondition(chat.historyCursor == cursor)
+        try await anchored {
+          precondition(chat.restoreHistoryPage(completed(lower..<(lower + 16)), cursor: cursor, trimming: true))
+        }
+        precondition(chat.historyWindow.gapPages == i - 1 && chat.lines.count == 337)
+        precondition(chat.earlier == "before-\(lower - 9 * 16)")
+      }
+      precondition(feed.returnToLatest())
+      try await Task.sleep(for: .milliseconds(200))
+      render()
+      precondition(chat.historyWindow.gap == nil && chat.earlier == recentCursor && chat.lines.count == 17)
+      precondition(chat.lines.first?.id == "t0/q" && !feed.visibleIDs.contains("history-gap"))
+      append(" 完成")
+      precondition(feed.reading == nil && abs(feed.maximum - feed.y) <= 0.5)
+      precondition(feed.renderedText(for: "live/reply") == expected + " 完成")
+      feed.verifyOffsets()
+      print("PASS 8-turn initial page, 24 prepends, 6 restores, live tail and cursor, max drift pt", drift)
+      return
+    }
+    try memory("resident")
+    precondition(feed.maximum > 1_000_000)
+    var moves = [Double](), jumps = [Double](), peakHosts = 0
+    for position: CGFloat in [0.85, 0.5, 0.15] {
+      let jump = ScrollProbe.now()
+      scroll(to: feed.maximum * position)
+      jumps.append(ScrollProbe.ms(jump))
+      try await Task.sleep(for: .milliseconds(180))
+      let initial = feed.y
+      for i in 0..<80 {
+        let start = ScrollProbe.now()
+        scroll(to: feed.y + (i < 60 ? 64 : -64))
+        moves.append(ScrollProbe.ms(start))
+        peakHosts = max(peakHosts, feed.documentView!.subviews.count)
+        precondition(!feed.visibleIDs.isEmpty && feed.reading != nil)
+        try await Task.sleep(for: .milliseconds(8))
+      }
+      precondition(feed.y - initial > 1_000 && peakHosts < 128)
+      try await Task.sleep(for: .milliseconds(180))
+      feed.verifyOffsets()
+    }
+    report("jump", jumps)
+    report("scroll", moves)
+    print("peak attached views", peakHosts)
+    try memory("after scrolling")
+    guard let mark = feed.reading, let rect = feed.visibleFrames[mark.id] else { throw Issue("Missing reader") }
+    let pinnedY = rect.minY - feed.y
+    var drift: CGFloat = 0
+    func checkReader() throws {
+      guard let current = feed.reading, current.id == mark.id, let frame = feed.visibleFrames[mark.id]
+      else { throw Issue("Reading anchor replaced") }
+      drift = max(drift, abs(current.offset - mark.offset), abs(frame.minY - feed.y - pinnedY))
+      guard drift <= 0.5 else { throw Issue("Reader moved \(drift)pt") }
+    }
+    var streamed = [Double](), prepends = [Double]()
+    for i in 1...64 {
+      let lower = -16 * i
+      let older = page(lower..<(lower + 16))
+      let start = ScrollProbe.now()
+      chat.prepend(older)
+      render()
+      prepends.append(ScrollProbe.ms(start))
+      try checkReader()
+      precondition(chat.earlier == older.next && chat.lines.first?.id == older.lines.first?.id)
+      for j in 0..<4 {
+        let chunk = " \(i).\(j)🙂"
+        expected += chunk
+        let t = ScrollProbe.now()
+        append(chunk)
+        streamed.append(ScrollProbe.ms(t))
+        try checkReader()
+      }
+      try await Task.sleep(for: .milliseconds(8))
+      try checkReader()
+      if i.isMultiple(of: 16) { try memory("page \(i) lines \(chat.lines.count)") }
+    }
+    report("prepend 16 turns", prepends)
+    report("stream while reading", streamed)
+    feed.verifyOffsets()
+    precondition(feed.deferredThrough != nil && chat.lines.last?.text == expected)
+    let jump = ScrollProbe.now()
+    precondition(feed.returnToLatest())
+    host.layoutSubtreeIfNeeded()
+    print("return to latest ms", ScrollProbe.ms(jump))
+    try await Task.sleep(for: .milliseconds(200))
+    precondition(feed.reading == nil && abs(feed.maximum - feed.y) <= 0.5)
+    precondition(feed.deferredThrough == nil && feed.renderedText(for: "live/reply") == expected)
+    feed.verifyOffsets()
+    var following = [Double]()
+    for i in 0..<48 {
+      let chunk = " 答复 \(i)"
+      expected += chunk
+      let start = ScrollProbe.now()
+      append(chunk)
+      following.append(ScrollProbe.ms(start))
+      try await Task.sleep(for: .milliseconds(8))
+      precondition(feed.reading == nil && abs(feed.maximum - feed.y) <= 0.5)
+    }
+    precondition(feed.renderedText(for: "live/reply") == expected)
+    report("stream while following", following)
+    try memory("return")
+    print("PASS 100k history, 64 prepends, 256 deferred and 48 followed deltas, max reader drift pt", drift)
+  }
+}
