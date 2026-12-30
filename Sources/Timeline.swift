@@ -110,6 +110,7 @@ private final class PageCanvas: NSView {
       precondition(rows.count == offsets.count)
       for (i, row) in rows.enumerated() {
         precondition(offsets[i] == expected, "offset mismatch at row \(i)")
+        precondition(measuredRows.contains(i) == (heights[row.id] != nil), "measurement mismatch at row \(i)")
         expected += (heights[row.id] ?? row.estimate) + gap(row)
       }
       precondition(total == expected + footer)
@@ -202,10 +203,10 @@ private final class PageCanvas: NSView {
   #endif
   private var heights = [String: CGFloat]()
   private var offsets = TimelineOffsets()
-  // Only the estimated geometry is width-independent. Keep one numeric
-  // snapshot during a live drag, before measuring the visible rows.
+  // Only measured rows depend on the column width. Record ranges in
+  // projection order, including cached heights restored from another tab.
+  private var measuredRows = IndexSet()
   private var resizingWindow = false
-  private var resizeEstimates: TimelineOffsets?
   private var mounted = [String: Mounted]()
   private var layoutPass = 0
   // One inactive host per reply kind, scoped to this feed. Prefetch is the
@@ -1215,7 +1216,6 @@ private final class PageCanvas: NSView {
     discardParagraph()
     discardSpares()
     resizingWindow = false
-    resizeEstimates = nil
     RichReply.cancelPrefetch(for: self)
     #if !LEGACY_FRAME
       chat.clearStreamingView(self)
@@ -1595,9 +1595,6 @@ private final class PageCanvas: NSView {
         return
       }
     #endif
-    // Every projection, even a same-count edit, can change estimates or
-    // row gaps. A footer-only change above leaves the saved end intact.
-    resizeEstimates = nil
     deferredThrough = nil
     // Incremental completion can settle via several fast paths. Fold once
     // after the final splice, without scanning or rebuilding older turns.
@@ -2560,7 +2557,15 @@ private final class PageCanvas: NSView {
   private func prependOffsets(_ count: Int) -> Bool {
     guard count > 0, offsets.count > 1, offsets.count - 1 + count == rows.count,
       resizedRows.isEmpty else { return false }
-    let spans = rows.prefix(count).map { (heights[$0.id] ?? $0.estimate) + gap($0) }
+    // The new prefix replaces the old pager. Retained rows move by
+    // count - 1, even when a page omits its own pager.
+    measuredRows.remove(0)
+    if count > 1 { measuredRows.shift(startingAt: 1, by: count - 1) }
+    let spans = rows.prefix(count).enumerated().map { i, row in
+      let cached = heights[row.id]
+      if cached != nil { measuredRows.insert(i) }
+      return (cached ?? row.estimate) + gap(row)
+    }
     offsets.replacePager(with: spans)
     total = offsets.end + footer
     return true
@@ -2581,20 +2586,20 @@ private final class PageCanvas: NSView {
     #else
       let collect = pruning && start == 0 && !heights.isEmpty && (!chat.codex || chat.historyReady)
     #endif
-    var measured = [Int]()
-    if collect { measured.reserveCapacity(min(heights.count, rows.count)) }
+    if start == 0 { measuredRows = [] }
+    else if let last = measuredRows.last, last >= start { measuredRows.remove(integersIn: start...last) }
     // Read fields in place. Remember the hits from this pass so clearing
     // a sparse cache doesn't need another scan of every unmeasured row.
     for i in start..<rows.count {
       let cached = heights[rows[i].id]
-      if cached != nil && collect { measured.append(i) }
+      if cached != nil { measuredRows.insert(i) }
       offsets.append((cached ?? rows[i].estimate) + gap(rows[i]))
     }
     total = offsets.end + footer
-    if collect && measured.count < heights.count { trimHeights(keeping: measured) }
+    if collect && measuredRows.count < heights.count { trimHeights(keeping: measuredRows) }
   }
 
-  private func trimHeights(keeping indices: [Int]) {
+  private func trimHeights(keeping indices: IndexSet) {
     guard !indices.isEmpty else {
       heights.removeAll()
       return
@@ -2615,8 +2620,9 @@ private final class PageCanvas: NSView {
   // reflows should not require reading every row between them.
   @discardableResult private func measure(_ height: CGFloat, at index: Int) -> Bool {
     let row = rows[index]
-    let previous = heights.updateValue(height, forKey: row.id) ?? row.estimate
-    guard previous != height else { return false }
+    let previous = heights.updateValue(height, forKey: row.id)
+    if previous == nil { measuredRows.insert(index) }
+    guard (previous ?? row.estimate) != height else { return false }
     resizedRows.append(index)
     return true
   }
@@ -3078,7 +3084,10 @@ private final class PageCanvas: NSView {
     }
     let measured = ceil(host.intrinsicContentSize.height)
     guard measured > 0, measured.isFinite else {
-      if heights[id] == nil { heights[id] = row.estimate }
+      if heights[id] == nil {
+        heights[id] = row.estimate
+        measuredRows.insert(i)
+      }
       remeasure(id)
       return false
     }
@@ -3091,7 +3100,6 @@ private final class PageCanvas: NSView {
   override func viewDidEndLiveResize() {
     super.viewDidEndLiveResize()
     resizingWindow = false
-    resizeEstimates = nil
     prepareNearby()
   }
   override func layout() {
@@ -3256,18 +3264,20 @@ private final class PageCanvas: NSView {
       discardSpares()
       ready = 0..<0
       width = column
-      // A projection can arrive before the first usable viewport. Its
-      // estimates and row gaps are independent of the column width.
-      let measured = !heights.isEmpty
       heights.removeAll()
       pendingSizes.removeAll()
-      if restyle { resizeEstimates = nil }
-      if let saved = resizeEstimates, saved.count == rows.count {
-        offsets = saved
-        total = saved.end + footer
-      } else {
-        if restyle || measured || rows.isEmpty || offsets.count != rows.count { rebuildOffsets() }
-        if resizingWindow { resizeEstimates = offsets }
+      // Restore only measured spans in place. Copying a snapshot would
+      // clone the full Fenwick storage on the first write of every frame.
+      // Style changes affect all gaps. A dense cache also favors a linear pass.
+      if restyle || rows.isEmpty || offsets.count != rows.count ||
+        (measuredRows.count > 1024 && measuredRows.count > rows.count / 8) {
+        rebuildOffsets()
+      } else if !measuredRows.isEmpty {
+        for i in measuredRows {
+          offsets.set(i, span: rows[i].estimate + gap(rows[i]))
+        }
+        measuredRows = []
+        total = offsets.end + footer
       }
     }
     var anchor = memoryPreview ?? initial

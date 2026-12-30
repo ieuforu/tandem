@@ -40,11 +40,18 @@ import SwiftUI
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let root = CommandLine.arguments[1]
-    try await replay(root, paged: false)
-    try await replay(root, paged: true)
+    let mode = CommandLine.arguments.dropFirst(2).first ?? "--baseline"
+    if mode != "--genui" {
+      try await replay(root, paged: false, lab: mode != "--baseline")
+      try await replay(root, paged: true)
+    }
+    if mode == "--lab" || mode == "--genui" {
+      try await GenUILab.run(root)
+    }
+    precondition(!app.windows.contains(where: \.isVisible))
   }
 
-  static func replay(_ root: String, paged: Bool) async throws {
+  static func replay(_ root: String, paged: Bool, lab: Bool = false) async throws {
     let app = NSApplication.shared
     let id = paged ? "paged-fixture" : "fixture"
     let chat = Chat(.codex, Session(id: id, title: id, cwd: root), root)
@@ -322,6 +329,17 @@ import SwiftUI
       }
     }
     report("jump with reversals", reversals)
+    if lab {
+      // Start on the first line of a real prose row. The rest of that
+      // paragraph wraps and unwraps, but the first line must stay put.
+      let row = try landing(at: feed.y / feed.maximum)
+      scroll(to: feed.y + row.y + 4)
+      try await Task.sleep(for: .milliseconds(180))
+      try await resize(backing, feed: feed, anchor: row.id) { delta in
+        expected += delta
+        append(delta)
+      }
+    }
     precondition(feed.returnToLatest())
     host.layoutSubtreeIfNeeded()
     append(" 回到底部")
@@ -330,5 +348,59 @@ import SwiftUI
     precondition(feed.deferredThrough == nil && feed.renderedText(for: "live/reply") == expected + " 回到底部")
     feed.verifyOffsets()
     print("PASS synchronous jump content, reversal, idle position, streamed updates and follow")
+  }
+
+  static func resize(_ window: NSWindow, feed: FeedScroll, anchor: String,
+    append: (String) -> Void) async throws {
+    guard let host = window.contentView, let first = feed.visibleFrames[anchor] else {
+      throw Issue("Missing resize anchor \(anchor)")
+    }
+    let original = host.bounds.size
+    let initialY = first.minY - feed.y
+    let initialPasses = feed.fullOffsetPasses
+    var timings = [Double]()
+    var drift: CGFloat = 0
+    var tallest = first.height
+    var firstReflow: Double?
+    func check(_ size: NSSize) throws {
+      guard feed.reading?.id == anchor, let row = feed.visibleHost(anchor) else {
+        throw Issue("Lost resize anchor \(anchor)")
+      }
+      drift = max(drift, abs(row.frame.minY - feed.y - initialY))
+      tallest = max(tallest, row.frame.height)
+      let column = min(ReadingPreferences.shared.style.column, floor(feed.contentView.bounds.width - 48))
+      guard drift <= 0.5, row.frame.width == column,
+        host.bounds.size == size, feed.frame.size == size else {
+        throw Issue("Stale layout or \(drift)pt drift while resizing to \(host.bounds.size)")
+      }
+    }
+    feed.viewWillStartLiveResize()
+    do {
+      defer { feed.viewDidEndLiveResize() }
+      for i in 1...48 {
+        let step = CGFloat(min(i, 48 - i))
+        let size = NSSize(width: original.width - step * 23, height: original.height - step * 6)
+        let start = ScrollProbe.now()
+        window.setContentSize(size)
+        host.layoutSubtreeIfNeeded()
+        let elapsed = ScrollProbe.ms(start)
+        timings.append(elapsed)
+        if firstReflow == nil, feed.visibleFrames[anchor]?.width != first.width { firstReflow = elapsed }
+        if i.isMultiple(of: 4) { append(" 缩放 \(i)") }
+        try check(size)
+        try await Task.sleep(for: .milliseconds(8))
+        try check(size)
+      }
+    }
+    try await Task.sleep(for: .milliseconds(180))
+    try check(original)
+    guard let firstReflow, tallest > first.height,
+      feed.visibleFrames[anchor]?.height == first.height else { throw Issue("Resize failed to reflow and restore text") }
+    feed.verifyOffsets()
+    report("live resize (synchronous layout only, not FPS)", timings)
+    print("first width reflow (synchronous layout) ms", firstReflow)
+    let passes = feed.fullOffsetPasses - initialPasses
+    guard passes == 0 else { throw Issue("Live resize rebuilt all offsets \(passes) times") }
+    print("PASS live resize with streaming, full offset passes", passes, "max drift pt", drift)
   }
 }

@@ -111,6 +111,13 @@ node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outp
 
 ### 流式输出与性能
 
+运行 `bash Tests/lab.sh` 可在独立的临时目录里回放长对话和 GenUI。脚本使用合成消息、离线卡片和不可见窗口，结束后清理测试目录。无需打开 Tandem 或登录 Codex。
+
+- `bash Tests/lab.sh --timeline` 在 10 万条消息中回放远跳、反向滚动、历史分页和回底。连续收窄再放大窗口时继续追加消息，检查文字是否换行并恢复、阅读位置偏移及额外全表扫描次数。原来的 `bash Tests/history-stress.sh` 保留仅历史基准的入口。
+- `bash Tests/lab.sh --genui` 在同一条回复中挂载两张卡片，滚到开头再回底三次，核对 WebView 实例复用、卡片高度和底部位置。
+
+时间线数据反映同步处理和布局耗时。GenUI 从请求到两张卡片布局稳定的耗时还包含异步等待，不适合与单帧预算直接比较。实际显示效果需通过亮屏采样确认。
+
 | 命令 | 检查内容 |
 | --- | --- |
 | `bash Tests/edge-bench.sh` | 长历史里的并行命令输出，以及未闭合长代码块的切片耗时 |
@@ -118,6 +125,7 @@ node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outp
 | `bash Tests/stream.sh` | 3,001 条消息下的增量刷新、阅读锚点、Markdown 分片、历史插入和服务端修正 |
 | `bash Tests/frame-clock.sh` | 区分屏幕回调、模拟和超时提交，检查纯文字通知范围和切换窗口 |
 | `bash Tests/tool-stream.sh` | 并行命令输出、展开状态、全量分组对照、跨轮和生成图片。加 `--headless` 可全程离屏运行 |
+| `bash Tests/scroll.sh --headless` | 在不显示窗口的情况下检查缩放、资源回收、搜索、书签和阅读位置 |
 | `bash Tests/scroll.sh` | 长对话、反向快速滚动、触控板回弹、隐藏时改宽、阅读位置、长代码和宽表格内定位 |
 | `bash Tests/motion.sh --pixel-wheel` | 离屏向原生滚动视图发送 168 个独立像素增量，检查阅读锚点、回底后的惯性和下一次输入。连续手势另用 `--wheel`，仅检查输入框切换可用 `--actions` |
 | `bash Tests/soak.sh` | 在隔离目录回放 8 路合成会话，核对流式输出、切换、挂起和关闭后的对象释放。加 `8h` 按系统唤醒时间运行 8 小时，每分钟左右输出一次进程 CPU、唤醒和内存数据。不会保持系统唤醒，不打开窗口或连接账号 |

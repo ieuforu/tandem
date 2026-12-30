@@ -8,6 +8,14 @@ import SwiftUI
 // timer covers the NSClipView move plus synchronous layout/display. The step
 // timer also catches work queued between steps (including timer jitter).
 @main struct ScrollTest {
+  @MainActor private static func prepareWindow(_ window: NSWindow) {
+    if CommandLine.arguments.contains("--headless") {
+      window.contentView?.layoutSubtreeIfNeeded()
+    } else {
+      window.orderFront(nil)
+    }
+  }
+
   static func checkPrefetchBudget() {
     func budget(_ remaining: Double, _ step: Double, moving: Bool = true) -> Double {
       StreamViewport.prefetchBudget(moving: moving, remaining: remaining, step: step, height: 800)
@@ -27,6 +35,11 @@ import SwiftUI
     app.setActivationPolicy(.prohibited)
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
     #if SCROLL_TEST
+      if CommandLine.arguments.contains("--headless") {
+        try await checkInteraction(root)
+        precondition(app.windows.allSatisfy { !$0.isVisible })
+        return
+      }
       if CommandLine.arguments.contains("--resources") {
         try await checkResources(root)
         precondition(app.windows.allSatisfy { !$0.isVisible })
@@ -99,7 +112,7 @@ import SwiftUI
       backing: .buffered, defer: false)
     w.contentView = host
     w.alphaValue = 0
-    w.orderFront(nil)
+    prepareWindow(w)
     @MainActor func active(_ v: NSView) -> FeedScroll? {
       if let f = v as? FeedScroll { return f }
       for sub in v.subviews { if let f = active(sub) { return f } }
@@ -446,7 +459,7 @@ import SwiftUI
       let initial = feed.fullOffsetPasses
       feed.viewWillStartLiveResize()
       for i in 0..<10 { draw(620 - CGFloat(10 * i), footer: 88 + CGFloat(i)) }
-      precondition(feed.fullOffsetPasses == initial + 1)
+      precondition(feed.fullOffsetPasses == initial, "Drag scanned offscreen estimates")
       chat.lines[1] = Line(id: "t/1", kind: .user, text: "改变行距")
       draw(500)
       let revised = feed.fullOffsetPasses
@@ -454,7 +467,7 @@ import SwiftUI
       precondition(feed.fullOffsetPasses == revised)
       feed.viewDidEndLiveResize()
       draw(520)
-      precondition(feed.fullOffsetPasses == revised + 1)
+      precondition(feed.fullOffsetPasses == revised, "Non-live width change scanned offscreen estimates")
 
       func finish() async throws {
         for _ in 0..<500 {
@@ -476,7 +489,7 @@ import SwiftUI
       try await finish()
       precondition(RichReply.warmed(shared, inline: shared))
       feed.detach()
-      print("PASS 10 live widths / one estimate pass, reader position, reprojection, prefetch cancellation and handoff")
+      print("PASS live and non-live widths / no resize scans, reader position, reprojection, prefetch cancellation and handoff")
     }
   #endif
 
@@ -525,7 +538,7 @@ import SwiftUI
         phase: .idle, jump: 0, footer: 88, follow: .constant(true), returnControl: control)
         .frame(width: 800, height: 600))
       window.contentView = host
-      window.orderFront(nil)
+      prepareWindow(window)
       host.layoutSubtreeIfNeeded()
       try await Task.sleep(for: .milliseconds(250))
       guard let feed = control.scroll else { throw Issue("Missing transcript") }
@@ -945,7 +958,7 @@ import SwiftUI
         styleMask: .borderless, backing: .buffered, defer: false)
       window.contentView = feed
       window.alphaValue = 0
-      window.orderFront(nil)
+      prepareWindow(window)
       let preferences = ReadingPreferences.shared
       let original = preferences.style
       defer { window.orderOut(nil); chat.close(); preferences.set(original) }
@@ -1082,7 +1095,7 @@ import SwiftUI
       let shelf = ConversationShelf.Shelf(frame: frame)
       window.alphaValue = 0
       window.contentView = shelf
-      window.orderFront(nil)
+      prepareWindow(window)
       defer { window.orderOut(nil) }
       shelf.select(ConversationShelf(model: model, selected: chat, collapsed: false))
       @MainActor func feed(_ view: NSView) -> FeedScroll? {
@@ -1237,7 +1250,7 @@ import SwiftUI
           phase: .idle, jump: 0, footer: 88, follow: .constant(true), returnControl: control)
           .frame(width: 800, height: 720))
         window.contentView = host
-        window.orderFront(nil)
+        prepareWindow(window)
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(120))
         guard let feed = control.scroll, feed.window === window else { throw Issue("Missing feed") }
@@ -1538,7 +1551,7 @@ import SwiftUI
       window.alphaValue = 0
       let container = FeedContainer(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
       window.contentView = container
-      window.orderFront(nil)
+      prepareWindow(window)
       defer { window.orderOut(nil) }
       let state = Timeline(chat: chat, pending: nil, arriving: nil, phase: .idle,
         jump: 0, footer: 88, follow: .constant(true))
@@ -1610,7 +1623,7 @@ import SwiftUI
       backing: .buffered, defer: false)
     w.contentView = host
     w.alphaValue = 0
-    w.orderFront(nil)
+    prepareWindow(w)
     @MainActor func list(_ v: NSView) -> [NSScrollView] {
       if let f = v as? NSScrollView { return [f] }
       return v.subviews.flatMap { list($0) }
