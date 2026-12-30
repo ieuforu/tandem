@@ -955,7 +955,9 @@ struct LoadedMessages: Sendable {
     else { return }
     Task {
       let settings = await center.notificationSettings()
-      guard settings.authorizationStatus == .authorized else { return }
+      // A mute, a new turn or a login change can race the permission lookup.
+      guard settings.authorizationStatus == .authorized,
+        owner?.canNotify(note.chatID) == true else { return }
       do { try await center.add(request) }
       catch { owner?.notificationError = error.localizedDescription }
     }
@@ -965,8 +967,12 @@ struct LoadedMessages: Sendable {
   // otherwise suppress the notification even though the chat is hidden.
   nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
     willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-    let visible = await MainActor.run { self.owner?.workspaceIsFront ?? true }
-    return visible ? [] : [.banner, .list, .sound]
+    guard let raw = notification.request.content.userInfo["chat"] as? String,
+      let id = UUID(uuidString: raw) else { return [] }
+    let show = await MainActor.run {
+      self.owner?.workspaceIsFront == false && self.owner?.canNotify(id) == true
+    }
+    return show ? [.banner, .list, .sound] : []
   }
 
   nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -981,9 +987,6 @@ struct LoadedMessages: Sendable {
     waitingForSheet = nil
     guard let owner, let window = owner.workspaceWindow, let (model, target) = owner.noticeTarget(id),
       !target.running else { return }
-    #if !LEGACY_PROJECT_TABS
-      guard !model.previousLoginTabs.contains(id) else { return }
-    #endif
     if window.attachedSheet != nil {
       // A photo preview can outlive its conversation's completion.
       // Keep the alert unread until the sheet releases the window.
@@ -1527,6 +1530,134 @@ struct TitleExcerpt {
   }
   @Published var notices = [Notice]()
 
+  // Keep only timing and outcomes for open tabs. Banner dismissal, notification
+  // preferences and foreground reads must not erase the last turn in the panel.
+  struct TaskItem: Identifiable {
+    enum Group: String, CaseIterable {
+      case waiting = "需要你处理", running = "正在运行", finished = "最近完成", muted = "已静音"
+    }
+    let id: UUID
+    let generation: Int
+    let title: String
+    let muted: Bool
+    let unread: Bool
+    let started: Date?
+    var approvals = 0
+    var questions = 0
+    var finish: Finish?
+  }
+  struct Finish {
+    let id: UUID
+    let result: TurnResult
+    let date: Date
+    let seconds: Int?
+  }
+  // Detail-only changes (e.g. the second question in the same conversation)
+  // refresh the open popover without invalidating the sidebar or transcript.
+  @MainActor final class TaskFeed: ObservableObject {
+    fileprivate var starts = [UUID: (date: Date, previousTurn: String)]()
+    fileprivate var finishes = [Finish]()
+    @Published fileprivate var muted = Set<UUID>()
+    fileprivate func start(_ chat: Chat) {
+      #if !LIVE || !LEGACY_COMPACTION
+        guard !chat.automaticCompaction else { return }
+      #endif
+      finishes.removeAll { $0.id == chat.id }
+      #if LEGACY_CORE
+        starts[chat.id] = (.now, "")
+      #else
+        starts[chat.id] = (.now, chat.lastTurnID)
+      #endif
+    }
+    fileprivate func finish(_ chat: Chat, result: TurnResult) {
+      let now = Date()
+      let start = starts.removeValue(forKey: chat.id)
+      var seconds = start.map { max(1, Int(now.timeIntervalSince($0.date))) }
+      guard result.terminal else { return }
+      #if !LEGACY_CORE
+        // A turn can stop before receiving its ID. The old turn's measured
+        // duration still exists, but belongs only to that prior turn.
+        if let start, chat.codex, !chat.lastTurnID.isEmpty,
+          !SourceText.identical(chat.lastTurnID, start.previousTurn), let duration = chat.durations[chat.lastTurnID] {
+          seconds = duration
+        }
+      #endif
+      finishes.removeAll { $0.id == chat.id }
+      finishes.append(Finish(id: chat.id, result: result, date: now, seconds: seconds))
+      if finishes.count > 20 { finishes.removeFirst() }
+    }
+  }
+  let taskFeed = TaskFeed()
+
+  private func clearTasks() {
+    taskFeed.finishes.removeAll()
+    taskFeed.starts.removeAll()
+    taskFeed.muted.removeAll()
+    notices.removeAll()
+  }
+
+  private func eligibleTask(_ c: Chat, in model: Model) -> Bool {
+    (!c.codex || c.sessionID != archivingID) && SidebarKeys.eligible(c, in: model)
+  }
+
+  var pendingTaskCount: Int {
+    guard let model else { return 0 }
+    return model.tabs.reduce(into: 0) { count, c in
+      if !c.requests.isEmpty && eligibleTask(c, in: model) { count += 1 }
+    }
+  }
+
+  // Only live requests are actionable. A remote list row can be stale or
+  // waiting in another client. Never open a tab just to populate the panel.
+  func taskGroups() -> [TaskItem.Group: [TaskItem]] {
+    guard let model else { return [:] }
+    let done = Dictionary(uniqueKeysWithValues: taskFeed.finishes.map { ($0.id, $0) })
+    var groups = [TaskItem.Group: [TaskItem]]()
+    for c in model.tabs where eligibleTask(c, in: model) {
+      let muted = taskFeed.muted.contains(c.id)
+      guard !c.requests.isEmpty || c.running || done[c.id] != nil || muted else { continue }
+      var item = TaskItem(id: c.id, generation: epoch, title: c.title.isEmpty ? "新对话" : c.title,
+        muted: muted, unread: isUnread(c.sessionID, tab: c, alerts: model.alerts), started: taskFeed.starts[c.id]?.date)
+      if !c.requests.isEmpty {
+        #if !LEGACY_QUESTIONS
+          item.questions = c.requests.filter { $0.form != nil }.count
+        #endif
+        item.approvals = c.requests.count - item.questions
+        groups[.waiting, default: []].append(item)
+      } else if c.running && item.started != nil {
+        groups[.running, default: []].append(item)
+      } else if let finish = done[c.id] {
+        item.finish = finish
+        groups[.finished, default: []].append(item)
+      } else if muted {
+        // A muted tab remains reachable after its completion ages out.
+        groups[.muted, default: []].append(item)
+      }
+    }
+    groups[.finished]?.sort { ($0.finish?.date ?? .distantPast) > ($1.finish?.date ?? .distantPast) }
+    return groups
+  }
+
+  func openTask(_ item: TaskItem) -> Bool {
+    item.generation == epoch && openNotice(item.id)
+  }
+
+  func toggleTaskMute(_ item: TaskItem) {
+    guard item.generation == epoch, noticeTarget(item.id) != nil,
+      taskFeed.muted.contains(item.id) == item.muted, !live || stamp == signature("auth.json") else { return }
+    if item.muted {
+      taskFeed.muted.remove(item.id)
+    } else {
+      taskFeed.muted.insert(item.id)
+      if notices.contains(where: { $0.chatID == item.id }) { notices.removeAll { $0.chatID == item.id } }
+    }
+  }
+
+  func canNotify(_ id: UUID) -> Bool {
+    guard !taskFeed.muted.contains(id), let (_, c) = noticeTarget(id), !c.running else { return false }
+    return !live || stamp == signature("auth.json")
+  }
+
   // Do not bury a failure or interruption in a batch of successful replies.
   static func noticeGroup(_ notes: [Notice]) -> [Notice] {
     if let problem = notes.first(where: { $0.result.status != "completed" }) { return [problem] }
@@ -1570,8 +1701,8 @@ struct TitleExcerpt {
     if !query.isEmpty { query = "" }
   }
   fileprivate func noticeTarget(_ id: UUID) -> (Model, Chat)? {
-    guard let model, let c = model.tabs.first(where: { $0.id == id }), !c.ended,
-      !c.codex || c.sessionID != archivingID else { return nil }
+    guard let model, let c = model.tabs.first(where: { $0.id == id }),
+      eligibleTask(c, in: model) else { return nil }
     return (model, c)
   }
   @discardableResult func openNotice(_ id: UUID) -> Bool {
@@ -1774,6 +1905,10 @@ struct TitleExcerpt {
     self.model = model
     live = network
     observe(model.tabs)
+    accountDidChange.sink { [weak self] in self?.clearTasks() }.store(in: &lifecycle)
+    model.$alerts.dropFirst().sink { [weak self] _ in
+      self?.taskFeed.objectWillChange.send()
+    }.store(in: &lifecycle)
     // Folder drafts and restored tabs can be focused without going through choose().
     model.$chat.sink { [weak self] chat in
       guard let self else { return }
@@ -1888,6 +2023,7 @@ struct TitleExcerpt {
   func stop() {
     epoch += 1
     live = false
+    clearTasks()
     resetRetry()
     resetRefresh()
     rpc?.close()
@@ -2339,12 +2475,16 @@ struct TitleExcerpt {
 
   func observe(_ tabs: [Chat]) {
     let ids = Set(tabs.map(\.id))
+    taskFeed.starts = taskFeed.starts.filter { ids.contains($0.key) }
+    taskFeed.finishes.removeAll { !ids.contains($0.id) }
+    taskFeed.muted.formIntersection(ids)
     notices.removeAll { !ids.contains($0.chatID) }
     opened.removeAll { !ids.contains($0) }
     suspended.formIntersection(ids)
     titleCandidates = titleCandidates.filter { ids.contains($0.key) }
     watches = watches.filter { ids.contains($0.key) }
     for c in tabs where watches[c.id] == nil {
+      if c.running { taskFeed.start(c) }
       var bag = Set<AnyCancellable>()
       // A row may not be mounted when it first starts matching. Forward
       // only transitions across the filter boundary, not every keystroke.
@@ -2361,6 +2501,7 @@ struct TitleExcerpt {
         c.$cwd.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
       #endif
       observeFlag(c.$requests, \.isEmpty)
+      c.$requests.dropFirst().sink { [weak self] _ in self?.taskFeed.objectWillChange.send() }.store(in: &bag)
       #if !LEGACY_SESSION_WRITER
         observeFlag(c.$requiresAccountConfirmation) { $0 }
       #endif
@@ -2380,8 +2521,11 @@ struct TitleExcerpt {
         if !running, c.pendingUser == nil, c.lines.last?.label == "contextCompaction" { return }
         self.observeTitle(c, running: running)
         self.notices.removeAll { $0.chatID == c.id }
+        guard self.noticeTarget(c.id) != nil else { return }
+        if running { self.taskFeed.start(c); return }
         let result = TurnResult(status: c.lastStatus)
-        if !running && result.terminal {
+        self.taskFeed.finish(c, result: result)
+        if result.terminal {
           #if LEGACY_REPLY_TIME && !LEGACY_CORE
             // Older live hosts discard server timestamps. Record only
             // completions observed in this process, never a history load.
@@ -2391,6 +2535,8 @@ struct TitleExcerpt {
               Timeline.memory(c.id).liveCompletionTimes[last.id] = .now
             }
           #endif
+          guard !self.taskFeed.muted.contains(c.id), !self.live || self.stamp == self.signature("auth.json")
+          else { return }
           let note = Notice(chatID: c.id, title: c.title, result: result)
           let watching = self.workspaceIsFront && self.model?.chat === c
           if !(watching && result.status == "completed"),

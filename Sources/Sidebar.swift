@@ -752,11 +752,145 @@ private struct ProjectDrag: Codable, Transferable {
   extension SidebarKeys: NumberedSidebar {}
 #endif
 
+struct TaskCenter: View {
+  typealias Item = RecentStore.TaskItem
+  @ObservedObject private var store: RecentStore
+  @ObservedObject private var feed: RecentStore.TaskFeed
+  private let onOpen: () -> Void
+
+  init(store: RecentStore, onOpen: @escaping () -> Void = {}) {
+    self.store = store
+    feed = store.taskFeed
+    self.onOpen = onOpen
+  }
+
+  static func relative(_ date: Date, now: Date) -> String {
+    let elapsed = max(0, Int(now.timeIntervalSince(date)))
+    if elapsed < 60 { return "刚刚" }
+    if elapsed < 3600 { return "\(elapsed / 60) 分钟前" }
+    if elapsed < 86400 { return "\(elapsed / 3600) 小时前" }
+    return "\(elapsed / 86400) 天前"
+  }
+
+  private func status(_ item: Item) -> (icon: String, color: Color, label: String) {
+    if item.approvals > 0 || item.questions > 0 {
+      let actions = [item.approvals > 0 ? "待审批" : nil, item.questions > 0 ? "待回答" : nil].compactMap { $0 }
+      let count = item.approvals + item.questions
+      return (item.approvals > 0 ? "hand.raised.fill" : "questionmark.bubble.fill", .orange,
+        actions.joined(separator: "、") + (count > 1 ? " · \(count) 项" : ""))
+    }
+    if let finish = item.finish {
+      let failed = finish.result.status == "failed"
+      let done = finish.result.status == "completed"
+      var label = finish.result.label
+      if let seconds = finish.seconds {
+        label += seconds < 60 ? " · 用时 \(seconds) 秒" : " · 用时 \(seconds / 60) 分 \(seconds % 60) 秒"
+      }
+      return (failed ? "exclamationmark.circle.fill" : done ? "checkmark.circle.fill" : "stop.circle",
+        failed ? .red : done ? .green : .secondary, label)
+    }
+    if item.started != nil { return ("clock", .accentColor, "运行中") }
+    return ("bell.slash", .secondary, "已静音完成提示")
+  }
+
+  private func row(_ item: Item, now: Date) -> some View {
+    let info = status(item)
+    let mute = item.muted ? "取消静音" : "静音完成提示"
+    return HStack(spacing: 4) {
+      Button {
+        if store.openTask(item) { onOpen() }
+      } label: {
+        HStack(spacing: 9) {
+          Image(systemName: info.icon).foregroundStyle(info.color).frame(width: 17)
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+              Text(verbatim: item.title).fontWeight(.medium).truncationMode(.middle)
+              if item.unread {
+                Circle().fill(Color.accentColor).frame(width: 6, height: 6).accessibilityLabel("未读")
+              }
+            }
+            HStack(spacing: 5) {
+              Text(info.label)
+              Spacer(minLength: 0)
+              if let finish = item.finish {
+                Text(Self.relative(finish.date, now: now))
+              } else if let start = item.started {
+                Text(start, style: .timer)
+              }
+            }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+          }
+        }.lineLimit(1).padding(.horizontal, 7).frame(height: 46).contentShape(Rectangle())
+          .modifier(ControlHighlight(shape: RoundedRectangle(cornerRadius: 7)))
+      }
+      .help("查看「\(item.title)」").accessibilityIdentifier("task.open.\(item.id.uuidString)")
+      Button { store.toggleTaskMute(item) } label: {
+        Image(systemName: item.muted ? "bell.slash.fill" : "bell")
+          .foregroundStyle(item.muted ? Color.accentColor : Color.secondary)
+          .frame(width: 28, height: 28).contentShape(Rectangle())
+          .modifier(ControlHighlight(shape: Circle()))
+      }
+      .help("\(mute) · 仅本次打开此会话期间有效，待回应和未读仍会保留")
+      .accessibilityLabel("\(mute)「\(item.title)」").accessibilityIdentifier("task.mute.\(item.id.uuidString)")
+    }
+  }
+
+  var body: some View {
+    let groups = store.taskGroups()
+    VStack(alignment: .leading, spacing: 0) {
+      HStack {
+        Text("任务通知中心").font(.headline)
+        Spacer()
+        Text("已打开的会话").font(.caption).foregroundStyle(.secondary)
+      }.padding(.horizontal, 15).frame(height: 40)
+      Divider()
+      if groups.isEmpty {
+        Label("暂无任务", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity).frame(height: 80)
+      } else {
+        // Recompute relative labels only while the panel is mounted. Native
+        // timer text updates independently of the list and its data source.
+        let height = groups.values.reduce(8) { $0 + 27 + 46 * $1.count }
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+              ForEach(Item.Group.allCases, id: \.self) { group in
+                if let items = groups[group] {
+                  Text("\(group.rawValue) · \(items.count)").font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary).padding(.leading, 7).frame(height: 27)
+                  ForEach(items) { item in row(item, now: context.date) }
+                }
+              }
+            }.padding(.horizontal, 8).padding(.vertical, 4)
+          }
+        }.frame(height: CGFloat(min(height, 348)))
+      }
+      Divider()
+      Button {
+        store.notificationError = nil
+        store.completionAlerts.configure()
+      } label: {
+        HStack {
+          Label("macOS 通知设置", systemImage: store.alertsAllowed ? "bell" : "bell.slash")
+          Spacer()
+          Text(store.alertsAllowed ? "已开启" : "未开启").foregroundStyle(.secondary)
+          Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+        }.font(.callout).padding(.horizontal, 15).frame(height: 38).contentShape(Rectangle())
+      }.accessibilityIdentifier("task.settings")
+      if let error = store.notificationError {
+        Text(verbatim: error).font(.caption).foregroundStyle(.red).lineLimit(2)
+          .padding(.horizontal, 15).padding(.bottom, 10)
+      }
+    }
+    .foregroundStyle(.primary).frame(width: 330)
+  }
+}
+
 struct SidebarFooter: View {
   let meter: Meter
   @ObservedObject var store: RecentStore
   let sessions: Sessions
   @Binding var style: SidebarStyle
+  @State private var showingTasks = false
   private var glass = GlassMode()
 
   var body: some View {
@@ -766,15 +900,23 @@ struct SidebarFooter: View {
       HStack(spacing: 3) {
         WeekButton(meter: meter)
         Spacer(minLength: 0)
-        Button {
-          store.notificationError = nil
-          store.completionAlerts.configure()
-        } label: {
-          Image(systemName: store.alertsAllowed ? "bell" : "bell.slash")
-        }.buttonStyle(SidebarFooterStyle())
-          .help(store.notificationError ?? (store.alertsAllowed ? "管理 macOS 通知" : "开启 macOS 后台完成通知"))
-          .accessibilityLabel("macOS 后台完成通知")
-          .accessibilityValue(store.alertsAllowed ? "已开启" : "未开启")
+        let pending = store.pendingTaskCount
+        Button { showingTasks.toggle() } label: {
+          Image(systemName: "bell").frame(width: 28, height: 28)
+            .overlay(alignment: .topTrailing) {
+              if pending > 0 {
+                Text(pending > 9 ? "9+" : String(pending)).font(.system(size: 9, weight: .bold))
+                  .foregroundStyle(.white).padding(.horizontal, 3).frame(minWidth: 14, minHeight: 14)
+                  .background(Color.red, in: Capsule()).offset(x: 2, y: -1)
+              }
+            }
+        }.buttonStyle(SidebarFooterStyle()).help("任务通知中心")
+          .accessibilityLabel("任务通知中心").accessibilityValue("\(pending) 个会话需要处理")
+          .accessibilityIdentifier("task.center")
+          .popover(isPresented: $showingTasks, arrowEdge: .bottom) {
+            TaskCenter(store: store) { showingTasks = false }.buttonStyle(.plain)
+          }
+          .onReceive(store.accountDidChange) { showingTasks = false }
         Button {
           sessions.present(.library, .codex)
         } label: {
