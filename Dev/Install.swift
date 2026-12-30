@@ -10,6 +10,17 @@ guard Bundle(url: source)?.bundleIdentifier == identifier else {
   print("安装源不是 Tandem 主应用，已取消更新")
   exit(1)
 }
+// Reject a partial build before swapping it into the registered application.
+func hasIcon(_ url: URL) -> Bool {
+  guard let name = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+    !name.isEmpty, let icon = NSImage(contentsOf: url.appendingPathComponent("Contents/Resources/" + name))
+  else { return false }
+  return icon.isValid
+}
+guard hasIcon(source) else {
+  print("Tandem 缺少可用的应用图标，已取消更新")
+  exit(1)
+}
 let lock = open(
   dest.deletingLastPathComponent().appendingPathComponent(".tandem-update.lock").path,
   O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
@@ -62,6 +73,10 @@ if status != noErr {
   }
 } else {
   print("未能确认系统通知打开的应用路径")
+}
+for copy in NSWorkspace.shared.urlsForApplications(withBundleIdentifier: identifier)
+where copy.resolvingSymlinksInPath() != dest.resolvingSymlinksInPath() && !hasIcon(copy) {
+  print("发现缺少图标的同标识应用副本，系统通知可能显示占位图（\(copy.path)）")
 }
 if deferred {
   print("Updated on disk")

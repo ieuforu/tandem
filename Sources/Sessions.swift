@@ -906,6 +906,8 @@ struct LoadedMessages: Sendable {
 @MainActor final class CompletionAlerts: NSObject, UNUserNotificationCenterDelegate {
   weak var owner: RecentStore?
   private var waitingForSheet: AnyCancellable?
+  private var recovery: Task<Void, Never>?
+  private var waitingForIndex: AnyCancellable?
   private var center: UNUserNotificationCenter? {
     guard Bundle.main.bundleIdentifier == "local.tandem.viewer",
       !CommandLine.arguments.contains("--check") else { return nil }
@@ -939,27 +941,40 @@ struct LoadedMessages: Sendable {
     }
   }
 
-  static func request(_ note: RecentStore.Notice, foreground: Bool) -> UNNotificationRequest? {
+  static func request(_ note: RecentStore.Notice, foreground: Bool,
+    destination: (thread: String, scope: String)? = nil
+  ) -> UNNotificationRequest? {
     guard !foreground, ["completed", "failed"].contains(note.result.status) else { return nil }
     let content = UNMutableNotificationContent()
     content.title = note.result.status == "completed" ? "回复完成" : "任务执行失败"
     content.body = "点击返回对应会话"
+    if UserDefaults.standard.bool(forKey: "Tandem.notificationSessionTitle") {
+      let name = note.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+      if !name.isEmpty {
+        content.body = name.count > 40 ? String(name.prefix(39)) + "…" : name
+      }
+    }
     content.sound = .default
     content.userInfo = ["chat": note.chatID.uuidString]
+    if let destination {
+      content.userInfo["thread"] = destination.thread
+      content.userInfo["scope"] = destination.scope
+    }
     return UNNotificationRequest(identifier: note.id.uuidString, content: content, trigger: nil)
   }
 
   func post(_ note: RecentStore.Notice) {
-    guard (UserDefaults.standard.object(forKey: "Tandem.systemNotifications") as? Bool ?? true),
-      let center, let request = Self.request(note, foreground: owner?.workspaceIsFront == true)
-    else { return }
+    guard let center, owner?.workspaceIsFront == false else { return }
     Task {
       let settings = await center.notificationSettings()
       // A mute, a new turn or a login change can race the permission lookup.
       guard settings.authorizationStatus == .authorized,
-        owner?.canNotify(note.chatID) == true else { return }
+        UserDefaults.standard.object(forKey: "Tandem.systemNotifications") as? Bool ?? true,
+        let owner, owner.canNotify(note.chatID),
+        let request = Self.request(note, foreground: owner.workspaceIsFront,
+          destination: owner.notificationDestination(note.chatID)) else { return }
       do { try await center.add(request) }
-      catch { owner?.notificationError = error.localizedDescription }
+      catch { owner.notificationError = error.localizedDescription }
     }
   }
 
@@ -978,21 +993,38 @@ struct LoadedMessages: Sendable {
   nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
     didReceive response: UNNotificationResponse) async {
     guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-      let raw = response.notification.request.content.userInfo["chat"] as? String,
-      let id = UUID(uuidString: raw) else { return }
-    await open(id)
+      let info = response.notification.request.content.userInfo as? [String: String] else { return }
+    await receive(info)
   }
 
-  func open(_ id: UUID) {
-    waitingForSheet = nil
-    guard let owner, let window = owner.workspaceWindow, let (model, target) = owner.noticeTarget(id),
-      !target.running else { return }
+  var presentWorkspace: @MainActor (NSWindow) -> Void = CompletionAlerts.raiseWorkspace
+
+  func receive(_ info: [String: String]) {
+    guard let raw = info["chat"], let id = UUID(uuidString: raw),
+      let owner, let model = owner.model, let window = owner.workspaceWindow else { return }
+    cancelPending()
+    let target = owner.noticeTarget(id)?.1
+    if let target {
+      guard info["thread"] == nil || info["thread"] == target.sessionID else { return }
+      if let expected = info["scope"], let actual = owner.notificationDestination(id),
+        expected != actual.scope { return }
+    } else if model.tabs.contains(where: { $0.id == id }) {
+      // An ineligible tab (e.g. from a previous login) must stay ineligible.
+      return
+    }
+
     if window.attachedSheet != nil {
-      // A photo preview can outlive its conversation's completion.
-      // Keep the alert unread until the sheet releases the window.
+      // A photo preview can outlive its conversation's completion. Keep the
+      // alert unread, then revalidate the entire route after dismissal.
       let generation = owner.searchGeneration
-      let changed = owner.accountDidChange.merge(with:
-        model.$chat.dropFirst().map { _ in () }, target.$running.dropFirst().map { _ in () })
+      let newTurn = target?.$running.dropFirst().filter { [weak target] running in
+        #if !LIVE || !LEGACY_COMPACTION
+          running && target?.automaticCompaction != true
+        #else
+          running
+        #endif
+      }.map { _ in () }.eraseToAnyPublisher() ?? Empty<Void, Never>().eraseToAnyPublisher()
+      let changed = owner.accountDidChange.merge(with: model.$chat.dropFirst().map { _ in () }, newTurn)
       waitingForSheet = NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification, object: window)
         .receive(on: DispatchQueue.main)
         .prefix(untilOutputFrom: changed)
@@ -1001,13 +1033,51 @@ struct LoadedMessages: Sendable {
           guard let self, let owner, self.owner === owner, let window, window === owner.workspaceWindow,
             window.attachedSheet == nil, owner.searchGeneration == generation,
             NSApp.keyWindow == nil || NSApp.keyWindow === window else { return }
-          self.open(id)
+          self.receive(info)
         }
       return
     }
-    // Select before raising the window. Otherwise its key-window callback
-    // acknowledges the previous chat, even for a notification from a closed tab.
-    guard owner.openNotice(id) else { return }
+
+    // A delivered notification still points to the same conversation during
+    // compaction or the next turn. Select it before raising the window.
+    if target != nil {
+      if owner.openNotice(id) { presentWorkspace(window) }
+      return
+    }
+    // A restored tab has a new UUID. Only an exact, current-account lookup
+    // may reopen it. Never resolve by title, directory or cached sidebar row.
+    guard let thread = info["thread"], RecentEntry.canRequest(thread),
+      let scope = info["scope"], !scope.isEmpty else { return }
+    if owner.workspaceSuspended { presentWorkspace(window) }
+    let changed = model.$chat.dropFirst().map { _ in () }.merge(with: owner.accountDidChange,
+      owner.archiveChanged.filter { $0.id == thread && $0.archived }.map { _ in () })
+    waitingForIndex = changed.sink { [weak self] in self?.cancelPending() }
+    recovery = Task { [weak self, weak owner, weak window] in
+      guard let owner, !Task.isCancelled else { return }
+      let entry = await owner.confirmNotification(thread, scope: scope)
+      guard !Task.isCancelled, let self else { return }
+      self.waitingForIndex = nil
+      self.recovery = nil
+      guard let entry, self.owner === owner, let window, owner.workspaceWindow === window,
+        !owner.workspaceSuspended else { return }
+      if window.attachedSheet != nil {
+        self.receive(info)
+      } else if let tab = model.tabs.first(where: { $0.codex && $0.sessionID == thread }) {
+        if owner.openNotice(tab.id) { self.presentWorkspace(window) }
+      } else if owner.openConfirmedNotification(entry) {
+        self.presentWorkspace(window)
+      }
+    }
+  }
+
+  func cancelPending() {
+    waitingForSheet = nil
+    waitingForIndex = nil
+    recovery?.cancel()
+    recovery = nil
+  }
+
+  private static func raiseWorkspace(_ window: NSWindow) {
     if NSApp.isHidden { NSApp.unhide(nil) }
     NSApp.activate(ignoringOtherApps: true)
     if window.isMiniaturized { window.deminiaturize(nil) }
@@ -1711,7 +1781,12 @@ struct TitleExcerpt {
   }
 
   func canNotify(_ id: UUID) -> Bool {
-    guard !taskFeed.muted.contains(id), let (_, c) = noticeTarget(id), !c.running else { return false }
+    guard !taskFeed.muted.contains(id), let (_, c) = noticeTarget(id) else { return false }
+    #if !LIVE || !LEGACY_COMPACTION
+      if c.running && !c.automaticCompaction { return false }
+    #else
+      if c.running { return false }
+    #endif
     return !live || stamp == signature("auth.json")
   }
 
@@ -1757,6 +1832,44 @@ struct TitleExcerpt {
     // Collapsing the sidebar unmounts the field while retaining its query.
     if !query.isEmpty { query = "" }
   }
+  fileprivate func notificationDestination(_ id: UUID) -> (thread: String, scope: String)? {
+    guard identified, !scope.isEmpty, let (_, chat) = noticeTarget(id),
+      chat.codex, RecentEntry.canRequest(chat.sessionID) else { return nil }
+    return (chat.sessionID, scope)
+  }
+
+  fileprivate func confirmNotification(_ thread: String, scope expected: String) async -> RecentEntry? {
+    #if LEGACY_INCLUDED_IDS
+      return nil
+    #else
+      // Cold launch reads the index before it verifies account/workspace.
+      // Skip the provisional cache, and stop waiting if startup fails.
+      if !identified && loading {
+        for await busy in $loading.values where !busy { break }
+      }
+      guard !Task.isCancelled, identified, scope == expected, thread != archivingID,
+        let generation = searchGeneration, searchIsCurrent(generation),
+        let source = rpc, source.connected, source.supportsIncludedThreadIDs else { return nil }
+      let params: JSON = ["archived": false, "currentAccountOnly": true,
+        "includedThreadIds": [thread], "limit": 1]
+      guard let page = try? await listThreads(source, params, 8),
+        !Task.isCancelled, source === rpc, searchIsCurrent(generation), scope == expected,
+        thread != archivingID, let entries = try? Self.parse(page), entries.count == 1,
+        entries[0].id == thread else { return nil }
+      return entries[0]
+    #endif
+  }
+
+  fileprivate func openConfirmedNotification(_ entry: RecentEntry) -> Bool {
+    guard let model, workspaceWindow?.attachedSheet == nil, NSApp.modalWindow == nil,
+      NSApp.keyWindow?.sheetParent == nil else { return false }
+    (workspaceWindow?.firstResponder as? MessageView)?.finishComposition()
+    choose(entry)
+    guard model.chat?.codex == true, model.chat?.sessionID == entry.id else { return false }
+    endSearch()
+    return true
+  }
+
   fileprivate func noticeTarget(_ id: UUID) -> (Model, Chat)? {
     guard let model, let c = model.tabs.first(where: { $0.id == id }),
       eligibleTask(c, in: model) else { return nil }
@@ -1790,7 +1903,7 @@ struct TitleExcerpt {
   let cancelSearch = PassthroughSubject<Void, Never>()
   let accountDidChange = PassthroughSubject<Void, Never>()
   let archiveChanged = PassthroughSubject<(id: String, archived: Bool), Never>()
-  private weak var model: Model?
+  fileprivate private(set) weak var model: Model?
   private var rpc: RPC?
   private let listThreads: @MainActor (RPC, JSON, Int) async throws -> JSON
   private var retryAt: ContinuousClock.Instant?
@@ -1892,7 +2005,7 @@ struct TitleExcerpt {
     }
   }
   private var live = false
-  private var workspaceSuspended = false
+  fileprivate private(set) var workspaceSuspended = false
   private var loadedPages = 1
   private var sessionIndexStamp = ""
   private var root: URL {
@@ -2003,6 +2116,13 @@ struct TitleExcerpt {
       }.store(in: &lifecycle)
     #endif
     completionAlerts.attach(self)
+    #if !LEGACY_LAUNCH_NOTIFICATION
+      model.launchNotification.compactMap { $0 }.receive(on: DispatchQueue.main)
+        .sink { [weak self, weak model] info in
+          model?.launchNotification.send(nil)
+          self?.completionAlerts.receive(info)
+        }.store(in: &lifecycle)
+    #endif
     NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
       .sink { [weak self] _ in
         guard let self else { return }
@@ -2080,6 +2200,7 @@ struct TitleExcerpt {
   func stop() {
     epoch += 1
     live = false
+    completionAlerts.cancelPending()
     clearTasks()
     resetRetry()
     resetRefresh()

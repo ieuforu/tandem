@@ -53,6 +53,8 @@ import SwiftUI
     let selection: UUID?
   }
   @Published var incomingFolders: FolderRequest?
+  // A system click can launch the app before Desk and the sidebar exist.
+  let launchNotification = CurrentValueSubject<[String: String]?, Never>(nil)
   let didReadChat = PassthroughSubject<Chat, Never>()
   weak var workspaceWindow: NSWindow?
   // An inactive window may still be visible on a second display. Only

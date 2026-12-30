@@ -219,14 +219,186 @@ import UniformTypeIdentifiers
     print("PASS PNG resolution, metadata removal, mixed order and renamed or mislabeled truncated images")
     print("PASS pasteboard snapshots, editor rebinding, cancellation and ordered consecutive pastes")
   }
+  @MainActor static func checkNotificationClick(_ root: URL) async throws {
+    final class TestWindow: NSWindow {
+      var preview: NSWindow?
+      override var attachedSheet: NSWindow? { preview }
+    }
+    let model = Model()
+    model.storage = root.appendingPathComponent("notification.plist")
+    let window = TestWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+    model.workspaceWindow = window
+    let current = Chat(.codex, nil, root.path)
+    let target = Chat(.codex, Session(id: "finished", title: "测试", cwd: root.path), root.path)
+    current.draft = "保留草稿"
+    target.opened = true
+    target.ready = true
+    model.tabs = [current, target]
+    model.chat = current
+    let store = RecentStore()
+    store.start(model, network: false)
+    store.completionAlerts.owner = store
+    defer { store.stop(); model.pendingSave?.cancel(); current.close(); target.close() }
+    let note = RecentStore.Notice(chatID: target.id, title: target.title, result: TurnResult(status: "completed"))
+    let request = CompletionAlerts.request(note, foreground: false)!
+    let info = request.content.userInfo as! [String: String]
+    let id = UUID(uuidString: info["chat"]!)!
+    for compacting in [true, false] {
+      model.chat = current
+      target.automaticCompaction = compacting
+      target.running = true
+      target.activeTurn = compacting ? "maintenance" : "next"
+      precondition(store.canNotify(id) == compacting)
+      let turn = target.activeTurn
+      var raised = false
+      store.completionAlerts.presentWorkspace = { raised = $0 === window && model.chat === target }
+      store.completionAlerts.receive(info)
+      guard raised, model.chat === target, current.draft == "保留草稿",
+        target.running, target.activeTurn == turn, target.automaticCompaction == compacting
+      else { throw Issue("Notification lost the session or interrupted its active turn: " + turn) }
+      target.running = false
+      target.automaticCompaction = false
+      target.activeTurn = ""
+    }
+    // Post the actual end-sheet notification without making a test window visible.
+    for compacting in [true, false] {
+      model.chat = current
+      window.preview = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+      var raised = false
+      store.completionAlerts.presentWorkspace = { _ in raised = true }
+      store.completionAlerts.receive(info)
+      precondition(!raised && model.chat === current)
+      target.automaticCompaction = compacting
+      target.running = true
+      target.running = false
+      target.automaticCompaction = false
+      window.preview = nil
+      NotificationCenter.default.post(name: NSWindow.didEndSheetNotification, object: window)
+      await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+      guard raised == compacting, model.chat === (compacting ? target : current)
+      else { throw Issue("Deferred notification confused a new turn with compaction") }
+    }
+    model.chat = current
+    model.previousLoginTabs.insert(target.id)
+    store.completionAlerts.presentWorkspace = { _ in preconditionFailure("Opened a previous account") }
+    store.completionAlerts.receive(info)
+    precondition(model.chat === current && !window.isVisible)
+    print("PASS notification selects the session during compaction and a later turn without interrupting work")
+  }
+
+  // Use this executable as a read-only app-server in the fixture HOME.
+  static func notificationPeer() throws {
+    while let line = readLine() {
+      let packet = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! JSON
+      guard let id = packet["id"] else { continue }
+      let reply: JSON
+      switch packet.str("method") {
+      case "initialize": reply = ["userAgent": "tandem/0.180.0"]
+      case "account/read": reply = ["userId": "fixture"]
+      default: throw Issue("Unexpected request in notification test")
+      }
+      var data = try JSONSerialization.data(withJSONObject: ["id": id, "result": reply])
+      data.append(10)
+      FileHandle.standardOutput.write(data)
+    }
+  }
+
+  @MainActor static func checkLaunchNotification(_ root: URL) async throws {
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    guard !SharedCodexHost.enabled, try AgentExecutable.find(.codex).url.resolvingSymlinksInPath() == executable,
+      NSHomeDirectory() == root.appendingPathComponent("home").resolvingSymlinksInPath().path else { throw Issue("Expected isolated HOME and peer") }
+    let thread = UUID().uuidString.lowercased(), scope = RecentStore.identity(["userId": "fixture"])
+    let model = Model()
+    model.storage = root.appendingPathComponent("launch.plist")
+    let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+    model.workspaceWindow = window
+    let current = Chat(.codex, nil, root.path)
+    current.draft = "保留"
+    let restored = Chat(.codex, Session(id: thread, title: "同名", cwd: root.path), root.path)
+    restored.opened = true
+    restored.ready = true
+    model.tabs = [current, restored]
+    model.chat = current
+    let note = RecentStore.Notice(chatID: UUID(), title: "  同名\n   会话 ", result: TurnResult(status: "completed"))
+    let key = "Tandem.notificationSessionTitle"
+    UserDefaults.standard.removeObject(forKey: key)
+    let request = CompletionAlerts.request(note, foreground: false, destination: (thread, scope))!
+    let info = request.content.userInfo as! [String: String]
+    precondition(request.content.body == "点击返回对应会话" && !info.values.contains(note.title))
+    UserDefaults.standard.set(true, forKey: key)
+    precondition(CompletionAlerts.request(note, foreground: false)?.content.body == "同名 会话")
+    for title in [" \n  ", String(repeating: "测", count: 41)] {
+      let example = RecentStore.Notice(chatID: UUID(), title: title, result: TurnResult(status: "failed"))
+      let body = CompletionAlerts.request(example, foreground: false)?.content.body
+      precondition(body == (title.count > 40 ? String(title.prefix(39)) + "…" : "点击返回对应会话"))
+    }
+    UserDefaults.standard.removeObject(forKey: key)
+    model.launchNotification.send(info)
+    var calls = 0, presented = 0
+    let store = RecentStore { _, params, _ in
+      guard let ids = params["includedThreadIds"] as? [String] else {
+        try await Task.sleep(for: .milliseconds(30))
+        return ["data": [JSON]()]
+      }
+      precondition(ids == [thread] && params["currentAccountOnly"] as? Bool == true
+        && params["archived"] as? Bool == false && params["limit"] as? Int == 1)
+      calls += 1
+      let call = calls
+      if call == 2 { return ["data": [["id": UUID().uuidString, "name": "同名"]]] }
+      if call == 3 { try? await Task.sleep(for: .milliseconds(80)) }
+      return ["data": [["id": thread, "name": "同名", "cwd": root.path]]]
+    }
+    store.completionAlerts.presentWorkspace = { win in
+      precondition(win === window && model.chat?.sessionID == thread)
+      presented += 1
+    }
+    store.start(model, network: true)
+    defer {
+      store.stop()
+      model.pendingSave?.cancel()
+      model.tabs.forEach { $0.close() }
+    }
+    func wait(_ ready: () -> Bool) async throws {
+      for _ in 0..<200 where !ready() { try await Task.sleep(for: .milliseconds(10)) }
+      guard ready() else { throw Issue(store.failure ?? "Notification timed out") }
+    }
+    try await wait { presented == 1 }
+    precondition(model.chat === restored && model.tabs.count == 2 && model.launchNotification.value == nil)
+    model.chat = current
+    var other = info
+    other["scope"] = "wrong"
+    store.completionAlerts.receive(other)
+    try await Task.sleep(for: .milliseconds(30))
+    precondition(calls == 1 && presented == 1)
+    store.completionAlerts.receive(info)
+    try await wait { calls == 2 }
+    precondition(model.chat === current && presented == 1)
+    store.completionAlerts.receive(info)
+    try await wait { calls == 3 }
+    model.chat = restored
+    model.chat = current
+    try await Task.sleep(for: .milliseconds(110))
+    precondition(model.chat === current && presented == 1)
+    restored.close()
+    model.tabs = [current]
+    store.completionAlerts.receive(info)
+    try await wait { presented == 2 }
+    precondition(model.chat !== restored && model.chat?.sessionID == thread && model.tabs.count == 2)
+    precondition(current.draft == "保留" && !window.isVisible)
+    print("PASS cold click, scoped lookup, wrong row/account, selection changes, closed tab, title privacy")
+  }
+
   @MainActor static func main() async throws {
-    try await ActivityFilterChecks.run()
+    if CommandLine.arguments.dropFirst().first == "app-server" { try notificationPeer(); return }
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
+    let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    try await checkNotificationClick(root)
+    if CommandLine.arguments.contains("--notifications") { try await checkLaunchNotification(root); return }
+    try await ActivityFilterChecks.run()
     checkSessionActivity()
     let dark = CommandLine.arguments.contains("--dark")
     app.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-    let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     let fixture = root.appendingPathComponent("Samples", isDirectory: true)
     let m = Model()
     m.storage = root.appendingPathComponent("test.plist")

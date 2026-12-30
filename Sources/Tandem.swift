@@ -1,9 +1,10 @@
 import SwiftUI
+@preconcurrency import UserNotifications
 
 #if LIVE
   @testable import TandemCore
 #endif
-@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
   var window: TandemWindow!
   private var preferences: NSWindow?
   private let updates = TandemUpdater()
@@ -144,6 +145,21 @@ import SwiftUI
     panel.makeKeyAndOrderFront(nil)
   }
   let model = Model()
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    guard Bundle.main.bundleIdentifier == "local.tandem.viewer",
+      !CommandLine.arguments.contains("--check") else { return }
+    UNUserNotificationCenter.current().delegate = self
+  }
+
+  // CompletionAlerts takes over when the workspace appears. Forward even
+  // a callback already in flight at the time of the handoff.
+  nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse) async {
+    guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+      let info = response.notification.request.content.userInfo as? [String: String] else { return }
+    await MainActor.run { self.model.launchNotification.send(info) }
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     compaction = ContextCompaction(model)
     _ = SharedCodexHost.enabled  // Freeze the connection mode before Settings can change it.

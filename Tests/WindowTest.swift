@@ -75,7 +75,7 @@ import SwiftUI
       window.beginSheet(sheet, completionHandler: nil)
       for _ in 0..<100 where window.attachedSheet !== sheet { try await Task.sleep(for: .milliseconds(10)) }
       guard window.attachedSheet === sheet else { throw Issue("missing preview sheet") }
-      store.completionAlerts.open(target.id)
+      store.completionAlerts.receive(["chat": target.id.uuidString])
       guard !store.openNotice(target.id), model.chat === current, model.alerts[target.id] != nil
       else { throw Issue("notification switched tabs beneath a sheet") }
       switch mode {

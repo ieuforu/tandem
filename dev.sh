@@ -23,7 +23,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Tandem</string>
 <key>CFBundleIdentifier</key><string>local.tandem.viewer</string>
 <key>CFBundleShortVersionString</key><string>0.16.0</string>
-<key>CFBundleVersion</key><string>21</string>
+<key>CFBundleVersion</key><string>22</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Folder</string>
@@ -51,7 +51,7 @@ touch "$run/chat-find" "$run/navigation" "$run/reply-batches" "$run/tool-replies
 touch "$run/earlier-output" "$run/live-insert" "$run/prompt-receipt" "$run/active-page" "$run/tool-page" "$run/tail-page"
 touch "$run/supplement" "$run/supplement-images" "$run/session-writer"
 touch "$run/workspace-recovery" "$run/native-draft-comparison"
-touch "$run/shared-arrival"
+touch "$run/shared-arrival" "$run/launch-notification"
 touch "$run/reading-line"
 touch "$run/finder-folders" "$run/project-tabs" "$run/image-import-notice"
 touch "$run/project-check" "$run/image-import-queue"

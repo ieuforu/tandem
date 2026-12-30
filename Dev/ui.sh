@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 source Dev/sources.sh
 flags=(-DLIVE)
+if [[ ! -f "$1/launch-notification" ]]; then flags+=(-DLEGACY_LAUNCH_NOTIFICATION); fi
 if [[ ! -f "$1/context-details" ]]; then flags+=(-DLEGACY_CONTEXT_DETAILS); fi
 if [[ -f "$1/native-draft-comparison" ]]; then flags+=(-DNATIVE_DRAFT_COMPARISON); fi
 if [[ ! -f "$1/shared-arrival" ]]; then flags+=(-DLEGACY_SHARED_ARRIVAL); fi

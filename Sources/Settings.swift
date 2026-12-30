@@ -47,7 +47,7 @@ struct PreferencesPane: View {
       let keywords: String
       switch self {
       case .general:
-        keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知 Codex 与 iPhone 共用 Codex 后台服务 共享服务 接力 iPhone Remote daemon"
+        keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知 在通知中显示会话名称 标题 隐私 Codex 与 iPhone 共用 Codex 后台服务 共享服务 接力 iPhone Remote daemon"
       case .appearance:
         keywords = "侧栏样式 贴边 悬浮 项目分组 磨砂效果 增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
       case .reading:
@@ -71,6 +71,7 @@ struct PreferencesPane: View {
   @AppStorage("Tandem.recents.visibility") private var sidebar = 0
   @AppStorage("Tandem.commandReturn") private var commandReturn = false
   @AppStorage("Tandem.systemNotifications") private var system = true
+  @AppStorage("Tandem.notificationSessionTitle") private var notificationSessionTitle = false
   @AppStorage("Tandem.inAppNotifications") private var banner = true
   @AppStorage("Tandem.showCodeNumbers") private var numbers = false
   @AppStorage("Tandem.restoreReading") private var restore = true
@@ -316,6 +317,10 @@ struct PreferencesPane: View {
     Section("任务提醒") {
       Toggle(isOn: $banner) { setting("应用内完成提示", "checkmark.circle", .green) }
       Toggle(isOn: $system) { setting("后台系统通知", "bell.fill", .red) }
+      Toggle("在通知中显示会话名称", isOn: $notificationSessionTitle)
+        .disabled(!system)
+        .accessibilityIdentifier("settings.notificationSessionTitle")
+        .help("会话名称可能包含首条消息的内容，也可能出现在锁定屏幕上。")
       Button("打开系统通知设置…") {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
           NSWorkspace.shared.open(url)
