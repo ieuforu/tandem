@@ -43,16 +43,33 @@ import SwiftUI
     precondition(!frame.admit(deadline: 7, now: 7))
   }
 
-  @MainActor static func main() async throws {
+  // AppKit may end an implicit run loop after a scroll event delivered to
+  // an unordered window. Keep it alive through the cancellation check.
+  @MainActor static func main() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    Task { @MainActor in
+      do {
+        try await run()
+        exit(0)
+      } catch {
+        print("FAIL", error)
+        exit(1)
+      }
+    }
+    app.run()
+  }
+
+  @MainActor static func run() async throws {
     checkPrefetchBudget()
     let app = NSApplication.shared
     UserDefaults.standard.set(1, forKey: "Tandem.recents.visibility")
-    app.setActivationPolicy(.prohibited)
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
     #if SCROLL_TEST
       if CommandLine.arguments.contains("--headless") {
         try await checkInteraction(root)
         precondition(app.windows.allSatisfy { !$0.isVisible })
+        print("PASS headless scroll replay complete")
         return
       }
       if CommandLine.arguments.contains("--resources") {
@@ -522,6 +539,61 @@ import SwiftUI
     #endif
   }
 
+  #if SCROLL_TEST
+    @MainActor private static func checkShortJump(_ feed: FeedScroll, chat: Chat) async throws {
+      // Use the same TextKit search hits as the find bar. Keep the window
+      // unordered so its display link falls back to the normal timer.
+      feed.allowOffscreenJumps = true
+      defer { feed.allowOffscreenJumps = false }
+      let origin = feed.y
+      let responder = feed.window?.firstResponder
+      guard let target = chat.lines.firstIndex(where: { line in
+        guard let frame = feed.visibleFrames["a/\(line.id)/0"] else { return false }
+        return (250...390).contains(frame.minY - origin)
+      }) else { throw Issue("Missing nearby search fixture") }
+      let row = "a/\(chat.lines[target].id)/0"
+      let query = "#\(target)!"
+      let matches = try TranscriptMatches.scan(query, count: chat.lines.count) { i in
+        (chat.lines[i].id, chat.lines[i].text)
+      }
+      guard let hit = matches.selected, Timeline.reveal(hit, query: query, in: chat) else {
+        throw Issue("Missing nearby search result")
+      }
+      if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSWorkspace.shared.isVoiceOverEnabled {
+        guard !feed.shortJumpActive, let rect = feed.visibleFrames[row], abs(rect.minY - feed.y - 84) < 2
+        else { throw Issue("Accessible search did not land immediately") }
+        return
+      }
+      guard feed.shortJumpActive, abs(feed.y - origin) < 1 else { throw Issue("Short search jumped instantly") }
+      try await Task.sleep(for: .milliseconds(380))
+      guard !feed.shortJumpActive, let rect = feed.visibleFrames[row],
+        abs(rect.minY - feed.y - 84) < 2, feed.window?.firstResponder === responder
+      else { throw Issue("Short search did not settle at the result") }
+
+      feed.contentView.scroll(to: NSPoint(x: 0, y: origin))
+      feed.reflectScrolledClipView(feed.contentView)
+      guard Timeline.reveal(hit, query: query, in: chat), feed.shortJumpActive,
+        let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+          wheel1: 28, wheel2: 0, wheel3: 0) else { throw Issue("Missing interruptible search") }
+      wheel.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+      let until = ContinuousClock.now.advanced(by: .milliseconds(300))
+      while feed.shortJumpActive && feed.y <= origin && ContinuousClock.now < until {
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      wheel.timestamp = DispatchTime.now().uptimeNanoseconds
+      guard feed.y > origin, feed.shortJumpActive, let event = NSEvent(cgEvent: wheel) else {
+        throw Issue("No intermediate search frame")
+      }
+      feed.scrollWheel(with: event)
+      guard !feed.shortJumpActive else { throw Issue("Wheel did not stop search animation") }
+      try await Task.sleep(for: .milliseconds(320))
+      guard let settled = feed.visibleFrames[row], settled.minY - feed.y > 86 else {
+        throw Issue("Cancelled search reclaimed the viewport")
+      }
+      print("PASS short search settles, respects focus and yields immediately to the wheel")
+    }
+  #endif
+
   // Recreate the model, chat and native scroll view. Deliberately keep this
   // chat inactive on disk, so restore() cannot open a live server connection.
   @MainActor static func checkReading(_ root: URL) async throws {
@@ -663,6 +735,7 @@ import SwiftUI
     try await Task.sleep(for: .milliseconds(200))
     precondition(second.visibleIDs.contains("a/t25/reply/0"))
     #if SCROLL_TEST
+      try await checkShortJump(second, chat: reopened)
       // A scroll has already requested a page. Repeated presentation must
       // not rescan the same lines or finish the query before that page.
       let scans = second.searchScans

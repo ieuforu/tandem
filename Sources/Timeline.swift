@@ -70,6 +70,8 @@ private final class PageCanvas: NSView {
   }
   #if SCROLL_TEST
     private var probe = ScrollProbe()
+    var allowOffscreenJumps = false
+    var shortJumpActive: Bool { jumpClock != nil }
     var preparedParagraphLength: Int { paragraphBuffer?.preparedLength ?? 0 }
     private(set) var fullOffsetPasses = 0
     private(set) var searchScans = 0
@@ -371,6 +373,7 @@ private final class PageCanvas: NSView {
   #endif
 
   private func cancelSeek() {
+    interruptJump()
     inspectedTool = nil
     queuedOlder = nil
     historyPrefetch.stop()
@@ -797,9 +800,16 @@ private final class PageCanvas: NSView {
     scannedPages.removeAll()
     if localFind || locator == nil { returnMomentum.jump(at: CACurrentMediaTime()) }
     pinned = false
-    saved = Anchor(id: id, offset: -84, indexHint: index)
     (superview as? FeedContainer)?.accessory.dismiss()
-    submit(.viewport)
+    // Resolve a warm hit in place. Moving to the top of a tall code block
+    // first would evict the very rows needed to reach a nearby occurrence.
+    var mark = Anchor(id: id, offset: -84, indexHint: index)
+    let warm = !committing && ready.contains(index) && mounted[id] != nil && canAnimateJump
+    if !warm {
+      saved = mark
+      submit(.viewport)
+    }
+    var indicator: FindGlyph?
     // A single Markdown piece can be thousands of lines tall. Refine the
     // vertical offset from TextKit without changing selection or first responder.
     if let locator, let host = mounted[id]?.view, localFind || host.frame.height > viewport.height - footer - 84 {
@@ -812,24 +822,115 @@ private final class PageCanvas: NSView {
         local = projected ? pieceMatch(parts[piece], byte: remaining, length: verified.range.length) : nil
       } else { local = verified }
       if let hit = glyph(in: host, using: locator, verified: local, localFind: localFind) {
-        if hit.top > y + viewport.height - footer - 32 || hit.top < y + 62 {
-          saved = Anchor(id: id, offset: hit.top - host.frame.minY - 100)
-          submit(.viewport)
+        let top = warm ? min(maximum, max(0, host.frame.minY + mark.offset)) : y
+        if hit.top > top + viewport.height - footer - 32 || hit.top < top + 62 {
+          mark = Anchor(id: id, offset: hit.top - host.frame.minY - 100, indexHint: index)
         }
-        if localFind, hit.view.window === window, !hit.view.isHiddenOrHasHiddenAncestor,
-          NSMaxRange(hit.range) <= (hit.view.string as NSString).length {
-          revealHorizontally(hit)
-          hit.view.showFindIndicator(for: hit.range)
-        }
+        if localFind { indicator = hit }
       }
     }
-    if locator == nil {
+    if warm, let entry = mounted[id] {
+      let destination = min(maximum, max(0, entry.view.frame.minY + mark.offset))
+      let distance = destination - y
+      if abs(distance) >= 12, abs(distance) <= viewport.height, preparedForJump(to: destination) {
+        let clock = DeltaClock()
+        clock.bind(self)
+        jumpClock = clock
+        let jump = ShortJump(mark: mark, indicator: indicator, arrival: locator == nil, row: entry.row,
+          distance: distance, duration: 0.12 + 0.10 * abs(distance) / viewport.height)
+        scheduleJump(jump)
+        notify()
+        return true
+      }
+    }
+    if warm || mark.offset != -84 {
+      saved = mark
+      submit(.viewport)
+    }
+    finishReveal(id: id, indicator: indicator, arrival: locator == nil)
+    return true
+  }
+
+  private func finishReveal(id: String, indicator: FindGlyph?, arrival: Bool) {
+    if let hit = indicator, let host = mounted[id]?.view, hit.view.isDescendant(of: host),
+      hit.view.window === window, !hit.view.isHiddenOrHasHiddenAncestor,
+      NSMaxRange(hit.range) <= (hit.view.string as NSString).length {
+      revealHorizontally(hit)
+      hit.view.showFindIndicator(for: hit.range)
+    }
+    if arrival {
       if let entry = mounted[id] { reveal(entry) }
       if maximum - y < 0.5 { pinned = true }
     }
     notify()
     persistReading()
-    return true
+  }
+
+  private var jumpClock: DeltaClock?
+  private var movingClip = false
+  private struct ShortJump {
+    let mark: Anchor
+    let indicator: FindGlyph?
+    let arrival: Bool
+    let row: TimelineRow
+    let distance: CGFloat
+    let duration: TimeInterval
+    let began = CACurrentMediaTime()
+  }
+
+  private var canAnimateJump: Bool {
+    guard !resizingWindow, !inLiveResize, viewport == contentView.bounds.size,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      !NSWorkspace.shared.isVoiceOverEnabled else { return false }
+    #if SCROLL_TEST
+      if allowOffscreenJumps { return true }
+    #endif
+    return window?.occlusionState.contains(.visible) == true
+  }
+
+  private func preparedForJump(to top: CGFloat) -> Bool {
+    ready.contains(index(at: top)) && ready.contains(index(at: top + viewport.height))
+  }
+
+  private func interruptJump() {
+    guard let clock = jumpClock else { return }
+    jumpClock = nil
+    clock.cancel()
+    clock.bind(nil)
+    persistReading()
+  }
+
+  // Only translate an already mounted viewport. Never synthesize wheel
+  // events, invalidate a find scan or record intermediate positions on disk.
+  private func scheduleJump(_ jump: ShortJump) {
+    jumpClock?.schedule(suspended: false) { [weak self] _ in
+      guard let self else { return }
+      let id = jump.mark.id
+      guard !self.presentationHidden, !self.pinned, !self.chat.ended, self.window != nil,
+        let entry = self.mounted[id], SourceText.identical(entry.row.id, id) else {
+        self.interruptJump()
+        return
+      }
+      // A measurement above us moves both endpoints by the same amount.
+      let target = min(self.maximum, max(0, entry.view.frame.minY + jump.mark.offset))
+      let t = (CACurrentMediaTime() - jump.began) / jump.duration
+      if t < 1, self.canAnimateJump, self.preparedForJump(to: target) {
+        let remaining = (1 - t) * (1 - t) * (1 + 2 * t)
+        self.movingClip = true
+        self.contentView.scroll(to: NSPoint(x: 0, y: target - jump.distance * remaining))
+        self.lastY = self.y
+        self.movingClip = false
+        self.onMetrics?(self.y, self.maximum, self.viewport.height)
+        self.scheduleJump(jump)
+        return
+      }
+      self.jumpClock?.bind(nil)
+      self.jumpClock = nil
+      self.saved = jump.mark
+      self.submit(.viewport)
+      let indicator = entry.row.matches(jump.row) ? jump.indicator : nil
+      self.finishReveal(id: id, indicator: indicator, arrival: jump.arrival)
+    }
   }
 
   private typealias FindGlyph = (view: NSTextView, range: NSRange, rect: NSRect, top: CGFloat)
@@ -1203,6 +1304,7 @@ private final class PageCanvas: NSView {
     spares.updateValue(host, forKey: kind)?.removeFromSuperview()
   }
   private func releasePresentation(preservingFind: Bool = false) {
+    interruptJump()
     messageHover.clear()
     findRevision &+= 1
     queuedOlder = nil
@@ -3101,6 +3203,7 @@ private final class PageCanvas: NSView {
     return measure(measured, at: i)
   }
   override func viewWillStartLiveResize() {
+    interruptJump()
     super.viewWillStartLiveResize()
     resizingWindow = true
   }
@@ -3663,6 +3766,9 @@ private final class PageCanvas: NSView {
       }
       if returnMomentum.consume(step, at: CACurrentMediaTime()) { return }
     }
+    if !event.phase.intersection([.mayBegin, .began, .changed]).isEmpty || event.phase.isEmpty {
+      interruptJump()
+    }
     super.scrollWheel(with: event)
   }
   private func pinToLatest() {
@@ -3693,7 +3799,7 @@ private final class PageCanvas: NSView {
   var onMetrics: ((CGFloat, CGFloat, CGFloat) -> Void)?
   override func reflectScrolledClipView(_ clip: NSClipView) {
     super.reflectScrolledClipView(clip)
-    guard !layingOut, clip === contentView, !rows.isEmpty, window != nil,
+    guard !layingOut, !movingClip, clip === contentView, !rows.isEmpty, window != nil,
       !presentationHidden, abs(lastY - y) > 0.1
     else { return }
     // Keep tracking the physical origin through rubber-banding. Only a
@@ -3701,6 +3807,7 @@ private final class PageCanvas: NSView {
     let action = StreamViewport.scrollAction(from: lastY, to: y, maximum: maximum,
       canResumeFollowing: !pinned && restorePosition == nil && memoryPreview == nil && locateRequest == nil)
     if action == .move {
+      interruptJump()
       submit(.scroll)
     } else {
       lastY = y

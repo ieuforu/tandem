@@ -13,7 +13,12 @@ swiftc -O -whole-module-optimization -swift-version 6 -D SCROLL_TEST \
   Tests/{ScrollTest,ScrollProbe,ReadingStoreChecks}.swift ${WIRE_LINK[@]+"${WIRE_LINK[@]}"} -o "$d/test"
 # Keep the sidebar and reading preference changes local to this run.
 export HOME="$d/home" CFFIXED_USER_HOME="$d/home" XDG_CONFIG_HOME="$d/xdg"
-if [[ ${1:-} == --resources || ${1:-} == --headless ]]; then
+if [[ ${1:-} == --headless ]]; then
+  "$d/test" "$d" --headless | tee "$d/headless.log"
+  grep -Fxq "PASS headless scroll replay complete" "$d/headless.log"
+  exit 0
+fi
+if [[ ${1:-} == --resources ]]; then
   exec "$d/test" "$d" "$1"
 fi
 if [[ ${TANDEM_CI_SUITE:-} == functional ]]; then
