@@ -32,7 +32,7 @@ mkdir -p outputs
 node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outputs/usage.html
 ```
 
-脚本只新建文件，输出一行供 Tandem 使用的标记。也可用 [滑块估算器](../GenUI/examples/estimate.json) 试验下拉菜单与联动计算。文件首行是 `<!--tandem-genui:v1-->`，后续是最多 128 KiB 的 JSON。专用格式由 Tandem 解析，在 WebKit 隔离框架内渲染。新版本或非法格式只会显示错误提示。宿主仅接收尺寸与滚动状态。通过 `bash Tests/task-flow.sh` 检查实际 WebKit 交互。
+脚本只新建文件，输出一行供 Tandem 使用的标记。也可用 [滑块估算器](../GenUI/examples/estimate.json) 试验下拉菜单与联动计算。文件首行是 `<!--tandem-genui:v1-->`，后续是最多 128 KiB 的 JSON。专用格式由 Tandem 解析，在 WebKit 隔离框架内渲染。新版本或非法格式只会显示错误提示。宿主仅接收就绪信号、尺寸与滚动状态。通过 `bash Tests/task-flow.sh` 检查实际 WebKit 交互。
 
 ### 开发版与热更新
 
@@ -114,7 +114,13 @@ node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outp
 运行 `bash Tests/lab.sh` 可在独立的临时目录里回放长对话和 GenUI。脚本使用合成消息、离线卡片和不可见窗口，结束后清理测试目录。无需打开 Tandem 或登录 Codex。
 
 - `bash Tests/lab.sh --timeline` 在 10 万条消息中回放远跳、反向滚动、历史分页和回底。连续收窄再放大窗口时继续追加消息，检查文字是否换行并恢复、阅读位置偏移及额外全表扫描次数。原来的 `bash Tests/history-stress.sh` 保留仅历史基准的入口。
-- `bash Tests/lab.sh --genui` 在同一条回复中挂载两张卡片，滚到开头再回底三次，核对 WebView 实例复用、卡片高度和底部位置。
+- `bash Tests/lab.sh --blocks` 在 1 万行代码和 2,000 行表格中直接跳到底部，再反复跳转。分别记录格式化、挂载、首次绘制和后续绘制耗时，检查视口内有文字。表格仍需扫描内容以确定列宽。
+- `bash Tests/lab.sh --genui` 分别回放首次加载、流式预热和同进程未预热的两张卡片。预热时间单独计量，比较回复完成至首次量高及展开稳定的耗时。每组往返三次，核对 WebView 身份、卡片高度和底部位置。
+- `bash Tests/interaction.sh --profile` 用 Instruments Time Profiler 采集独立测试进程。记录路径见命令输出。另用 Points of Interest 录制时，按 `local.tandem.viewer` 筛选时间线提交、消息投影、行布局、行挂载和滚轮输入。区间不包含会话标识、路径或正文。
+
+后台预排版沿滚动方向最多取 5 条已完成的纯文字段落，每条 768 B 至 32 KiB，候选原文合计最多 48 KiB。宽度、阅读样式或内容变化时丢弃旧结果。主线程只取已经准备好的排版。
+
+Core Text 字形重绘实验默认关闭。可给独立测试进程传入启动参数 `-Tandem.coreTextProse YES`。首次绘制由 TextKit 记录字形位置，仅在符合条件的短正文重绘时复用。选区、临时高亮、彩色字形和 VoiceOver 走原生路径。`bash Tests/markdown.sh --headless` 包含中英文 2× 位图对照。
 
 时间线数据反映同步处理和布局耗时。GenUI 从请求到两张卡片布局稳定的耗时还包含异步等待，不适合与单帧预算直接比较。实际显示效果需通过亮屏采样确认。
 
