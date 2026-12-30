@@ -1,9 +1,23 @@
 import Combine
+import os
 import SwiftUI
 
 #if LIVE
   @testable import TandemCore
 #endif
+
+// Pair nested phases in Instruments without logging paths, text, or IDs.
+// The disabled path must not create a per-row interval object.
+private enum FeedTrace {
+  static let log = OSSignposter(subsystem: "local.tandem.viewer", category: .pointsOfInterest)
+  static func begin(_ name: StaticString) -> OSSignpostIntervalState? {
+    guard log.isEnabled else { return nil }
+    return log.beginInterval(name, id: log.makeSignpostID())
+  }
+  static func end(_ name: StaticString, _ interval: OSSignpostIntervalState?) {
+    if let interval { log.endInterval(name, interval) }
+  }
+}
 
 private final class PageCanvas: NSView {
   override var isFlipped: Bool { true }
@@ -1513,6 +1527,8 @@ private final class PageCanvas: NSView {
       defer { probe.record(work, began, mountStart: mountStart) }
     #endif
     committing = true
+    let trace = FeedTrace.begin("Timeline commit")
+    defer { FeedTrace.end("Timeline commit", trace) }
     defer {
       committing = false
       if work.contains(.scroll) { persistReading() }
@@ -1638,6 +1654,8 @@ private final class PageCanvas: NSView {
   }
 
   private func project(_ state: Timeline) {
+    let trace = FeedTrace.begin("Project messages")
+    defer { FeedTrace.end("Project messages", trace) }
     let resuming = jumping == nil
     let jump = jumping != nil && jumping != state.jump
     jumping = state.jump
@@ -3119,6 +3137,8 @@ private final class PageCanvas: NSView {
       let began = ScrollProbe.now()
       defer { probe.mounts.append(ScrollProbe.ms(began)) }
     #endif
+    let trace = FeedTrace.begin("Mount row")
+    defer { FeedTrace.end("Mount row", trace) }
     var buffer: ParagraphBuffer?
     if deferredThrough == nil, let pending = paragraphBuffer,
       case .reply(let line, _, _, true, _) = row.content, pending.item == line.id {
@@ -3356,6 +3376,8 @@ private final class PageCanvas: NSView {
       layoutPasses += 1
     #endif
     layingOut = true
+    let trace = FeedTrace.begin("Layout rows")
+    defer { FeedTrace.end("Layout rows", trace) }
     defer { layingOut = false }
     // The projected total may already include a new reply or footer.
     let previousMaximum = max(0, canvas.frame.height - viewport.height)
@@ -3753,6 +3775,8 @@ private final class PageCanvas: NSView {
   override class var isCompatibleWithResponsiveScrolling: Bool { true }
 
   override func scrollWheel(with event: NSEvent) {
+    let trace = FeedTrace.begin("Wheel input")
+    defer { FeedTrace.end("Wheel input", trace) }
     if returnMomentum.active {
       let step: ReturnMomentum.Event
       if !event.phase.intersection([.mayBegin, .began, .changed]).isEmpty {
