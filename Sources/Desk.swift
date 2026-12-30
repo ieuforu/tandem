@@ -484,6 +484,7 @@ extension Model {
 @MainActor private final class DeskNavigation {
   private(set) var history = ConversationHistory()
   let sidebarKeys = SidebarKeys()
+  let search = HistoryLookup()
   private var observers = Set<AnyCancellable>()
 
   func start(_ model: Model, store: RecentStore) {
@@ -512,6 +513,10 @@ extension Model {
         }
       #endif
     #endif
+    // A collapsed sidebar has no subscribers of its own.
+    store.archiveChanged.sink { [weak self] change in
+      self?.search.archiveChanged(change.id, archived: change.archived)
+    }.store(in: &observers)
     store.accountDidChange.sink { [weak self, weak model, weak store] _ in
       guard let self, let model else { return }
       model.cancelProjectCheck()
@@ -525,6 +530,7 @@ extension Model {
       self.history.resetAccount(excluding: retained)
       self.updateMenu(model)
       store?.endSearch()
+      self.search.stop()
     }.store(in: &observers)
     // A new subscription immediately replays the current chat. This is
     // not an explicit selection of a page left open across a login.
@@ -547,6 +553,7 @@ extension Model {
   }
   func stop() {
     sidebarKeys.stop()
+    search.stop()
     observers.removeAll()
   }
   private func updateMenu(_ model: Model) {
@@ -909,7 +916,7 @@ struct Desk: View {
             model: model, sessions: sessions, store: store, selected: model.chat?.id,
             tabs: model.tabs, alerts: model.alerts, focus: $search, newChat: newChat, chooseFolder: chooseFolder,
             willSearch: dismissFind, collapse: { visibility = -1 }, compact: side < 254, style: $sidebarStyle,
-            layout: projectLayout, keys: navigation.sidebarKeys
+            layout: projectLayout, keys: navigation.sidebarKeys, history: navigation.search
           )
           .frame(width: attached ? side : side - 20)
           .frame(maxHeight: .infinity)

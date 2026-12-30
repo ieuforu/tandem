@@ -142,10 +142,12 @@ enum HistorySearch {
   struct Navigation {
     private let rows: [Row]
     private let opened: [String: UUID]
+    private let pages: [Bool: Page]
 
     init(local: [UUID], recent: [String], pages: [Bool: Page], archiving: String?,
       opened: [String: UUID] = [:]) {
       self.opened = opened
+      self.pages = pages
       var order = local.map(Row.local) + recent.map { Row.title($0, tab: opened[$0]) }
       for archived in [false, true] {
         guard let page = pages[archived] else { continue }
@@ -163,6 +165,13 @@ enum HistorySearch {
         return rows.firstIndex(of: row)
       } ?? 0
       return rows[min(rows.count - 1, max(0, index + step))]
+    }
+
+    // Resolve against the exact pages used to build the visible keyboard
+    // order. Neither previewing a title nor hovering a message reads a tab.
+    func hit(for row: Row) -> Hit? {
+      guard case .history(let id, let archived) = row, rows.contains(row) else { return nil }
+      return pages[archived]?.hits.first { $0.id == id }
     }
   }
 
@@ -246,6 +255,36 @@ enum HistorySearch {
       // thread/search is body-only, even when its snippet has no text.
       bodyMatch = matchedSnippet != nil || fromFullTextSearch || !body.isEmpty
       snippet = matchedSnippet ?? HistorySearch.excerpt(body, matching: query, fromFullTextSearch: fromFullTextSearch)
+    }
+  }
+
+  struct Preview {
+    let title: String
+    let detail: String
+    let archived: Bool
+    let label: String
+    let query: String
+
+    init(title: String, cwd: String, query: String, hit: Hit? = nil) {
+      let term = Term(query).text
+      // A long path can match far beyond the part visible in its list row.
+      func context(_ text: String, leading: Int) -> String {
+        guard !term.isEmpty, let range = matchRange(in: text, query: term),
+          text.index(text.startIndex, offsetBy: leading, limitedBy: range.lowerBound) != nil,
+          let start = text.index(range.lowerBound, offsetBy: -8, limitedBy: text.startIndex)
+        else { return text }
+        return "…" + text[start...]
+      }
+      self.title = context(title, leading: 18)
+      archived = hit?.archived == true
+      label = archived ? "归档预览" : hit?.bodyMatch == true ? "正文预览" : "会话预览"
+      if let hit, !hit.snippet.isEmpty {
+        detail = hit.snippet
+        self.query = term.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+      } else {
+        detail = context(cwd, leading: 28)
+        self.query = term
+      }
     }
   }
 

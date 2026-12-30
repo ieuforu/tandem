@@ -25,6 +25,7 @@ private struct SidebarReveal: Equatable {
   let row: SidebarRowID?
   let grouped: Bool
   let request: Int
+  let query: Data?
 }
 
 private struct SidebarDirectoryID: Hashable {
@@ -232,10 +233,11 @@ struct RecentRow: View, Equatable {
   var attached = false
   var grouped = false
   var shortcut: Int?
+  var onSearchSelect: (() -> Void)?
   @State private var hover = false
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.shortcut == rhs.shortcut && lhs.attached == rhs.attached && lhs.grouped == rhs.grouped
-      && lhs.query == rhs.query && lhs.filter == rhs.filter
+      && SourceText.identical(lhs.query, rhs.query) && lhs.filter == rhs.filter
       && lhs.generation == rhs.generation && lhs.item == rhs.item
       && lhs.chat === rhs.chat && lhs.selected == rhs.selected
       && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.isSearchResult == rhs.isSearchResult
@@ -299,7 +301,8 @@ struct RecentRow: View, Equatable {
     return current(matching: results)
   }
   func select() {
-    guard query == store.query, let row = selection else { return }
+    guard SourceText.identical(query, store.query), let row = selection else { return }
+    onSearchSelect?()
     select(row)
   }
   fileprivate func select(_ row: RecentEntry, focus: Bool = false) {
@@ -408,7 +411,7 @@ struct RecentRow: View, Equatable {
       }
       .onHover { inside in
         hover = inside
-        if engine == .codex && canManage { store.hover(inside ? item : nil) }
+        if !isSearchResult, engine == .codex && canManage { store.hover(inside ? item : nil) }
       }
       .contextMenu {
         if engine == .codex && canManage {
@@ -955,6 +958,44 @@ struct SidebarFooterStyle: ButtonStyle {
   }
 }
 
+// Reserve the same space for a path, a message and an archive result.
+// Moving through hits never changes the height of the scrolling list.
+struct SessionResultPreview: View {
+  let item: HistorySearch.Preview?
+  let open: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      if let item {
+        HStack(spacing: 4) {
+          Image(systemName: item.archived ? "archivebox" : "eye").accessibilityHidden(true)
+          Text(item.label).fontWeight(.medium)
+          Spacer(minLength: 2)
+          Button(action: open) {
+            HStack(spacing: 3) {
+              Text(item.archived ? "恢复…" : "打开")
+              Image(systemName: "return").accessibilityHidden(true)
+            }.contentShape(Rectangle())
+          }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
+            .help(item.archived ? "确认恢复后打开" : "打开会话")
+        }.font(.caption).foregroundStyle(.secondary)
+        highlighted(item.title, query: item.query).font(.system(size: 13, weight: .medium)).lineLimit(2)
+        highlighted(item.detail, query: item.query).font(.system(size: 12)).lineLimit(4)
+          .foregroundStyle(.secondary).frame(maxHeight: .infinity, alignment: .topLeading)
+      } else {
+        Spacer()
+        Text("↑ ↓ 预览会话").font(.callout)
+        Text("回车打开 · Esc 返回草稿").font(.caption).foregroundStyle(.secondary)
+        Spacer()
+      }
+    }
+    .padding(.horizontal, 10).padding(.vertical, 9)
+    .frame(maxWidth: .infinity, alignment: .leading).frame(height: 120, alignment: .topLeading)
+    .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+    .accessibilityIdentifier("sessions.search.preview")
+  }
+}
+
 struct Recents: View {
   let model: Model
   let sessions: Sessions
@@ -976,14 +1017,18 @@ struct Recents: View {
   @State private var dragOwner = UUID()
   @State private var dropTarget: Data?
   @State private var searching = false
+  @State private var composing = false
   @State private var selectRequest = 0
   @State private var revealRequest = 0
   @State private var choice: (query: String, row: HistorySearch.Row)?
-  private var preferred: HistorySearch.Row? { choice?.query == store.query ? choice?.row : nil }
+  private var preferred: HistorySearch.Row? {
+    guard let choice, SourceText.identical(choice.query, store.query) else { return nil }
+    return choice.row
+  }
   @State private var showSearch = false
   @ObservedObject var keys: SidebarKeys
   @State private var filter = SessionScope.all
-  @StateObject private var history = HistoryLookup()
+  @ObservedObject var history: HistoryLookup
   @AppStorage("Tandem.automaticTitles") private var automaticTitles = true
   @AppStorage("Tandem.search.fullText") private var fullText = true
   @AppStorage("Tandem.search.archived") private var searchArchived = true
@@ -1062,7 +1107,8 @@ struct Recents: View {
         }
         let excerptTerm = TranscriptLocator.excerptTerm(query.text)
         ForEach(page.hits) { hit in
-          Button { open(hit, for: query) } label: {
+          let id = HistorySearch.Row.history(hit.id, archived: archived)
+          Button { selectResult(id); open(hit, for: query) } label: {
             VStack(alignment: .leading, spacing: 3) {
               HStack {
                 highlighted(hit.title, query: query.text).font(.system(size: 14)).lineLimit(1)
@@ -1078,7 +1124,8 @@ struct Recents: View {
             .padding(.horizontal, 9).padding(.vertical, 6).contentShape(Rectangle())
           }.buttonStyle(.plain).disabled(store.archivingID == hit.id)
             .help(archived ? "恢复并打开会话" : "打开会话")
-            .searchRow(.history(hit.id, archived: archived), highlight: highlight)
+            .searchRow(id, highlight: highlight)
+            .onContinuousHover { phase in previewOnMove(phase, id: id) }
         }
         if number > 1 || !page.next.isEmpty {
           HStack {
@@ -1111,6 +1158,8 @@ struct Recents: View {
     }
   }
   private func submit(_ target: HistorySearch.Row?) {
+    guard showSearch, let target else { return }
+    selectResult(target)
     // A refresh can change a selected title, path or status before the
     // next render. Revalidate that row without rescanning the whole list.
     let results = SessionFilter(term: .init(store.query), mode: filter, selected: model.chat?.id,
@@ -1133,26 +1182,46 @@ struct Recents: View {
       else { return }
       open(hit, for: request)
       return
-    case nil: return // Keep editing if there are no results yet.
     }
     closeSearch()
+  }
+  private func selectResult(_ row: HistorySearch.Row) {
+    guard showSearch, preferred != row else { return }
+    choice = (store.query, row)
+  }
+  // Scrolling to the keyboard selection can move rows under a stationary
+  // pointer. Only a real pointer move should take over the selection.
+  private func previewOnMove(_ phase: HoverPhase, id: HistorySearch.Row) {
+    if case .active = phase, !composing, NSApp.currentEvent?.type == .mouseMoved { selectResult(id) }
   }
   func beginSearch() {
     model.cancelProjectCheck()
     willSearch()
     model.finishComposition()
     focus = 0
-    choice = nil
-    if showSearch { selectRequest += 1 }
+    store.hover(nil)
+    if !showSearch, let last = history.position(generation: store.searchGeneration, in: store),
+      store.query.isEmpty || SourceText.identical(store.query, last.input) {
+      store.query = last.input
+      choice = last.row.map { (last.input, $0) }
+    }
+    if showSearch || !store.query.isEmpty { selectRequest += 1 }
+    revealRequest &+= 1
     showSearch = true
     searching = true
   }
+  private func pauseSearch() {
+    guard showSearch else { return }
+    let row = preferred ?? matchingRows(tabs, selected: selected, alerts: alerts).results?.target(nil)
+    history.pause(.init(input: store.query, row: row, generation: store.searchGeneration))
+  }
   func closeSearch(restoreFocus: Bool = true) {
-    history.stop()
+    pauseSearch()
     archivedHit = nil
     searchError = nil
     choice = nil
     store.query = ""
+    composing = false
     selectRequest = 0
     searching = false
     showSearch = false
@@ -1165,9 +1234,12 @@ struct Recents: View {
   }
   private func sessionList<Content: View>(reveal: SidebarRowID?,
     @ViewBuilder content: @escaping () -> Content) -> some View {
-    let target = SidebarReveal(row: reveal, grouped: grouped, request: revealRequest)
+    let target = SidebarReveal(row: reveal, grouped: grouped, request: revealRequest,
+      query: showSearch ? Data(store.query.utf8) : nil)
     return ScrollViewReader { proxy in
-      ScrollView { content() }.scrollIndicators(.hidden)
+      // LazyVStack can reuse an unfiltered row with its original height,
+      // click action and highlight. Replace it only for a new exact query.
+      ScrollView { content().id(target.query) }.scrollIndicators(.hidden)
         // An explicit request also reveals a row when it is already selected.
         .onChange(of: target, initial: true) { _, next in
           if let row = next.row { proxy.scrollTo(row) }
@@ -1186,11 +1258,14 @@ struct Recents: View {
   }
   private func row(_ entry: RecentEntry, _ c: Chat?, id: HistorySearch.Row, highlight: HistorySearch.Row?,
     pinned: Bool = false, shortcut: Int? = nil) -> some View {
-    recent(entry, c, pinned: pinned, highlighted: highlight != nil, shortcut: shortcut).equatable()
+    var item = recent(entry, c, pinned: pinned, highlighted: highlight != nil, shortcut: shortcut)
+    if showSearch { item.onSearchSelect = { selectResult(id) } }
+    return item.equatable()
       // Rebuild the AppKit hit target and its tooltip after a directory move.
       // Keep the outer scroll anchor stable for keyboard navigation.
       .id(SidebarDirectoryID(anchor: SidebarRowID(row: id, pinned: pinned), directory: Data(entry.cwd.utf8)))
       .searchRow(id, highlight: highlight, pinned: pinned)
+      .onContinuousHover { phase in if showSearch { previewOnMove(phase, id: id) } }
   }
   @ViewBuilder private func searchField(_ target: @escaping (Int) -> HistorySearch.Row?, generation: Int?) -> some View {
     Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -1199,12 +1274,15 @@ struct Recents: View {
       // Dismantling the field can deliver a final editing notification
       // after Escape, a conversation switch, or an account change.
       text: Binding(get: { store.query }, set: { value in
-        if showSearch, generation == store.searchGeneration { store.query = value }
+        if showSearch, generation == store.searchGeneration {
+          choice = nil
+          store.query = value
+        }
       }), focused: $searching,
-      move: { step in choice = target(step).map { (store.query, $0) } },
+      move: { step in if let row = target(step) { selectResult(row) } },
       submit: { submit(target(0)) },
-      cancel: { closeSearch() }, selectRequest: selectRequest
-    ).frame(maxWidth: .infinity).help("用 ↑ ↓ 选择会话，回车打开，Esc 关闭搜索")
+      cancel: { closeSearch() }, selectRequest: selectRequest, composing: $composing
+    ).frame(maxWidth: .infinity).help("用 ↑ ↓ 预览会话，回车打开，Esc 返回草稿")
     Button { closeSearch() } label: {
       Image(systemName: "xmark.circle.fill").frame(width: 26, height: 28).contentShape(Rectangle())
     }.help("关闭搜索  Esc").accessibilityLabel("关闭搜索")
@@ -1388,9 +1466,21 @@ struct Recents: View {
     let resultQuery = store.query
     let generation = store.searchGeneration
     let (local, pinned, recents, opened, results) = matchingRows(tabs, selected: selected, alerts: alerts)
-    let highlight = searching ? results?.target(preferred) : nil
+    let highlight = results?.target(preferred)
     func titleID(_ id: String) -> HistorySearch.Row {
       .title(id, tab: showSearch ? opened[id]?.id : nil)
+    }
+    func preview() -> HistorySearch.Preview? {
+      guard let highlight, let results else { return nil }
+      if let hit = results.hit(for: highlight) {
+        return .init(title: hit.title, cwd: hit.cwd, query: resultQuery, hit: hit)
+      }
+      if case .local(let id) = highlight, let tab = local.first(where: { $0.id == id }) {
+        return .init(title: tab.title, cwd: tab.projectDirectory, query: resultQuery)
+      }
+      let matches: (RecentEntry) -> Bool = { titleID($0.id) == highlight }
+      guard let row = pinned.first(where: matches) ?? recents.first(where: matches) else { return nil }
+      return .init(title: row.title, cwd: row.cwd, query: resultQuery)
     }
     func reveal() -> HistorySearch.Row? {
       if showSearch { return highlight }
@@ -1557,6 +1647,9 @@ struct Recents: View {
           }
         }
       }
+      if showSearch {
+        SessionResultPreview(item: preview()) { submit(target(step: 0)) }
+      }
       if let failure = store.failure ?? model.errors[.codex] {
         Button {
           model.errors[.codex] = nil
@@ -1581,19 +1674,22 @@ struct Recents: View {
         dragOwner = UUID()
         dropTarget = nil
       }
-      .onChange(of: store.query) { _, query in if choice?.query != query { choice = nil } }
+      .onChange(of: highlight) { _, row in if let row { selectResult(row) } }
+      .onChange(of: store.searchGeneration) { _, _ in
+        if showSearch { closeSearch(restoreFocus: false) }
+        history.stop()
+      }
       .onReceive(store.cancelSearch) { _ in
         if showSearch { closeSearch(restoreFocus: false) }
       }
       .onReceive(store.archiveChanged) { change in
-        history.archiveChanged(change.id, archived: change.archived)
         if archivedHit?.hit.id == change.id { archivedHit = nil }
       }
       .onChange(of: request, initial: true) { _, next in
         archivedHit = nil
-        history.start(next, in: store)
+        if showSearch { history.resume(next, in: store) }
       }
-      .onDisappear { history.stop() }
+      .onDisappear { pauseSearch() }
       .alert("恢复此会话？", isPresented: Binding(
         get: { archivedHit != nil }, set: { if !$0 { archivedHit = nil } }
       ), presenting: archivedHit) { target in

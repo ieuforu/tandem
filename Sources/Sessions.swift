@@ -1041,6 +1041,7 @@ struct LoadedMessages: Sendable {
   }
   @Published private var sections = [Section: Page]()
   @Published private var loaded = [HistorySearch.Hit]()
+  private var pendingSupplement = false
   private weak var store: (any HistoryTabSource)?
 
   // Only thread/search pages have message cursors. Keep title pagination
@@ -1101,8 +1102,9 @@ struct LoadedMessages: Sendable {
   // cancelling the search should supersede navigation to that hit.
   private(set) var archivePageRevision = 0
   private var titlePageRevision = 0
+  private var currentPageRevision = 0
   func revision(for hit: HistorySearch.Hit) -> Int {
-    guard hit.archived else { return 0 }
+    guard hit.archived else { return currentPageRevision }
     return hit.archiveTitle ? titlePageRevision : archivePageRevision
   }
   private var archiveChanges = [String: Bool]()
@@ -1117,35 +1119,84 @@ struct LoadedMessages: Sendable {
   }
   private var source: RPC?
   private var task: Task<Void, Never>?
+  private let connect: @MainActor (RPC) async throws -> Void
+  private let confirmTabs: @MainActor (RPC, JSON) async throws -> JSON
   private let searchThreads: @MainActor (RPC, JSON) async throws -> JSON
   private let searchTitles: @MainActor (RPC, JSON) async throws -> JSON
 
-  init(searchTitles: @escaping @MainActor (RPC, JSON) async throws -> JSON = {
+  init(connect: @escaping @MainActor (RPC) async throws -> Void = {
+    try await $0.connect(.codex, cwd: NSHomeDirectory())
+  }, confirmTabs: @escaping @MainActor (RPC, JSON) async throws -> JSON = {
+    try await $0.call("thread/list", $1, timeout: 5)
+  }, searchTitles: @escaping @MainActor (RPC, JSON) async throws -> JSON = {
     try await $0.call("thread/list", $1)
   }, searchThreads: @escaping @MainActor (RPC, JSON) async throws -> JSON = {
     try await $0.call("thread/search", $1)
   }) {
+    self.connect = connect
+    self.confirmTabs = confirmTabs
     self.searchThreads = searchThreads
     self.searchTitles = searchTitles
   }
 
-  func stop() {
+  // Keep only one search in this window's memory. No Chat, transcript
+  // or connection is retained for a preview or for the next ⌘K.
+  struct Position {
+    let input: String
+    let row: HistorySearch.Row?
+    let generation: Int?
+  }
+  private var last: Position?
+  func position(generation: Int?, in store: any HistoryTabSource) -> Position? {
+    guard let last else { return nil }
+    guard generation == last.generation, generation.map(store.searchIsCurrent) != false
+    else { stop(); return nil }
+    return last
+  }
+
+  func pause(_ position: Position) {
+    guard position.input.utf8.count <= 65_536 else { stop(); return }
+    let term = HistorySearch.Term(position.input).text
+    guard !term.isEmpty else { stop(); return }
+    // Escape may follow a paste before SwiftUI has delivered the new request.
+    if let query, query.generation != position.generation || !query.text.utf8.elementsEqual(term.utf8) { stop() }
+    last = position
+    cancel()
+  }
+
+  private func cancel() {
     task?.cancel()
     task = nil
     source?.close()
     source = nil
-    query = nil
-    store = nil
-    if !loaded.isEmpty { loaded = [] }
+    currentPageRevision &+= 1
     archivePageRevision &+= 1
     titlePageRevision &+= 1
+    if busy { busy = false }
+  }
+
+  func stop() {
+    cancel()
+    last = nil
+    query = nil
+    store = nil
+    pendingSupplement = false
+    if !loaded.isEmpty { loaded = [] }
     archiveChanges = [:]
     if !sections.isEmpty { sections = [:] }
     cursors = [:]
     failedMoves = [:]
-    if busy { busy = false }
     if failure { failure = false }
     failureMessage = "历史搜索失败，重试"
+  }
+
+  func resume(_ next: Query?, in store: any HistoryTabSource) {
+    if let next, !store.searchIsCurrent(next.generation) { stop(); return }
+    guard let next, next == query else { start(next, in: store); return }
+    // A cancelled page turn keeps the last successful page. Only finish
+    // sections that never arrived before Escape, without resetting cursors.
+    let expected = next.includeArchived ? Section.allCases : [.current]
+    if !busy, !failure, pendingSupplement || expected.contains(where: { sections[$0] == nil }) { run(next) }
   }
 
   func start(_ next: Query?, in store: (any HistoryTabSource)? = nil) {
@@ -1235,11 +1286,11 @@ struct LoadedMessages: Sendable {
           self.busy = false
         }
       }
-      var regular: Page?
       let expected: [Section] = request.includeArchived ? Section.allCases : [.current]
       do {
-        try await rpc.connect(.codex, cwd: NSHomeDirectory())
+        try await self.connect(rpc)
         guard !Task.isCancelled, self.source === rpc else { return }
+        guard self.store?.searchIsCurrent(request.generation) != false else { self.stop(); return }
         #if !LEGACY_SEARCH
           // Gate both thread/search and the paginated thread/list fallback
           // before sending a query or requesting any history.
@@ -1263,6 +1314,7 @@ struct LoadedMessages: Sendable {
             page = try await self.fetch(rpc, request, archived: section.isArchived, cursor: cursor)
           }
           guard !Task.isCancelled, self.source === rpc else { return }
+          guard self.store?.searchIsCurrent(request.generation) != false else { self.stop(); return }
           if let move {
             // On back navigation, the discarded last cursor is a valid
             // next page. Earlier ancestors would create a cycle.
@@ -1276,7 +1328,10 @@ struct LoadedMessages: Sendable {
           }
           page.hits.removeAll { self.archiveChanges[$0.id] == !section.isArchived }
           switch section {
-          case .current: if cursor.isEmpty { regular = page }
+          case .current:
+            self.currentPageRevision &+= 1
+            if !self.loaded.isEmpty { self.loaded = [] }
+            self.pendingSupplement = cursor.isEmpty
           case .archived: self.archivePageRevision &+= 1
           case .titles: self.titlePageRevision &+= 1
           }
@@ -1293,9 +1348,12 @@ struct LoadedMessages: Sendable {
       } else if expected.contains(where: { self.sections[$0] == nil }) {
         self.failure = true
       }
-      // Publish the server sections before any optional tab validation.
-      if let regular, !Task.isCancelled, self.source === rpc {
+      // Escape can interrupt either the archive requests or the subsequent
+      // tab validation. Finish the same first page without fetching it twice.
+      if self.pendingSupplement, let regular = self.sections[.current], !Task.isCancelled, self.source === rpc {
         await self.supplement(regular, for: request, rpc: rpc)
+        guard !Task.isCancelled, self.source === rpc else { return }
+        self.pendingSupplement = false
       }
     }
   }
@@ -1323,7 +1381,6 @@ struct LoadedMessages: Sendable {
   // items, which thread/search can omit. Confirm tab ownership against
   // this search connection before reading any locally loaded messages.
   private func supplement(_ page: Page, for request: Query, rpc: RPC) async {
-    if !loaded.isEmpty { loaded = [] }
     guard let store, store.searchIsCurrent(request.generation) else { return }
     var known = Set(page.hits.map(\.id))
     known.formUnion(archiveChanges.keys)
@@ -1336,7 +1393,7 @@ struct LoadedMessages: Sendable {
       let batch = tabs.dropFirst(start).prefix(50)
       var params = request.parameters(archived: false, cursor: "", legacy: true)
       params["includedThreadIds"] = batch.map(\.sessionID)
-      guard let reply = try? await rpc.call("thread/list", params, timeout: 5),
+      guard let reply = try? await confirmTabs(rpc, params),
         !Task.isCancelled, source === rpc, store.searchIsCurrent(request.generation)
       else { return }
       let confirmed = Set(reply.rows("data").map { $0.str("id") })

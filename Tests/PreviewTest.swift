@@ -801,8 +801,12 @@ import SwiftUI
       !delegate.validateMenuItem(back) else { throw Issue("Back lost an active composition or shifted history") }
     try await wait("Back restores composer") { (window.firstResponder as? MessageView)?.chat === chat }
     guard window.performKeyEquivalent(with: key) else { throw Issue("search after Back") }
-    try await wait("search before Forward") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
-    (window.firstResponder as? NSTextView)?.insertText("整理", replacementRange: NSRange(location: 0, length: 0))
+    try await wait("search restores and selects the last keyword") {
+      guard let field = window.firstResponder as? NSTextView, field.isFieldEditor else { return false }
+      return field.string == "整理" && field.selectedRange() == NSRange(location: 0, length: 2)
+    }
+    guard let resumedSearch = window.firstResponder as? NSTextView else { throw Issue("missing search editor") }
+    resumedSearch.insertText("整理", replacementRange: resumedSearch.selectedRange())
     try navigate(forward, to: other)
     try await wait("Forward dismisses search") {
       store.query.isEmpty && (window.firstResponder as? MessageView)?.chat === other
@@ -838,7 +842,8 @@ import SwiftUI
     guard delegate.validateMenuItem(back), window.performKeyEquivalent(with: key)
     else { throw Issue("missing history or search before account change") }
     try await wait("search before account change") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
-    (window.firstResponder as? NSTextView)?.insertText("整理", replacementRange: NSRange(location: 0, length: 0))
+    guard let accountSearch = window.firstResponder as? NSTextView else { throw Issue("missing search editor") }
+    accountSearch.insertText("整理", replacementRange: accountSearch.selectedRange())
     try await wait("account search query") { store.query == "整理" }
     (window.firstResponder as? NSTextView)?.setMarkedText("shuru",
       selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: 2, length: 0))
