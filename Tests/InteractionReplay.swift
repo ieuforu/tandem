@@ -50,7 +50,11 @@ import SwiftUI
     let draft = paragraph ? String(repeating: word, count: 1800) : String(repeating: word + "\n", count: 80)
     print("draft length (UTF-16)", draft.utf16.count, "single paragraph", paragraph)
     active.draft = draft
-    let host = NSHostingView(rootView: Desk(model: model, index: store).frame(width: 1110, height: 720))
+    let domain = "Tandem.Interaction." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: domain)!
+    defer { preferences.removePersistentDomain(forName: domain) }
+    let host = NSHostingView(rootView: Desk(model: model, index: store)
+      .defaultAppStorage(preferences).frame(width: 1110, height: 720))
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1110, height: 720),
       styleMask: .borderless, backing: .buffered, defer: true)
     window.contentView = host
@@ -82,6 +86,28 @@ import SwiftUI
     precondition(window.makeFirstResponder(editor))
     let caret = NSRange(location: 2, length: 2)
     editor.setSelectedRange(caret)
+    // Reverse both panels before their springs settle, crossing the width
+    // where the inspector changes from an overlay to a docked pane.
+    let normalWidth = feed.bounds.width
+    for hidden in [true, false, true, false] {
+      preferences.set(hidden ? -1 : 1, forKey: "Tandem.recents.visibility")
+      try await layout(3)
+      guard (feed.bounds.width > normalWidth + 1) == hidden else { throw Issue("sidebar reflow") }
+      let wide = feed.bounds.width
+      model.commands.send(.inspector(.activity))
+      try await layout(3)
+      guard active.inspector == .activity, (feed.bounds.width < wide - 1) == hidden else {
+        throw Issue("inspector docking")
+      }
+      model.commands.send(.inspector(.activity))
+      try await layout(3)
+      guard active.inspector == nil, feed.bounds.width == wide, window.firstResponder === editor,
+        find(FeedScroll.self, in: host) === feed, editor.selectedRange() == caret, editor.string == draft
+      else { throw Issue("panel reversal lost content or focus") }
+    }
+    try await layout(30)
+    precondition(feed.bounds.width == normalWidth)
+    print("PASS sidebar reversals, inspector docking and overlay, stable composer focus and selection")
     func scroll(_ dy: CGFloat) {
       feed.contentView.scroll(to: NSPoint(x: 0, y: min(feed.maximum, max(0, feed.y + dy))))
       feed.reflectScrolledClipView(feed.contentView)

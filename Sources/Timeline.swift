@@ -4037,6 +4037,7 @@ struct ConversationShelf: NSViewRepresentable {
   let model: Model
   let selected: Chat
   let collapsed: Bool
+  var sidebarWidth: CGFloat = 0
   var finding = false
   var notices: ReplyNotices? = nil
   final class Shelf: NSView {
@@ -4114,7 +4115,8 @@ struct ConversationShelf: NSViewRepresentable {
       let page: Page
       let make = {
         Conversation(
-          chat: chat, collapsed: state.collapsed, meter: state.model.meter, finding: state.finding,
+          chat: chat, collapsed: state.collapsed, meter: state.model.meter,
+          sidebarWidth: state.sidebarWidth, finding: state.finding,
           notices: state.notices)
       }
       if let i = pages.firstIndex(where: { $0.rootView.chat === chat }) {

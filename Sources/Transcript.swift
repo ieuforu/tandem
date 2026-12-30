@@ -680,6 +680,7 @@ struct Conversation: View {
   @ObservedObject var chat: Chat
   let collapsed: Bool
   let meter: Meter
+  var sidebarWidth: CGFloat = 0
   var finding = false
   var notices: ReplyNotices? = nil
   @AppStorage("Tandem.commandReturn") private var commandReturn = false
@@ -1100,24 +1101,27 @@ struct Conversation: View {
   }
   var body: some View {
     let inspector = panel.wrappedValue
+    let dockWidth = available > 920 ? inspectorWidth + 10 : 0
     feed
+      .animation(motion.panel) { content in
+        content.modifier(ReadingColumnShift(sidebar: !collapsed, sidebarWidth: sidebarWidth,
+          inspector: inspector != nil, inspectorWidth: dockWidth, column: reading.style.column))
+      }
       // Keep the first message reachable even when the scroller is at
       // zero. The feed already reserves the title bar's height.
       .padding(.top, finding ? Self.findSpace : 0)
-      .padding(.trailing, inspector != nil && available > 920 ? inspectorWidth + 10 : 0)
+      .padding(.trailing, inspector != nil ? dockWidth : 0)
       .onChange(of: finding) { _, active in
         if active && available <= 920 { panel.wrappedValue = nil }
       }
       .overlay(alignment: .trailing) {
-        // Only the panel moves. Give TextKit and the editor their final
-        // column width immediately, including on rapid open/close.
         ZStack(alignment: .trailing) {
           if inspector != nil {
             InspectorPane(chat: chat, selection: panel, coversMessages: available <= 920)
               .frame(width: inspectorWidth).padding(.trailing, 10).padding(.bottom, 10).padding(
                 .top, 53 + (finding ? Self.findSpace : 0)
               )
-              .transition(motion.slide(x: 18))
+              .transition(motion.panelTransition(from: .trailing))
           }
         }
         .animation(motion.panel, value: inspector != nil)

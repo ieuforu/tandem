@@ -9,7 +9,12 @@ struct InterfaceMotion: DynamicProperty {
   var press: Animation? { reduced ? nil : .easeOut(duration: 0.08) }
   var feedback: Animation? { reduced ? nil : .easeOut(duration: 0.12) }
   var content: Animation? { enter(0.16) }
-  var panel: Animation? { enter(0.28) }
+  // A new target inherits the spring's current velocity on a quick reversal.
+  var panel: Animation? { reduced ? nil : .smooth(duration: 0.26) }
+
+  func panelTransition(from edge: Edge) -> AnyTransition {
+    reduced ? .identity : .move(edge: edge)
+  }
   var movement: Animation? { reduced ? nil : .smooth(duration: 0.22) }
 
   var fade: AnyTransition { reduced ? .identity : .opacity.animation(feedback) }
@@ -22,6 +27,35 @@ struct InterfaceMotion: DynamicProperty {
     reduced ? .identity : .asymmetric(
       insertion: slide(y: 5).animation(movement),
       removal: fade)
+  }
+}
+
+// SwiftUI commits the new text width once. Move only the presentation of
+// the centered reading column from its previous center to its new center.
+// Widths are not animatable: dragging a divider must track the mouse exactly.
+struct ReadingColumnShift: GeometryEffect {
+  let sidebarWidth: CGFloat
+  let inspectorWidth: CGFloat
+  let column: CGFloat
+  let target: AnimatablePair<CGFloat, CGFloat>
+  var animatableData: AnimatablePair<CGFloat, CGFloat>
+
+  init(sidebar: Bool, sidebarWidth: CGFloat, inspector: Bool, inspectorWidth: CGFloat, column: CGFloat) {
+    self.sidebarWidth = sidebarWidth
+    self.inspectorWidth = inspectorWidth
+    self.column = column
+    target = .init(sidebar ? 1 : 0, inspector ? 1 : 0)
+    animatableData = target
+  }
+
+  func effectValue(size: CGSize) -> ProjectionTransform {
+    let left = (animatableData.first - target.first) * sidebarWidth
+    let right = (animatableData.second - target.second) * inspectorWidth
+    // Keep the message and composer inside the viewport, even when a narrow
+    // window changes from a docked inspector to an overlay mid-transition.
+    let margin = max(0, (size.width - column) / 2 - 24)
+    let shift = min(margin, max(-margin, (left - right) / 2))
+    return ProjectionTransform(CGAffineTransform(translationX: shift, y: 0))
   }
 }
 

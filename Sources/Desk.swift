@@ -896,10 +896,10 @@ struct Desk: View {
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
   private func sidebar<Content: View>(hidden: Bool, width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-    // Only the panel moves. Give the transcript and editor their final
-    // width immediately so neither relayouts on every animation frame.
+    // The shelf takes its final width immediately. Its reading column
+    // follows the same spring without animating TextKit layout.
     ZStack(alignment: .leading) {
-      if !hidden { content().transition(motion.slide(x: -18)) }
+      if !hidden { content().transition(motion.panelTransition(from: .leading)) }
     }
     .animation(motion.panel, value: hidden)
     .frame(width: hidden ? 0 : width, alignment: .leading)
@@ -946,7 +946,7 @@ struct Desk: View {
         }
         VStack(spacing: 0) {
           if let chat = model.chat {
-            ConversationShelf(model: model, selected: chat, collapsed: hidden, finding: showingFind,
+            ConversationShelf(model: model, selected: chat, collapsed: hidden, sidebarWidth: side, finding: showingFind,
               notices: ReplyNotices(model: model, store: store, page: chat.id))
               .environment(\.tandemListSync, store.lastSync == .distantPast ? nil : store.lastSync)
               .overlay(alignment: .topTrailing) {
