@@ -238,6 +238,7 @@ enum ReplyLink: Equatable {
 }
 
 private extension NSAttributedString.Key {
+  static let alignmentTab = NSAttributedString.Key("Tandem.alignmentTab")
   static let linkDecoration = NSAttributedString.Key("Tandem.linkDecoration")
 }
 
@@ -383,7 +384,23 @@ struct ReplyPosition {
   private var selecting = false
   var isTable = false
   var tabularRows = 0
-  static var rowHeight: CGFloat { ReadingPreferences.shared.style.tableLineHeight + 18 }
+  static let rowPadding: CGFloat = 14
+  static let headerTop: CGFloat = 7
+  static let headerBottom: CGFloat = 8
+  static var rowHeight: CGFloat { ReadingPreferences.shared.style.tableLineHeight + 1 + 2 * rowPadding }
+  // The first row is shallower. Keep measurement, rules and scroll anchoring
+  // in sync when a live block table settles into the fixed-pitch layout.
+  static func tableOffset(_ row: Int) -> CGFloat {
+    row == 0 ? 0 : CGFloat(row) * rowHeight + headerBottom - rowPadding
+  }
+  static func tableHeight(_ count: Int) -> CGFloat {
+    tableOffset(count) + headerTop - rowPadding
+  }
+  static func tableRule(_ row: Int) -> NSColor {
+    // TextKit may resolve a cached block border before the view receives
+    // its appearance. Neutral ink remains visible on both backgrounds.
+    .gray.withAlphaComponent(row == 1 ? 0.38 : 0.20)
+  }
 
   // Line numbers live outside the selectable text. Use the same TextKit
   // fragments as the source so fallback fonts and CRLF stay aligned.
@@ -462,19 +479,12 @@ struct ReplyPosition {
   override func draw(_ dirtyRect: NSRect) {
     if tabularRows > 0 {
       let h = Self.rowHeight
-      let start = max(0, min(tabularRows, Int(floor(dirtyRect.minY / h))))
-      let end = min(tabularRows, max(start, Int(ceil(dirtyRect.maxY / h))))
+      let start = max(1, min(tabularRows, Int(floor(dirtyRect.minY / h))))
+      let end = max(start, min(tabularRows, 1 + Int(ceil(dirtyRect.maxY / h))))
+      let pixel = 1 / (window?.backingScaleFactor ?? 1)
       for i in start..<end {
-        var row = NSRect(x: 0, y: CGFloat(i) * h, width: bounds.width, height: h)
-        if i.isMultiple(of: 2) {
-          NSColor.labelColor.withAlphaComponent(i == 0 ? 0.07 : 0.025).setFill()
-          row.fill()
-        }
-        if i > 0 {
-          row.size.height = 1 / (window?.backingScaleFactor ?? 1)
-          NSColor.separatorColor.setFill()
-          row.fill()
-        }
+        Self.tableRule(i).setFill()
+        NSRect(x: 0, y: Self.tableHeight(i), width: bounds.width, height: pixel).fill()
       }
     }
     #if SCROLL_TEST
@@ -738,7 +748,7 @@ struct ReplyPosition {
       let style = store.attribute(.paragraphStyle, at: range.location, effectiveRange: nil)
         as? NSParagraphStyle
     else { return original(range) }
-    if tabularRows > 0 && style.firstLineHeadIndent == 0 {
+    if tabularRows > 0 && store.attribute(.alignmentTab, at: 0, effectiveRange: nil) != nil {
       // The leading tab aligns the first column. Never remove a real
       // empty field, or a field separator at the start of a partial selection.
       let text = original(range)
@@ -1180,7 +1190,7 @@ struct SelectableRun: NSViewRepresentable {
     view.isTable = tableWidth != nil
     if view.tabularRows != tabularRows {
       view.tabularRows = tabularRows
-      view.textContainerInset = NSSize(width: 0, height: tabularRows > 0 ? 9 : 0)
+      view.textContainerInset = NSSize(width: 0, height: tabularRows > 0 ? SelectionView.headerTop : 0)
       // Keep contiguous layout. TextKit's estimated origins for an unvisited
       // paragraph ignore the tabular row pitch on a jump into deep history.
       view.layoutManager?.backgroundLayoutEnabled = tabularRows == 0
@@ -1220,7 +1230,7 @@ struct SelectableRun: NSViewRepresentable {
     if tabularRows > 0 {
       // Use the fixed row pitch for measuring the host. The layout manager
       // only needs the glyphs up to the drawing region at display time.
-      return CGSize(width: width, height: CGFloat(tabularRows) * SelectionView.rowHeight)
+      return CGSize(width: width, height: SelectionView.tableHeight(tabularRows))
     }
     manager.ensureLayout(for: container)
     let box = manager.usedRect(for: container)
@@ -1450,7 +1460,7 @@ struct CodeDocument: NSViewRepresentable {
   }
 
   private static func formatted(_ input: String, compact: Bool = false,
-    gap: CGFloat? = nil, heading: CGFloat? = nil) -> NSAttributedString {
+    gap: CGFloat? = nil, heading: CGFloat? = nil, tableHeader: Bool? = nil) -> NSAttributedString {
     // Protect TeX from the inline Markdown parser. A single placeholder
     // lets emphasis and links span a formula without losing their styling.
     let spans = Formula.spans(input)
@@ -1478,12 +1488,12 @@ struct CodeDocument: NSViewRepresentable {
     for run in parsed.runs {
       let token = String(parsed[run.range].characters)
       let kind = run.inlinePresentationIntent ?? []
-      let weight: NSFont.Weight = heading != nil ? .semibold
+      let weight: NSFont.Weight = heading != nil || tableHeader == true ? .semibold
         : (kind.contains(.stronglyEmphasized) ? .bold : .regular)
       var font =
         kind.contains(.code)
         ? reading.mono(weight, inline: true)
-        : reading.font(weight, at: heading)
+        : reading.font(weight, at: tableHeader.map(tableSize) ?? heading)
       if kind.contains(.emphasized) {
         font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
       }
@@ -1569,6 +1579,7 @@ struct CodeDocument: NSViewRepresentable {
     fileprivate var rows = [[String]]()
     fileprivate var alignment = [NSTextAlignment]()
     fileprivate var style = ReadingStyle()
+    fileprivate var available: CGFloat?
     fileprivate var last: Table?
     fileprivate var tailStart = 0
     fileprivate var widths = [CGFloat]()
@@ -1603,7 +1614,8 @@ struct CodeDocument: NSViewRepresentable {
   }
 
   static func table(_ rows: [[String]], _ columns: [ReplyMarkdown.Column], streaming: Bool = false,
-    buffer: TableBuffer? = nil) -> Table {
+    buffer: TableBuffer? = nil, width: CGFloat? = nil) -> Table {
+    let available = width.flatMap { $0.isFinite && $0 >= 1 ? floor($0) : nil }
     checkStyle()
     let alignment: [NSTextAlignment] = columns.map {
       switch $0 {
@@ -1614,15 +1626,16 @@ struct CodeDocument: NSViewRepresentable {
     }
     if streaming {
       let live = buffer ?? TableBuffer()
-      let prefix = live.prefix(rows, alignment)
+      let prefix = live.available == available ? live.prefix(rows, alignment) : 0
+      live.available = available
       if prefix > 0, prefix == rows.count, let last = live.last { return last }
       let table: Table
       if rows.count * columns.count > 128 {
         live.cells = []
         live.grid = nil
-        table = tabbedTable(rows, alignment, live: live, prefix: prefix)
+        table = tabbedTable(rows, alignment, available: available, live: live, prefix: prefix)
       } else {
-        table = wrappingTable(rows, alignment, live: live, prefix: prefix)
+        table = wrappingTable(rows, alignment, available: available, live: live, prefix: prefix)
       }
       live.rows = rows
       live.alignment = alignment
@@ -1632,19 +1645,19 @@ struct CodeDocument: NSViewRepresentable {
     }
     // Include alignments and cell boundaries. Count actual cells only
     // when building the cache key, even if most of the table is empty.
-    var key = alignment.map { String($0.rawValue) }.joined(separator: ",")
+    var key = "\(available ?? 0):" + alignment.map { String($0.rawValue) }.joined(separator: ",")
     for row in rows {
       key += "/"
       for cell in row { key += String(cell.utf8.count) + ":" + cell }
     }
     if let hit = tables[key] { return hit }
     if rows.count * columns.count > 128 {
-      let table = tabbedTable(rows, alignment)
+      let table = tabbedTable(rows, alignment, available: available)
       tables[key] = table
       return table
     }
-    // A complete, short, plain grid fits the same 100 pt columns as the
-    // wrapping layout. Reuse the fixed-pitch document so measuring a row
+    // A complete, short, plain grid can fit without wrapping. Reuse
+    // the fixed-pitch document so measuring a row
     // during a fling doesn't lay out a separate NSTextTableBlock per cell.
     // Keep incomplete tables, inline formatting and empty cells on TextKit's
     // block path. The contents of a streaming cell can still change width.
@@ -1654,18 +1667,50 @@ struct CodeDocument: NSViewRepresentable {
           && cell.rangeOfCharacter(from: separators) == nil
       }
     }) {
-      let table = tabbedTable(rows, alignment)
-      if table.width == CGFloat(columns.count) * 100 {
+      let table = tabbedTable(rows, alignment, available: available)
+      if table.width == max(available ?? 0, CGFloat(columns.count) * 100) {
         tables[key] = table
         return table
       }
     }
-    let table = wrappingTable(rows, alignment)
+    let table = wrappingTable(rows, alignment, available: available)
     tables[key] = table
     return table
   }
 
-  private static func wrappingTable(_ rows: [[String]], _ alignment: [NSTextAlignment],
+  private static func tableSize(_ header: Bool) -> CGFloat {
+    max(12, reading.size - (header ? 1.5 : 1))
+  }
+  private static func gutter(_ c: Int, _ count: Int) -> CGFloat { c + 1 < count ? 16 : 0 }
+
+  // Give a description more space than its label. If both columns fit,
+  // move the split only as far as needed to avoid an unnecessary line break.
+  // Fixed-pitch tab rows cannot wrap, so keep their natural minimum widths.
+  private static func fitted(_ measured: [CGFloat], to available: CGFloat?, wrapping: Bool) -> [CGFloat] {
+    guard let available, !measured.isEmpty else { return measured }
+    let minimum = 100 * CGFloat(measured.count)
+    let total = measured.reduce(0, +)
+    let target = max(available, wrapping ? minimum : total)
+    if measured.count == 2 {
+      let split = floor(target * 0.4)
+      let first = total <= target ? max(measured[0], min(split, target - measured[1]))
+        : min(target - 100, max(100, split))
+      return [first, target - first]
+    }
+    var edge: CGFloat = 0
+    var sum: CGFloat = 0
+    return measured.indices.map { i in
+      sum += measured[i]
+      let count = CGFloat(i + 1)
+      let next = total <= target
+        ? sum + floor((target - total) * count / CGFloat(measured.count))
+        : 100 * count + floor((target - minimum) * (sum - 100 * count) / (total - minimum))
+      defer { edge = next }
+      return next - edge
+    }
+  }
+
+  private static func wrappingTable(_ rows: [[String]], _ alignment: [NSTextAlignment], available: CGFloat?,
     live: TableBuffer? = nil, prefix: Int = 0) -> Table {
     var widths = Array(repeating: CGFloat(100), count: alignment.count)
     // Only the wrapping path retains individual cells (at most 128).
@@ -1678,8 +1723,8 @@ struct CodeDocument: NSViewRepresentable {
         #if MARKDOWN_TEST
           live?.measurements += 1
         #endif
-        let text = tableCell(source)
-        return (text, ceil(text.size().width) + 32)
+        let text = tableCell(source, header: r == 0)
+        return (text, ceil(text.size().width) + gutter(c, alignment.count) + 8)
       }
     }
     live?.cells = rendered
@@ -1687,6 +1732,7 @@ struct CodeDocument: NSViewRepresentable {
       for c in row.indices { widths[c] = max(widths[c], row[c].width) }
     }
     widths = widths.map { min(320, live == nil ? $0 : liveWidth($0)) }
+    widths = fitted(widths, to: available, wrapping: true)
     let width = widths.reduce(0, +)
     let text = NSMutableAttributedString()
     let grid: NSTextTable
@@ -1706,29 +1752,27 @@ struct CodeDocument: NSViewRepresentable {
     for r in startRow..<rendered.count {
       if r == rendered.count - 1 { live?.tailStart = text.length }
       let row = rendered[r]
-      let font = reading.font(r == 0 ? .semibold : .regular)
+      let font = reading.font(r == 0 ? .semibold : .regular, at: tableSize(r == 0))
       for c in alignment.indices {
         let block = NSTextTableBlock(table: grid, startingRow: r, rowSpan: 1,
           startingColumn: c, columnSpan: 1)
-        block.setContentWidth(widths[c] - 24, type: .absolute)
-        block.setWidth(9, type: .absolute, for: .padding)
-        block.setWidth(12, type: .absolute, for: .padding, edge: .minX)
-        block.setWidth(12, type: .absolute, for: .padding, edge: .maxX)
+        let margin = gutter(c, alignment.count)
+        block.setContentWidth(widths[c] - margin, type: .absolute)
+        block.setWidth(margin, type: .absolute, for: .padding, edge: .maxX)
+        block.setWidth(r == 0 ? SelectionView.headerTop : 13, type: .absolute, for: .padding, edge: .minY)
+        block.setWidth(r == 0 ? SelectionView.headerBottom : 13, type: .absolute, for: .padding, edge: .maxY)
         if r > 0 {
           block.setWidth(0.5, type: .absolute, for: .border, edge: .minY)
-          block.setBorderColor(.separatorColor)
-        }
-        if r.isMultiple(of: 2) {
-          block.backgroundColor = NSColor.labelColor.withAlphaComponent(r == 0 ? 0.07 : 0.025)
+          block.setBorderColor(SelectionView.tableRule(r))
         }
         let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3
         style.textBlocks = [block]
         style.alignment = alignment[c]
         let start = text.length
         if c < row.count { text.append(row[c].text) }
         text.append(NSAttributedString(string: "\n", attributes: [.font: font]))
         let range = NSRange(location: start, length: text.length - start)
-        if r == 0 { text.applyFontTraits(.boldFontMask, range: range) }
         text.addAttribute(.paragraphStyle, value: style, range: range)
       }
     }
@@ -1737,8 +1781,10 @@ struct CodeDocument: NSViewRepresentable {
   private static let separators = CharacterSet.newlines.union(CharacterSet(charactersIn: "\t"))
   // A decoded tab or paragraph break is data, not a new table cell.
   // Keep attributes intact, including links on either side of the break.
-  private static func tableCell(_ value: String, compact: Bool = false) -> NSAttributedString {
-    let parsed = compact && Formula.possible(value) ? formatted(value, compact: true) : prose(value)
+  private static func tableCell(_ value: String, header: Bool, compact: Bool = false) -> NSAttributedString {
+    let parsed = cache.value("t\(header)/\(compact)/" + value) {
+      formatted(value, compact: compact, tableHeader: header)
+    }
     let cleaned = NSMutableAttributedString(attributedString: parsed)
     MixedScriptSpacing.apply(to: cleaned)
     guard parsed.string.rangeOfCharacter(from: separators) != nil else { return cleaned }
@@ -1769,10 +1815,10 @@ struct CodeDocument: NSViewRepresentable {
   }
   // TextKit lays out text blocks eagerly, including empty cells. Larger
   // tables use one paragraph per actual row and share aligned tab stops.
-  private static func tabbedTable(_ rows: [[String]], _ alignment: [NSTextAlignment],
+  private static func tabbedTable(_ rows: [[String]], _ alignment: [NSTextAlignment], available: CGFloat?,
     live: TableBuffer? = nil, prefix: Int = 0) -> Table {
-    let body = reading.font()
-    let header = reading.font(.semibold)
+    let body = reading.font(at: tableSize(false))
+    let header = reading.font(.semibold, at: tableSize(true))
     var widths = Array(repeating: CGFloat(100), count: alignment.count)
     var prefixLength = 0
     if let live, prefix > 0 {
@@ -1787,8 +1833,9 @@ struct CodeDocument: NSViewRepresentable {
       #if MARKDOWN_TEST
         live?.measurements += 1
       #endif
-      if live != nil && last { tail.append((c, ceil(w) + 32)) }
-      else { widths[c] = max(widths[c], ceil(w) + 32) }
+      let measured = ceil(w) + gutter(c, alignment.count) + 8
+      if live != nil && last { tail.append((c, measured)) }
+      else { widths[c] = max(widths[c], measured) }
     }
     let text = NSMutableAttributedString()
     var spans = [(column: Int, range: CFRange)]()
@@ -1819,7 +1866,7 @@ struct CodeDocument: NSViewRepresentable {
         guard !value.isEmpty else { continue }
         if needsInlineParsing(value) {
           flush()
-          let rich = tableCell(value, compact: true)
+          let rich = tableCell(value, header: r == 0, compact: true)
           text.append(rich)
           measure(c, rich.size().width, last: r == rows.count - 1)
           offset = text.length
@@ -1847,7 +1894,8 @@ struct CodeDocument: NSViewRepresentable {
       live.tailStart = prefixLength + tailStart
       if let last = live.last, prefixLength > 0 {
         // Keep existing tab stops and style runs when the new row fits.
-        if live.widths == widths, let style = last.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) {
+        if live.widths == widths, last.tabularRows > 1,
+          let style = last.text.attribute(.paragraphStyle, at: last.text.length - 1, effectiveRange: nil) {
           text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
           text.endEditing()
           let result = NSMutableAttributedString(attributedString: last.text)
@@ -1858,24 +1906,33 @@ struct CodeDocument: NSViewRepresentable {
       }
       live.widths = widths
     }
+    widths = fitted(widths, to: available, wrapping: false)
     let style = NSMutableParagraphStyle()
-    style.minimumLineHeight = reading.tableLineHeight
-    style.maximumLineHeight = reading.tableLineHeight
-    style.paragraphSpacingBefore = 9
-    style.paragraphSpacing = 9
-    style.firstLineHeadIndent = alignment.first == .left ? 12 : 0
+    style.minimumLineHeight = reading.tableLineHeight + 1
+    style.maximumLineHeight = style.minimumLineHeight
+    style.paragraphSpacingBefore = SelectionView.rowPadding
+    style.paragraphSpacing = SelectionView.rowPadding
+    if alignment.first != .left && text.length > 0 {
+      text.addAttribute(.alignmentTab, value: true, range: NSRange(location: 0, length: 1))
+    }
     var edge: CGFloat = 0
     style.tabStops = widths.indices.compactMap { c in
       defer { edge += widths[c] }
       if c == 0 && alignment[c] == .left { return nil }
+      let content = widths[c] - gutter(c, alignment.count)
       let inset: CGFloat = switch alignment[c] {
-      case .right: widths[c] - 12
-      case .center: widths[c] / 2
-      default: 12
+      case .right: content
+      case .center: content / 2
+      default: 0
       }
       return NSTextTab(textAlignment: alignment[c], location: edge + inset)
     }
     text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
+    if text.length > 0 {
+      let heading = style.mutableCopy() as! NSMutableParagraphStyle
+      heading.paragraphSpacing = SelectionView.headerBottom
+      text.addAttribute(.paragraphStyle, value: heading, range: (text.string as NSString).lineRange(for: NSRange()))
+    }
     text.endEditing()
     return Table(width: edge, text: text, tabularRows: rows.count)
   }

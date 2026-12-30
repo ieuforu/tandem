@@ -46,7 +46,7 @@ struct ReadingStyle: Hashable, Codable, Sendable {
   var column: CGFloat {
     switch width {
     case .narrow: min(size * 36, 720)
-    case .standard: min(size * 44, 880)
+    case .standard: min((size * 736 / 15).rounded(), 960)
     case .wide: min(size * 56, 1120)
     }
   }
@@ -55,7 +55,7 @@ struct ReadingStyle: Hashable, Codable, Sendable {
     // Adjust for the actual reading width.
     // Quantize to whole points so a live resize can reuse paragraph layouts.
     let count = min(column, available ?? column) / size
-    let correction = min(12, max(-12, count - 44)) / 100
+    let correction = min(12, max(-12, count - 46)) / 100
     return max(2, (size * (density.gapFactor + correction)).rounded())
   }
   var codeGap: CGFloat { max(2, (CGFloat(codeSize) * density.gapFactor).rounded()) }

@@ -22,6 +22,10 @@ import WebKit
     checkSourceQuote(in: dir.resolvingSymlinksInPath())
     try await checkQuoteShortcut(in: dir.resolvingSymlinksInPath())
     if CommandLine.arguments.contains("--headless") {
+      let hidden = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 580),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      try await tables(in: hidden, output: dir)
+      hidden.contentView = nil
       precondition(app.windows.allSatisfy { !$0.isVisible })
       print("PASS Markdown checks without ordering any windows")
       return
@@ -107,7 +111,7 @@ import WebKit
     let writer = ReadingPreferences(defaults: store)
     let reader = ReadingPreferences(defaults: store)
     let initial = ReadingStyle()
-    precondition(initial.size == 15 && initial.column == 660 && initial.lineGap == 6)
+    precondition(initial.size == 15 && initial.column == 736 && initial.lineGap == 6)
     var other = initial
     other.code = .menlo
     other.bodySize = 19
@@ -142,9 +146,9 @@ import WebKit
       precondition(font(ReplyTypography.prose("`let`")).pointSize == CGFloat(style.codeSize))
       precondition(font(ReplyTypography.code("let", RichReply.highlight("let"))).pointSize == CGFloat(style.codeSize))
       let rows = [["Key"], ["Value"]]
-      precondition(font(ReplyTypography.table(rows, [.leading]).text).pointSize == style.size)
+      precondition(font(ReplyTypography.table(rows, [.leading]).text).pointSize == style.size - 1.5)
       let live = ReplyTypography.table(rows, [.leading], streaming: true, buffer: liveTable)
-      precondition(font(live.text).pointSize == style.size)
+      precondition(font(live.text).pointSize == style.size - 1.5)
     }
     verify(initial)
     verify(other)
@@ -1269,6 +1273,29 @@ import WebKit
     precondition(corrected.text.length == appended.text.length + 1)
     let shifted = ReplyTypography.table(rows, [.leading, .center], streaming: true, buffer: live)
     precondition(!shifted.text.string.hasPrefix("\t") && copied(shifted) == copied(corrected))
+    let compact = [["参考对象", "重点学习"], ["Radix", "交互"]]
+    let rich = [compact[0], ["[Radix](https://example.org)", "**交互**"]]
+    let left: [ReplyMarkdown.Column] = [.leading, .leading]
+    for width: CGFloat in [736, 360, 736] {
+      let tabbed = ReplyTypography.table(compact, left, width: width)
+      let blocks = ReplyTypography.table(rich, left, width: width)
+      let streamed = ReplyTypography.table(rich, left, streaming: true, buffer: live, width: width)
+      for table in [tabbed, blocks, streamed] {
+        precondition(table.width == width && copied(table) == "参考对象\t重点学习\nRadix\t交互")
+        let label = (table.text.string as NSString).range(of: "交互")
+        let glyph = view.layoutManager!.glyphIndexForCharacter(at: label.location)
+        let bounds = view.layoutManager!.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1),
+          in: view.textContainer!)
+        precondition(abs(bounds.minX - floor(width * 0.4)) <= 1)
+        let font = table.text.attribute(.font, at: label.location, effectiveRange: nil) as! NSFont
+        precondition(font.pointSize == 14)
+        if table.tabularRows == 0 {
+          precondition(NSFontManager.shared.traits(of: font).contains(.boldFontMask))
+        }
+      }
+    }
+    let empty = ReplyTypography.table([["名称", "值"]] + Array(repeating: ["", "1"], count: 70), left, width: 736)
+    precondition(empty.width == 736 && copied(empty).hasSuffix("\n\t1"))
     let sparse = Array(repeating: ["甲"], count: 140)
     let wide = ReplyTypography.table(sparse, Array(repeating: .leading, count: 140),
       streaming: true, buffer: live)
@@ -1336,7 +1363,7 @@ import WebKit
     checkCopy(table, range: full, expected: ReplyMarkdown.tsv(regular, columnCount: 3))
     checkCopy(table, range: (table.string as NSString).range(of: "态\n速度\n渲"), expected: "态\t速度\n渲")
     precondition(ReplyMarkdown.tsv([["甲"], ["", "乙"]], columnCount: 3) == "甲\t\t\n\t乙\t")
-    precondition(abs(table.frame.height - 110) <= 2)
+    precondition(abs(table.frame.height - SelectionView.tableHeight(3)) <= 2)
     let first = simple.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
     let other = ReplyTypography.table(regular, [.trailing, .center, .leading], streaming: true)
     let second = other.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
@@ -1352,8 +1379,8 @@ import WebKit
       return manager.boundingRect(forGlyphRange: manager.glyphRange(forCharacterRange: range,
         actualCharacterRange: nil), in: box)
     }
-    precondition(abs(bounds("渲染").minX - 12) <= 1 && abs(bounds("正常").midX - 150) <= 1)
-    precondition(abs(bounds("120").maxX - 288) <= 1 && abs(bounds("90").maxX - 288) <= 1)
+    precondition(abs(bounds("渲染").minX) <= 1 && abs(bounds("正常").midX - 142) <= 1)
+    precondition(abs(bounds("120").maxX - 300) <= 1 && abs(bounds("90").maxX - 300) <= 1)
     let link = (mixed.text.string as NSString).range(of: "链接")
     precondition(mixed.text.attribute(.link, at: link.location, effectiveRange: nil) != nil)
     for view in items {
@@ -1405,7 +1432,7 @@ import WebKit
       tableWidth: large.width, tabularRows: large.tabularRows)
       .frame(width: large.width).fixedSize().background(.white).environment(\.colorScheme, .light))
     doc.setFrameSize(doc.fittingSize)
-    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: large.width, height: 144))
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: large.width, height: SelectionView.rowHeight * 4))
     scroll.documentView = doc
     window.setContentSize(scroll.frame.size)
     window.contentView = scroll
@@ -1414,7 +1441,8 @@ import WebKit
     doc.layoutSubtreeIfNeeded()
     guard let view = views(doc).first, let manager = view.layoutManager, let box = view.textContainer
     else { preconditionFailure("missing table") }
-    view.scrollToVisible(NSRect(x: 0, y: view.bounds.height - 144, width: large.width, height: 144))
+    view.scrollToVisible(NSRect(x: 0, y: view.bounds.height - scroll.frame.height,
+      width: large.width, height: scroll.frame.height))
     try await Task.sleep(for: .milliseconds(60))
     scroll.layoutSubtreeIfNeeded()
     let visible = view.visibleRect
@@ -1439,7 +1467,7 @@ import WebKit
       actualCharacterRange: nil), in: box)
       .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
     print("last row", last, "visible", visible)
-    precondition(visible.contains(last) && abs(view.bounds.maxY - last.maxY - 9) <= 1)
+    precondition(visible.contains(last) && abs(view.bounds.maxY - last.maxY - SelectionView.rowPadding) <= 1)
     print("PASS table copy, links, wrapping, sparse input and jumping to row \(rowCount)")
   }
 }

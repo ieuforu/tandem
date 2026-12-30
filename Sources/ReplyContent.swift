@@ -550,10 +550,10 @@ struct RichReply: View {
     position: ReplyPosition) -> some View {
     if streaming {
       LiveTable { buffer in
-        tableDocument(ReplyTypography.table(rows, columns, streaming: true, buffer: buffer), position: position)
+        tableDocument(ReplyTypography.table(rows, columns, streaming: true, buffer: buffer, width: columnWidth), position: position)
       }
     } else {
-      tableDocument(ReplyTypography.table(rows, columns), position: position)
+      tableDocument(ReplyTypography.table(rows, columns, width: columnWidth), position: position)
     }
   }
   private func tableDocument(_ grid: ReplyTypography.Table, position: ReplyPosition) -> some View {
@@ -562,9 +562,6 @@ struct RichReply: View {
         position: position, tableWidth: grid.width, tabularRows: grid.tabularRows)
         .frame(width: grid.width)
         .fixedSize(horizontal: false, vertical: true)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.14))
-          .allowsHitTesting(false))
       // Timeline already knows both widths. Avoid asking ViewThatFits to
       // create and measure alternative subtrees on every scroll-in.
       if let columnWidth {
@@ -573,7 +570,7 @@ struct RichReply: View {
       } else {
         OverflowScroll { content }
       }
-    }.frame(maxWidth: grid.width, alignment: .leading).padding(.vertical, 5)
+    }.frame(maxWidth: grid.width, alignment: .leading)
   }
   private func position(_ lines: [Part], _ j: Int, section: Int, final: Bool,
     marker: String = "") -> ReplyPosition {

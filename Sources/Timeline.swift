@@ -3150,7 +3150,7 @@ private final class PageCanvas: NSView {
       let top = text.convert(text.textContainerOrigin, to: canvas).y - host.frame.minY
       if let row = spot.tableRow, text.tabularRows > row {
         let pitch = SelectionView.rowHeight
-        return top + CGFloat(row) * pitch + min(line.inset, pitch - 1)
+        return top + SelectionView.tableOffset(row) + min(line.inset, pitch - 1)
       }
       guard let character = spot.character(in: storage.mutableString),
         character >= 0, character < storage.length else { return nil }
