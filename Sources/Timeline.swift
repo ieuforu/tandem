@@ -1129,18 +1129,68 @@ private final class PageCanvas: NSView {
       }
     }
   }
-  private func retire(_ entry: Mounted) {
-    let host = entry.view
+  private func canRecycle(_ host: NSView) -> Bool {
     func ownsInteraction(_ node: NSView) -> Bool {
       if node is NSScrollView { return true }
       if let text = node as? SelectionView, text.participatesInDrag { return true }
       if let view = node as? NSTextView, view.selectedRange().length > 0 { return true }
       return node.subviews.contains(where: ownsInteraction)
     }
+    return (window?.firstResponder as? NSView)?.isDescendant(of: host) != true
+      && !ownsInteraction(host)
+  }
+
+  // During a disjoint scroll, reuse the outgoing viewport in place.
+  // Don't move interactive state, streaming paragraphs or attachment views.
+  private enum JumpKind { case question, answer }
+  private var jumpHosts = [JumpKind: [String]]()
+
+  private func jumpKind(_ row: TimelineRow) -> JumpKind? {
+    switch row.content {
+    case .group(let group, _, false):
+      guard let line = group.rows.first, line.kind == .user, line.photos.isEmpty,
+        !line.text.isEmpty, line.text.utf8.count <= 4096 else { return nil }
+      return .question
+    case .reply(let line, _, let text, true, false):
+      guard line.photos.isEmpty, !text.isEmpty, text.utf8.count <= 4096,
+        !text.utf8.contains(10), !text.utf8.contains(13),
+        row.reuse == .prose else { return nil }
+      return .answer
+    default: return nil
+    }
+  }
+
+  private func prepareJump(to target: Int) {
+    guard !ready.isEmpty, !ready.contains(target), rows.indices.contains(target),
+      ready.upperBound <= offsets.count, window?.attachedSheet == nil else { return }
+    // Outside the two-screen reversal margin, even after filling the
+    // destination viewport. Only inspect the already prepared range.
+    let edge = target < ready.lowerBound ? ready.lowerBound : ready.upperBound - 1
+    guard abs(offsets[edge] - offsets[target]) > viewport.height * 3,
+      !NSWorkspace.shared.isVoiceOverEnabled else { return }
+    for i in ready {
+      let id = rows[i].id
+      guard let entry = mounted[id], entry.index == i, entry.width == width,
+        let kind = jumpKind(entry.row) else { continue }
+      jumpHosts[kind, default: []].append(id)
+    }
+  }
+
+  private func takeJumpHost(for row: TimelineRow) -> NSHostingView<TimelineRowView>? {
+    guard !jumpHosts.isEmpty, let kind = jumpKind(row) else { return nil }
+    while let id = jumpHosts[kind]?.popLast() {
+      guard let old = mounted[id], canRecycle(old.view) else { continue }
+      mounted.removeValue(forKey: id)
+      return old.view
+    }
+    return nil
+  }
+
+  private func retire(_ entry: Mounted) {
+    let host = entry.view
     guard entry.width == width, let kind = entry.row.reuse,
       !NSWorkspace.shared.isVoiceOverEnabled,
-      (window?.firstResponder as? NSView)?.isDescendant(of: host) != true,
-      !ownsInteraction(host)
+      canRecycle(host)
     else { host.removeFromSuperview(); return }
     // Keep the hosting graph attached, but outside hit testing, visible
     // geometry and accessibility. Never move a selection to another row.
@@ -2996,6 +3046,14 @@ private final class PageCanvas: NSView {
       // A reused host can still report the outgoing tool layout during
       // updateNSView. Verify after SwiftUI has applied the new root.
       if case .group = row.content { remeasure(id) }
+    } else if let reusedHost = takeJumpHost(for: row) {
+      host = reusedHost
+      host.layer?.removeAnimation(forKey: Self.revealKey)
+      host.rootView = content
+      mounted[id] = Mounted(row, host, width: width)
+      // Commit the new TextKit document before using the intrinsic size.
+      host.layoutSubtreeIfNeeded()
+      remeasure(id)
     } else if preparing, let kind = row.reuse, let spare = spares.removeValue(forKey: kind) {
       host = spare
       host.layer?.removeAnimation(forKey: Self.revealKey)
@@ -3283,6 +3341,10 @@ private final class PageCanvas: NSView {
     var first = 0
     var last = 0
     if !rows.isEmpty {
+      if ahead == nil, !resized, !restyle, let destination = pinned ? rows.indices.last : target {
+        prepareJump(to: destination)
+      }
+      defer { if !jumpHosts.isEmpty { jumpHosts.removeAll() } }
       // Converge before committing frames. Measuring an estimate can expose
       // another row, especially when jumping straight into a run of tools.
       if pinned {
@@ -3333,12 +3395,25 @@ private final class PageCanvas: NSView {
         first = index(at: top)
         last = index(at: top + viewH)
         var changed = false
-        for i in first...last { if mount(i) { changed = true } }
+        // A cold jump may land on a table taller than the estimate. Stop
+        // at the measured viewport edge and let the next pass verify it.
+        var bottom: CGFloat = 0
+        for i in first...last {
+          if mount(i), !changed {
+            changed = true
+            bottom = offsets[i]
+          }
+          if changed {
+            bottom += (heights[rows[i].id] ?? rows[i].estimate) + gap(rows[i])
+            if bottom > top + viewH { break }
+          }
+        }
         if !changed { break }
         updateOffsets()
       }
     }
     let size = CGSize(width: contentView.bounds.width, height: max(viewH, total))
+    let originBeforeResize = y
     if canvas.frame.size != size { canvas.setFrameSize(size) }
     // Keep a margin beyond the warm window for reversals without asking
     // dozens of distant SwiftUI hosts to participate in every display pass.
@@ -3373,8 +3448,9 @@ private final class PageCanvas: NSView {
       if current.size != f.size { entry.view.frame = f }
       else if current.origin != f.origin { entry.view.setFrameOrigin(f.origin) }
     }
+    let distant = !ready.isEmpty && (last < ready.lowerBound || first >= ready.upperBound)
     ready = low..<high
-    let largeJump = pinned && retiring.isEmpty && mounted.count - kept >= 6
+    let largeJump = (pinned || distant) && retiring.isEmpty && mounted.count - kept >= 6
       && !NSWorkspace.shared.isVoiceOverEnabled
     // Removing from a dictionary while iterating it copies every entry.
     // Capture only the few outgoing IDs, then remove them in a second pass.
@@ -3395,7 +3471,11 @@ private final class PageCanvas: NSView {
       }
     }
     if largeJump && !retiring.isEmpty { releaseAfterJump() }
-    if StreamViewport.needsLayoutScroll(from: y, to: top, previousMaximum: previousMaximum, maximum: maximum) {
+    // Resizing the document can shift a fractional clip origin by half a
+    // point on each prefetch. Restore the exact interior anchor before that
+    // rounding accumulates. Leave elastic scrolling at either edge to AppKit.
+    let shifted = y != originBeforeResize && y != top && top > 0 && top < maximum
+    if shifted || StreamViewport.needsLayoutScroll(from: y, to: top, previousMaximum: previousMaximum, maximum: maximum) {
       contentView.scroll(to: NSPoint(x: 0, y: top))
     }
     lastY = y
