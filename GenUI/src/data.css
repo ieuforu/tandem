@@ -1,0 +1,181 @@
+.tg-chart, .tg-table-wrap, .tg-metrics {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+.tg-chart figcaption {
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+
+.tg-plot {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  color: var(--muted);
+  border-radius: 4px;
+  font-size: 11px;
+  direction: ltr;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tg-plot svg {
+  display: block;
+  width: 100%;
+  cursor: crosshair;
+  touch-action: pan-y;
+  overflow: hidden;
+}
+
+.tg-y-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  line-height: 16px;
+  text-align: right;
+  margin-bottom: 22px;
+}
+
+.tg-readout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 8px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.tg-readout strong {
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.tg-table-wrap {
+  overflow: auto;
+  max-height: 380px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.tg-table {
+  width: 100%;
+  text-align: start;
+  font-size: 13px;
+  border-spacing: 0;
+  border-collapse: separate;
+}
+
+.tg-table th, .tg-table td {
+  text-align: start;
+  min-width: 88px;
+  max-width: 32ch;
+  box-sizing: border-box;
+  vertical-align: middle;
+}
+
+.tg-table td {
+  padding: 10px 12px;
+}
+
+.tg-table th, .tg-table tbody tr:not(:last-child) td {
+  border-bottom: 1px solid var(--border);
+}
+
+.tg-table th {
+  position: sticky;
+  top: 0;
+  padding: 3px;
+  background: var(--surface);
+  font-weight: 600;
+}
+
+.tg-table button {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 34px;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 0;
+  color: var(--fg);
+  background: transparent;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.tg-table button span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-table button svg {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.tg-table [aria-sort] svg {
+  color: var(--fg);
+}
+
+.tg-table .tg-num { text-align: end }
+.tg-table .tg-num button { justify-content: flex-start; flex-direction: row-reverse }
+.tg-table button:hover, .tg-table tbody tr:hover { background: var(--hover) }
+
+.tg-table-wrap:focus-visible, .tg-plot:focus-visible, .tg-table button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.tg-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr));
+  gap: 10px;
+}
+
+.tg-metrics > div {
+  padding: 12px 14px;
+  background: var(--surface);
+  border-radius: 12px;
+  min-width: 0;
+}
+
+.tg-metrics dt, .tg-metrics .tg-note {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tg-metrics dd {
+  margin: 4px 0 0;
+}
+
+.tg-metrics dt + dd {
+  line-height: 1.24;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.024em;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tg-plot rect { transition: opacity 100ms ease-out }
+}
+
+@media (max-width: 400px) {
+  .tg-table button { padding-inline: 4px; gap: 2px }
+  .tg-table td { padding-inline: 7px }
+  .tg-table th { min-width: 78px }
+  .tg-table td { min-width: 78px }
+  .tg-table button span { word-break: keep-all }
+}

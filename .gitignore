@@ -22,3 +22,4 @@ workspace.plist
 auth.json
 *.jsonl
 .codex/
+GenUI/node_modules/

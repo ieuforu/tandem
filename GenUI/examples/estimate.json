@@ -1,0 +1,16 @@
+{
+  "title": "存储空间估算",
+  "subtitle": "按单张照片大小计算",
+  "blocks": [{
+    "type": "select", "label": "照片大小", "options": [
+      {"label":"标准 · 3 MB", "blocks":[
+        {"type":"slider","label":"照片数量","min":0,"max":10000,"step":100,"value":2000,"unit":" 张",
+         "result":{"label":"预计占用","rate":0.003,"unit":" GB"}}
+      ]},
+      {"label":"高清 · 8 MB", "blocks":[
+        {"type":"slider","label":"照片数量","min":0,"max":10000,"step":100,"value":2000,"unit":" 张",
+         "result":{"label":"预计占用","rate":0.008,"unit":" GB"}}
+      ]}
+    ]
+  }]
+}

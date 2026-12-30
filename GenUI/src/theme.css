@@ -1,0 +1,53 @@
+/* OpenAI Apps SDK UI 0.2.2 primitive grays, blues, spacing and semantic roles.
+   Explicit dark overrides also work on WebKit versions without light-dark(). */
+@theme { --spacing: 4px; }
+@tailwind utilities;
+:root {
+  color-scheme: light dark;
+  --bg: #fff;
+  --surface: #f3f3f3;
+  --fg: #0d0d0d;
+  --muted: #5d5d5d;
+  --border: #0d0d0d26;
+  --hover: #0d0d0d0f;
+  --accent: var(--fg);
+  --on-accent: var(--bg);
+  --ring: #0169cc;
+  --chart: #0169cc;
+  font: 14px/1.5 ui-sans-serif, -apple-system, system-ui, "PingFang SC", sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d0d0d;
+    --surface: #212121;
+    --fg: #fff;
+    --muted: #afafaf;
+    --border: #ffffff33;
+    --hover: #ffffff1f;
+    --ring: #0285ff;
+    --chart: #66b5ff;
+  }
+}
+*, *::before, *::after { box-sizing: border-box }
+body, h2, p, figure, dl, dd { margin: 0 }
+body { overflow-wrap: anywhere }
+button, input { font: inherit; color: inherit }
+button { cursor: pointer }
+#root { isolation: isolate }
+#root:not(:empty) { padding: clamp(12px, 3vw, 22px) }
+#root[role=alert] { color: var(--muted) }
+article, section { grid-template-columns: minmax(0, 1fr) }
+h2 { font-size: 17px; font-weight: 600; letter-spacing: -.02em; line-height: 1.55 }
+.subtitle { font-size: 13px; color: var(--muted); margin-top: 2px }
+@media (prefers-reduced-motion: no-preference) {
+  /* Only the new branch enters. Keep its control and nested groups in place. */
+  section[data-changed] > section { animation: tg-enter 180ms cubic-bezier(.2, .7, .3, 1) }
+  @keyframes tg-enter {
+    from { opacity: .35; transform: translateY(3px) }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important }
+}

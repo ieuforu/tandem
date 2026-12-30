@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tandem GenUI"
+  short_description: "在 Tandem 回复里生成离线交互图表、可排序表格和估算器"
+  default_prompt: "用 $tandem-genui 把这些数据做成能切换视图并查看明细的交互卡片。"

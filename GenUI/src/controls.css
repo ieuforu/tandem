@@ -1,0 +1,276 @@
+.tg-row, .tg-tabs, .tg-menu, .tg-tip {
+  box-sizing: border-box;
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.tg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.tg-trigger, .tg-tab, .tg-reset, .tg-hint {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tg-tabs {
+  display: flex;
+  gap: 2px;
+  border-radius: 12px;
+  padding: 3px;
+  background: var(--surface);
+  overflow-x: auto;
+}
+
+.tg-tab {
+  flex: 1 0 0;
+  min-width: 42px;
+  min-height: 32px;
+  border-radius: 9px;
+  padding: 4px 6px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.tg-tab[data-checked] {
+  color: var(--fg);
+  background: var(--bg);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%), 0 0 0 1px var(--border);
+}
+
+.tg-select {
+  flex-wrap: wrap;
+}
+
+.tg-trigger {
+  margin-inline-start: auto;
+  max-width: 100%;
+  min-height: 34px;
+  gap: 6px;
+  padding: 5px 8px 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--fg);
+  text-align: start;
+  font-size: 13px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.tg-chevron, .tg-check {
+  display: flex;
+  flex: none;
+  font-size: 16px;
+}
+
+.tg-chevron {
+  color: var(--muted);
+}
+
+.tg-layer {
+  z-index: 100;
+  outline: none;
+}
+
+.tg-menu, .tg-tip {
+  max-width: min(var(--available-width), calc(100vw - 12px), 280px);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg);
+  box-shadow: 0 4px 18px rgb(0 0 0 / 12%), 0 1px 4px rgb(0 0 0 / 6%);
+  outline: none;
+}
+
+.tg-menu {
+  min-width: min(var(--available-width), max(132px, var(--anchor-width)));
+}
+
+.tg-list {
+  box-sizing: border-box;
+  max-height: min(320px, calc(var(--available-height) - 2px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  scroll-padding: 4px;
+}
+
+.tg-option {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) 16px;
+  gap: 6px;
+  border-radius: 10px;
+  padding: 8px 10px;
+  outline: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tg-option[data-highlighted], .tg-trigger[data-popup-open], .tg-hint[data-popup-open] {
+  color: var(--fg);
+  background: var(--hover);
+}
+
+.tg-switch {
+  min-height: 36px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tg-toggle {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  flex: none;
+  width: 36px;
+  height: 22px;
+  padding: 3px;
+  border-radius: 99px;
+  background: var(--muted);
+}
+
+.tg-knob {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 20%);
+}
+
+.tg-toggle[data-checked] {
+  background: var(--accent);
+}
+
+.tg-toggle[data-checked] .tg-knob {
+  transform: translateX(14px);
+  background: var(--on-accent);
+}
+
+.tg-toggle:dir(rtl)[data-checked] .tg-knob {
+  transform: translateX(-14px);
+}
+
+.tg-slider {
+  min-width: 0;
+}
+
+.tg-value {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.tg-control {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tg-track {
+  width: 100%;
+  height: 4px;
+  background: var(--border);
+  border-radius: 99px;
+}
+
+.tg-fill {
+  background: var(--accent);
+  border-radius: inherit;
+}
+
+.tg-thumb {
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: var(--on-accent);
+  cursor: grab;
+}
+
+.tg-control[data-dragging], .tg-thumb[data-dragging] {
+  cursor: grabbing;
+}
+
+.tg-reset {
+  padding: 5px 10px;
+  border-radius: 99px;
+  font-size: 13px;
+  min-height: 32px;
+  white-space: nowrap;
+}
+
+.tg-hint {
+  vertical-align: middle;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 17px;
+}
+
+.tg-tip {
+  padding: 8px 11px;
+  border-radius: 10px;
+  font-size: 13px;
+  max-height: var(--available-height);
+  overflow-y: auto;
+}
+
+.tg-tab:focus-visible, .tg-trigger:focus-visible, .tg-toggle:focus-visible,
+.tg-thumb:has(:focus-visible), .tg-reset:focus-visible, .tg-hint:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.tg-tab:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .tg-tab[data-unchecked]:hover, .tg-trigger:hover, .tg-reset:hover, .tg-hint:hover {
+    color: var(--fg);
+    background: var(--hover);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tg-knob {
+    transition: transform 160ms ease, background-color 160ms ease;
+  }
+
+  .tg-toggle, .tg-tab, .tg-trigger, .tg-hint, .tg-reset {
+    transition: background-color 160ms ease, color 160ms ease;
+  }
+}
+
+@media (forced-colors: active) {
+  .tg-toggle, .tg-knob, .tg-tab[data-checked], .tg-track, .tg-option[data-highlighted] {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+}
