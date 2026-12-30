@@ -162,8 +162,7 @@ private final class PageCanvas: NSView {
   // the boundary *before* that run as well as the one after the reply.
   private var toolsBeforeTail: ToolPrefix?
   private(set) var toolUpdates = 0
-  private var firstResized = Int.max
-  private var lastResized = -1
+  private var resizedRows = [Int]()
   private(set) var incrementalUpdates = 0
   #if STREAM_TEST
     private(set) var prependUpdates = 0
@@ -202,11 +201,11 @@ private final class PageCanvas: NSView {
     }
   #endif
   private var heights = [String: CGFloat]()
-  private var offsets = [CGFloat]()
+  private var offsets = TimelineOffsets()
   // Only the estimated geometry is width-independent. Keep one numeric
   // snapshot during a live drag, before measuring the visible rows.
   private var resizingWindow = false
-  private var resizeEstimates: (offsets: [CGFloat], end: CGFloat)?
+  private var resizeEstimates: TimelineOffsets?
   private var mounted = [String: Mounted]()
   private var layoutPass = 0
   // One inactive host per reply kind, scoped to this feed. Prefetch is the
@@ -2500,29 +2499,23 @@ private final class PageCanvas: NSView {
     return true
   }
 
-  // The old pager occupies one row. Its successor is the same settled
-  // row after the splice. Recompute only the new prefix, then translate
-  // the already measured suffix using the existing height-change path.
   private func prependOffsets(_ count: Int) -> Bool {
     guard count > 0, offsets.count > 1, offsets.count - 1 + count == rows.count,
-      firstResized > lastResized else { return false }
-    offsets.replaceSubrange(0..<1, with: repeatElement(offsets[0], count: count))
-    firstResized = 0
-    lastResized = count - 1
-    updateOffsets()
+      resizedRows.isEmpty else { return false }
+    let spans = rows.prefix(count).map { (heights[$0.id] ?? $0.estimate) + gap($0) }
+    offsets.replacePager(with: spans)
+    total = offsets.end + footer
     return true
   }
 
-  private func rebuildOffsets(from start: Int = 0, pruning: Bool = false) {
+  private func rebuildOffsets(from requested: Int = 0, pruning: Bool = false) {
+    resizedRows.removeAll(keepingCapacity: true)
+    let start = offsets.discardSuffix(from: requested)
     #if SCROLL_TEST
       if start == 0 && !rows.isEmpty { fullOffsetPasses += 1 }
       let began = ScrollProbe.now()
       defer { probe.offsets.append(ScrollProbe.ms(began)) }
     #endif
-    firstResized = Int.max
-    lastResized = -1
-    total = start == 0 ? 62 : offsets[start]
-    offsets.removeSubrange(start...)
     // Only a full pass over loaded history can identify obsolete keys.
     // Short previews and incremental suffixes do not cover the whole chat.
     #if LEGACY_CORE
@@ -2535,12 +2528,11 @@ private final class PageCanvas: NSView {
     // Read fields in place. Remember the hits from this pass so clearing
     // a sparse cache doesn't need another scan of every unmeasured row.
     for i in start..<rows.count {
-      offsets.append(total)
       let cached = heights[rows[i].id]
       if cached != nil && collect { measured.append(i) }
-      total += (cached ?? rows[i].estimate) + gap(rows[i])
+      offsets.append((cached ?? rows[i].estimate) + gap(rows[i]))
     }
-    total += footer
+    total = offsets.end + footer
     if collect && measured.count < heights.count { trimHeights(keeping: measured) }
   }
 
@@ -2561,38 +2553,27 @@ private final class PageCanvas: NSView {
     heights = keep
   }
 
-  // A measurement changes only the heights. Recompute the measured span
-  // and translate the remaining positions without looking up any old rows.
+  // Defer geometry changes until the measurement pass ends. Two distant
+  // reflows should not require reading every row between them.
   @discardableResult private func measure(_ height: CGFloat, at index: Int) -> Bool {
     let row = rows[index]
     let previous = heights.updateValue(height, forKey: row.id) ?? row.estimate
     guard previous != height else { return false }
-    firstResized = min(firstResized, index)
-    lastResized = max(lastResized, index)
+    resizedRows.append(index)
     return true
   }
   private func updateOffsets() {
-    guard firstResized <= lastResized else { return }
+    guard !resizedRows.isEmpty else { return }
     #if SCROLL_TEST
       let began = ScrollProbe.now()
       defer { probe.offsets.append(ScrollProbe.ms(began)) }
     #endif
-    let end = lastResized + 1
-    let prior = end < rows.count ? offsets[end] : total - footer
-    var position = offsets[firstResized]
-    for i in firstResized...lastResized {
+    for i in resizedRows {
       let row = rows[i]
-      offsets[i] = position
-      position += (heights[row.id] ?? row.estimate) + gap(row)
+      offsets.set(i, span: (heights[row.id] ?? row.estimate) + gap(row))
     }
-    firstResized = Int.max
-    lastResized = -1
-    let delta = position - prior
-    guard delta != 0 else { return }
-    total += delta
-    offsets.withUnsafeMutableBufferPointer { values in
-      for i in end..<values.count { values[i] += delta }
-    }
+    resizedRows.removeAll(keepingCapacity: true)
+    total = offsets.end + footer
   }
   private func gap(_ row: TimelineRow) -> CGFloat {
     if row.showsReplyFooter { return 8 }
@@ -2604,15 +2585,7 @@ private final class PageCanvas: NSView {
     }
     return 20
   }
-  private func index(at y: CGFloat) -> Int {
-    var low = 0
-    var high = offsets.count
-    while low < high {
-      let mid = (low + high) / 2
-      if offsets[mid] <= y { low = mid + 1 } else { high = mid }
-    }
-    return max(0, low - 1)
-  }
+  private func index(at y: CGFloat) -> Int { offsets.index(at: y) }
   private func anchor() -> Anchor? {
     guard !rows.isEmpty else { return nil }
     // A cached tab can receive clip bounds changes while hidden. Use
@@ -2953,7 +2926,7 @@ private final class PageCanvas: NSView {
       guard h > 0, h.isFinite, h != heights[key] else { continue }
       measure(h, at: i)
     }
-    guard firstResized <= lastResized else { return }
+    guard !resizedRows.isEmpty else { return }
     updateOffsets()
     ready = 0..<0
     invalidate(anchor: mark)
@@ -3207,12 +3180,12 @@ private final class PageCanvas: NSView {
       heights.removeAll()
       pendingSizes.removeAll()
       if restyle { resizeEstimates = nil }
-      if let saved = resizeEstimates, saved.offsets.count == rows.count {
-        offsets = saved.offsets
+      if let saved = resizeEstimates, saved.count == rows.count {
+        offsets = saved
         total = saved.end + footer
       } else {
         if restyle || measured || rows.isEmpty || offsets.count != rows.count { rebuildOffsets() }
-        if resizingWindow { resizeEstimates = (offsets, total - footer) }
+        if resizingWindow { resizeEstimates = offsets }
       }
     }
     var anchor = memoryPreview ?? initial

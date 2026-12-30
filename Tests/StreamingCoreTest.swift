@@ -27,6 +27,47 @@ import Foundation
     print("PASS bounded display batches, Unicode boundaries, structural skips and stall recovery")
   }
 
+  static func checkTimelineOffsets() {
+    var index = TimelineOffsets(), spans = [CGFloat]()
+    func verify(_ index: TimelineOffsets, _ spans: [CGFloat]) {
+      var y: CGFloat = 62
+      precondition(index.count == spans.count && index.index(at: -40) == 0)
+      for (i, span) in spans.enumerated() {
+        precondition(index[i] == y && index.index(at: y) == i)
+        y += span
+        precondition(index.index(at: y - 0.25) == i)
+      }
+      precondition(index.end == y && index.index(at: y + 100) == max(0, spans.count - 1))
+    }
+    func replaceTail(_ start: Int, _ n: Int) {
+      spans.removeLast(spans.count - start)
+      for i in 0..<n { spans.append(CGFloat(i % 251 + 14) + 0.5) }
+      let first = index.discardSuffix(from: start)
+      for span in spans.dropFirst(first) { index.append(span) }
+    }
+    verify(index, spans)
+    replaceTail(0, 100_000)
+    verify(index, spans)
+    let snapshot = index, original = spans
+    for page in 1...20 {
+      let prefix = (0...page).map { CGFloat($0 + page) * 2 }
+      index.replacePager(with: prefix)
+      spans.replaceSubrange(0..<1, with: prefix)
+      for i in [0, page, 96, 32_768, spans.count - 1] {
+        spans[i] = CGFloat(page + i % 301) + 0.25
+        index.set(i, span: spans[i])
+      }
+      replaceTail(spans.count - 2, 3)
+    }
+    verify(index, spans)
+    verify(snapshot, original)
+    replaceTail(4, 20)  // A correction before the original first page.
+    verify(index, spans)
+    replaceTail(0, 0)
+    verify(index, spans)
+    print("PASS 100k row boundaries, sparse reflow, paging, append, correction and resize snapshot")
+  }
+
   static func checkElasticLayout() {
     func moves(_ y: CGFloat, to target: CGFloat, previous: CGFloat = 500, maximum: CGFloat = 500) -> Bool {
       StreamViewport.needsLayoutScroll(from: y, to: target, previousMaximum: previous, maximum: maximum)
@@ -413,6 +454,7 @@ import Foundation
     precondition(reversal.map { StreamViewport.followsTail(afterScrollTo: $0, maximum: 500) }
       == [true, false, false, false, false, true, true, true])
     print("PASS elastic scrolling, short preview, top paging, small reversal and deliberate return")
+    checkTimelineOffsets()
     checkElasticLayout()
     checkHistoryPrefetch()
 

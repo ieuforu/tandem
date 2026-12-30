@@ -452,3 +452,108 @@ struct TranscriptLocator: Sendable {
     return (first, contexts.isEmpty)
   }
 }
+
+// Keep one extent (height + gap) per row. Prior pages grow to the left,
+// live replies to the right. Each side is an appendable Fenwick tree, so
+// neither a measured height nor replacing the pager shifts a long suffix.
+struct TimelineOffsets {
+  private struct Tree {
+    // A node at i covers [i & (i + 1), i]. Adding the last node can reuse
+    // all of its existing children, keeping a full build linear.
+    var nodes = [CGFloat]()
+    var count: Int { nodes.count }
+
+    mutating func append(_ span: CGFloat) {
+      var sum = span, i = count
+      let start = i & (i + 1)
+      while i > start {
+        sum += nodes[i - 1]
+        i &= i - 1
+      }
+      nodes.append(sum)
+    }
+
+    func prefix(_ end: Int) -> CGFloat {
+      var i = end, sum: CGFloat = 0
+      while i > 0 {
+        sum += nodes[i - 1]
+        i &= i - 1
+      }
+      return sum
+    }
+
+    mutating func set(_ index: Int, _ span: CGFloat) {
+      let delta = span - (prefix(index + 1) - prefix(index))
+      guard delta != 0 else { return }
+      var i = index
+      while i < nodes.count {
+        nodes[i] += delta
+        i |= i + 1
+      }
+    }
+
+    // Descend by powers of two to locate the row in a single O(log n)
+    // pass. At an exact boundary the row below it owns the point.
+    func crossed(_ distance: CGFloat, reversed: Bool) -> Int {
+      guard count > 0 else { return 0 }
+      var bit = 1 << (Int.bitWidth - 1 - count.leadingZeroBitCount)
+      var i = 0, remaining = distance
+      while bit > 0 {
+        let next = i + bit
+        if next <= count {
+          let span = nodes[next - 1]
+          if reversed ? span < remaining : span <= remaining {
+            remaining -= span
+            i = next
+          }
+        }
+        bit >>= 1
+      }
+      return i
+    }
+  }
+
+  private let top: CGFloat = 62
+  private var older = Tree()
+  private var recent = Tree()
+  var count: Int { older.count + recent.count }
+  var indices: Range<Int> { 0..<count }
+  private var pivot: CGFloat { top + older.prefix(older.count) }
+  var end: CGFloat { pivot + recent.prefix(recent.count) }
+
+  subscript(_ index: Int) -> CGFloat {
+    let i = index - older.count
+    return i < 0 ? pivot - older.prefix(-i) : pivot + recent.prefix(i)
+  }
+
+  func index(at y: CGFloat) -> Int {
+    let d = y - pivot
+    if d < 0 { return max(0, older.count - 1 - older.crossed(-d, reversed: true)) }
+    return max(0, min(count - 1, older.count + recent.crossed(d, reversed: false)))
+  }
+
+  mutating func set(_ index: Int, span: CGFloat) {
+    let i = index - older.count
+    if i < 0 { older.set(-i - 1, span) }
+    else { recent.set(i, span) }
+  }
+
+  mutating func replacePager(with spans: [CGFloat]) {
+    guard let last = spans.last else { return }
+    set(0, span: last)
+    for span in spans.dropLast().reversed() { older.append(span) }
+  }
+
+  // A structural edit reaching into older pages invalidates the split.
+  // Tell the caller where to start supplying replacement extents.
+  mutating func discardSuffix(from start: Int) -> Int {
+    if start < older.count {
+      self = Self()
+      return 0
+    }
+    recent.nodes.removeLast(count - start)
+    return start
+  }
+
+  mutating func append(_ span: CGFloat) { recent.append(span) }
+}
