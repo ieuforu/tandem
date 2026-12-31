@@ -120,6 +120,7 @@ struct ReplyDocument: Hashable {
 // SwiftUI and TextKit share one link policy. Never launch a local file.
 enum ReplyLink: Equatable {
   case external(URL)
+  case folder(URL)
   case reveal(URL)
   case image(URL)
   case document(ReplyDocument)
@@ -199,17 +200,24 @@ enum ReplyLink: Equatable {
     guard let project, project.hasPrefix("/"), !project.utf8.contains(0), let ref = LocalReference(url)
     else { return nil }
     let root = URL(fileURLWithPath: project, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
-    func existing(_ name: String) -> URL? {
-      guard !name.isEmpty, let file = ProjectReader.local(name, root: root),
-        FileManager.default.fileExists(atPath: file.path) else { return nil }
-      return file
+    func existing(_ name: String) -> (URL, Bool)? {
+      let path = name == "~" || name.hasPrefix("~/") ? (name as NSString).expandingTildeInPath : name
+      var directory: ObjCBool = false
+      guard !path.isEmpty, let file = ProjectReader.local(path, root: root, includingRoot: true),
+        FileManager.default.fileExists(atPath: file.path, isDirectory: &directory),
+        directory.boolValue || !file.path.utf8.elementsEqual(root.path.utf8) else { return nil }
+      return (file, directory.boolValue)
     }
     // A real filename may end with a colon and digits. Give it priority.
     let exact = ref.literal == ref.path ? nil : existing(ref.literal)
-    guard let file = exact ?? existing(ref.path) else { return nil }
-    if !file.hasDirectoryPath, Picture.extensions.contains(file.pathExtension.lowercased()) {
+    guard let (file, directory) = exact ?? existing(ref.path) else { return nil }
+    if directory {
+      // Packages are directories too. Keep the Finder selection behavior for them.
+      let package = (try? file.resourceValues(forKeys: [.isPackageKey]))?.isPackage
+      self = package == false ? .folder(file) : .reveal(file)
+    } else if Picture.extensions.contains(file.pathExtension.lowercased()) {
       self = .image(file)
-    } else if !file.hasDirectoryPath, let format = ReplyDocument.Format(file) {
+    } else if let format = ReplyDocument.Format(file) {
       self = .document(ReplyDocument(file: file, root: root, format: format,
         line: exact == nil ? ref.line : nil, column: exact == nil ? ref.column : nil))
     } else {
@@ -217,13 +225,19 @@ enum ReplyLink: Equatable {
     }
   }
 
-  @MainActor static func action(project: String?, preview: @escaping (Preview) -> Void) -> OpenURLAction {
+  @MainActor static func action(project: String?,
+    openFolder: @escaping @MainActor (URL) -> Bool = {
+      NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: $0.path)
+    }, preview: @escaping (Preview) -> Void
+  ) -> OpenURLAction {
     OpenURLAction { url in
       switch Self(url, project: project) {
       case .image(let file): preview(.image(file))
       case .document(let document): preview(.document(document))
       case .external(let link):
         guard NSWorkspace.shared.open(link) else { NSSound.beep(); return .discarded }
+      case .folder(let folder):
+        guard openFolder(folder) else { NSSound.beep(); return .discarded }
       case .reveal(let file):
         NSWorkspace.shared.activateFileViewerSelecting([file])
       case nil:

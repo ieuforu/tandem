@@ -321,7 +321,26 @@ import WebKit
     ]
     let view = SelectableRun.makeTextView()
     var result: ReplyLink.Preview?
-    view.openReplyURL = ReplyLink.action(project: root.path) { result = $0 }
+    var openedFolder: URL?
+    view.openReplyURL = ReplyLink.action(project: root.path, openFolder: {
+      openedFolder = $0
+      return true
+    }) { result = $0 }
+    let folder = root.appendingPathComponent("项目 Tandem.md", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let absolute = String(folder.absoluteString.dropLast())
+    for (target, expected) in [(absolute, folder), (folder.absoluteString, folder),
+      ("./项目%20Tandem.md", folder), (root.absoluteString, root), (".", root)] {
+      let text = ReplyTypography.prose("[打开 Tandem 项目](\(target))")
+      let index = (text.string as NSString).range(of: "打开").location
+      let url = text.attribute(.link, at: index, effectiveRange: nil) as! URL
+      precondition(ReplyLink(url, project: root.path) == .folder(expected))
+      view.textStorage?.setAttributedString(text)
+      openedFolder = nil
+      view.clicked(onLink: url, at: index)
+      precondition(openedFolder?.path == expected.path && result == nil)
+    }
+    print("PASS project and subfolder links open the folder through the Finder action")
     for (name, format, body) in samples {
       let file = root.appendingPathComponent(name)
       try Data(body.utf8).write(to: file)
@@ -788,6 +807,15 @@ import WebKit
       guard let url = URL(string: input), case .reveal(let file)? = ReplyLink(url, project: root.path),
         file.path == expected.path else { preconditionFailure("wrong Finder target for " + input) }
     }
+    let package = root.appendingPathComponent("Example.app", isDirectory: true)
+    try fs.createDirectory(at: package, withIntermediateDirectories: true)
+    reveal("Example.app", package)
+    let escape = root.appendingPathComponent("other-folder", isDirectory: true)
+    try fs.createSymbolicLink(at: escape, withDestinationURL: directory)
+    for input in ["other-folder", "../", "file://example.org" + root.path, "missing-folder/"] {
+      precondition(ReplyLink(URL(string: input)!, project: root.path) == nil)
+    }
+    precondition(ProjectReader.local(".", root: root) == nil)
     let picture = root.appendingPathComponent("A B.PNG")
     try Data().write(to: picture)
     for url in [picture, URL(string: "./A%20B.PNG")!, URL(string: picture.absoluteString + ":18")!] {

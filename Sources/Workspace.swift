@@ -620,11 +620,12 @@ struct Change: Identifiable, Sendable {
   }
 }
 enum ProjectReader {
-  static func local(_ path: String, root: URL) -> URL? {
+  static func local(_ path: String, root: URL, includingRoot: Bool = false) -> URL? {
     let base = root.standardizedFileURL.resolvingSymlinksInPath()
     let file = URL(
       fileURLWithPath: path, relativeTo: base.appendingPathComponent("", isDirectory: true)
     ).standardizedFileURL.resolvingSymlinksInPath()
+    if includingRoot, file.path.utf8.elementsEqual(base.path.utf8) { return base }
     return isDescendant(file.path, of: base.path) ? file : nil
   }
   private static func isDescendant(_ path: String, of root: String) -> Bool {
