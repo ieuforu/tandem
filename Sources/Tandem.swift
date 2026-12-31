@@ -41,7 +41,7 @@ import SwiftUI
   @objc private func showAbout(_ sender: Any?) {
     NSApp.orderFrontStandardAboutPanel(options: updates.aboutOptions)
   }
-  @objc private func replayOnboarding() {
+  @objc private func replayOnboarding(_ notification: Notification) {
     guard !closing, !installing, let window, window.attachedSheet == nil else { return }
     preferences?.orderOut(nil)
     showWorkspace(nil)
@@ -175,7 +175,7 @@ import SwiftUI
     TandemAppearance.apply(UserDefaults.standard.string(forKey: "Tandem.appearance") ?? "system")
     NotificationCenter.default.addObserver(self, selector: #selector(preferencesAction(_:)),
       name: Notification.Name("Tandem.openSettings"), object: nil)
-    NotificationCenter.default.addObserver(self, selector: #selector(replayOnboarding),
+    NotificationCenter.default.addObserver(self, selector: #selector(replayOnboarding(_:)),
       name: Notification.Name("Tandem.replayOnboarding"), object: nil)
     installMenu()
     window = TandemWindow(
