@@ -1950,6 +1950,21 @@ struct TitleExcerpt {
   private var suspended = Set<UUID>()
   private var scheduled: Task<Void, Never>?
   private var stamp: String?
+  // Keep only the sign-in method. A cached sidebar is not proof of a live login.
+  enum Login {
+    case chatGPT, apiKey, other, signedOut, notRequired
+    init(_ response: JSON) {
+      let type = response.obj("account").str("type").lowercased()
+      if type == "apikey" { self = .apiKey }
+      else if type.hasPrefix("chatgpt") { self = .chatGPT }
+      else if !type.isEmpty || !response.str("userId").isEmpty { self = .other }
+      else if response["requiresOpenaiAuth"] as? Bool == false { self = .notRequired }
+      else { self = .signedOut }
+    }
+  }
+  private(set) var login: Login?
+  var indexConnected: Bool { rpc?.connected == true }
+  var indexShared: Bool { rpc?.shared ?? SharedCodexHost.enabled }
   private var identified = false
   private var scope = ""
   // Reuse the verified account/workspace digest, never the provisional
@@ -2251,6 +2266,7 @@ struct TitleExcerpt {
     guard live, let model else { return }
     epoch += 1
     identified = false
+    login = nil
     let previous = stamp
     let current = signature("auth.json")
     stamp = current
@@ -2358,6 +2374,7 @@ struct TitleExcerpt {
         guard self.continueStartup(source) else { return }
         let account = Self.identity(response)
         self.lastAuth = Date()
+        self.login = Login(response)
         self.identified = true
         if self.scope != account {
           let switched = !self.scope.isEmpty
