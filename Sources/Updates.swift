@@ -6,8 +6,8 @@ import Darwin
   @testable import TandemCore
 #endif
 
-// The private repository is the trust boundary. gh supplies the user's
-// existing authorization. Never read, store or pass an access token.
+// Trust only the upstream repository and its approved workflow runs.
+// Leave authentication to gh. Never read, store or pass an access token.
 enum UpdateFeed {
   static let repo = "ieuforu/tandem"
   static let identifier = "local.tandem.viewer"
@@ -173,7 +173,7 @@ enum UpdateFeed {
       Thread.sleep(forTimeInterval: 0.025)
     }
     guard process.terminationStatus == 0 else {
-      throw Failure(path.hasSuffix("/gh") ? "无法读取私有仓库。请检查网络和 gh 登录权限。" : "安装包校验失败（\(process.executableURL?.lastPathComponent ?? "工具") \(process.terminationStatus)）。")
+      throw Failure(path.hasSuffix("/gh") ? "无法获取 GitHub Actions 构建。请检查网络，并确认已用 gh 登录 github.com。" : "安装包校验失败（\(process.executableURL?.lastPathComponent ?? "工具") \(process.terminationStatus)）。")
     }
   }
   static func check(current: Int, root: URL) throws -> Prepared? {
@@ -181,7 +181,7 @@ enum UpdateFeed {
     let paths = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh",
       fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/gh").path]
     guard let gh = paths.first(where: { fm.isExecutableFile(atPath: $0) }) else {
-      throw Failure("私有仓库更新需要 GitHub CLI。请安装 gh 并登录 github.com。")
+      throw Failure("更新来自 GitHub Actions 构建。请安装 GitHub CLI（gh）并登录 github.com。")
     }
     let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

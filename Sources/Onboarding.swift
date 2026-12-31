@@ -233,6 +233,7 @@ private struct ConnectionChecks: View {
   @State private var cli: CLI?
   @State private var attempt = 0
   @State private var copied = false
+  @State private var showPathHelp = false
 
   private var account: String {
     switch store.login {
@@ -277,7 +278,15 @@ private struct ConnectionChecks: View {
         if cli == .nodeMissing {
           Link("安装 Node.js 后重新检测 ↗", destination: URL(string: "https://nodejs.org/")!)
         } else if cli == .missing {
-          Link("查看 Codex CLI 安装说明 ↗", destination: URL(string: "https://github.com/openai/codex#quickstart")!)
+          HStack(spacing: 12) {
+            Link("查看 Codex CLI 安装说明 ↗", destination: URL(string: "https://github.com/openai/codex#quickstart")!)
+            Button("已安装但未找到？") { showPathHelp = true }
+              .accessibilityHint("查看 Codex CLI 路径设置说明")
+              .popover(isPresented: $showPathHelp) {
+                Text("如果 Codex CLI 安装在其他目录，请在 ~/.local/bin 中创建名为 codex 的符号链接，指向已安装的 codex 可执行文件，然后点“重新检测”。")
+                  .textSelection(.enabled).frame(width: 280).fixedSize(horizontal: false, vertical: true).padding()
+              }
+          }
         } else if verified && loginNeeded {
           HStack {
             Text("在终端运行 codex login，然后重新检测。")
