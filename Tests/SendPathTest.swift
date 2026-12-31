@@ -235,7 +235,7 @@ import Foundation
     print("PASS native command routing, busy guard, queue, ordinary paths and multiline input")
   }
 
-  @MainActor static func checkManualCompaction() async {
+  @MainActor static func checkManualCompaction() async throws {
     let chat = Chat(.codex, Session(id: "demo", title: "fixture", cwd: "/tmp"), "/tmp")
     let model = Model()
     chat.workspace = model
@@ -250,6 +250,63 @@ import Foundation
     chat.contextMax = 1000
     precondition(ContextCompaction.manualBlock(chat) != nil)
     chat.attached = true
+    let other = Chat(.codex, nil, "/tmp")
+    defer { other.close() }
+    other.draft = "另一个会话"
+    let edited = "  下一条草稿 e\u{301}\n"
+    let rejected = "未能开始压缩，请检查 Codex 连接"
+    for mode in ["precheckSwitch", "unchanged", "edited", "switched", "retyped", "existingError"] {
+      model.chat = chat
+      chat.error = ""
+      chat.draft = "/compact"
+      let sender = ComposerSender(), editor = MessageView()
+      editor.bindDraft(chat)
+      sender.bind(editor, firstPhoto: nil)
+      let normal = sender.commands.detail(.compact, in: chat)
+      var calls = [String]()
+      rpc.read = { method, params in
+        precondition(params.str("threadId") == "demo", mode)
+        calls.append(method)
+        if method == "thread/read" {
+          if mode == "precheckSwitch" { model.chat = other }
+          return ["thread": ["id": "demo", "status": ["type": "idle"]] as JSON]
+        }
+        precondition(method == "thread/compact/start" && chat.running && chat.draft.isEmpty, mode)
+        switch mode {
+        case "edited": chat.draft = edited
+        case "switched":
+          model.chat = other
+          throw RPCTimeout(method: method)
+        case "retyped": chat.draft = "/compact"
+        case "existingError":
+          chat.draft = edited
+          chat.error = "连接已断开"
+        default: break
+        }
+        throw Issue("unsupported")
+      }
+      sender.submit(chat)
+      try await waitFor("compact: " + mode) {
+        !calls.isEmpty && sender.commands.blocked(.compact, in: chat) == ContextCompaction.manualBlock(chat)
+      }
+      let switched = mode == "precheckSwitch" || mode == "switched"
+      precondition(model.chat === (switched ? other : chat) && other.draft == "另一个会话" && other.error.isEmpty, mode)
+      let expected = mode == "precheckSwitch" ? ["thread/read"] : ["thread/read", "thread/compact/start"]
+      precondition(calls == expected && !chat.running && !chat.automaticCompaction && chat.lastStatus == "completed", mode)
+      let draft = mode == "edited" || mode == "existingError" ? edited : "/compact"
+      precondition(chat.draft.utf8.elementsEqual(draft.utf8), mode)
+      switch mode {
+      case "edited", "retyped": precondition(chat.error == rejected, mode)
+      case "switched": precondition(chat.error == "压缩请求超时，请先检查会话状态", mode)
+      case "existingError": precondition(chat.error == "连接已断开", mode)
+      default: precondition(chat.error.isEmpty, mode)
+      }
+      // Keep the old editor mounted across the switch to catch stale or duplicate menu errors.
+      precondition(editor.chat === chat, mode)
+      model.chat = chat
+      precondition(sender.commands.detail(.compact, in: chat) == (mode == "unchanged" ? rejected : normal), mode)
+    }
+    chat.error = ""
     for mode in ["phone", "edit", "switch", "rejected", "success"] {
       model.chat = chat
       chat.draft = "/compact"
@@ -3341,7 +3398,7 @@ import Foundation
     try await checkSharedArrival()
     #if canImport(AppKit)
       checkComposerCommands()
-      await checkManualCompaction()
+      try await checkManualCompaction()
     #endif
     if CommandLine.arguments.contains("--commands") { return }
     try await checkSharedRejoin()

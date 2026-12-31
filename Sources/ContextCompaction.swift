@@ -175,10 +175,15 @@ enum CompactionPolicy {
     } catch {
       guard awaitingStart() else { return nil }
       reset()
-      if let command, !chat.hasDraft, !chat.requiresAccountConfirmation {
-        chat.draft = command
+      let reason = error is RPCTimeout ? "压缩请求超时，请先检查会话状态" : "未能开始压缩，请检查 Codex 连接"
+      if let command {
+        let restore = !chat.hasDraft && !chat.requiresAccountConfirmation
+        if restore { chat.draft = command }
+        // Only a restored command in the active tab can rely on the slash menu.
+        let inactive = chat.workspace.map { $0.chat !== chat || $0.workspaceSuspended } ?? false
+        if (!restore || inactive) && chat.error.isEmpty { chat.error = reason }
       }
-      return error is RPCTimeout ? "压缩请求超时，请先检查会话状态" : "未能开始压缩，请检查 Codex 连接"
+      return reason
     }
     // Acknowledgement can precede turn/started. Do not let a disappearing
     // command menu cancel the grace period, and never retry the write.

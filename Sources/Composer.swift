@@ -608,7 +608,9 @@ extension Chat {
         Task { [weak self, weak editor] in
           let reason = await ContextCompaction.manual(chat, draft: draft)
           self?.checking = false
-          if editor?.chat === chat, chat.draft == draft { self?.failure = reason }
+          if editor?.chat === chat, chat.acceptsComposerInput, chat.draft == draft, reason != chat.error {
+            self?.failure = reason
+          }
         }
       #endif
       return
