@@ -666,7 +666,9 @@ struct RichReply: View {
                       .padding(.leading, 9).padding(.vertical, 10).allowsHitTesting(false)
                   }
               case .line(let line):
-                if allowsWidgets, let chat, chat.codex, line.hasPrefix(ReplyWidget.prefix) {
+                if allowsWidgets, let chat, chat.codex, let item = ReplyGenUI(line, streaming: streaming) {
+                  NativeGenUICard(item: item, chat: chat).id(item)
+                } else if allowsWidgets, let chat, chat.codex, line.hasPrefix(ReplyWidget.prefix) {
                   if streaming {
                     StreamingWidget(slot: .init(chat: chat.id, row: widgetRow, section: i, line: j))
                   } else if let source = ReplyWidget(line, session: chat.sessionID, project: chat.projectDirectory) {

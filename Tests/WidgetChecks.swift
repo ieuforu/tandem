@@ -26,6 +26,16 @@ import WebKit
     func parse(_ line: String) -> ReplyWidget? {
       ReplyWidget(line, session: session, project: project)
     }
+    let automation = ReplyGenUI.prefix + #"{"display_automation":{"automation_id":"Automation_abc123"}}"# + ReplyGenUI.suffix
+    precondition(ReplyGenUI(automation, streaming: false) == .automation("Automation_abc123"))
+    for count in 1..<automation.count {
+      precondition(ReplyGenUI(String(automation.prefix(count)), streaming: true) == .pending)
+    }
+    precondition(ReplyGenUI(String(automation.dropLast()), streaming: false) == .invalid)
+    precondition(ReplyGenUI(automation.replacingOccurrences(of: "abc123", with: "../../"), streaming: false) == .invalid)
+    precondition(ReplyGenUI(ReplyGenUI.prefix + #"{"unknown":{}}"# + ReplyGenUI.suffix, streaming: false) == .unsupported)
+    precondition(ReplyGenUI("示例 " + automation, streaming: false) == nil)
+    precondition(ReplyGenUI(automation + " 示例", streaming: false) == nil)
     let reference = marker(file.path)
     precondition(parse(reference)?.automatic == true && parse(reference)?.wide == true)
     precondition(parse(marker(project + "/work/example.html"))?.automatic == false)
@@ -104,6 +114,20 @@ import WebKit
     host.rootView = RichReply(text: reference, project: project, columnWidth: 340, chat: chat)
     try await TaskFlowTest.layout(host)
     precondition(page(host) == nil)
+    func containsPayload(_ view: NSView) -> Bool {
+      if let text = view as? NSTextView, text.string.contains("display_automation") { return true }
+      return view.subviews.contains { containsPayload($0) }
+    }
+    host.rootView = RichReply(text: automation, project: project, columnWidth: 340, chat: chat)
+    try await TaskFlowTest.layout(host)
+    precondition(containsPayload(host))
+    for streaming in [true, false] {
+      host.rootView = reply("已设置。\n\n" + (streaming ? String(automation.dropLast()) : automation), streaming: streaming)
+      try await TaskFlowTest.layout(host)
+      precondition(page(host) == nil && !containsPayload(host))
+    }
+    try TaskFlowTest.capture(host, to: root.appendingPathComponent("native-automation.png"))
+    print("PASS native automation, streaming boundaries, fallback and preview isolation")
     host.rootView = reply(reference, streaming: true)
     try await TaskFlowTest.layout(host)
     precondition(page(host) == nil)

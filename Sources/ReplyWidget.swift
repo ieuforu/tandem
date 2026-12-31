@@ -1,4 +1,7 @@
 import SwiftUI
+#if LIVE
+  @testable import TandemCore
+#endif
 
 // Only standalone Codex markers in an assistant's prose reach this view.
 // Resolve the source before reading anything, never from a web view request.
@@ -186,6 +189,88 @@ struct ReplyWidgetView: View {
         WidgetWeb.discard(identity)
         failed = true
       }
+    }
+  }
+}
+
+// Native Codex GenUI references carry structured data, not a preview path.
+// Only standalone assistant lines can reach this parser. Never execute a payload.
+enum ReplyGenUI: Hashable {
+  static let prefix = "\u{e200}genui\u{e202}"
+  static let suffix = "\u{e201}"
+  case pending, unsupported, invalid
+  case automation(String)
+
+  init?(_ line: String, streaming: Bool) {
+    guard line.first == "\u{e200}" else { return nil }
+    if streaming, Self.prefix.hasPrefix(line) { self = .pending; return }
+    guard line.hasPrefix(Self.prefix) else { return nil }
+    guard line.utf8.count <= 8192 else { self = .invalid; return }
+    let marker = line.trimmingCharacters(in: .whitespaces)
+    guard marker.hasSuffix(Self.suffix) else {
+      if marker.contains(Self.suffix) { return nil }
+      self = streaming ? .pending : .invalid
+      return
+    }
+    let body = marker.utf8.dropFirst(Self.prefix.utf8.count).dropLast(Self.suffix.utf8.count)
+    guard let value = try? JSONSerialization.jsonObject(with: Data(body)) as? [String: Any],
+      value.count == 1 else { self = .invalid; return }
+    guard let reference = value["display_automation"] else { self = .unsupported; return }
+    guard let task = reference as? [String: Any], let id = task["automation_id"] as? String,
+      id.wholeMatch(of: /Automation_[A-Za-z0-9_-]{1,128}/) != nil else { self = .invalid; return }
+    self = .automation(id)
+  }
+}
+
+struct NativeGenUICard: View {
+  let item: ReplyGenUI
+  let chat: Chat
+  @Environment(\.feedPriority) private var priority
+  @State private var receipt: ContextRecords.Automation?
+
+  var body: some View {
+    switch item {
+    case .pending:
+      Label("正在准备卡片…", systemImage: "rectangle.dashed").font(.callout).foregroundStyle(.secondary)
+    case .unsupported, .invalid:
+      Label(item == .invalid ? "卡片数据不完整" : "暂不支持此类型的卡片", systemImage: "rectangle.slash")
+        .font(.callout).foregroundStyle(.secondary)
+    case .automation(let id):
+      HStack(spacing: 12) {
+        Image(systemName: "clock.arrow.circlepath").font(.system(size: 18, weight: .medium))
+          .foregroundStyle(.tint).frame(width: 36, height: 36)
+          .background(Color.accentColor.opacity(0.1), in: Circle()).accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 4) {
+          Text(verbatim: receipt?.title ?? "自动化任务").font(.body.weight(.medium)).lineLimit(1)
+          Text(verbatim: receipt.map { record in
+            record.schedule.map { "自动化任务 · " + $0 } ?? "自动化任务"
+          } ?? "ID · …" + id.suffix(8))
+            .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        }
+        Spacer(minLength: 0)
+        ClipboardButton(title: "复制任务 ID") { MessageClipboard.copy(id, to: .general) }
+          .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+          .frame(width: 26, height: 26)
+      }.padding(12).frame(maxWidth: 420, alignment: .leading)
+        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 15))
+        .help("会话中的自动化记录，非实时状态\n" + id)
+        .accessibilityIdentifier("reply.automation")
+        #if !LEGACY_CONTEXT_DETAILS
+        .task(id: chat.contextLogPath) {
+          let path = chat.contextLogPath, session = chat.sessionID, account = chat.meter?.account
+          receipt = nil
+          guard !path.isEmpty, !session.isEmpty, !chat.requiresAccountConfirmation else { return }
+          do { try await priority?.waitForIdle() } catch { return }
+          guard !Task.isCancelled else { return }
+          let job = Task.detached(priority: .utility) {
+            ContextRecords.automation(path: path, threadID: session, id: id)
+          }
+          let result = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+          guard !Task.isCancelled, !chat.ended, !chat.requiresAccountConfirmation,
+            chat.meter?.account == account, chat.sessionID == session, chat.contextLogPath == path else { return }
+          receipt = result
+        }
+        #endif
     }
   }
 }
