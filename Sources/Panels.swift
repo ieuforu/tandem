@@ -393,7 +393,7 @@ extension ProjectMode {
   }
 }
 
-private extension CodexMode {
+extension CodexMode {
   var accessName: String { self == .workspace ? "目录内可写" : label }
   var accessIcon: String {
     switch self {

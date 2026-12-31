@@ -1041,6 +1041,10 @@ struct SidebarFooter: View {
           Image(systemName: "gearshape")
         }.buttonStyle(SidebarFooterStyle()).controlHint("设置", shortcut: "⌘,").accessibilityLabel("设置")
           .contextMenu {
+            Button("查看使用引导…") {
+              NotificationCenter.default.post(name: FirstRun.show, object: nil)
+            }
+            Divider()
             Picker("侧栏样式", selection: $style) {
               ForEach(SidebarStyle.allCases, id: \.self) { layout in Text(layout.title).tag(layout) }
             }.pickerStyle(.inline)
@@ -1434,7 +1438,7 @@ struct Recents: View {
           Text("⌘N").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         }.padding(.leading, 9).frame(height: 32).contentShape(Rectangle())
       }
-    }.controlHint("在主目录新建对话", shortcut: "⌘N").accessibilityLabel("新对话")
+    }.controlHint("在默认目录新建对话", shortcut: "⌘N").accessibilityLabel("新对话")
       .contextMenu {
         Toggle("用 Codex 自动命名新对话", isOn: $automaticTitles)
         Text("首轮完成后会额外使用一次模型额度")

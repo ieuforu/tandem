@@ -41,6 +41,12 @@ import SwiftUI
   @objc private func showAbout(_ sender: Any?) {
     NSApp.orderFrontStandardAboutPanel(options: updates.aboutOptions)
   }
+  @objc private func replayOnboarding() {
+    guard !closing, !installing, let window, window.attachedSheet == nil else { return }
+    preferences?.orderOut(nil)
+    showWorkspace(nil)
+    NotificationCenter.default.post(name: Notification.Name("Tandem.showOnboarding"), object: nil)
+  }
   @objc private func showWorkspace(_ sender: Any?) {
     guard !closing, !installing, let window else { return }
     if window.isMiniaturized { window.deminiaturize(nil) }
@@ -169,6 +175,8 @@ import SwiftUI
     TandemAppearance.apply(UserDefaults.standard.string(forKey: "Tandem.appearance") ?? "system")
     NotificationCenter.default.addObserver(self, selector: #selector(preferencesAction(_:)),
       name: Notification.Name("Tandem.openSettings"), object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(replayOnboarding),
+      name: Notification.Name("Tandem.replayOnboarding"), object: nil)
     installMenu()
     window = TandemWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),

@@ -47,7 +47,7 @@ struct PreferencesPane: View {
       let keywords: String
       switch self {
       case .general:
-        keywords = "界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知 在通知中显示会话名称 标题 隐私 Codex 与 iPhone 共用 Codex 后台服务 共享服务 接力 iPhone Remote daemon"
+        keywords = "使用引导 欢迎 onboarding 工作目录 权限 界面 侧栏 回车 换行 发送消息 应用内完成提示 后台系统通知 在通知中显示会话名称 标题 隐私 Codex 与 iPhone 共用 Codex 后台服务 共享服务 接力 iPhone Remote daemon"
       case .appearance:
         keywords = "侧栏样式 贴边 悬浮 项目分组 磨砂效果 增强玻璃效果 Liquid Glass 浅色 深色 跟随系统 字号 正文 代码 等宽字体 行距 行高 字距 混排 密度 正文宽度 内容宽度 排版 预览"
       case .reading:
@@ -290,6 +290,13 @@ struct PreferencesPane: View {
     ReadingSettings()
   }
   @ViewBuilder private var general: some View {
+    Section("入门") {
+      LabeledContent {
+        Button("查看使用引导…") {
+          NotificationCenter.default.post(name: Notification.Name("Tandem.replayOnboarding"), object: nil)
+        }.accessibilityIdentifier("settings.onboarding")
+      } label: { setting("连接与工作目录", "hand.wave.fill", .blue) }
+    }
     Section("界面") {
       Picker(selection: $sidebar) {
         Text("按窗口宽度").tag(0)

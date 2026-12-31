@@ -725,6 +725,8 @@ struct Desk: View {
   @State private var base: Double?
   @State private var search = 0
   @State private var navigation = DeskNavigation()
+  @State private var onboarding = false
+  @AppStorage(FirstRun.folder) private var defaultDirectory = NSHomeDirectory()
   #if !LEGACY_CHAT_FIND
     @State private var finder: ChatFinder?
     private func findInChat(_ direction: Int = 0) {
@@ -817,7 +819,7 @@ struct Desk: View {
     navigation.move(forward: forward, model: model, store: store)
   }
   func newChat() {
-    model.beginConversation(in: NSHomeDirectory(), store: store)
+    model.beginConversation(in: FirstRun.directory(), store: store)
   }
   func chooseFolder() {
     model.cancelProjectCheck()
@@ -874,7 +876,8 @@ struct Desk: View {
           Text("正在读取最近会话…").foregroundStyle(.secondary)
         }
       } else if !hasSessions {
-        Text("新对话会在你的主目录（~）中打开。").foregroundStyle(.secondary)
+        Text("新对话会在\(FirstRun.label(defaultDirectory))中打开。")
+          .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(defaultDirectory)
       }
       HStack {
         if hasSessions {
@@ -1023,6 +1026,11 @@ struct Desk: View {
         .task(id: model.incomingFolders?.id) { await openIncomingFolders() }
       #endif
       .onAppear {
+        if Bundle.main.bundleIdentifier == "local.tandem.viewer",
+          !CommandLine.arguments.contains("--check"), model.storage.lastPathComponent == "workspace.plist",
+          model.tabs.isEmpty, FirstRun.shouldPresent(storage: model.storage) {
+          onboarding = true
+        }
         sessions.recent = store
         navigation.start(model, store: store)
         store.start(
@@ -1107,6 +1115,14 @@ struct Desk: View {
         Button("好") { sessions.operationNotice = nil }
       } message: {
         Text(sessions.operationNotice ?? "")
+      }
+      .onReceive(NotificationCenter.default.publisher(for: FirstRun.show)) { _ in
+        if sessions.selection == nil { onboarding = true }
+      }
+      .sheet(isPresented: $onboarding, onDismiss: {
+        UserDefaults.standard.set(true, forKey: FirstRun.finished)
+      }) {
+        Onboarding(store: store)
       }
       .sheet(item: $sessions.selection) { item in
         SessionSheet(item: item, sessions: sessions, model: model)
