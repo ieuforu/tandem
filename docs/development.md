@@ -1,6 +1,6 @@
 # Tandem 安装与开发
 
-[返回首页](../README.md) · [使用手册](guide.md)
+[中文首页](../README.zh-CN.md) · [使用手册](guide.md)
 
 以下命令均在仓库根目录运行。使用现成安装包时，请先核对来源和签名。
 
@@ -18,9 +18,17 @@ Tandem 使用本机已登录的 Codex CLI。从访达或 Dock 启动时，先查
 
 ## 从源码构建
 
-用带 Swift 6 的 Xcode 工具链，在项目根目录执行 `./build.sh build`。生成的 `build/Tandem.app` 是独立本机签名版本。先退出已打开的 Tandem，再启动这个版本。此命令不会更新 Dock。
+应用的最低运行版本是 macOS 14。**从源码构建需要 Xcode 26 或更新版本，包含 macOS 26+ SDK 和 Swift 6。** 如果编译器找不到 `GlassEffectContainer`，请用 `xcrun --sdk macosx --show-sdk-version` 检查当前选用的 SDK。
 
-构建脚本检测到 Cargo 时会静态链接 Rust 解码器，首次构建需要下载锁定的依赖。没有 Cargo 时使用 Swift。用 `TANDEM_RUST=0 ./build.sh build` 可强制纯 Swift 构建，设为 `1` 则要求编入 Rust。两种版本都能独立运行，直接用 SwiftPM 构建时走纯 Swift 路径。
+首次试用推荐纯 Swift 构建，不需要 Cargo，也不会下载 Rust 依赖。在仓库根目录运行：
+
+```sh
+TANDEM_RUST=0 ./build.sh build
+```
+
+生成的 `build/Tandem.app` 是独立的本机临时签名版本，未经 Apple 公证。先退出已打开的 Tandem，再启动这个版本。构建不会更新 Dock。
+
+默认命令 `./build.sh build` 在找不到 Cargo 时使用 Swift；检测到 Cargo 时会编译并静态链接 Rust 解码器，首次可能需要下载锁定的依赖。如果 Cargo 构建失败，脚本会停止，可改用上面的纯 Swift 命令。`TANDEM_RUST=1` 则要求编入 Rust。直接用 SwiftPM 构建时走纯 Swift 路径。
 
 ### 维护 GenUI
 
@@ -46,7 +54,7 @@ node .agents/skills/tandem-genui/scripts/emit.mjs GenUI/examples/usage.json outp
 
 ## 自动更新
 
-独立安装版的「关于与更新」可以检查更新。默认关闭自动检查和自动安装。开启前请安装 GitHub CLI，在本机用有权读取私有仓库的账号登录 github.com，并将应用放在本机可写的目录，如 ~/Applications。开发热更新版沿用源码工作流。
+独立安装版的「关于与更新」可以检查更新。默认关闭自动检查和自动安装。更新包来自 GitHub Actions。开启前请安装 GitHub CLI（`gh`），登录 github.com，并将应用放在本机可写的目录，如 `~/Applications`。可用 `gh auth status` 确认登录状态。开发热更新版沿用源码工作流。
 
 更新只接受 ieuforu/tandem 在 main 分支手动执行且成功的 macos.yml 回归。按运行 ID 和提交匹配未过期的 Tandem-macOS 归档，跳过无包的重复请求或压测。应用比较 SHA-256、标识、处理器架构和递增的构建号，校验本机临时签名。信任来源是 GitHub 仓库及其构建流程，没有独立的开发者身份认证。分支预览包需要手动安装。
 
