@@ -37,6 +37,23 @@ struct ContextRecordChecks {
     try emit("session_meta", ["id": id, "base_instructions": ["text": "base"],
       "dynamic_tools": [["name": "tool"]]])
     let header = data
+    let task: Object = ["id": "Automation_test", "title": "交接任务", "schedule": "BEGIN:VEVENT\nRRULE:FREQ=HOURLY\nEND:VEVENT"]
+    let receipt: Object = ["success": true, "automation_id": "Automation_test", "automation": task]
+    let encoded = try JSONSerialization.data(withJSONObject: ["structuredContent": receipt])
+    let output: Object = ["type": "input_text", "text": String(decoding: encoded, as: UTF8.self)]
+    try emit("response_item", ["type": "message", "role": "user", "output": [output]])
+    try data.write(to: file)
+    func automation(_ thread: String) -> ContextRecords.Automation? {
+      ContextRecords.automation(path: file.path, threadID: thread, id: "Automation_test")
+    }
+    precondition(automation(id) == nil)
+    try emit("response_item", ["type": "custom_tool_call_output", "output": [output]])
+    try emit("response_item", message("assistant", "Automation_test"))
+    try data.write(to: file)
+    precondition(automation(id) == .init(title: "交接任务", schedule: "每小时"))
+    precondition(automation("different") == nil)
+    precondition(ContextRecords.automation(path: file.path, threadID: id, id: "Automation_other") == nil)
+    data = header
     let project = "# AGENTS.md instructions for /tmp"
     let env = "<environment_context>test</environment_context>"
     for (role, text) in [("developer", "dev"), ("user", project), ("user", env),

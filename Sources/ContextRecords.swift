@@ -1,6 +1,6 @@
 import Foundation
 
-// Only estimates and bounded tool identifiers leave the background reader.
+// Context estimates and bounded display metadata are read off the main thread.
 struct ContextRecords: Sendable {
   enum Kind: String, CaseIterable, Sendable {
     case system, tools, instructions, user, assistant, output, summary
@@ -62,7 +62,8 @@ struct ContextRecords: Sendable {
     return handle
   }
 
-  static func read(path: String, threadID: String) -> ContextRecords? {
+  private static func sessionTail(path: String, threadID: String, limit: Int)
+    -> (meta: Object, tail: Data, clipped: Bool)? {
     guard !Task.isCancelled, !threadID.isEmpty, let handle = file(path) else { return nil }
     defer { try? handle.close() }
     do {
@@ -74,15 +75,10 @@ struct ContextRecords: Sendable {
         header["type"] as? String == "session_meta", let meta = header["payload"] as? Object,
         let id = meta["id"] as? String, id.utf8.elementsEqual(threadID.utf8)
       else { return nil }
-      var scan = Scan()
-      let base = (meta["base_instructions"] as? Object)?["text"] as? String ?? meta["base_instructions"] as? String
-      scan.add(.system, size(base))
-      scan.add(.tools, size(meta["dynamic_tools"] ?? meta["tools"]))
       // A fixed EOF bounds reads even if the active rollout keeps growing.
       let start = min(length, UInt64(line.count + 1))
-      let count = min(tailLimit, Int(length - start))
+      let count = min(limit, Int(length - start))
       let clipped = count < length - start
-      scan.result.partial = clipped
       let tail: Data
       if head.count == length {
         tail = head.suffix(count)
@@ -92,6 +88,70 @@ struct ContextRecords: Sendable {
         guard let data = try handle.read(upToCount: count), data.count == count else { return nil }
         tail = data
       }
+      return (meta, tail, clipped)
+    } catch { return nil }
+  }
+
+  struct Automation: Equatable, Sendable {
+    let title: String
+    let schedule: String?
+  }
+
+  // The marker holds an ID only. Read a snapshot from a matching structured
+  // tool receipt, never from prose or a claimed status in the marker.
+  static func automation(path: String, threadID: String, id: String) -> Automation? {
+    guard !id.isEmpty, id.utf8.count <= 160,
+      let (_, tail, clipped) = sessionTail(path: path, threadID: threadID, limit: 2 << 20) else { return nil }
+    let key = Data(id.utf8), newline = Data([10])
+    var end = tail.endIndex
+    for _ in 0..<32 {
+      guard !Task.isCancelled,
+        let hit = tail.range(of: key, options: .backwards, in: tail.startIndex..<end) else { break }
+      let split = tail.range(of: newline, options: .backwards, in: tail.startIndex..<hit.lowerBound)
+      if split == nil && clipped { break }
+      let stop = tail.range(of: newline, in: hit.upperBound..<end)?.lowerBound ?? end
+      let start = split?.upperBound ?? tail.startIndex
+      end = split?.lowerBound ?? tail.startIndex
+      guard stop - start <= rowLimit,
+        let row = try? JSONSerialization.jsonObject(with: tail[start..<stop]) as? Object,
+        row["type"] as? String == "response_item", let payload = row["payload"] as? Object,
+        ["custom_tool_call_output", "function_call_output"].contains(payload["type"] as? String ?? "")
+      else { continue }
+      let texts = (payload["output"] as? [Object])?.compactMap { $0["text"] as? String }
+        ?? [payload["output"] as? String ?? ""]
+      for text in texts where text.contains(id) {
+        guard let envelope = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? Object,
+          let result = envelope["structuredContent"] as? Object, result["success"] as? Bool == true,
+          result["automation_id"] as? String == id, let task = result["automation"] as? Object,
+          task["id"] as? String == id, let title = label(task["title"]) else { continue }
+        var schedule = label(task["display_schedule"])
+        if schedule == nil, let rule = task["schedule"] as? String,
+          rule.split(whereSeparator: \.isNewline).contains("RRULE:FREQ=HOURLY") {
+          schedule = "每小时"
+        }
+        return Automation(title: title, schedule: schedule)
+      }
+    }
+    return nil
+  }
+
+  private static func label(_ value: Any?) -> String? {
+    guard let string = value as? String, string.utf8.count <= 512 else { return nil }
+    let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    else { return nil }
+    return text
+  }
+
+  static func read(path: String, threadID: String) -> ContextRecords? {
+    guard let (meta, tail, clipped) = sessionTail(path: path, threadID: threadID, limit: tailLimit)
+    else { return nil }
+    do {
+      var scan = Scan()
+      let base = (meta["base_instructions"] as? Object)?["text"] as? String ?? meta["base_instructions"] as? String
+      scan.add(.system, size(base))
+      scan.add(.tools, size(meta["dynamic_tools"] ?? meta["tools"]))
+      scan.result.partial = clipped
       // Walk backwards to stop at the newest replacement. A clipped first
       // line can be the suffix of a tool response, never parse it as a row.
       var end = tail.endIndex, linesLeft = 32_768
